@@ -304,3 +304,47 @@ def test_assemble_report_writes_markdown_with_sources(fake_workspace: Workspace)
     assert "# Research report" in res["markdown"]
     assert "## Sources" in res["markdown"]
     assert "https://example.com/a" in res["markdown"]
+
+    # save_report can export the assembled report by id.
+    saved = R.save_report(fake_workspace, {"path": "reports/x.md", "report_id": rep["report_id"]})
+    assert saved["status"] == "saved"
+    assert (fake_workspace.root / "reports" / "x.md").read_text() == res["markdown"]
+
+
+def test_save_report_writes_markdown_safely(fake_workspace: Workspace) -> None:
+    root = fake_workspace.root
+    md = "# Papers\n\nClaim [1].\n\n## References\n[1] A. (2025). T. https://arxiv.org/abs/1\n"
+    res = R.save_report(fake_workspace, {"path": "reports/papers.md", "content": md})
+    assert res == {"status": "saved", "path": "reports/papers.md", "bytes": len(md.encode())}
+    assert (root / "reports" / "papers.md").read_text() == md
+
+    again = R.save_report(fake_workspace, {"path": "reports/papers.md", "content": "new"})
+    assert "already exists" in again["error"]
+    assert (root / "reports" / "papers.md").read_text() == md
+    R.save_report(fake_workspace, {"path": "reports/papers.md", "content": "new", "overwrite": True})
+    assert (root / "reports" / "papers.md").read_text() == "new"
+
+    assert "must end with .md" in R.save_report(fake_workspace, {"path": "x.py", "content": "x"})["error"]
+    assert "escapes" in R.save_report(fake_workspace, {"path": "../out.md", "content": "x"})["error"]
+    assert ".codeagents" in R.save_report(
+        fake_workspace, {"path": ".codeagents/r.md", "content": "x"}
+    )["error"]
+    assert "content" in R.save_report(fake_workspace, {"path": "empty.md"})["error"]
+
+
+def test_research_mode_exposes_save_report_but_not_write_file(tmp_path: Path) -> None:
+    from codeagents.core.orchestrator import AgentCore
+
+    agent = AgentCore.from_workspace(tmp_path)
+    allowed = {agent.tools.get("read_file").permission, agent.tools.get("save_report").permission}
+    from codeagents.core.modes import allowed_permissions_for
+
+    names = {
+        s.name
+        for s in agent._agent_tools_as_specs(
+            allowed_permissions=allowed_permissions_for("research"), mode="research"
+        )
+    }
+    assert {"save_report", "paper_search", "read_pdf", "web_fetch"} <= names
+    assert not names & {"write_file", "edit_file", "bash", "rm"}
+    assert allowed <= allowed_permissions_for("research")

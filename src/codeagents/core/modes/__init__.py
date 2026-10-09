@@ -34,6 +34,7 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "recall_chat",
         "web_search",
         "web_fetch",
+        "paper_search",
         "lsp_definition",
         "lsp_references",
         "lsp_hover",
@@ -52,6 +53,7 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "recall_chat",
         "web_search",
         "web_fetch",
+        "paper_search",
         "create_plan",
         "patch_plan",
         "mark_step",
@@ -73,6 +75,7 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "recall_chat",
         "web_search",
         "web_fetch",
+        "paper_search",
         # Clarify questions are now asked in plain chat, so the
         # clarify_research / submit_clarify_answers tools are intentionally
         # NOT exposed in this whitelist.
@@ -81,6 +84,7 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "extract_facts",
         "draft_section",
         "assemble_report",
+        "save_report",
         "kg_query",
         "kg_resolve_conflicts",
     ),
@@ -101,6 +105,7 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "bash",
         "web_search",
         "web_fetch",
+        "paper_search",
         "read_pdf",
         "list_plans",
         "mark_step",
@@ -115,7 +120,8 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
 _MODE_PERMISSIONS: dict[str, frozenset[Permission] | None] = {
     "ask": frozenset({Permission.READ_ONLY}),
     "plan": frozenset({Permission.READ_ONLY, Permission.PROPOSE}),
-    "research": frozenset({Permission.READ_ONLY, Permission.PROPOSE}),
+    # WORKSPACE_WRITE reaches only whitelisted tools here: save_report (.md).
+    "research": frozenset({Permission.READ_ONLY, Permission.PROPOSE, Permission.WORKSPACE_WRITE}),
     "agent": frozenset(
         {
             Permission.READ_ONLY,

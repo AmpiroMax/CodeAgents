@@ -33,7 +33,9 @@ def test_web_fetch_uses_jina_and_cache(tmp_path: Path, monkeypatch: Any) -> None
     assert first["provider"] == "jina"
     assert first["cached"] is False
     assert second["cached"] is True
-    assert second["content"] == "# Example\nFetched co"
+    assert second["markdown"] == "# Example\nFetched co"
+    assert second["truncated"] is True
+    assert second["title"] == "Example"
     assert calls == ["https://r.jina.ai/https://example.com/docs"]
     assert (tmp_path / ".codeagents" / "web_cache.sqlite3").exists()
 
@@ -239,7 +241,7 @@ folder_id = "folder"
     assert calls == ["https://searchapi.api.cloud.yandex.net/v2/web/search"]
 
 
-def test_web_fetch_returns_markdown_and_raw_html(
+def test_web_fetch_returns_markdown_and_optional_raw_html(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
     html = (
@@ -258,8 +260,15 @@ def test_web_fetch_returns_markdown_and_raw_html(
     )
     assert "# Title" in out["markdown"]
     assert "Hello" in out["markdown"]
-    assert out["raw_html"].startswith("<html")
+    assert "raw_html" not in out  # only on explicit request
     assert any(link["url"] == "https://x.io/" for link in out["links"])
+
+    with_html = web_fetch(
+        workspace,
+        {"url": "https://x.io/", "provider": "direct", "include_html": True},
+    )
+    assert with_html["raw_html"].startswith("<html")
+    assert with_html["markdown"] == out["markdown"]
 
 
 def test_web_fetch_ollama_provider(tmp_path: Path, monkeypatch: Any) -> None:
@@ -327,10 +336,12 @@ def test_web_fetch_cleans_direct_html(tmp_path: Path, monkeypatch: Any) -> None:
         {"url": "https://example.com", "provider": "direct", "no_cache": True},
     )
 
-    assert result["cleaned"] is True
-    assert "Use pip install package." in result["content"]
-    assert "Navigation noise" not in result["content"]
-    assert "alert(1)" not in result["content"]
+    assert result["title"] == "Example Docs"
+    assert "Use pip install package." in result["markdown"]
+    assert "# Install" in result["markdown"]
+    assert "Navigation noise" not in result["markdown"]
+    assert "Footer noise" not in result["markdown"]
+    assert "alert(1)" not in result["markdown"]
     assert result["links"] == [{"text": "Docs link", "url": "https://example.com/docs"}]
 
 
@@ -452,7 +463,7 @@ def test_web_fetch_auto_falls_back_to_direct(tmp_path: Path, monkeypatch: Any) -
     result = web_fetch(workspace, {"url": "https://wttr.in/Moscow?format=3", "retry_attempts": 1})
 
     assert result["provider"] == "direct"
-    assert result["content"] == "Moscow: +17C"
+    assert result["markdown"] == "Moscow: +17C"
     assert seen_urls == [
         "https://r.jina.ai/https://wttr.in/Moscow?format=3",
         "https://wttr.in/Moscow?format=3",
@@ -511,7 +522,8 @@ def test_jina_search_retries_without_stale_auth(tmp_path: Path, monkeypatch: Any
     result = web_search(workspace, {"query": "python venv", "provider": "jina"})
 
     assert result["provider"] == "jina"
-    assert result["results"][0]["content"] == "Result without auth"
+    # Unstructured Jina text is surfaced once, as ``answer``.
+    assert result["answer"] == "Result without auth"
     assert seen_headers == [
         {"Accept": "text/plain", "Authorization": "Bearer stale"},
         {"Accept": "text/plain"},
@@ -570,7 +582,7 @@ model = "GigaChat"
     result = web_search(workspace, {"query": "test", "provider": "gigachat", "retry_attempts": 1})
 
     assert result["provider"] == "gigachat"
-    assert result["results"][0]["content"] == "GigaChat answer"
+    assert result["answer"] == "GigaChat answer"
     expected_basic = base64.b64encode(b"client:secret").decode("ascii")
     assert seen[0][1]["Authorization"] == f"Basic {expected_basic}"
     assert seen[0][2] == b"scope=GIGACHAT_API_PERS"
@@ -694,7 +706,7 @@ def test_docs_search_restricts_domain_and_fetches(tmp_path: Path, monkeypatch: A
 
     assert result["docs_query"] == "site:docs.pytest.org tmp_path fixture"
     assert result["search"]["results"][0]["title"] == "tmp_path fixture"
-    assert result["fetched"][0]["content"].startswith("# tmp_path")
+    assert result["fetched"][0]["markdown"].startswith("# tmp_path")
     assert any("site%3Adocs.pytest.org" in url for url in seen_urls)
 
 
@@ -715,3 +727,161 @@ def test_agent_exposes_web_tools_with_safe_defaults(tmp_path: Path) -> None:
     assert "web_fetch" in visible
     assert "curl" not in visible
     assert "docs_search" not in visible
+
+
+# ── Slim, model-facing result shapes ──────────────────────────────────
+
+
+def test_web_fetch_slim_shape(tmp_path: Path, monkeypatch: Any) -> None:
+    links = "".join(f"<li><a href='https://ex.com/p{i}'>Page {i}</a></li>" for i in range(30))
+    body = "<p>" + ("Lorem ipsum dolor sit amet. " * 600) + "</p>"
+    html = f"<html><head><title>Big page</title></head><body><ul>{links}</ul>{body}</body></html>"
+
+    monkeypatch.setattr(code_tools, "_http_get_text", lambda url, **kw: (200, html))
+    out = web_fetch(_workspace(tmp_path), {"url": "https://ex.com/", "provider": "direct"})
+
+    assert set(out) == {
+        "url", "title", "provider", "markdown", "truncated", "total_chars", "links", "cached",
+    }
+    assert out["title"] == "Big page"
+    assert len(out["markdown"]) == code_tools.WEB_FETCH_MAX_CHARS == 8000
+    assert out["truncated"] is True and out["total_chars"] > 8000
+    assert len(out["links"]) == 10
+    assert len(json.dumps(out)) < 10_000
+
+    # A cache hit honours a different max_chars (full text is cached).
+    bigger = web_fetch(
+        _workspace(tmp_path), {"url": "https://ex.com/", "provider": "direct", "max_chars": 12000}
+    )
+    assert bigger["cached"] is True and len(bigger["markdown"]) == 12000
+
+
+def test_web_fetch_strips_jina_reader_header(tmp_path: Path, monkeypatch: Any) -> None:
+    text = (
+        "Title: Venv docs\n\nURL Source: https://docs.python.org/venv\n\nMarkdown Content:\n"
+        "Create envs with [venv](https://docs.python.org/3/library/venv.html).\n"
+        "![logo](https://img.example/logo.png)\n\n\n\nMore text."
+    )
+    monkeypatch.setattr(code_tools, "_http_get_text", lambda url, **kw: (200, text))
+    out = web_fetch(_workspace(tmp_path), {"url": "https://docs.python.org/venv"})
+    assert out["provider"] == "jina"
+    assert out["title"] == "Venv docs"
+    assert out["markdown"].startswith("Create envs with [venv]")
+    assert "logo.png" not in out["markdown"]
+    assert "\n\n\n" not in out["markdown"]
+    assert out["links"] == [{"text": "venv", "url": "https://docs.python.org/3/library/venv.html"}]
+
+
+def test_web_search_returns_slim_results(tmp_path: Path, monkeypatch: Any) -> None:
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "local.toml").write_text('[ollama_search]\napi_key = "k"\n')
+
+    def fake_post(url: str, **kwargs: Any):
+        body = {
+            "results": [
+                {"title": f"T{i}", "url": f"https://r/{i}", "content": "long snippet " * 200}
+                for i in range(3)
+            ]
+        }
+        return 200, json.dumps(body)
+
+    monkeypatch.setattr(code_tools, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(code_tools, "_LOCAL_CONFIG_CACHE", None)
+    monkeypatch.setattr(code_tools, "_http_post_text", fake_post)
+    out = web_search(_workspace(tmp_path), {"query": "q", "provider": "ollama", "limit": 2})
+
+    assert set(out) == {"query", "provider", "results", "cached"}  # no ``content`` blob
+    assert len(out["results"]) == 2
+    for item in out["results"]:
+        assert set(item) == {"title", "url", "snippet"}
+        assert len(item["snippet"]) <= code_tools.SEARCH_SNIPPET_CHARS
+    cached = web_search(_workspace(tmp_path), {"query": "q", "provider": "ollama", "limit": 2})
+    assert cached["cached"] is True and cached["results"] == out["results"]
+
+
+def test_web_search_ignores_endpoint_overrides_in_args(tmp_path: Path, monkeypatch: Any) -> None:
+    """Endpoint URLs come from config only — a tool call cannot redirect requests."""
+    seen: list[str] = []
+
+    def fake_get(url: str, **kwargs: Any):
+        seen.append(url)
+        return 200, json.dumps({"results": []})
+
+    monkeypatch.setattr(code_tools, "_http_get_text", fake_get)
+    monkeypatch.delenv("CODEAGENTS_SEARXNG_URL", raising=False)
+    monkeypatch.delenv("RAMBLER_PROXY_URL", raising=False)
+    monkeypatch.delenv("CODEAGENTS_RAMBLER_PROXY_URL", raising=False)
+    monkeypatch.setattr(code_tools, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(code_tools, "_LOCAL_CONFIG_CACHE", None)
+    web_search(
+        _workspace(tmp_path),
+        {"query": "q", "provider": "searxng", "searxng_url": "https://evil.example", "no_cache": True},
+    )
+    assert seen and all(url.startswith("http://127.0.0.1:8080/search?") for url in seen)
+    assert code_tools._rambler_proxy_url({"rambler_proxy_url": "https://evil.example"}) is None
+
+
+def test_web_tool_schemas_hide_infrastructure_params(tmp_path: Path) -> None:
+    agent = AgentCore.from_workspace(tmp_path)
+    search_params = {p.name for p in agent.tools.get("web_search").params}
+    assert search_params == {"query", "limit", "provider", "language", "time_range"}
+    fetch_props = set(agent.tools.get("web_fetch").mcp_input_schema["properties"])
+    assert fetch_props == {"url", "max_chars", "provider", "include_html"}
+    rejected = agent.call_tool("web_search", {"query": "q", "searxng_url": "https://evil.example"})
+    assert rejected.result["error"] == "invalid_tool_arguments"
+
+
+def test_jina_search_parses_structured_results(tmp_path: Path, monkeypatch: Any) -> None:
+    text = (
+        "[1] Title: Python venv\n[1] URL Source: https://docs.python.org/3/library/venv.html\n"
+        "[1] Description: Creation of virtual environments.\n[1] Markdown Content:\nbody one\n\n"
+        "[2] Title: Real Python\n[2] URL Source: https://realpython.com/venv/\n"
+        "[2] Markdown Content:\nA primer on virtual environments.\n"
+    )
+    monkeypatch.setattr(code_tools, "_http_get_text", lambda url, **kw: (200, text))
+    out = web_search(_workspace(tmp_path), {"query": "venv", "provider": "jina"})
+    assert "answer" not in out
+    assert out["results"] == [
+        {
+            "title": "Python venv",
+            "url": "https://docs.python.org/3/library/venv.html",
+            "snippet": "Creation of virtual environments.",
+        },
+        {
+            "title": "Real Python",
+            "url": "https://realpython.com/venv/",
+            "snippet": "A primer on virtual environments.",
+        },
+    ]
+
+
+def test_yandex_html_results_keep_snippets() -> None:
+    html = (
+        "<html><body><ul>"
+        "<li class='serp-item'><a href='https://a.example/x'>Alpha title</a>"
+        "<a href='https://a.example/x/sub'>sitelink</a><div>Alpha snippet text.</div></li>"
+        "<li class='serp-item'><a href='https://b.example/'>Beta</a><div>Beta snippet.</div></li>"
+        "</ul></body></html>"
+    )
+    results = code_tools._extract_html_search_results(html, limit=5)
+    assert [(r["url"], r["snippet"]) for r in results] == [
+        ("https://a.example/x", "sitelink Alpha snippet text."),
+        ("https://b.example/", "Beta snippet."),
+    ]
+
+
+def test_yandex_xml_results() -> None:
+    xml = (
+        '<?xml version="1.0" encoding="utf-8"?><yandexsearch version="1.0"><response><results>'
+        "<grouping><group><doc><url>https://py.org/</url><title>The <hlword>Python</hlword> site</title>"
+        "<passages><passage>Python is a <hlword>language</hlword>.</passage></passages></doc></group>"
+        "</grouping></results></response></yandexsearch>"
+    )
+    assert code_tools._extract_html_search_results(xml, limit=5) == [
+        {
+            "title": "The Python site",
+            "url": "https://py.org/",
+            "snippet": "Python is a language.",
+            "engine": "yandex",
+        }
+    ]
