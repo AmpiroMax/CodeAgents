@@ -181,7 +181,7 @@ def rm(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     recursive = bool(args.get("recursive", False))
     force = bool(args.get("force", False))
     try:
-        path = workspace.resolve_inside(relative)
+        path = workspace.resolve_writable(relative)
     except WorkspaceError as exc:
         return {"error": str(exc)}
     if path == workspace.root:
@@ -208,7 +208,7 @@ def rm(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
 def write_file(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     relative = _require_str(args, "path")
     content = _require_str(args, "content")
-    path = workspace.resolve_inside(relative)
+    path = workspace.resolve_writable(relative)
     path.parent.mkdir(parents=True, exist_ok=True)
     existed = path.exists()
     path.write_text(content, encoding="utf-8")
@@ -224,7 +224,7 @@ def mkdir(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     parents = bool(args.get("parents", True))
     exist_ok = bool(args.get("exist_ok", True))
     try:
-        path = workspace.resolve_inside(relative)
+        path = workspace.resolve_writable(relative)
     except WorkspaceError as exc:
         return {"error": str(exc)}
     try:
@@ -258,8 +258,8 @@ def mv(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     destination_arg = _require_str(args, "destination")
     overwrite = bool(args.get("overwrite", False))
     try:
-        source = workspace.resolve_inside(source_arg)
-        destination = workspace.resolve_inside(destination_arg)
+        source = workspace.resolve_writable(source_arg)
+        destination = workspace.resolve_writable(destination_arg)
     except WorkspaceError as exc:
         return {"error": str(exc)}
     source_rel = _workspace_relative_or_error(workspace, source, source_arg)
@@ -296,7 +296,7 @@ def mv(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
 def create_file(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     relative = _require_str(args, "path")
     content = _require_str(args, "content")
-    path = workspace.resolve_inside(relative)
+    path = workspace.resolve_writable(relative)
     if path.exists():
         return {"error": f"File already exists: {relative}. Use write_file to overwrite."}
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -310,7 +310,7 @@ def edit_file(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     diff so callers can preview the change.
     """
     relative = _require_str(args, "path")
-    path = workspace.resolve_inside(relative)
+    path = workspace.resolve_writable(relative)
     if not path.exists():
         return {"error": f"File not found: {relative}"}
 

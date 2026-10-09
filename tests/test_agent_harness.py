@@ -224,3 +224,16 @@ def test_persistence_drops_text_that_was_a_recovered_tool_call() -> None:
         if isinstance(c, TextContent)
     ]
     assert texts == ["Done."]
+
+
+def test_file_tools_refuse_protected_dirs(tmp_path: Path) -> None:
+    import pytest
+
+    from codeagents.core.workspace import WorkspaceError
+    from codeagents.tools.filesystem import write_file
+
+    ws = Workspace.from_path(tmp_path)
+    for target in (".codeagents/approvals.json", ".CodeAgents/approvals.json", ".git/hooks/pre-commit"):
+        with pytest.raises(WorkspaceError):
+            write_file(ws, {"path": target, "content": "x"})
+    assert write_file(ws, {"path": "ok.txt", "content": "x"})["status"] == "created"

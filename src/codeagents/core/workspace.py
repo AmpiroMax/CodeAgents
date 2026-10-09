@@ -81,6 +81,24 @@ class Workspace:
             raise WorkspaceError(f"Path escapes workspace: {path}") from exc
         return candidate
 
+    # Agent file tools must never write here: `.codeagents/` holds the
+    # approvals store (a model could grant itself shell access) and `.git/`
+    # hooks run code on the user's next git command.
+    PROTECTED_DIRS = frozenset({".codeagents", ".git"})
+
+    def resolve_writable(self, path: Path | str) -> Path:
+        """Like :meth:`resolve_inside`, but refuses protected directories.
+
+        The check is case-insensitive because macOS file systems are.
+        """
+        candidate = self.resolve_inside(path)
+        rel_parts = candidate.relative_to(self.root).parts
+        if any(part.casefold() in self.PROTECTED_DIRS for part in rel_parts):
+            raise WorkspaceError(
+                f"Refusing to modify protected path (CodeAgents internal state or git metadata): {path}"
+            )
+        return candidate
+
     def display_path(self, path: Path) -> str:
         """Render a path relative to root when possible, else absolute."""
         try:
