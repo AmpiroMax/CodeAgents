@@ -10,6 +10,7 @@ import base64
 import gzip
 import json
 import os
+import re
 import sqlite3
 import ssl
 import time
@@ -18,6 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
 from typing import Any
@@ -316,26 +318,49 @@ def _jina_search(*, query: str, limit: int, timeout: int) -> dict[str, Any]:
     encoded = urllib.parse.quote(query)
     url = f"https://s.jina.ai/{encoded}"
     status, text = _jina_get_text_with_auth_retry(url, timeout=timeout)
-    return {
-        "query": query,
-        "provider": "jina",
-        "status": status,
-        "results": [{
+    results = _parse_jina_search(text, limit=limit)
+    if not results:
+        results = [{
             "title": f"Jina Search: {query}",
             "url": url,
             "snippet": text[:2000],
             "content": text,
-        }][:limit],
-    }
+        }]
+    return {"query": query, "provider": "jina", "status": status, "results": results[:limit]}
+
+
+_JINA_FIELD_RE = re.compile(r"^\[(\d+)\] (Title|URL Source|Description): ?(.*)$", re.MULTILINE)
+
+
+def _parse_jina_search(text: str, *, limit: int) -> list[dict[str, Any]]:
+    """Parse s.jina.ai's ``[n] Title: … / [n] URL Source: …`` text format."""
+    items: dict[str, dict[str, str]] = {}
+    bodies: dict[str, str] = {}
+    for m in _JINA_FIELD_RE.finditer(text):
+        item = items.setdefault(m.group(1), {})
+        item.setdefault(m.group(2), m.group(3).strip())
+    for m in re.finditer(r"^\[(\d+)\] Markdown Content:\n(.*?)(?=^\[\d+\] Title:|\Z)", text, re.M | re.S):
+        bodies[m.group(1)] = m.group(2)
+    results: list[dict[str, Any]] = []
+    for key in sorted(items, key=int):
+        item = items[key]
+        if not item.get("URL Source"):
+            continue
+        snippet = item.get("Description") or " ".join(bodies.get(key, "").split())[:400]
+        results.append({"title": item.get("Title", ""), "url": item["URL Source"], "snippet": snippet})
+        if len(results) >= limit:
+            break
+    return results
 
 
 # ── SearxNG / Brave ───────────────────────────────────────────────────
 
 
 def _searxng_search(args: dict[str, Any], *, query: str, limit: int) -> dict[str, Any]:
+    # Endpoint URLs come from config/env only — never from tool arguments, so
+    # a model cannot redirect requests (or API keys) to arbitrary hosts.
     base_url = str(
-        args.get("searxng_url")
-        or _config_value("web", "searxng_url", "CODEAGENTS_SEARXNG_URL")
+        _config_value("web", "searxng_url", "CODEAGENTS_SEARXNG_URL")
         or "http://127.0.0.1:8080"
     ).rstrip("/")
     params: dict[str, Any] = {
@@ -574,14 +599,10 @@ def _rambler_proxy_search(args: dict[str, Any], *, query: str, limit: int) -> di
 
     timeout = int(args.get("timeout", 30))
     method = str(
-        args.get("rambler_proxy_method")
-        or _config_value("rambler_proxy", "method", "RAMBLER_PROXY_METHOD")
-        or "GET"
+        _config_value("rambler_proxy", "method", "RAMBLER_PROXY_METHOD") or "GET"
     ).upper()
     query_param = str(
-        args.get("rambler_proxy_query_param")
-        or _config_value("rambler_proxy", "query_param", "RAMBLER_PROXY_QUERY_PARAM")
-        or "query"
+        _config_value("rambler_proxy", "query_param", "RAMBLER_PROXY_QUERY_PARAM") or "query"
     )
     headers = _rambler_proxy_headers(timeout=timeout)
     if method == "GET":
@@ -594,9 +615,7 @@ def _rambler_proxy_search(args: dict[str, Any], *, query: str, limit: int) -> di
         status, text = _http_get_text(url, headers=headers, timeout=timeout)
     elif method == "POST":
         body_field = str(
-            args.get("rambler_proxy_body_field")
-            or _config_value("rambler_proxy", "body_field", "RAMBLER_PROXY_BODY_FIELD")
-            or "query"
+            _config_value("rambler_proxy", "body_field", "RAMBLER_PROXY_BODY_FIELD") or "query"
         )
         payload = {body_field: query, "limit": limit}
         status, text = _http_post_text(
@@ -613,9 +632,9 @@ def _rambler_proxy_search(args: dict[str, Any], *, query: str, limit: int) -> di
 
 
 def _rambler_proxy_url(args: dict[str, Any]) -> str | None:
-    value = (
-        args.get("rambler_proxy_url")
-        or _config_value("rambler_proxy", "url", "RAMBLER_PROXY_URL", "CODEAGENTS_RAMBLER_PROXY_URL")
+    del args  # config only: the proxy receives a bearer token
+    value = _config_value(
+        "rambler_proxy", "url", "RAMBLER_PROXY_URL", "CODEAGENTS_RAMBLER_PROXY_URL"
     )
     return str(value).rstrip("/") if value else None
 
@@ -690,18 +709,14 @@ def _yandex_search(args: dict[str, Any], *, query: str, limit: int) -> dict[str,
         raise ValueError("Yandex Search folder_id is not configured")
 
     endpoint = (
-        args.get("yandex_search_url")
-        or _config_value("yandex_search", "url", "YANDEX_SEARCH_URL")
+        _config_value("yandex_search", "url", "YANDEX_SEARCH_URL")
         or "https://searchapi.api.cloud.yandex.net/v2/web/search"
     )
     search_type = str(
-        args.get("yandex_search_type")
-        or _config_value("yandex_search", "search_type", "YANDEX_SEARCH_TYPE")
-        or "SEARCH_TYPE_RU"
+        _config_value("yandex_search", "search_type", "YANDEX_SEARCH_TYPE") or "SEARCH_TYPE_RU"
     )
     response_format = str(
-        args.get("yandex_response_format")
-        or _config_value("yandex_search", "response_format", "YANDEX_SEARCH_RESPONSE_FORMAT")
+        _config_value("yandex_search", "response_format", "YANDEX_SEARCH_RESPONSE_FORMAT")
         or "FORMAT_HTML"
     )
     payload = {
@@ -780,8 +795,7 @@ def _ollama_search(args: dict[str, Any], *, query: str, limit: int) -> dict[str,
     if not api_key:
         raise ValueError("Ollama web_search API key is not configured")
     endpoint = (
-        args.get("ollama_search_url")
-        or _config_value("ollama_search", "url", "OLLAMA_SEARCH_URL")
+        _config_value("ollama_search", "url", "OLLAMA_SEARCH_URL")
         or "https://ollama.com/api/web_search"
     )
     payload = {"query": query, "max_results": max(1, min(limit, 10))}
@@ -844,10 +858,10 @@ def _ollama_fetch_raw(url: str, *, timeout: int) -> tuple[int, str]:
 # ── HTML cleaning / extraction ────────────────────────────────────────
 
 
-def _to_markdown(text: str) -> str:
+def _to_markdown(text: str, *, assume_html: bool = False) -> str:
     """Convert HTML to Markdown with ``markdownify``; passes plain text through."""
 
-    if not text or not _looks_like_html(text):
+    if not text or not (assume_html or _looks_like_html(text)):
         return text or ""
     try:
         from markdownify import markdownify as _md  # type: ignore
@@ -860,11 +874,14 @@ def _to_markdown(text: str) -> str:
 
 
 def _extract_html_search_results(html: str, *, limit: int) -> list[dict[str, Any]]:
+    if _looks_like_yandex_xml(html):
+        return _extract_yandex_xml_results(html, limit=limit)
     if not _looks_like_html(html):
         return []
     soup = BeautifulSoup(html, "html.parser")
     results: list[dict[str, Any]] = []
     seen: set[str] = set()
+    used_containers: set[int] = set()
     for anchor in soup.find_all("a", href=True):
         href = str(anchor.get("href") or "")
         if not href.startswith(("http://", "https://")):
@@ -875,7 +892,45 @@ def _extract_html_search_results(html: str, *, limit: int) -> list[dict[str, Any
         if not title:
             continue
         seen.add(href)
-        results.append({"title": title, "url": href, "snippet": title, "engine": "yandex"})
+        # SERP items are <li> blocks: one result per block, its remaining
+        # text is the snippet.
+        container = anchor.find_parent("li")
+        snippet = ""
+        if container is not None:
+            if id(container) in used_containers:
+                continue
+            used_containers.add(id(container))
+            block = " ".join(container.get_text(" ", strip=True).split())
+            snippet = block.replace(title, "", 1).strip()
+        results.append({"title": title, "url": href, "snippet": snippet, "engine": "yandex"})
+        if len(results) >= limit:
+            break
+    return results
+
+
+def _looks_like_yandex_xml(text: str) -> bool:
+    head = text[:2000].lower()
+    return "<yandexsearch" in head or ("<?xml" in head and "<response" in head)
+
+
+def _extract_yandex_xml_results(xml_text: str, *, limit: int) -> list[dict[str, Any]]:
+    """Parse the classic Yandex XML response (``response_format=FORMAT_XML``)."""
+    try:
+        root = ET.fromstring(xml_text.encode("utf-8"))
+    except ET.ParseError:
+        return []
+    results: list[dict[str, Any]] = []
+    for doc in root.iter("doc"):
+        url = (doc.findtext("url") or "").strip()
+        title_el = doc.find("title")
+        title = " ".join("".join(title_el.itertext()).split()) if title_el is not None else ""
+        passages = [" ".join("".join(p.itertext()).split()) for p in doc.iter("passage")]
+        headline = doc.find("headline")
+        snippet = " ".join(passages) or (
+            " ".join("".join(headline.itertext()).split()) if headline is not None else ""
+        )
+        if url:
+            results.append({"title": title, "url": url, "snippet": snippet, "engine": "yandex"})
         if len(results) >= limit:
             break
     return results
@@ -883,11 +938,13 @@ def _extract_html_search_results(html: str, *, limit: int) -> list[dict[str, Any
 
 def _clean_html_content(content: str) -> dict[str, Any]:
     if not _looks_like_html(content):
-        return {"is_html": False, "text": content, "links": []}
+        return {"is_html": False, "text": content, "links": [], "title": "", "markdown": content}
 
     soup = BeautifulSoup(content, "html.parser")
+    title = _normalize_text(soup.title.get_text(" ", strip=True)) if soup.title else ""
     for tag in soup(
         [
+            "head",
             "script",
             "style",
             "noscript",
@@ -919,7 +976,7 @@ def _clean_html_content(content: str) -> dict[str, Any]:
         if len(links) >= 50:
             break
 
-    title = _normalize_text(soup.title.get_text(" ", strip=True)) if soup.title else ""
+    markdown = _tidy_markdown(_to_markdown(str(soup), assume_html=True))
     text = _normalize_text(soup.get_text("\n", strip=True))
     if title and not text.startswith(title):
         text = f"{title}\n\n{text}" if text else title
@@ -930,7 +987,43 @@ def _clean_html_content(content: str) -> dict[str, Any]:
         ]
         text = f"{text}\n\nLinks:\n" + "\n".join(link_lines)
 
-    return {"is_html": True, "text": text, "links": links}
+    return {"is_html": True, "text": text, "links": links, "title": title, "markdown": markdown}
+
+
+_MD_LINK_RE = re.compile(r"(?<!!)\[([^\]\n]{0,200})\]\((https?://[^)\s]+)\)")
+
+
+def _tidy_markdown(markdown: str) -> str:
+    markdown = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", markdown)  # images cost tokens
+    markdown = re.sub(r"\[\s*\]\([^)]*\)", "", markdown)  # empty links
+    markdown = re.sub(r"[ \t]+\n", "\n", markdown)
+    markdown = re.sub(r"\n{3,}", "\n\n", markdown)
+    return markdown.strip()
+
+
+def _markdown_links(markdown: str, *, limit: int) -> list[dict[str, str]]:
+    links: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for m in _MD_LINK_RE.finditer(markdown):
+        url = m.group(2)
+        if url in seen or _is_low_value_search_url(url):
+            continue
+        seen.add(url)
+        links.append({"text": " ".join(m.group(1).split()), "url": url})
+        if len(links) >= limit:
+            break
+    return links
+
+
+def _split_jina_reader(text: str) -> tuple[str, str]:
+    """Strip r.jina.ai's ``Title: / URL Source: / Markdown Content:`` header."""
+    if not text.startswith("Title:"):
+        return "", text
+    title = text.split("\n", 1)[0][len("Title:"):].strip()
+    marker = "Markdown Content:"
+    idx = text.find(marker)
+    body = text[idx + len(marker):].lstrip("\n") if idx >= 0 else text
+    return title, body
 
 
 def _looks_like_html(content: str) -> bool:
@@ -1054,9 +1147,39 @@ def _init_web_cache(conn: sqlite3.Connection) -> None:
 # ── Tool handlers ─────────────────────────────────────────────────────
 
 
+WEB_FETCH_MAX_CHARS = 8000
+WEB_FETCH_MAX_LINKS = 10
+_CACHED_MARKDOWN_CHARS = 200_000
+_CACHED_HTML_CHARS = 64_000
+
+
+def _web_fetch_view(page: dict[str, Any], *, max_chars: int, include_html: bool, cached: bool) -> dict[str, Any]:
+    """Model-facing web_fetch result: ONE text field + title + a few links."""
+    markdown = str(page.get("markdown", ""))
+    out: dict[str, Any] = {
+        "url": page.get("url", ""),
+        "title": page.get("title", ""),
+        "provider": page.get("provider", ""),
+        "markdown": markdown[:max_chars],
+        "truncated": len(markdown) > max_chars,
+        "links": list(page.get("links") or [])[:WEB_FETCH_MAX_LINKS],
+        "cached": cached,
+    }
+    if out["truncated"]:
+        out["total_chars"] = len(markdown)
+    if page.get("status") not in (None, 200):
+        out["status"] = page.get("status")
+    if page.get("errors") and not markdown.strip():
+        out["errors"] = page["errors"]
+    if include_html:
+        out["raw_html"] = str(page.get("raw_html", ""))[:max_chars]
+    return out
+
+
 def web_fetch(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     url = _require_url(args, "url")
-    max_chars = int(args.get("max_chars", 12000))
+    max_chars = max(1, min(int(args.get("max_chars") or WEB_FETCH_MAX_CHARS), 100_000))
+    include_html = bool(args.get("include_html", False))
     timeout = int(args.get("timeout", 30))
     retry_attempts = _retry_attempts(args)
     retry_delay_seconds = _retry_delay_seconds(args)
@@ -1082,35 +1205,26 @@ def web_fetch(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
             if "bad signature" not in str(pdf_res.get("error", "")):
                 return {**pdf_res, "url": url, "provider": "pdf"}
         else:
-            return {
+            out = {
                 "url": url,
+                "title": pdf_res.get("title", ""),
                 "provider": "pdf",
-                "status": 200,
-                "content": pdf_res.get("content", "")[:max_chars],
-                "content_chars": len(pdf_res.get("content", "")),
-                "markdown": pdf_res.get("content", "")[:max_chars],
-                "raw_html": "",
-                "cleaned": False,
-                "links": [],
-                "cached": False,
-                "errors": [],
-                "pdf": {
-                    "total_pages": pdf_res.get("total_pages"),
-                    "returned_pages": pdf_res.get("returned_pages"),
-                    "truncated": pdf_res.get("truncated"),
-                    "info": pdf_res.get("info", {}),
-                },
+                "markdown": pdf_res.get("text", ""),
+                "truncated": bool(pdf_res.get("truncated")),
+                "n_pages": pdf_res.get("n_pages"),
+                "pages_read": pdf_res.get("pages_read"),
+                "hint": "Use read_pdf with find='Results' etc. to read other sections.",
             }
+            if pdf_res.get("next"):
+                out["next"] = pdf_res["next"]
+            return out
 
-    cache_key = f"fetch_v2:{provider}:{url}"
+    cache_key = f"fetch_v3:{provider}:{url}"
     ttl_seconds = int(args.get("ttl_seconds", 86_400))
     if not no_cache:
         cached = _web_cache_get(workspace, cache_key, ttl_seconds=ttl_seconds)
         if cached is not None:
-            cached["cached"] = True
-            cached["content"] = str(cached.get("content", ""))[:max_chars]
-            cached["markdown"] = str(cached.get("markdown", ""))[:max_chars]
-            return cached
+            return _web_fetch_view(cached, max_chars=max_chars, include_html=include_html, cached=True)
 
     errors: list[str] = []
     status = 0
@@ -1151,26 +1265,31 @@ def web_fetch(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         except Exception as exc:
             errors.append(f"direct: {exc}")
             return {"error": "web_fetch failed", "url": url, "provider": provider, "errors": errors}
-    cleaned = _clean_html_content(text)
-    is_html = bool(cleaned["is_html"])
-    content = cleaned["text"] if is_html else text
-    raw_html = text if is_html else ""
-    markdown = _to_markdown(text) if is_html else text
-    result = {
+    # Jina/Ollama already return markdown, which may contain "<div" etc. in
+    # code samples — only HTML-clean real HTML.
+    is_html = used_provider == "direct" or text.lstrip()[:1] == "<"
+    cleaned = _clean_html_content(text) if is_html else {"is_html": False}
+    if cleaned["is_html"]:
+        title, markdown, links = cleaned["title"], cleaned["markdown"], cleaned["links"]
+    else:
+        title, markdown = _split_jina_reader(text) if used_provider == "jina" else ("", text)
+        markdown = _tidy_markdown(markdown)
+        links = _markdown_links(markdown, limit=WEB_FETCH_MAX_LINKS)
+        if not title:
+            heading = re.search(r"^#{1,2} +(.+)$", markdown, re.MULTILINE)
+            title = heading.group(1).strip() if heading else ""
+    page = {
         "url": url,
+        "title": title[:300],
         "provider": used_provider,
         "status": status,
-        "content": content[:max_chars],
-        "content_chars": len(text),
-        "markdown": markdown[:max_chars],
-        "raw_html": raw_html[: max(max_chars, 32000)],
-        "cleaned": is_html,
-        "links": cleaned["links"],
-        "cached": False,
+        "markdown": markdown[:_CACHED_MARKDOWN_CHARS],
+        "links": links[:WEB_FETCH_MAX_LINKS],
+        "raw_html": text[:_CACHED_HTML_CHARS] if cleaned["is_html"] else "",
         "errors": errors,
     }
-    _web_cache_put(workspace, cache_key, result)
-    return result
+    _web_cache_put(workspace, cache_key, page)
+    return _web_fetch_view(page, max_chars=max_chars, include_html=include_html, cached=False)
 
 
 def curl(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
@@ -1227,6 +1346,51 @@ def curl(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+SEARCH_SNIPPET_CHARS = 300
+SEARCH_ANSWER_CHARS = 2000
+
+
+def _clip(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def _slim_search_result(raw: dict[str, Any], *, limit: int) -> dict[str, Any]:
+    """Model-facing web_search result: a structured list, no duplicated blobs.
+
+    Provider items carrying a whole-page ``content`` blob (Jina fallback,
+    GigaChat answer, unparsed proxy output) become a single ``answer``.
+    """
+    results: list[dict[str, str]] = []
+    answer = ""
+    for item in raw.get("results") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("content"):
+            answer = answer or _normalize_text(str(item["content"]))
+            continue
+        title = " ".join(str(item.get("title") or "").split())
+        snippet = " ".join(str(item.get("snippet") or "").split())
+        if snippet == title:
+            snippet = ""
+        results.append(
+            {
+                "title": _clip(title, 200),
+                "url": str(item.get("url") or ""),
+                "snippet": _clip(snippet, SEARCH_SNIPPET_CHARS),
+            }
+        )
+        if len(results) >= limit:
+            break
+    out: dict[str, Any] = {
+        "query": raw.get("query", ""),
+        "provider": raw.get("provider", ""),
+        "results": results,
+    }
+    if answer:
+        out["answer"] = _clip(answer, SEARCH_ANSWER_CHARS)
+    return out
+
+
 def web_search(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     query = _require_str(args, "query")
     limit = max(1, min(int(args.get("limit", 5)), 20))
@@ -1235,7 +1399,7 @@ def web_search(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     retry_delay_seconds = _retry_delay_seconds(args)
     no_cache = bool(args.get("no_cache", False))
     ttl_seconds = int(args.get("ttl_seconds", 3600))
-    cache_key = "search:" + json.dumps(
+    cache_key = "search_v2:" + json.dumps(
         {
             "provider": provider,
             "query": query,
@@ -1317,8 +1481,9 @@ def web_search(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
                 )
             else:
                 raise ValueError(f"Unknown web_search provider: {candidate}")
-            result["cached"] = False
+            result = _slim_search_result(result, limit=limit)
             _web_cache_put(workspace, cache_key, result)
+            result["cached"] = False
             return result
         except Exception as exc:
             errors.append(f"{candidate}: {exc}")

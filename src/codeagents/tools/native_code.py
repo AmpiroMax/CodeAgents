@@ -45,6 +45,7 @@ from codeagents.tools.filesystem import (
     write_file,
 )
 from codeagents.tools.git import git_diff, git_status
+from codeagents.tools.papers import paper_search
 from codeagents.tools.plans import (
     create_plan_tool,
     list_plans_tool,
@@ -247,12 +248,12 @@ def register_code_tools(
             kind="native",
             permission=Permission.READ_ONLY,
             description=(
-                "Fetch a URL and return {markdown, raw_html, links, cached}. Use to read docs, "
-                "GitHub pages, blog posts; follow links[].url for navigation. "
-                "PDF URLs (e.g. arxiv.org/pdf/<id> or any .pdf link) are auto-routed "
-                "through read_pdf — content comes back as page-separated text in "
-                "``content``/``markdown`` with extra ``pdf`` metadata. "
-                "Params: url (required), provider='auto', max_chars=12000, no_cache=false."
+                "Fetch a web page as cleaned markdown. Returns {title, markdown, truncated, "
+                "links (<= 10)}; markdown is capped by max_chars (default 8000). Use for docs, "
+                "GitHub pages, articles; follow links[].url to navigate. PDF URLs are routed "
+                "through read_pdf (for papers prefer read_pdf with find). "
+                'Example: web_fetch {"url": "https://docs.python.org/3/library/venv.html", '
+                '"max_chars": 4000}'
             ),
             mcp_input_schema={
                 "type": "object",
@@ -261,25 +262,35 @@ def register_code_tools(
                         "type": "string",
                         "description": "Absolute URL (https:// or http://) of the page to fetch.",
                     },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Cap on returned markdown length (default 8000).",
+                    },
                     "provider": {
                         "type": "string",
                         "enum": ["auto", "jina", "direct", "ollama"],
                         "description": "Fetch backend; ``auto`` picks the best available.",
                     },
-                    "max_chars": {
-                        "type": "integer",
-                        "description": "Cap on returned content length (defaults to ~32k).",
-                    },
-                    "no_cache": {
+                    "include_html": {
                         "type": "boolean",
-                        "description": "Skip the local cache and always re-fetch.",
+                        "description": "Also return raw_html (capped by max_chars). Default false.",
                     },
                 },
                 "required": ["url"],
-                "additionalProperties": True,
+                "additionalProperties": False,
             },
         ),
         handler=lambda args: web_fetch(workspace, args),
+    )
+    # Params/description come from the seeded spec in _native_specs.py.
+    registry.register(
+        ToolSpec(
+            name="paper_search",
+            kind="native",
+            permission=Permission.READ_ONLY,
+            description="Search arXiv + Semantic Scholar for scientific papers.",
+        ),
+        handler=lambda args: paper_search(workspace, args),
     )
     registry.register(
         ToolSpec(

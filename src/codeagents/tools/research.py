@@ -499,6 +499,45 @@ def assemble_report(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any
     }
 
 
+def save_report(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
+    """Write a markdown report into the workspace.
+
+    Research mode deliberately has no ``write_file``; this is the narrow
+    replacement: ``.md`` files only, never inside ``.codeagents``, no
+    silent overwrite. Content is either passed in (model-written report)
+    or loaded from an assembled pipeline report via ``report_id``.
+    """
+    from codeagents.core.workspace import WorkspaceError
+
+    rel = _require_str(args, "path")
+    if not rel.lower().endswith(".md"):
+        return {"error": "path must end with .md"}
+    try:
+        path = workspace.resolve_inside(rel)
+    except WorkspaceError as exc:
+        return {"error": str(exc)}
+    parts = path.relative_to(workspace.root).parts
+    if parts and parts[0] == ".codeagents":
+        return {"error": "refusing to write into .codeagents"}
+    content = args.get("content")
+    if not isinstance(content, str) or not content.strip():
+        report_id = str(args.get("report_id") or "").strip()
+        if not report_id:
+            return {"error": "pass content=<markdown> or report_id=<id from plan_research>"}
+        content = _store(workspace).read_markdown(_require_chat_id(workspace), report_id)
+        if not content:
+            return {"error": "report has no markdown yet - call assemble_report first"}
+    if path.exists() and not bool(args.get("overwrite", False)):
+        return {"error": f"{rel} already exists; pass overwrite=true to replace it"}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    return {
+        "status": "saved",
+        "path": workspace.display_path(path),
+        "bytes": len(content.encode("utf-8")),
+    }
+
+
 # ── Registration ─────────────────────────────────────────────────────
 
 
@@ -628,6 +667,36 @@ def register_research_tools(registry: ToolRegistry, workspace: Workspace) -> Non
         ),
         handler=_wrap(assemble_report),
     )
+    registry.register(
+        ToolSpec(
+            name="save_report",
+            kind="native",
+            permission=Permission.WORKSPACE_WRITE,
+            description=(
+                "Save a markdown report to a .md file in the workspace (no overwrite unless "
+                "overwrite=true). Pass content=<full markdown>, or report_id after "
+                "assemble_report.\n\n"
+                'Example: save_report {"path": "reports/dexterous-manipulation.md", '
+                '"content": "# Dexterous manipulation: recent papers\\n..."}'
+            ),
+            params=(
+                ParamSpec(name="path", description="Workspace-relative path ending in .md", required=True),
+                ParamSpec(name="content", description="Full markdown text of the report", required=False),
+                ParamSpec(
+                    name="report_id",
+                    description="Save the assembled report with this id instead of content",
+                    required=False,
+                ),
+                ParamSpec(
+                    name="overwrite",
+                    type="boolean",
+                    description="Replace an existing file (default false)",
+                    required=False,
+                ),
+            ),
+        ),
+        handler=_wrap(save_report),
+    )
 
 
 __all__ = [
@@ -639,6 +708,7 @@ __all__ = [
     "plan_research",
     "register_research_tools",
     "reset_runtime_factory",
+    "save_report",
     "set_runtime_factory",
     "submit_clarify_answers",
 ]
