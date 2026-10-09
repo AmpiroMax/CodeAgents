@@ -231,6 +231,56 @@ describe("mergePersistedWithRun", () => {
   });
 });
 
+describe("voice messages", () => {
+  const att = { attachment_id: "a_000000000001", kind: "audio", name: "voice.webm", mime: "audio/webm", bytes: 9, duration_s: 3.5 };
+  const voiceRun = (text = "") =>
+    feed(initialRunState("c1"), [
+      { ...start(1, "r1", text), attachments: [att] },
+      { type: "delta", seq: 2, run_id: "r1", content: "heard you" },
+    ]);
+  const voiceMessage = (index: number, text = ""): WireMessage => ({
+    role: "user",
+    index,
+    content: [
+      ...(text ? [{ type: "text", text }] : []),
+      { type: "audio", audio: "", path: "a_000000000001.wav", attachment_id: "a_000000000001", name: "voice.webm", duration_s: 3.5 },
+    ],
+  });
+
+  it("keeps run_start attachments on the run", () => {
+    const s = voiceRun();
+    expect(s.userText).toBeNull();
+    expect(s.audio).toEqual([{ attachmentId: "a_000000000001", name: "voice.webm", durationS: 3.5, mime: "audio/webm" }]);
+    // A later run without recordings starts clean.
+    const next = applyRunEvent(settleRun(applyRunEvent(s, { type: "run_end", seq: 3, run_id: "r1" })), start(4, "r2", "text"));
+    expect(next.audio).toEqual([]);
+  });
+
+  it("echoes a voice-only message until the server copy is loaded", () => {
+    const s = voiceRun();
+    const out = mergePersistedWithRun([user(0, "old")], s);
+    expect(out.echoUserText).toBeNull();
+    expect(out.echoAudio).toBe(s.audio);
+    expect(out.messages).toHaveLength(1);
+  });
+
+  it("cuts after the persisted voice message (text + recording)", () => {
+    const withText = mergePersistedWithRun([user(0, "old"), voiceMessage(1, "listen")], voiceRun("listen"));
+    expect(withText.echoUserText).toBeNull();
+    expect(withText.echoAudio).toEqual([]);
+    expect(withText.messages.map((m) => m.index)).toEqual([0, 1]);
+    const voiceOnly = mergePersistedWithRun([voiceMessage(0), assistant(1, "partial")], voiceRun());
+    expect(voiceOnly.messages.map((m) => m.index)).toEqual([0]);
+  });
+
+  it("does not mistake an older message with the same text for the voice message", () => {
+    const out = mergePersistedWithRun([user(0, "listen"), assistant(1, "x")], voiceRun("listen"));
+    expect(out.echoUserText).toBe("listen");
+    expect(out.echoAudio).toHaveLength(1);
+    expect(out.messages).toHaveLength(2);
+  });
+});
+
 describe("reconnectDelay", () => {
   it("backs off exponentially with a cap", () => {
     expect([0, 1, 2, 3, 4, 5, 9].map(reconnectDelay)).toEqual([250, 500, 1000, 2000, 4000, 5000, 5000]);

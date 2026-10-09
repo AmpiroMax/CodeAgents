@@ -1,12 +1,73 @@
 import { describe, expect, it } from "vitest";
 import {
   appendStreamRow,
+  audioRefsFromAttachments,
+  blockPreview,
   contextUsageFromRow,
   extractDiffSummary,
   summarizeToolArgs,
   wireMessagesToTimeline,
 } from "./timeline";
 import type { WireMessage } from "./api";
+
+describe("audio in user messages", () => {
+  const audioBlock = {
+    type: "audio",
+    audio: "",
+    path: "a_0123456789ab.wav",
+    attachment_id: "a_0123456789ab",
+    name: "voice.webm",
+    duration_s: 4.25,
+    mime: "audio/webm",
+  };
+
+  it("renders persisted recordings as players, after the text", () => {
+    const items = wireMessagesToTimeline([
+      { role: "user", index: 0, content: [{ type: "text", text: "what's this?" }, audioBlock] },
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      kind: "message",
+      text: "what's this?",
+      attachments: [],
+      audio: [{ attachmentId: "a_0123456789ab", name: "voice.webm", durationS: 4.25, mime: "audio/webm" }],
+    });
+  });
+
+  it("keeps voice-only messages (no text) and legacy inline audio text", () => {
+    const [voiceOnly] = wireMessagesToTimeline([{ role: "user", index: 0, content: [audioBlock] }]);
+    expect(voiceOnly).toMatchObject({ kind: "message", text: "", audio: [{ attachmentId: "a_0123456789ab" }] });
+    const [legacy] = wireMessagesToTimeline([
+      { role: "user", index: 0, content: [{ type: "audio", audio: "transcribed words" }] },
+    ]);
+    expect(legacy).toMatchObject({ text: "transcribed words" });
+    expect(legacy).not.toHaveProperty("audio");
+  });
+
+  it("shows workspace audio (no attachment id) as a chip named after its file", () => {
+    const [item] = wireMessagesToTimeline([
+      { role: "user", index: 0, content: [{ type: "audio", audio: "", path: ".codeagents/uploads/q.wav", base: "workspace" }] },
+    ]);
+    expect(item).toMatchObject({ audio: [{ attachmentId: null, name: "q.wav", durationS: null }] });
+  });
+
+  it("gives recordings no preview text (so run echoes match the persisted message)", () => {
+    expect(blockPreview(audioBlock).text).toBe("");
+    expect(blockPreview({ type: "audio", audio: "old" }).text).toBe("old");
+  });
+
+  it("parses run_start attachments", () => {
+    expect(
+      audioRefsFromAttachments([
+        { attachment_id: "a_1", kind: "audio", name: "v.webm", mime: "audio/webm", bytes: 10, duration_s: 3 },
+        { attachment_id: "", kind: "audio" },
+        { attachment_id: "a_2", kind: "image" },
+        "junk",
+      ]),
+    ).toEqual([{ attachmentId: "a_1", name: "v.webm", durationS: 3, mime: "audio/webm" }]);
+    expect(audioRefsFromAttachments(undefined)).toEqual([]);
+  });
+});
 
 describe("wireMessagesToTimeline", () => {
   it("splits assistant thinking and text into separate timeline items", () => {

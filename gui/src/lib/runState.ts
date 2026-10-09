@@ -15,13 +15,18 @@ import type { WireMessage } from "./api";
 import type { RunEvent } from "./sessionsApi";
 import {
   appendStreamRow,
+  audioRefFromBlock,
+  audioRefsFromAttachments,
   blockPreview,
   contextUsageFromRow,
   pendingToolFromItem,
+  type AudioRef,
   type ContextUsageRow,
   type PendingTool,
   type TimelineItem,
 } from "./timeline";
+
+const NO_AUDIO: AudioRef[] = [];
 
 export type RunPhase = "idle" | "running" | "ended";
 export type RunEndStatus = "completed" | "cancelled" | "error";
@@ -34,6 +39,8 @@ export type ChatRunState = {
   phase: RunPhase;
   endStatus: RunEndStatus | null;
   userText: string | null;
+  /** Recordings of the run's user message (``run_start.attachments``). */
+  audio: AudioRef[];
   mode: string | null;
   model: string | null;
   items: TimelineItem[];
@@ -50,6 +57,7 @@ export function initialRunState(chatId: string): ChatRunState {
     phase: "idle",
     endStatus: null,
     userText: null,
+    audio: NO_AUDIO,
     mode: null,
     model: null,
     items: [],
@@ -74,6 +82,7 @@ function freshRun(state: ChatRunState, runId: string | null): ChatRunState {
     phase: "running",
     endStatus: null,
     userText: null,
+    audio: NO_AUDIO,
     mode: null,
     model: null,
     items: [],
@@ -128,6 +137,8 @@ export function applyRunEvent(
       next = freshRun(next, runId);
     }
     next.userText = str(ev.user_text) || null;
+    const audio = audioRefsFromAttachments(ev.attachments);
+    next.audio = audio.length ? audio : NO_AUDIO;
     next.mode = str(ev.mode) || null;
     next.model = str(ev.model) || null;
     return next;
@@ -218,27 +229,47 @@ function messageText(message: WireMessage): string {
  * The server appends the user message to the stored chat before the run
  * starts (and may persist partial progress), so when the persisted history
  * already contains the run's user message we cut it right after that message
- * and let the live items render the rest. Otherwise the user's text is echoed
- * as a live item.
+ * and let the live items render the rest. Otherwise the user's text and
+ * recordings are echoed as a live item. A message matches when its text is
+ * the run's ``user_text`` and it holds every recording of ``run_start``
+ * (a voice-only message has empty text).
  */
 export function mergePersistedWithRun(
   messages: WireMessage[],
   run: ChatRunState | null | undefined,
-): { messages: WireMessage[]; echoUserText: string | null; liveItems: TimelineItem[] } {
+): {
+  messages: WireMessage[];
+  echoUserText: string | null;
+  /** Recordings to show on the echoed user message (stable identity). */
+  echoAudio: AudioRef[];
+  liveItems: TimelineItem[];
+} {
   if (!run || !isLiveVisible(run)) {
-    return { messages, echoUserText: null, liveItems: [] };
+    return { messages, echoUserText: null, echoAudio: NO_AUDIO, liveItems: [] };
   }
   const userText = (run.userText ?? "").trim();
-  if (!userText) {
-    return { messages, echoUserText: null, liveItems: run.items };
+  const audioIds = run.audio.map((a) => a.attachmentId);
+  if (!userText && audioIds.length === 0) {
+    return { messages, echoUserText: null, echoAudio: NO_AUDIO, liveItems: run.items };
   }
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i]!;
-    if (m.role === "user" && messageText(m) === userText) {
-      return { messages: messages.slice(0, i + 1), echoUserText: null, liveItems: run.items };
+    if (m.role === "user" && messageText(m) === userText && hasAudio(m, audioIds)) {
+      return {
+        messages: messages.slice(0, i + 1),
+        echoUserText: null,
+        echoAudio: NO_AUDIO,
+        liveItems: run.items,
+      };
     }
   }
-  return { messages, echoUserText: userText, liveItems: run.items };
+  return { messages, echoUserText: userText || null, echoAudio: run.audio, liveItems: run.items };
+}
+
+function hasAudio(message: WireMessage, ids: Array<string | null>): boolean {
+  if (ids.length === 0) return true;
+  const present = new Set(message.content.map((b) => audioRefFromBlock(b)?.attachmentId ?? null));
+  return ids.every((id) => present.has(id));
 }
 
 /** Exponential reconnect backoff: 250ms, 500ms, 1s, 2s, 4s, 5s, 5s… */

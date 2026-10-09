@@ -113,6 +113,34 @@ can listen, with thinking off, and returns `{text, model, duration_s}`; `503
 CLI: `codeagents ask --model gemma4:e4b --audio question.m4a "Answer the question"`
 (`--audio` repeats; the prompt is optional).
 
+## GUI
+
+The composer has a mic button with a `voice | dictate` switch
+(`gui/src/hooks/useVoiceRecorder.ts`, `gui/src/lib/audio.ts`):
+
+- **voice**: click the mic (or press Enter) to stop. The recording is sent
+  right away as a voice message along with any typed text: it is uploaded to
+  `POST /chats/{id}/attachments`, then sent as `attachments: [id]`. If a run
+  is still going, it waits as a chip until the next message.
+- **dictate**: the recording goes to `POST /audio/transcribe` and the text
+  lands in the composer.
+- Esc or × cancels. Recordings shorter than 0.5 s are rejected in the
+  browser, and recording stops by itself at 20 min.
+- The default comes from `GET /audio/models`. A model that can listen
+  gets voice messages. A model that can't gets dictation, plus a hint naming
+  models that can. When nothing can listen, voice messages still work: the
+  model gets a placeholder, and dictation is disabled. A `503 no_audio_model`
+  from `/audio/transcribe` shows install instructions.
+- Audio files picked with the paperclip become chips and use the same upload
+  path. User messages show an `<audio>` player for each recording, using the
+  original file or `?format=wav` when the browser can't decode it.
+- The model picker groups models by provider. Cloud models get a `cloud`
+  badge, and models that can listen get a mic glyph.
+- In the VS Code / Cursor webview, `getUserMedia` is usually blocked. The
+  mic is then disabled with a tooltip, and attaching files still works. The
+  macOS app grants the microphone to its own origin
+  (`http://127.0.0.1:8765`) and declares `NSMicrophoneUsageDescription`.
+
 ## Limits
 
 | | |

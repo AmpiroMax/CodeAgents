@@ -89,6 +89,22 @@ timeline items:
   into the bottom `StatusBar` (`prompt_tokens` / `total_tokens` /
   `context_window`)
 
+## Audio Input And Model Picker
+
+- Composer mic (`components/VoiceInput.tsx`, `hooks/useVoiceRecorder.ts`): a
+  pure state machine (`recorderReducer` in `lib/audio.ts`: idle → requesting
+  → recording → processing) drives MediaRecorder. It records webm/opus, or
+  mp4/aac in WebKit. **voice** uploads the clip and sends it as a voice
+  message. **dictate** inserts the result of `/audio/transcribe`. Details:
+  [audio.md](audio.md#gui).
+- Recordings in user messages render as `<audio>` players: persisted
+  `{type: "audio", attachment_id}` items, and `run_start.attachments` while the
+  run is live.
+- The header's `ModelPicker` groups models by provider. It merges
+  `GET /models`, `GET /providers`, `GET /inference/models` and
+  `GET /audio/models` (`lib/models.ts` → `buildModelGroups`). The palette's
+  **Providers…** shows `GET /providers?health=1` (read-only).
+
 ## Desktop Shell
 
 `CodeAgents.app` currently remains a native Swift/WebKit launcher. It starts
@@ -117,6 +133,11 @@ OpenCode's desktop package is the model for a future replacement:
 | POST | `/chat/stream` | NDJSON agent turn (`chat`, `task`, `workspace`, optional `mode`) — empty `workspace` defaults to `$HOME` |
 | POST | `/chat/upload` | base64 file → `.codeagents/uploads/` |
 | POST | `/chat/confirm` | approve/deny pending tool (`decision_id`) |
+| POST | `/chats/{id}/attachments` | upload a recording (voice message / audio file) |
+| GET | `/chats/{id}/attachments/{aid}` | play it back (`?format=wav` fallback) |
+| POST | `/audio/transcribe` | dictation |
+| GET | `/audio/models` | who can listen (mic default, mic glyph in the picker) |
+| GET | `/models`, `/providers` | model picker grouped by provider; palette **Providers…** (`?health=1`) |
 
 ## Tests
 

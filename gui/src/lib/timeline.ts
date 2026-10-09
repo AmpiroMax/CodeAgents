@@ -9,6 +9,16 @@ export type PendingTool = {
   warning: string;
 };
 
+/** A recording attached to a user message. ``attachmentId`` is ``null`` for
+ *  file-backed audio that isn't a chat attachment (e.g. CLI ``--audio``):
+ *  shown as a chip without a player. */
+export type AudioRef = {
+  attachmentId: string | null;
+  name: string;
+  durationS: number | null;
+  mime: string;
+};
+
 export type TimelineItem =
   | {
       id: string;
@@ -16,6 +26,8 @@ export type TimelineItem =
       role: string;
       text: string;
       attachments: string[];
+      /** Recordings (persisted ``{type: "audio"}`` items, or ``run_start.attachments``). */
+      audio?: AudioRef[];
       mode?: string;
     }
   | { id: string; kind: "assistant-live"; content: string }
@@ -47,10 +59,56 @@ export type DiffSummary = {
   preview: string[];
 };
 
+function finiteOrNull(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** A persisted ``{type: "audio", path, attachment_id, name, duration_s, mime}``
+ *  item → ``AudioRef``; ``null`` for legacy inline-text audio. */
+export function audioRefFromBlock(block: WireContent): AudioRef | null {
+  if (block.type !== "audio") return null;
+  const id = typeof block.attachment_id === "string" && block.attachment_id ? block.attachment_id : null;
+  const path = typeof block.path === "string" && block.path ? block.path : null;
+  if (!id && !path) return null;
+  const fromPath = path ? path.replace(/\\/g, "/").split("/").pop() ?? "" : "";
+  return {
+    attachmentId: id,
+    name: (typeof block.name === "string" && block.name) || fromPath || "recording",
+    durationS: finiteOrNull(block.duration_s),
+    mime: typeof block.mime === "string" ? block.mime : "",
+  };
+}
+
+/** ``run_start.attachments`` rows → ``AudioRef``s (unknown rows dropped). */
+export function audioRefsFromAttachments(raw: unknown): AudioRef[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AudioRef[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const a = item as Record<string, unknown>;
+    if (typeof a.attachment_id !== "string" || !a.attachment_id) continue;
+    if (a.kind !== undefined && a.kind !== "audio") continue;
+    out.push({
+      attachmentId: a.attachment_id,
+      name: (typeof a.name === "string" && a.name) || "recording",
+      durationS: finiteOrNull(a.duration_s),
+      mime: typeof a.mime === "string" ? a.mime : "",
+    });
+  }
+  return out;
+}
+
 export function blockPreview(block: WireContent): { text: string; attachment?: string } {
   const ty = typeof block.type === "string" ? block.type : "";
   if (ty === "text" && typeof block.text === "string") {
     return { text: block.text };
+  }
+  if (ty === "audio") {
+    // File-backed recordings render as players (no text); legacy items
+    // carry their content as inline text.
+    return { text: audioRefFromBlock(block) ? "" : typeof block.audio === "string" ? block.audio : "" };
   }
   if (
     ty === "thinking" &&
@@ -204,6 +262,7 @@ export function wireMessagesToTimeline(
 
     const textParts: string[] = [];
     const attachments: string[] = [];
+    const audio: AudioRef[] = [];
     let thinkingBuffer = "";
 
     const flushThinking = (suffix: string) => {
@@ -260,6 +319,11 @@ export function wireMessagesToTimeline(
         return;
       }
       flushThinking(String(blockIdx));
+      const clip = audioRefFromBlock(block);
+      if (clip) {
+        audio.push(clip);
+        return;
+      }
       const preview = blockPreview(block);
       if (preview.text) {
         textParts.push(preview.text);
@@ -271,7 +335,7 @@ export function wireMessagesToTimeline(
     flushThinking("end");
 
     const text = textParts.join("\n\n");
-    if (text || attachments.length > 0) {
+    if (text || attachments.length > 0 || audio.length > 0) {
       const item: Extract<TimelineItem, { kind: "message" }> = {
         id: baseId,
         kind: "message",
@@ -279,6 +343,9 @@ export function wireMessagesToTimeline(
         text,
         attachments,
       };
+      if (audio.length > 0) {
+        item.audio = audio;
+      }
       if (message.role === "user") {
         const mode = modeFor(message.index);
         if (mode) {
