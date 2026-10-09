@@ -12,6 +12,12 @@ Server-specific behaviour is keyed by ``quirks.server``:
 * ``"llama.cpp"`` — sends ``top_k``/``min_p``/``repeat_penalty`` top-level and
   reads the window from ``/props``;
 * ``"generic"`` — plain OpenAI fields only.
+
+Audio goes out as ``{"type": "input_audio", "input_audio": {"data": <base64
+WAV>, "format": "wav"}}`` parts (accepted by Ollama >= 0.40, llama-server and
+mlx-vlm). Whether a model can listen comes from Ollama ``/api/show`` or
+llama-server ``/props`` (else the family table); Ollama gets thinking turned
+off for requests that carry audio (Gemma + audio + thinking, ollama#16584).
 """
 
 from __future__ import annotations
@@ -71,6 +77,12 @@ class OpenAICompatProvider(BaseProvider):
     def _base(self) -> str:
         return self.config.base_url.rstrip("/")
 
+    @property
+    def _root(self) -> str:
+        """Server root without the ``/v1`` suffix (native endpoints live there)."""
+        root = self._base
+        return root[: -len("/v1")] if root.endswith("/v1") else root
+
     # Payload ───────────────────────────────────────────────────────────
 
     def _prepare_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -97,6 +109,7 @@ class OpenAICompatProvider(BaseProvider):
         max_tokens: int | None,
         reasoning_effort: str | None,
         tool_schemas: list[dict[str, Any]] | None,
+        audio_sent: bool = False,
     ) -> tuple[dict[str, Any], Any]:
         params = load_params(model.name, default_temperature=model.temperature)
         payload: dict[str, Any] = {
@@ -126,6 +139,9 @@ class OpenAICompatProvider(BaseProvider):
             # Thinking models accept "none" / "low" / "medium" / "high";
             # non-thinking models ignore it.
             payload["reasoning_effort"] = reasoning_effort
+        if audio_sent and self.is_ollama and self.quirks.get("supports_reasoning_effort", True):
+            # Gemma + audio + thinking produces garbage on Ollama (#16584).
+            payload["reasoning_effort"] = "none"
         if tool_schemas:
             payload["tools"] = tool_schemas
             choice = self.quirks.get("tool_choice")
@@ -147,14 +163,16 @@ class OpenAICompatProvider(BaseProvider):
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
     ) -> ChatResult:
+        messages, audio = self._prepare_audio(model, chat.to_openai_messages())
         payload, _ = self._build_payload(
             model=model,
-            messages=chat.to_openai_messages(),
+            messages=messages,
             stream=False,
             temperature=temperature,
             max_tokens=max_tokens,
             reasoning_effort=reasoning_effort,
             tool_schemas=None,
+            audio_sent=audio.sent,
         )
         request = self._request(f"{self._base}/chat/completions", payload)
         timeout = float(self.quirks.get("request_timeout", 120))
@@ -199,7 +217,7 @@ class OpenAICompatProvider(BaseProvider):
         Pass either `chat` or `messages` (raw OpenAI-format dicts).
         Pass either `tools` (FunctionSpec list) or `tool_schemas` (raw JSON).
         """
-        messages = resolve_messages(chat, messages)
+        messages, audio = self._prepare_audio(model, resolve_messages(chat, messages))
         resolved_schemas = resolve_tool_schemas(tools, tool_schemas)
         payload, params = self._build_payload(
             model=model,
@@ -209,7 +227,9 @@ class OpenAICompatProvider(BaseProvider):
             max_tokens=max_tokens,
             reasoning_effort=reasoning_effort,
             tool_schemas=resolved_schemas,
+            audio_sent=audio.sent,
         )
+        yield from self._audio_notice(model, audio)
         request = self._request(f"{self._base}/chat/completions", payload)
 
         started = time.perf_counter()
@@ -409,9 +429,7 @@ class OpenAICompatProvider(BaseProvider):
         """
         if self.server not in {"ollama", "llama.cpp"}:
             return None
-        root = self._base
-        if root.endswith("/v1"):
-            root = root[: -len("/v1")]
+        root = self._root
         try:
             if self.server == "llama.cpp":
                 raw = self._get_json(f"{root}/props", timeout=2)
@@ -425,6 +443,16 @@ class OpenAICompatProvider(BaseProvider):
             if item.get("name") == model_name or item.get("model") == model_name:
                 n = item.get("context_length")
                 return int(n) if isinstance(n, int) and n > 0 else None
+        return None
+
+    def reported_audio(self, model_name: str) -> bool | None:
+        flag = super().reported_audio(model_name)
+        if flag is not None:
+            return flag
+        if self.server == "ollama":
+            return self._ollama_reports_audio(self._root, model_name)
+        if self.server == "llama.cpp":
+            return self._llama_server_reports_audio(self._root)
         return None
 
     def _unavailable_hint(self) -> str:

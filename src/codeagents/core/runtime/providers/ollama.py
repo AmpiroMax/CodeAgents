@@ -14,6 +14,11 @@ Provider quirks:
 * ``options`` — extra Ollama options merged into every request
   (``num_gpu``, ``num_batch``, ...);
 * ``send_back_reasoning`` — replay captured thinking as ``message.thinking``.
+
+Audio (``input_audio`` parts) travels as base64 WAV in the message's
+``images`` array, like images. Capability comes from ``/api/show``; requests
+with audio are sent with ``think = false`` (Gemma + audio + thinking,
+ollama#16584).
 """
 
 from __future__ import annotations
@@ -168,6 +173,7 @@ class OllamaNativeProvider(BaseProvider):
         max_tokens: int | None,
         reasoning_effort: str | None,
         tool_schemas: list[dict[str, Any]] | None,
+        audio_sent: bool = False,
     ) -> dict[str, Any]:
         params = load_params(model.name, default_temperature=model.temperature)
         payload: dict[str, Any] = {
@@ -179,6 +185,8 @@ class OllamaNativeProvider(BaseProvider):
         if tool_schemas:
             payload["tools"] = tool_schemas
         think = self._think(model.name, reasoning_effort)
+        if audio_sent:
+            think = False  # Gemma + audio + thinking produces garbage (#16584)
         if think is not None:
             payload["think"] = think
         keep_alive = self.config.keep_alive
@@ -205,14 +213,17 @@ class OllamaNativeProvider(BaseProvider):
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
     ) -> Generator[dict[str, Any], None, None]:
+        messages, audio = self._prepare_audio(model, resolve_messages(chat, messages))
         payload = self._build_payload(
             model=model,
-            messages=resolve_messages(chat, messages),
+            messages=messages,
             temperature=temperature,
             max_tokens=max_tokens,
             reasoning_effort=reasoning_effort,
             tool_schemas=resolve_tool_schemas(tools, tool_schemas),
+            audio_sent=audio.sent,
         )
+        yield from self._audio_notice(model, audio)
         request = self._request(f"{self._root}/api/chat", payload)
         started = time.perf_counter()
         try:
@@ -317,6 +328,12 @@ class OllamaNativeProvider(BaseProvider):
                 return int(n) if isinstance(n, int) and n > 0 else None
         return None
 
+    def reported_audio(self, model_name: str) -> bool | None:
+        flag = super().reported_audio(model_name)
+        if flag is not None:
+            return flag
+        return self._ollama_reports_audio(self._root, model_name)
+
     def context_window_hint(self, model: ModelProfile) -> int | None:
         override = self.quirks.get("context_window")
         if isinstance(override, int) and override > 0:
@@ -374,7 +391,7 @@ def parse_ollama_stream(
 
 
 def _split_content(content: Any) -> tuple[str, list[str]]:
-    """OpenAI content (str or parts) → (text, base64 images) for Ollama."""
+    """OpenAI content (str or parts) → (text, base64 images/audio) for Ollama."""
     if content is None:
         return "", []
     if isinstance(content, str):
@@ -396,6 +413,11 @@ def _split_content(content: Any) -> tuple[str, list[str]]:
                 images.append(url.split(",", 1)[1])
             elif isinstance(url, str):
                 texts.append(f"[image: {url}]")
+        elif part.get("type") == "input_audio":
+            # Ollama decodes WAV clips passed in ``images`` (same field).
+            data = (part.get("input_audio") or {}).get("data")
+            if isinstance(data, str) and data:
+                images.append(data)
     return "\n".join(texts), images
 
 

@@ -67,7 +67,7 @@ Chats without a project are listed by `GET /chats?project_id=none` (existing
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| POST | `/chats/{id}/messages` | `{text: string, mode?: string, model?: string}` | `202 {run_id, chat_id}`; `409 {error: "busy"}` if a run is active |
+| POST | `/chats/{id}/messages` | `{text?: string, attachments?: string[], mode?: string, model?: string}` — `text` and/or `attachments` (ids from `POST /chats/{id}/attachments`, see *Attachments and audio*) | `202 {run_id, chat_id}`; `409 {error: "busy"}` if a run is active |
 | GET | `/chats/{id}/events?after=<seq>` | — | NDJSON stream (below) |
 | POST | `/chats/{id}/cancel` | — | `{cancelled: boolean}` |
 | POST | `/chat/confirm` | `{decision_id, approved, remember?}` | existing endpoint, unchanged |
@@ -92,7 +92,7 @@ ends. Every line is one of the existing stream events
 
 Extra event types:
 
-- `{"type": "run_start", "run_id", "seq", "user_text", "mode", "model"}` — first event of every run.
+- `{"type": "run_start", "run_id", "seq", "user_text", "mode", "model", "attachments"?: Attachment[]}` — first event of every run (`attachments` only when the new user message has some; `user_text` is `""` for a voice-only message).
 - `{"type": "run_end", "run_id", "seq", "status": "completed" | "cancelled" | "error"}` — last event; the stream closes after it.
 - `{"type": "idle", "seq"}` — sent instead of a replay when nothing is running and there is nothing after `seq`; the stream closes.
 
@@ -113,6 +113,75 @@ answer through `/chat/confirm`.
 ```
 
 A `ping` is sent every 15 s.
+
+## Attachments and audio
+
+Voice messages: the client uploads a recording, then sends a message that
+refers to it. Models with an audio encoder hear the recording itself;
+others get a text placeholder (details, models and limits: `docs/audio.md`).
+
+```ts
+type Attachment = {
+  attachment_id: string;  // "a_" + 12 hex chars, unique within the chat
+  kind: "audio";
+  name: string;           // original filename, or "recording.<ext>"
+  mime: string;           // e.g. "audio/webm"
+  bytes: number;          // size of the upload
+  duration_s: number;     // measured after decoding
+};
+```
+
+| Method | Path | Body | Response |
+|---|---|---|---|
+| POST | `/chats/{id}/attachments` | `{content_base64: string, filename?: string, mime?: string}` | `Attachment` |
+| GET | `/chats/{id}/attachments/{attachment_id}` | — | the original upload as bytes (`Content-Type` = its mime; `?format=wav` → the 16 kHz mono WAV models get); honours a single `Range: bytes=a-b` |
+| POST | `/audio/transcribe` | `{content_base64: string, filename?: string, mime?: string, model?: string, language?: string}` | `{text, model, duration_s}` |
+| GET | `/audio/models` | `?model=<key or name>` (optional) | `{models: [{key, name, provider, can_listen, max_clip_s, source}], transcribe_model: string \| null}` |
+
+- `content_base64` is raw base64 **or a data URL** (`FileReader.readAsDataURL`
+  output, e.g. `data:audio/webm;codecs=opus;base64,…`); the mime comes from
+  `mime`, else the data URL, else the filename. Any format ffmpeg decodes is
+  accepted (webm/opus from Chrome's `MediaRecorder`, mp4/m4a from Safari, wav,
+  mp3, ogg, flac, aiff). Limits: 50 MB, 0.5 s – 20 min.
+- Errors: `400 {error}` for non-audio types, undecodable/too short/too long
+  recordings, unknown attachment ids in `POST /chats/{id}/messages`;
+  `404 {error: "chat_not_found"}` / `{error: "attachment_not_found"}`.
+- In `GET /chats/{id}` an attached recording is a content item of the user
+  message, after its text:
+  `{type: "audio", audio: "", path: "<attachment_id>.wav", attachment_id, name, duration_s, mime}`
+  (`audio` is legacy inline text — older chats may have only that; `path` is
+  relative to the chat's `attachments/` folder). Play it back with
+  `GET /chats/{id}/attachments/{attachment_id}`.
+- When the run's model cannot listen, the run has a
+  `{"type": "notice", "level": "warn", "message": "1 audio attachment sent to '<model>' as a text placeholder: …"}`
+  event.
+- `POST /audio/transcribe` is for dictation into the composer: it uses
+  `model` (must be able to listen: else `400 {error: "model_cannot_listen", message}`)
+  or the first model that can, and answers
+  `503 {error: "no_audio_model", message}` when there is none. Runtime
+  failures are `502 {error}`. `GET /audio/models` tells a client which of
+  the two to offer (voice message to an audio model vs. dictation); it asks
+  the runtimes (Ollama `/api/show`, llama-server `/props`) but never loads a
+  model.
+
+Browser sketch:
+
+```js
+const rec = new MediaRecorder(stream, { mimeType: "audio/webm;codecs=opus" });
+// … rec.ondataavailable → chunks; rec.stop() …
+const blob = new Blob(chunks, { type: rec.mimeType });
+const dataUrl = await new Promise((ok) => {
+  const reader = new FileReader();
+  reader.onload = () => ok(reader.result);
+  reader.readAsDataURL(blob);
+});
+const post = (path, body) =>
+  fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+    .then((r) => r.json());
+const att = await post(`/chats/${chatId}/attachments`, { content_base64: dataUrl, filename: "voice.webm" });
+await post(`/chats/${chatId}/messages`, { text: "", attachments: [att.attachment_id] });
+// dictation instead: const { text } = await post("/audio/transcribe", { content_base64: dataUrl });
+```
 
 ## Inter-session tools (agent-facing)
 

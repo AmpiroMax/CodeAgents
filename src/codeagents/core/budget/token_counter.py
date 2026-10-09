@@ -267,6 +267,7 @@ class TokenBudget:
         for msg in messages or []:
             raw += PER_MESSAGE_OVERHEAD
             raw += self._count_tokens(self._stringify_message(msg))
+            raw += _audio_tokens(msg)
         for tool in tools or []:
             raw += PER_TOOL_OVERHEAD
             raw += self._count_tokens(self._stringify_tool(tool))
@@ -344,6 +345,8 @@ class TokenBudget:
             parts.append(content)
         elif isinstance(content, list):
             for chunk in content:
+                if isinstance(chunk, dict) and chunk.get("type") == "input_audio":
+                    continue  # counted by duration in _audio_tokens
                 if isinstance(chunk, dict):
                     parts.append(json.dumps(chunk, ensure_ascii=False))
                 elif isinstance(chunk, str):
@@ -392,3 +395,23 @@ class TokenBudget:
             os.replace(tmp, self.storage_path)
         except Exception:  # pragma: no cover - best-effort persistence
             pass
+
+
+def _audio_tokens(msg: dict[str, Any]) -> int:
+    """Audio parts cost tokens by duration, not by their (base64) size."""
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return 0
+    from codeagents.core.audio import AUDIO_TOKENS_PER_SECOND, audio_ref_tokens
+
+    total = 0
+    for chunk in content:
+        if not isinstance(chunk, dict) or chunk.get("type") != "input_audio":
+            continue
+        cost = audio_ref_tokens(chunk)
+        data = (chunk.get("input_audio") or {}).get("data")
+        if not cost and isinstance(data, str):
+            # Materialized 16 kHz PCM16 WAV: 32 000 bytes per second.
+            cost = int(len(data) * 3 / 4 / 32_000 * AUDIO_TOKENS_PER_SECOND)
+        total += cost
+    return total

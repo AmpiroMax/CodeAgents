@@ -35,6 +35,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from codeagents.core.chat_attachments import (
+    audio_content_from_attachment,
+    chat_attachments_dir,
+    load_attachment,
+    public_attachment,
+)
 from codeagents.core.routing import submit_confirmation
 from codeagents.core.schemas import Chat, TextContent, UserMessage
 from codeagents.core.sessions import (
@@ -197,6 +203,8 @@ class _Run:
     user_text: str
     # Messages the chat had before this run appended its user/inbox turns.
     base_len: int = 0
+    # Attachments (public metadata) of the new user message.
+    attachments: list[dict[str, Any]] = field(default_factory=list)
     # Inbox mail delivered as user messages at the start of this run.
     inbox: list[dict[str, Any]] = field(default_factory=list)
     start_event: dict[str, Any] | None = None
@@ -300,12 +308,18 @@ class RunManager:
         text: str | None = None,
         mode: str | None = None,
         model: str | None = None,
+        attachments: list[str] | None = None,
     ) -> dict[str, str]:
         """Append the user message (plus unread inbox mail) and start a run.
 
+        ``attachments`` are ids from ``POST /chats/{id}/attachments``; each
+        becomes an :class:`~codeagents.core.schemas.AudioContent` after the
+        text of the new user message.
+
         Raises :class:`ChatBusyError` if the chat has an active run,
         :class:`~codeagents.stores.chat.ChatNotFoundError` if it doesn't
-        exist and ``ValueError`` for bad input (unknown mode, nothing to say).
+        exist and ``ValueError`` for bad input (unknown mode or attachment,
+        nothing to say).
         """
         validate_chat_id(chat_id)
         if mode is not None and mode not in VALID_MODES:
@@ -314,6 +328,10 @@ class RunManager:
             raise ValueError("text must be a string")
         if model is not None and (not isinstance(model, str) or not model.strip()):
             raise ValueError("model must be a non-empty string")
+        if attachments is not None and (
+            not isinstance(attachments, list) or not all(isinstance(a, str) for a in attachments)
+        ):
+            raise ValueError("attachments must be a list of attachment ids")
         state = self._state(chat_id)
         with state.cond:
             # Reserve the slot before any I/O so two concurrent POSTs can't
@@ -324,7 +342,9 @@ class RunManager:
         with self._states_lock:
             self._idle_buffers.pop(chat_id, None)  # busy chats are never retired
         try:
-            chat, run = self._prepare(chat_id, text=text, mode=mode, model=model)
+            chat, run = self._prepare(
+                chat_id, text=text, mode=mode, model=model, attachments=attachments or []
+            )
             agent = self.agent_pool.get(run.workspace, chat_id, pin=True)
         except BaseException:
             with state.cond:
@@ -340,6 +360,8 @@ class RunManager:
         }
         if run.inbox:
             start_row["inbox"] = run.inbox
+        if run.attachments:
+            start_row["attachments"] = run.attachments
         with state.cond:
             state.starting = False
             state.active = run
@@ -491,10 +513,17 @@ class RunManager:
             return state
 
     def _prepare(
-        self, chat_id: str, *, text: str | None, mode: str | None, model: str | None
+        self,
+        chat_id: str,
+        *,
+        text: str | None,
+        mode: str | None,
+        model: str | None,
+        attachments: list[str] | None = None,
     ) -> tuple[Chat, _Run]:
         """Append inbox mail + the user message to the stored chat (atomically)."""
         resolved: dict[str, Any] = {}
+        directory = chat_attachments_dir(self.chat_store.root, chat_id)
 
         def _apply(chat: Chat) -> Chat:
             meta = dict(chat.meta or {})
@@ -504,7 +533,8 @@ class RunManager:
             run_model = model or meta.get("last_model") or None
             unread, meta = take_unread_inbox(meta)
             user_text = (text or "").strip()
-            if not unread and not user_text:
+            files = [load_attachment(directory, a) for a in dict.fromkeys(attachments or [])]
+            if not unread and not user_text and not files:
                 raise ValueError("text is required")
             messages = list(chat.messages)
             for item in unread:
@@ -525,10 +555,10 @@ class RunManager:
                         ],
                     )
                 )
-            if user_text:
-                messages.append(
-                    UserMessage(index=len(messages), content=[TextContent(text=text or "")])
-                )
+            if user_text or files:
+                content: list[Any] = [TextContent(text=text or "")] if user_text else []
+                content.extend(audio_content_from_attachment(item) for item in files)
+                messages.append(UserMessage(index=len(messages), content=content))
             meta["mode"] = run_mode
             if run_model:
                 meta["last_model"] = run_model
@@ -539,7 +569,10 @@ class RunManager:
                 mode=run_mode,
                 model=run_model,
                 workspace=workspace,
-                user_text=(text or "") if user_text else format_inbox_message(unread[-1]),
+                user_text=(
+                    (text or "") if user_text or files else format_inbox_message(unread[-1])
+                ),
+                attachments=[public_attachment(item) for item in files],
                 inbox=[
                     {
                         "from_chat_id": item.get("from_chat_id"),
@@ -565,6 +598,7 @@ class RunManager:
             user_text=resolved["user_text"],
             base_len=resolved["base_len"],
             inbox=resolved["inbox"],
+            attachments=resolved["attachments"],
         )
         return chat, run
 

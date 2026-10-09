@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
@@ -170,11 +171,35 @@ class ImageContent(BaseContent):
 
 
 class AudioContent(BaseContent):
+    """A recording attached to a message.
+
+    File-backed content (``path`` set) points at a 16 kHz mono WAV made by
+    :func:`codeagents.core.audio.normalize_audio`: relative to the chat's
+    ``attachments/`` folder (``base="chat"``, the default) or to the chat's
+    workspace (``base="workspace"``, e.g. ``.codeagents/uploads/x.wav``).
+    Provider adapters send it to models that can listen as ``input_audio``
+    parts and as a text placeholder to the rest (``docs/audio.md``).
+
+    Legacy content has only ``audio`` (inline text) and is still rendered as
+    text; on file-backed content ``audio`` is an optional transcript.
+    """
+
     type: Literal["audio"] = "audio"
-    audio: str
+    audio: str = ""
+    path: str | None = None
+    base: Literal["chat", "workspace"] | None = None
+    attachment_id: str | None = None
+    name: str | None = None
+    duration_s: float | None = None
+    mime: str | None = None
 
     def as_text(self) -> str:
-        return self.audio
+        if not self.path:
+            return self.audio
+        name = self.name or self.path.replace("\\", "/").rsplit("/", 1)[-1]
+        label = f"{name}, {self.duration_s:.1f} s" if self.duration_s else name
+        text = f"[audio attachment: {label}]"
+        return f"{text}\n{self.audio}" if self.audio else text
 
 
 class VideoContent(BaseContent):
@@ -242,6 +267,47 @@ class UserMessage(BaseMessage):
     content: list[TextContent | ImageContent | AudioContent | VideoContent | FileContent]
     functions: list[str] | None = None
     thinking_functions: list[str] | None = None
+
+    def to_openai(
+        self, *, resolve_audio: Callable[[AudioContent], str | None] | None = None
+    ) -> dict[str, Any]:
+        """Plain text, or content parts when the message carries recordings.
+
+        Each file-backed :class:`AudioContent` becomes an ``input_audio``
+        *reference* part (no data, see :func:`codeagents.core.audio.audio_ref_part`)
+        between the text parts, in content order. The provider adapter turns
+        it into base64 WAV for models that can listen, or into a text
+        placeholder. ``resolve_audio`` maps the content to an absolute path.
+        """
+        if not any(isinstance(item, AudioContent) and item.path for item in self.content):
+            return super().to_openai()
+        from codeagents.core.audio import audio_ref_part
+
+        parts: list[dict[str, Any]] = []
+        texts: list[str] = []
+
+        def _flush() -> None:
+            text = "\n".join(texts)
+            texts.clear()
+            if text:
+                parts.append({"type": "text", "text": text})
+
+        for item in self.content:
+            if isinstance(item, AudioContent) and item.path:
+                _flush()
+                parts.append(
+                    audio_ref_part(
+                        path=resolve_audio(item) if resolve_audio is not None else None,
+                        name=item.name or item.path.replace("\\", "/").rsplit("/", 1)[-1],
+                        duration_s=item.duration_s,
+                        mime=item.mime,
+                        transcript=item.audio,
+                    )
+                )
+            else:
+                texts.append(item.as_text())
+        _flush()
+        return {"role": "user", "content": parts}
 
 
 class AssistantMessage(BaseMessage):
@@ -347,7 +413,10 @@ class Chat(BaseModel):
         out: list[dict[str, Any]] = []
         pending_ids: list[str] = []
         for message in self.messages:
-            payload = message.to_openai()
+            if isinstance(message, UserMessage):
+                payload = message.to_openai(resolve_audio=self._resolve_audio)
+            else:
+                payload = message.to_openai()
             if payload.get("role") == "assistant":
                 pending_ids = [tc["id"] for tc in payload.get("tool_calls", [])]
             elif isinstance(message, FunctionMessage):
@@ -360,6 +429,17 @@ class Chat(BaseModel):
                     payload = {"role": "tool", "tool_call_id": call_id, "content": message.text()}
             out.append(payload)
         return out
+
+    def _resolve_audio(self, content: AudioContent) -> str | None:
+        """Absolute path of a recording of this chat (None if not allowed)."""
+        from codeagents.core.chat_attachments import resolve_audio_path
+
+        workspace = (self.meta or {}).get("workspace")
+        return resolve_audio_path(
+            content,
+            chat_id=self.id or None,
+            workspace=workspace if isinstance(workspace, str) else None,
+        )
 
 
 class InferenceRequest(BaseModel):

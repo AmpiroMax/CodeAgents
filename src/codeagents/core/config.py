@@ -112,6 +112,9 @@ class ModelProfile:
     notes: str = ""
     # Provider id serving this model; None = ``[runtime].default_provider``.
     provider: str | None = None
+    # Declared capabilities that override runtime detection, e.g.
+    # ``caps = ["audio_in"]`` for a model that accepts audio input.
+    caps: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -192,12 +195,23 @@ def load_app_config(path: Path | None = None) -> AppConfig:
             temperature=float(value.get("temperature", 0.2)),
             notes=value.get("notes", ""),
             provider=provider,
+            caps=_parse_caps(value.get("caps"), f"[models.{key}].caps"),
         )
 
     if not models:
         raise ValueError(f"No model profiles configured in {config_path}")
 
     return AppConfig(runtime=runtime, models=models, providers=providers)
+
+
+def _parse_caps(raw: Any, where: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ValueError(f"{where} must be a list of strings")
+    return tuple(item.strip().lower() for item in raw if item.strip())
 
 
 def _parse_providers(raw: Any, config_path: Path) -> dict[str, ProviderConfig]:

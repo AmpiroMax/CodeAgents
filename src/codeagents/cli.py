@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+import tempfile
 from pathlib import Path
 
 from codeagents.core.orchestrator import AgentCore
@@ -32,12 +34,28 @@ def main() -> None:
     subparsers.add_parser("tools", help="List configured tools and MCP providers.")
 
     ask_parser = subparsers.add_parser("ask", help="Ask the local general agent.")
-    ask_parser.add_argument("prompt", help="User prompt.")
-    ask_parser.add_argument("--model", default=None, help="Model profile key.")
+    ask_parser.add_argument("prompt", nargs="?", default="", help="User prompt.")
+    ask_parser.add_argument("--model", default=None, help="Model profile key or model name.")
+    ask_parser.add_argument(
+        "--audio",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="Attach a recording (wav/mp3/m4a/ogg/webm/flac/aiff); repeatable. "
+        "Sent natively to models that can listen (see docs/audio.md).",
+    )
 
     chat_parser = subparsers.add_parser("chat", help="Alias for ask.")
-    chat_parser.add_argument("prompt", help="User prompt.")
-    chat_parser.add_argument("--model", default=None, help="Model profile key.")
+    chat_parser.add_argument("prompt", nargs="?", default="", help="User prompt.")
+    chat_parser.add_argument("--model", default=None, help="Model profile key or model name.")
+    chat_parser.add_argument("--audio", action="append", default=[], metavar="FILE")
+
+    audio_caps_parser = subparsers.add_parser(
+        "audio-caps", help="Show which models can listen to audio (no model is loaded)."
+    )
+    audio_caps_parser.add_argument(
+        "models", nargs="*", help="Model profile keys or names (default: configured models)."
+    )
 
     index_parser = subparsers.add_parser("index", help="Build a lightweight workspace index.")
     index_parser.add_argument("path", nargs="?", default=".", help="Workspace path.")
@@ -132,7 +150,11 @@ def main() -> None:
     elif args.command == "tools":
         list_tools()
     elif args.command in {"ask", "chat"}:
-        ask(args.prompt, model_key=args.model)
+        if not args.prompt and not args.audio:
+            parser.error("a prompt or --audio is required")
+        ask(args.prompt, model_key=args.model, audio=[Path(item) for item in args.audio])
+    elif args.command == "audio-caps":
+        audio_caps(args.models)
     elif args.command == "index":
         index_workspace(Path(args.path), print_json=args.json, embeddings=args.embeddings)
     elif args.command == "search":
@@ -227,18 +249,89 @@ def list_tools() -> None:
             print(f"  {tool.description}")
 
 
-def ask(prompt: str, *, model_key: str | None) -> None:
+AUDIO_ASK_SYSTEM_PROMPT = (
+    "You are a helpful assistant. Audio attached to the user's message is a recording "
+    "you can hear: answer about what is said in it. Reply in the user's language."
+)
+
+
+def ask(prompt: str, *, model_key: str | None, audio: list[Path] | None = None) -> None:
     config = load_app_config()
     model = ModelRouter(config).for_task(model_key) if model_key else config.model(None)
     runtime = RoutedRuntime(config)
     from codeagents.core.modes.prompts import resolve_prompt
-    chat = Chat.from_prompt(prompt, system=resolve_prompt("agent", model.name))
-    try:
-        answer = runtime.chat(model=model, chat=chat)
-    except RuntimeErrorWithHint as exc:
-        print(str(exc))
+
+    if not audio:
+        chat = Chat.from_prompt(prompt, system=resolve_prompt("agent", model.name))
+        try:
+            answer = runtime.chat(model=model, chat=chat)
+        except RuntimeErrorWithHint as exc:
+            print(str(exc))
+            return
+        print(answer)
         return
+
+    from codeagents.core.audio import AudioError
+    from codeagents.core.chat_attachments import save_workspace_audio
+    from codeagents.core.schemas import SystemMessage, TextContent, UserMessage
+
+    caps = runtime.audio_caps(model)
+    if not caps.can_listen:
+        print(
+            f"note: '{model.name}' cannot listen to audio ({caps.source}); it only gets a "
+            "text placeholder. Pick an audio model with --model (see `codeagents audio-caps`).",
+            file=sys.stderr,
+        )
+    # The recordings are normalized into a throwaway workspace, not the cwd.
+    with tempfile.TemporaryDirectory(prefix="codeagents-ask-") as workspace:
+        content: list = [TextContent(text=prompt)] if prompt else []
+        try:
+            for path in audio:
+                clip = save_workspace_audio(Path(workspace), path)
+                print(f"audio: {clip.name}, {clip.duration_s:.1f} s", file=sys.stderr)
+                content.append(clip)
+        except AudioError as exc:
+            print(f"audio: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+        chat = Chat(
+            messages=[
+                SystemMessage(index=0, content=[TextContent(text=AUDIO_ASK_SYSTEM_PROMPT)]),
+                UserMessage(index=1, content=content),
+            ],
+            meta={"workspace": workspace},
+        )
+        try:
+            answer = runtime.chat(model=model, chat=chat)
+        except RuntimeErrorWithHint as exc:
+            print(str(exc))
+            return
     print(answer)
+
+
+def audio_caps(models: list[str]) -> None:
+    from codeagents.core.audio import audio_family
+
+    config = load_app_config()
+    router = ModelRouter(config)
+    runtime = RoutedRuntime(config)
+    profiles = [router.for_task(name) for name in models] or list(config.models.values())
+    if not models:
+        known = {profile.name for profile in profiles}
+        try:
+            installed = runtime.list_models()
+        except RuntimeErrorWithHint:
+            installed = []
+        profiles += [
+            router.for_task(name)
+            for name in installed
+            if name not in known and audio_family(name) is not None
+        ]
+    for profile in profiles:
+        caps = runtime.audio_caps(profile)
+        limit = "whole recordings" if caps.max_clip_s is None else f"clips <= {caps.max_clip_s:g} s"
+        verdict = f"listens ({limit})" if caps.can_listen else "no audio"
+        provider = profile.provider or config.runtime.default_provider
+        print(f"{profile.name} [{provider}]: {verdict} — source: {caps.source}")
 
 
 def ask_code(prompt: str, *, workspace: Path, fast: bool) -> None:

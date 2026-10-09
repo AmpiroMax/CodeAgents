@@ -16,7 +16,22 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from codeagents.core.orchestrator import AgentCore
-from codeagents.core.chat_attachments import save_chat_base64_upload
+from codeagents.core.audio import (
+    ModelCannotListenError,
+    NoAudioModelError,
+    audio_family,
+    decode_base64_payload,
+    transcribe_bytes,
+)
+from codeagents.core.chat_attachments import (
+    AttachmentNotFoundError,
+    attachment_file,
+    chat_attachments_dir,
+    load_attachment,
+    public_attachment,
+    save_audio_attachment,
+    save_chat_base64_upload,
+)
 from codeagents.core.sessions import ChatBusyError, set_session_host, unread_inbox_count
 from codeagents.stores.chat import ChatNotFoundError, ChatStore, validate_chat_id
 from codeagents.stores.projects import ProjectNotFoundError, ProjectStore
@@ -632,20 +647,146 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
 
     def _post_chat_messages(self, chat_id: str) -> None:
         payload = self._payload
-        text = payload.get("text")
-        if not isinstance(text, str) or not text.strip():
+        text, attachments = payload.get("text"), payload.get("attachments")
+        if text is not None and not isinstance(text, str):
+            raise ValueError("text must be a string")
+        if attachments is not None and (
+            not isinstance(attachments, list) or not all(isinstance(a, str) for a in attachments)
+        ):
+            raise ValueError("attachments must be a list of attachment ids")
+        if not (text or "").strip() and not attachments:
             raise ValueError("Missing required string field: text")
         mode, model = payload.get("mode"), payload.get("model")
         if model is not None and not isinstance(model, str):
             raise ValueError("model must be a string")
         try:
             started = self._runs().start_run(
-                chat_id, text=text, mode=mode, model=model or None
+                chat_id,
+                text=text or None,
+                mode=mode,
+                model=model or None,
+                attachments=attachments or None,
             )
         except ChatBusyError:
             self._respond_error(HTTPStatus.CONFLICT, "busy")
             return
         self._respond(started, status=HTTPStatus.ACCEPTED)
+
+    # ── audio: attachments, transcription, capabilities ───────────────
+
+    def _post_chat_attachments(self, chat_id: str) -> None:
+        validate_chat_id(chat_id)
+        if not self.chat_store.exists(chat_id):
+            raise ChatNotFoundError(chat_id)
+        payload = self._payload
+        content = _take_base64(payload)
+        filename, mime = payload.get("filename"), payload.get("mime")
+        if filename is not None and not isinstance(filename, str):
+            raise ValueError("filename must be a string")
+        if mime is not None and not isinstance(mime, str):
+            raise ValueError("mime must be a string")
+        meta = save_audio_attachment(
+            chat_attachments_dir(self.chat_store.root, chat_id),
+            content_base64=content,
+            filename=filename,
+            mime=mime,
+        )
+        self._respond(public_attachment(meta))
+
+    def _get_chat_attachment(self, chat_id: str, attachment_id: str) -> None:
+        # The original upload (``?format=wav``: the 16 kHz copy models get),
+        # usable as ``<audio src>``; single byte ranges for WebKit players.
+        directory = chat_attachments_dir(self.chat_store.root, validate_chat_id(chat_id))
+        wav = (parse_qs(urlsplit(self.path).query).get("format") or [""])[0] == "wav"
+        try:
+            meta = load_attachment(directory, attachment_id)
+            path = attachment_file(directory, meta, normalized=wav)
+        except AttachmentNotFoundError:
+            self._respond_error(HTTPStatus.NOT_FOUND, "attachment_not_found")
+            return
+        data = path.read_bytes()
+        ctype = "audio/wav" if wav else str(meta.get("mime") or "application/octet-stream")
+        status, body, content_range = _byte_range(data, self.headers.get("Range"))
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Accept-Ranges", "bytes")
+        if content_range:
+            self.send_header("Content-Range", content_range)
+        self.send_header("Cache-Control", "private, max-age=3600")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+        self._log_request("GET", {}, int(status), self._req_started)
+
+    def _post_audio_transcribe(self) -> None:
+        payload = self._payload
+        data, data_mime = decode_base64_payload(_take_base64(payload))
+        fields = {key: payload.get(key) for key in ("model", "language", "filename", "mime")}
+        for key, value in fields.items():
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"{key} must be a string")
+        try:
+            result = transcribe_bytes(
+                data,
+                runtime=self.agent.runtime,
+                router=self.agent.router,
+                config=self.agent.config,
+                filename=fields["filename"],
+                mime=fields["mime"] or data_mime,
+                model=fields["model"] or None,
+                language=fields["language"] or None,
+            )
+        except NoAudioModelError as exc:
+            self._respond_coded(HTTPStatus.SERVICE_UNAVAILABLE, "no_audio_model", str(exc))
+            return
+        except ModelCannotListenError as exc:
+            self._respond_coded(HTTPStatus.BAD_REQUEST, "model_cannot_listen", str(exc))
+            return
+        self._respond(result)
+
+    def _get_audio_models(self) -> None:
+        # Which models can listen (``?model=<name or key>`` for one). Probes
+        # Ollama ``/api/show`` / llama-server ``/props``; never loads a model.
+        agent = self.agent
+        wanted = (parse_qs(urlsplit(self.path).query).get("model") or [""])[0]
+        if wanted:
+            profiles = [agent.router.for_task(wanted)]
+        else:
+            profiles = list(agent.config.models.values())
+            known = {p.name for p in profiles}
+            try:
+                installed = agent.runtime.list_models()
+            except Exception:
+                installed = []
+            profiles += [
+                agent.router.for_task(name)
+                for name in installed
+                if name not in known and audio_family(name) is not None
+            ]
+        default_provider = agent.config.runtime.default_provider
+        rows = []
+        for profile in profiles:
+            try:
+                caps = agent.runtime.audio_caps(profile).to_dict()
+            except Exception as exc:
+                caps = {"can_listen": False, "max_clip_s": None, "source": f"error: {exc}"[:200]}
+            rows.append(
+                {
+                    "key": profile.key,
+                    "name": profile.name,
+                    "provider": profile.provider or default_provider,
+                    **caps,
+                }
+            )
+        transcriber = next((row["name"] for row in rows if row["can_listen"]), None)
+        self._respond({"models": rows, "transcribe_model": transcriber})
+
+    def _respond_coded(self, status: HTTPStatus, error: str, message: str) -> None:
+        self._send_json({"error": error, "message": message}, status=status)
+        self._log_request(
+            self.command, getattr(self, "_payload", {}), int(status), self._req_started, error=error
+        )
 
     def _post_chat_cancel(self, chat_id: str) -> None:
         validate_chat_id(chat_id)
@@ -1333,7 +1474,11 @@ AgentRequestHandler._GET_ROUTES = (  # type: ignore[attr-defined]
     _Route("GET", "_get_budget_preview", prefix="/budget/preview"),
     _Route("GET", "_get_research", prefix="/research/"),
     _Route("GET", "_get_chats_list", path="/chats"),
+    _Route(
+        "GET", "_get_chat_attachment", pattern="/chats/{chat_id}/attachments/{attachment_id}"
+    ),
     _Route("GET", "_get_chat_one", pattern="/chats/{chat_id}"),
+    _Route("GET", "_get_audio_models", path="/audio/models"),
     _Route("GET", "_get_plans_list", path="/plans"),
     _Route("GET", "_get_plan_one", prefix="/plans/"),
 )
@@ -1343,6 +1488,8 @@ AgentRequestHandler._POST_ROUTES = (  # type: ignore[attr-defined]
     _Route("POST", "_post_project_chats", pattern="/projects/{project_id}/chats"),
     _Route("POST", "_post_chat_messages", pattern="/chats/{chat_id}/messages"),
     _Route("POST", "_post_chat_cancel", pattern="/chats/{chat_id}/cancel"),
+    _Route("POST", "_post_chat_attachments", pattern="/chats/{chat_id}/attachments"),
+    _Route("POST", "_post_audio_transcribe", path="/audio/transcribe"),
 )
 
 AgentRequestHandler._PATCH_ROUTES = (  # type: ignore[attr-defined]
@@ -1453,6 +1600,36 @@ def serve(
         signal.signal(signal.SIGINT, previous_sigint)
         signal.signal(signal.SIGTERM, previous_sigterm)
         print("CodeAgents API stopped.")
+
+
+def _take_base64(payload: dict[str, Any]) -> Any:
+    """Return ``content_base64``, replacing it in the request payload (which
+    gets logged, also on errors) with a size stub."""
+    raw = payload.get("content_base64")
+    if isinstance(raw, str):
+        payload["content_base64"] = f"<{len(raw)} chars>"
+    return raw
+
+
+def _byte_range(data: bytes, header: str | None) -> tuple[HTTPStatus, bytes, str | None]:
+    """Honour a single ``Range: bytes=a-b`` request (media players need it)."""
+    size = len(data)
+    if not header or not header.startswith("bytes=") or "," in header or not size:
+        return HTTPStatus.OK, data, None
+    start_raw, _, end_raw = header[len("bytes="):].strip().partition("-")
+    try:
+        if start_raw:
+            start = int(start_raw)
+            end = int(end_raw) if end_raw else size - 1
+        else:  # suffix range: the last N bytes
+            start = max(0, size - int(end_raw))
+            end = size - 1
+    except ValueError:
+        return HTTPStatus.OK, data, None
+    end = min(end, size - 1)
+    if start > end or start >= size:
+        return HTTPStatus.OK, data, None
+    return HTTPStatus.PARTIAL_CONTENT, data[start : end + 1], f"bytes {start}-{end}/{size}"
 
 
 def _require_str(payload: dict[str, Any], key: str) -> str:

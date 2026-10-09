@@ -13,6 +13,7 @@ from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+from codeagents.core.audio import AudioCaps
 from codeagents.core.config import (
     DEFAULT_PROVIDER_ID,
     AppConfig,
@@ -144,6 +145,14 @@ class RoutedRuntime:
 
     def context_window_hint(self, model: ModelProfile) -> int | None:
         return self.provider_for(model).context_window_hint(model)
+
+    # Audio ─────────────────────────────────────────────────────────────
+
+    def audio_caps(self, model: ModelProfile) -> AudioCaps:
+        return self.provider_for(model).audio_caps(model)
+
+    def supports_audio(self, model: ModelProfile) -> bool:
+        return self.audio_caps(model).can_listen
 
     def health(self) -> dict[str, Any]:
         return self.providers.get(None).health()

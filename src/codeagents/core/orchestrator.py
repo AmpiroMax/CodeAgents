@@ -437,6 +437,9 @@ class AgentCore:
         # whenever the model makes progress.
         max_auto_continues = 3
         auto_continues_used = 0
+        # Provider notices (e.g. "audio sent as a placeholder") repeat on
+        # every tool turn; surface each one once per request.
+        runtime_notices: set[str] = set()
         for turn in range(max_turns):
             full_content = ""
             had_thinking = False
@@ -522,6 +525,15 @@ class AgentCore:
                     msg = str(event.get("message", ""))
                     stream_error_msg = msg
                     yield StreamErrorEvent(message=msg)
+                elif etype == "notice":
+                    msg = str(event.get("message", ""))
+                    if msg and msg not in runtime_notices:
+                        runtime_notices.add(msg)
+                        level = event.get("level")
+                        yield StreamNoticeEvent(
+                            level=level if level in {"info", "warn", "error"} else "info",
+                            message=msg,
+                        )
 
             if not collected_tool_calls and full_content and '"name"' in full_content:
                 recovered = _parse_text_tool_calls(full_content, allowed_tool_names)
