@@ -80,10 +80,12 @@ fn main() -> Result<()> {
 
     match cli.command {
         Commands::New { name, task } => {
-            let chat = client.create_chat(&name, &cwd)?;
-            let chat_id = chat.chat.id.unwrap_or_default();
+            let chat = client
+                .new_chat(&name, &cwd)
+                .context("failed to create the chat")?;
             let mut app = TuiApp::new(client, task)?;
-            app.set_chat(chat_id, name);
+            app.set_api_v2(chat.v2);
+            app.set_chat(chat.id, chat.title);
             app.run()
         }
         Commands::Open { name, task } => {
@@ -126,7 +128,9 @@ fn main() -> Result<()> {
                 println!("File: {}", path.display());
                 match std::fs::read_to_string(&path) {
                     Ok(text) => println!("\n{}", text),
-                    Err(_) => println!("(missing — start `ca serve` to auto-create it)"),
+                    Err(_) => println!(
+                        "(missing — start the CodeAgents backend (`codeagents serve` or the app) to auto-create it)"
+                    ),
                 }
             } else {
                 let entries: Vec<_> = std::fs::read_dir(&dir)
@@ -140,7 +144,7 @@ fn main() -> Result<()> {
                     .unwrap_or_default();
                 if entries.is_empty() {
                     println!(
-                        "No model params yet. Run `ca serve` (it auto-creates a config per Ollama model)."
+                        "No model params yet. Start the CodeAgents backend (`codeagents serve` or the app); it auto-creates a config per Ollama model."
                     );
                 } else {
                     for entry in entries {
@@ -151,9 +155,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::Chats => {
-            let chats = client
-                .chats()
-                .context("failed to list chats — is ca serve running?")?;
+            let chats = client.chats().context("failed to list chats")?;
             if chats.chats.is_empty() {
                 println!("No chats yet. Create one with: ca new <name>");
             } else {
@@ -208,9 +210,7 @@ fn locate_params_dir() -> std::path::PathBuf {
 }
 
 fn find_chat_by_name(client: &ApiClient, name: &str) -> Result<String> {
-    let chats = client
-        .chats()
-        .context("failed to list chats — is ca serve running?")?;
+    let chats = client.chats().context("failed to list chats")?;
     for chat in &chats.chats {
         let title = chat.get("title").and_then(|v| v.as_str()).unwrap_or("");
         let id = chat.get("id").and_then(|v| v.as_str()).unwrap_or("");
