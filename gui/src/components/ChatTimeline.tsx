@@ -6,13 +6,16 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   type ReactNode,
 } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { StatusIcon } from "../design-system/primitives";
+import { formatDuration } from "../lib/audio";
 import { parseFileRef, type FileRef } from "../lib/embed";
-import { summarizeToolArgs, type TimelineItem } from "../lib/timeline";
+import { summarizeToolArgs, type AudioRef, type TimelineItem } from "../lib/timeline";
+import { IconWave } from "./Icons";
 
 const STICK_THRESHOLD_PX = 80;
 const PIN_TOP_OFFSET_PX = 12;
@@ -20,6 +23,46 @@ const PIN_TOP_OFFSET_PX = 12;
 /** When set (embedded in VS Code / Cursor), file references in markdown and
  *  tool cards become buttons that ask the host to open the file. */
 const OpenFileContext = createContext<((ref: FileRef) => void) | null>(null);
+
+export type AudioSrcFor = (attachmentId: string, opts?: { wav?: boolean }) => string;
+
+/** Playback URL of a chat attachment (``GET /chats/{id}/attachments/{aid}``). */
+const AudioSrcContext = createContext<AudioSrcFor | null>(null);
+
+function AudioClip({ clip }: { clip: AudioRef }) {
+  const srcFor = useContext(AudioSrcContext);
+  // The original upload first; if the browser can't decode it (AIFF in
+  // Chrome, …) fall back to the server's 16 kHz WAV copy.
+  const [useWav, setUseWav] = useState(false);
+  const original = clip.attachmentId && srcFor ? srcFor(clip.attachmentId) : "";
+  const wav = clip.attachmentId && srcFor ? srcFor(clip.attachmentId, { wav: true }) : "";
+  const src = useWav ? wav : original;
+  const duration = formatDuration(clip.durationS);
+  return (
+    <div className="audio-clip">
+      <div className="audio-clip-meta">
+        <IconWave size={13} />
+        <span className="audio-clip-name" title={clip.name}>
+          {clip.name}
+        </span>
+        {duration ? <span className="audio-clip-duration">{duration}</span> : null}
+      </div>
+      {src ? (
+        // The server honours Range requests, so seeking works in WebKit too.
+        <audio
+          controls
+          onError={() => {
+            if (!useWav && wav && wav !== original) setUseWav(true);
+          }}
+          preload="metadata"
+          src={src}
+        >
+          <a href={src}>{clip.name}</a>
+        </audio>
+      ) : null}
+    </div>
+  );
+}
 
 function FileRefButton({ fileRef, children }: { fileRef: FileRef; children: ReactNode }) {
   const open = useContext(OpenFileContext);
@@ -102,12 +145,15 @@ export function ChatTimeline({
   onApproveTool,
   onRejectTool,
   onOpenFile,
+  audioSrc,
   emptyState,
 }: {
   items: TimelineItem[];
   onApproveTool: (decisionId: string) => void;
   onRejectTool: (decisionId: string) => void;
   onOpenFile?: (ref: FileRef) => void;
+  /** Playback URL for a recording of this chat. */
+  audioSrc?: AudioSrcFor;
   emptyState?: ReactNode;
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -217,31 +263,34 @@ export function ChatTimeline({
   }, [items]);
 
   const openFile = useMemo(() => onOpenFile ?? null, [onOpenFile]);
+  const srcFor = useMemo(() => audioSrc ?? null, [audioSrc]);
   return (
     <OpenFileContext.Provider value={openFile}>
-      <div className="timeline" ref={scrollRef}>
-        <div className="timeline-inner">
-          {items.length === 0
-            ? (emptyState ?? (
-                <div className="empty-timeline">
-                  <div className="empty-title">Start a session</div>
-                  <p>Ask CodeAgents to inspect, edit, test, or explain this workspace.</p>
-                </div>
-              ))
-            : null}
-          {items.map((item) => (
-            <TimelineEntry
-              item={item}
-              key={item.id}
-              onApproveTool={onApproveTool}
-              onRejectTool={onRejectTool}
-            />
-          ))}
-          {/* Empty growth area beneath the chat: lets the pinned user message
-              scroll to the top edge of the viewport on short conversations. */}
-          <div className="timeline-tail" ref={tailRef} aria-hidden />
+      <AudioSrcContext.Provider value={srcFor}>
+        <div className="timeline" ref={scrollRef}>
+          <div className="timeline-inner">
+            {items.length === 0
+              ? (emptyState ?? (
+                  <div className="empty-timeline">
+                    <div className="empty-title">Start a session</div>
+                    <p>Ask CodeAgents to inspect, edit, test, or explain this workspace.</p>
+                  </div>
+                ))
+              : null}
+            {items.map((item) => (
+              <TimelineEntry
+                item={item}
+                key={item.id}
+                onApproveTool={onApproveTool}
+                onRejectTool={onRejectTool}
+              />
+            ))}
+            {/* Empty growth area beneath the chat: lets the pinned user message
+                scroll to the top edge of the viewport on short conversations. */}
+            <div className="timeline-tail" ref={tailRef} aria-hidden />
+          </div>
         </div>
-      </div>
+      </AudioSrcContext.Provider>
     </OpenFileContext.Provider>
   );
 }
@@ -272,9 +321,16 @@ const TimelineEntry = memo(function TimelineEntry({
             ) : (
               <div className="message-body">{item.text}</div>
             )
-          ) : (
+          ) : item.audio?.length ? null : (
             <div className="message-body">(attachment only)</div>
           )}
+          {item.audio?.length ? (
+            <div className="message-audio">
+              {item.audio.map((clip, i) => (
+                <AudioClip clip={clip} key={`${clip.attachmentId ?? clip.name}-${i}`} />
+              ))}
+            </div>
+          ) : null}
           {item.attachments.length > 0 ? (
             <div className="message-attachments">
               {item.attachments.map((attachment) => (

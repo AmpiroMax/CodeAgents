@@ -16,19 +16,33 @@ import { PlanBanner } from "./components/PlanBanner";
 import { PlanDismissConfirm } from "./components/PlanDismissConfirm";
 import { PlanViewer } from "./components/PlanViewer";
 import { ProjectDialog } from "./components/ProjectDialog";
+import { ProvidersDialog } from "./components/ProvidersDialog";
 import { ResearchViewer } from "./components/ResearchViewer";
 import { SIDEBAR_DEFAULT, Sidebar, clampSidebarWidth } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
+import type { VoiceControls } from "./components/VoiceInput";
 import { useTheme } from "./design-system/ThemeProvider";
 import { useBackendInfo, useBudgetPreview } from "./hooks/useBackendInfo";
 import { useChatMenus, type ChatDialog } from "./hooks/useChatMenus";
 import { useEmbedHost } from "./hooks/useEmbedHost";
+import { useModelCatalog } from "./hooks/useModelCatalog";
 import { usePersistentState } from "./hooks/usePersistentState";
 import { usePlans } from "./hooks/usePlans";
 import { useProjects } from "./hooks/useProjects";
 import { useSessionStream } from "./hooks/useSessionStream";
 import { useSessionsStatus } from "./hooks/useSessionsStatus";
 import { useShortcuts } from "./hooks/useShortcuts";
+import { probeAudioDuration, useVoiceRecorder, type RecordedClip } from "./hooks/useVoiceRecorder";
+import {
+  appendDictation,
+  audioMimeOf,
+  blobToDataUrl,
+  isCapturing,
+  transcribeErrorMessage,
+  type PendingAudio,
+  type VoiceMode,
+} from "./lib/audio";
+import { findPickerModel } from "./lib/models";
 import {
   defaultApiBase,
   listResearchReports,
@@ -48,6 +62,7 @@ import {
 } from "./lib/runState";
 import { RunStore } from "./lib/runStore";
 import {
+  ApiError,
   BusyError,
   SESSION_MODES,
   createHttpSessionsApi,
@@ -68,7 +83,7 @@ import {
   nextUnseen,
 } from "./lib/sidebar";
 import { buildAppShortcuts } from "./lib/shortcuts";
-import { wireMessagesToTimeline, type TimelineItem } from "./lib/timeline";
+import { wireMessagesToTimeline, type AudioRef, type TimelineItem } from "./lib/timeline";
 import type { WireChat } from "./lib/api";
 
 const ACTIVE_CHAT_KEY = "codeagents.activeChat";
@@ -161,6 +176,8 @@ function AppInner() {
   const [modelByKey, setModelByKey] = useState<Record<string, string>>({});
   const [errorByKey, setErrorByKey] = useState<Record<string, string>>({});
   const [files, setFiles] = useState<File[]>([]);
+  const [audioClips, setAudioClips] = useState<PendingAudio[]>([]);
+  const clipCounter = useRef(0);
   const [defaultModel, setDefaultModel] = usePersistentState<string>("codeagents.model", "");
   const [unseen, setUnseen] = useState<ReadonlySet<string>>(() => new Set());
   const [dismissedDecision, setDismissedDecision] = useState<string | null>(null);
@@ -179,8 +196,12 @@ function AppInner() {
     });
   }, []);
 
+  const draftKeyRef = useRef(draftKey);
+  draftKeyRef.current = draftKey;
+
   useEffect(() => {
     setFiles([]);
+    setAudioClips([]);
     setDismissedDecision(null);
   }, [draftKey]);
 
@@ -311,7 +332,19 @@ function AppInner() {
       ? `New chat in ${viewProject.name}`
       : "New chat";
   const input = drafts[draftKey] ?? "";
-  const error = errorByKey[draftKey] ?? (activeChatId && !chat ? chatError : null);
+  const sendError = errorByKey[draftKey] ?? (activeChatId && !chat ? chatError : null);
+
+  // ── models by provider + who can listen ────────────────────────────
+  const catalog = useModelCatalog(api, { healthOk, inference: models, model });
+  const refreshCatalog = catalog.refresh;
+  const pickedModel = findPickerModel(catalog.groups, model);
+  const audioDecision = catalog.decision;
+  const [voicePref, setVoicePref] = useState<{ model: string; mode: VoiceMode } | null>(null);
+  // The user's choice holds for the model it was made for; otherwise the
+  // mic follows the model (voice message if it can listen, else dictation).
+  const preferred = voicePref && voicePref.model === model ? voicePref.mode : audioDecision.defaultMode;
+  const voiceMode: VoiceMode =
+    preferred === "dictation" && !audioDecision.dictationAvailable ? "voice" : preferred;
 
   // Clear the "finished while away" dot once the chat is opened.
   useEffect(() => {
@@ -346,21 +379,28 @@ function AppInner() {
     [chat, persistedCount],
   );
   const echoText = merged.echoUserText;
+  const echoAudio: AudioRef[] = merged.echoAudio;
   const echoRunId = run?.runId ?? "run";
   const echoMode = run?.mode ?? undefined;
   const echoItem = useMemo<TimelineItem | null>(
     () =>
-      echoText
+      echoText || echoAudio.length > 0
         ? {
             id: `echo-${echoRunId}`,
             kind: "message",
             role: "user",
-            text: echoText,
+            text: echoText ?? "",
             attachments: [],
+            ...(echoAudio.length > 0 ? { audio: echoAudio } : {}),
             mode: echoMode,
           }
         : null,
-    [echoMode, echoRunId, echoText],
+    [echoAudio, echoMode, echoRunId, echoText],
+  );
+  const audioSrc = useCallback(
+    (attachmentId: string, opts?: { wav?: boolean }) =>
+      activeChatId ? api.attachmentUrl(activeChatId, attachmentId, opts) : "",
+    [activeChatId, api],
   );
   const liveItems = merged.liveItems;
   const timelineItems = useMemo<TimelineItem[]>(() => {
@@ -385,6 +425,7 @@ function AppInner() {
   // ── overlays ───────────────────────────────────────────────────────
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [metricsOpen, setMetricsOpen] = useState(false);
+  const [providersOpen, setProvidersOpen] = useState(false);
   const [exitOpen, setExitOpen] = useState(false);
   const [shuttingDown, setShuttingDown] = useState(false);
   const [dialog, setDialog] = useState<DialogState>(null);
@@ -393,6 +434,7 @@ function AppInner() {
   const modalOpen =
     paletteOpen ||
     metricsOpen ||
+    providersOpen ||
     exitOpen ||
     !!dialog ||
     !!menu ||
@@ -442,11 +484,15 @@ function AppInner() {
   );
 
   const sendText = useCallback(
-    async (text: string, opts: { mode?: SessionMode; withFiles?: boolean } = {}) => {
+    async (
+      text: string,
+      opts: { mode?: SessionMode; withFiles?: boolean; clips?: PendingAudio[] } = {},
+    ) => {
       const key = draftKey;
       const attach = opts.withFiles ? files : [];
+      const clips = opts.clips ?? [];
       const trimmed = text.trim();
-      if (!trimmed && attach.length === 0) return { ok: false, key };
+      if (!trimmed && attach.length === 0 && clips.length === 0) return { ok: false, key };
       const sendMode = opts.mode ?? mode;
       const sendModel = model;
       setErrorFor(key, null);
@@ -468,15 +514,34 @@ function AppInner() {
             ...(sendModel ? { model: sendModel } : {}),
           });
           chatId = created.id;
-          pendingTitles.current.set(chatId, { prompt: trimmed || fullText, model: sendModel });
+          pendingTitles.current.set(chatId, {
+            prompt: trimmed || fullText || "Voice message",
+            model: sendModel,
+          });
           setModeByKey((cur) => ({ ...cur, [created.id]: sendMode }));
           if (sendModel) setModelByKey((cur) => ({ ...cur, [created.id]: sendModel }));
           setActiveChatId(created.id);
+        }
+        // Recordings belong to the chat, so they are uploaded once it exists.
+        const attachmentIds: string[] = [];
+        for (const clip of clips) {
+          const mime = audioMimeOf(clip.file);
+          try {
+            const att = await api.uploadAttachment(chatId, {
+              content_base64: await blobToDataUrl(clip.file, mime),
+              filename: clip.file.name,
+              mime,
+            });
+            attachmentIds.push(att.attachment_id);
+          } catch (e) {
+            throw new Error(`Couldn't attach ${clip.file.name}: ${errorText(e)}`);
+          }
         }
         await api.sendMessage(chatId, {
           text: fullText,
           mode: sendMode,
           ...(sendModel ? { model: sendModel } : {}),
+          ...(attachmentIds.length ? { attachments: attachmentIds } : {}),
         });
         patchChat(chatId, {
           status: "running",
@@ -512,24 +577,148 @@ function AppInner() {
     ],
   );
 
-  const send = useCallback(async () => {
-    if (running) return;
-    const key = draftKey;
-    const text = drafts[key] ?? "";
-    if (!text.trim() && files.length === 0) return;
-    // Clear optimistically; restore the text if sending failed.
-    setDrafts((cur) => ({ ...cur, [key]: "" }));
-    const sentFiles = files;
-    setFiles([]);
-    setSending(true);
-    const result = await sendText(text, { withFiles: true }).finally(() => setSending(false));
-    if (!result.ok) {
-      // Put the text back where the user will see it (the freshly created
-      // chat if the chat was created but the message was refused).
-      setDrafts((cur) => (cur[result.key] ? cur : { ...cur, [result.key]: text }));
-      if (result.key === key) setFiles((cur) => (cur.length ? cur : sentFiles));
-    }
-  }, [draftKey, drafts, files, running, sendText]);
+  const send = useCallback(
+    async (extraClips: PendingAudio[] = []) => {
+      if (running) return;
+      const key = draftKey;
+      const text = drafts[key] ?? "";
+      const clips = [...audioClips, ...extraClips];
+      if (!text.trim() && files.length === 0 && clips.length === 0) return;
+      // Clear optimistically; restore the text if sending failed.
+      setDrafts((cur) => ({ ...cur, [key]: "" }));
+      const sentFiles = files;
+      setFiles([]);
+      setAudioClips([]);
+      setSending(true);
+      const result = await sendText(text, { withFiles: true, clips }).finally(() =>
+        setSending(false),
+      );
+      if (!result.ok) {
+        // Put the text back where the user will see it (the freshly created
+        // chat if the chat was created but the message was refused).
+        setDrafts((cur) => (cur[result.key] ? cur : { ...cur, [result.key]: text }));
+        if (result.key === key) setFiles((cur) => (cur.length ? cur : sentFiles));
+        // Recordings can't be re-made: keep them wherever the user now is.
+        if (clips.length && draftKeyRef.current === result.key) {
+          setAudioClips((cur) => [...clips, ...cur.filter((c) => !clips.includes(c))]);
+        }
+      }
+    },
+    [audioClips, draftKey, drafts, files, running, sendText],
+  );
+  const sendRef = useRef(send);
+  sendRef.current = send;
+
+  // ── microphone: voice messages and dictation ───────────────────────
+  const composerDisabled = !activeChatId && !draftProjectId;
+  const voiceCtx = useRef({ running, composerDisabled, model, canListen: audioDecision.canListen });
+  voiceCtx.current = { running, composerDisabled, model, canListen: audioDecision.canListen };
+
+  const newClipKey = useCallback(() => {
+    clipCounter.current += 1;
+    return `clip-${clipCounter.current}`;
+  }, []);
+
+  const onClip = useCallback(
+    async (clip: RecordedClip) => {
+      if (clip.mode === "dictation") {
+        const key = draftKeyRef.current;
+        const { model: selected, canListen } = voiceCtx.current;
+        let text: string;
+        try {
+          const result = await api.transcribe({
+            content_base64: await blobToDataUrl(clip.blob, clip.mime),
+            filename: clip.filename,
+            mime: clip.mime,
+            // Only a model that can listen; otherwise the server picks one.
+            ...(selected && canListen ? { model: selected } : {}),
+          });
+          text = result.text;
+        } catch (e) {
+          if (!(e instanceof ApiError)) throw new Error(errorText(e));
+          // The catalog was stale (models went away): re-ask who can listen.
+          if (e.status === 503 || e.code === "model_cannot_listen") refreshCatalog();
+          throw new Error(transcribeErrorMessage(e.status, e.code, e.message));
+        }
+        if (!text.trim()) throw new Error("Nothing was recognised in the recording.");
+        setDrafts((cur) => ({ ...cur, [key]: appendDictation(cur[key] ?? "", text) }));
+        focusComposer();
+        return;
+      }
+      const pending: PendingAudio = {
+        key: newClipKey(),
+        file: new File([clip.blob], clip.filename, { type: clip.mime }),
+        durationS: clip.durationMs / 1000,
+        recorded: true,
+      };
+      const { running: busy, composerDisabled: blocked } = voiceCtx.current;
+      if (busy || blocked) {
+        // Sent with the next message.
+        setAudioClips((cur) => [...cur, pending]);
+        return;
+      }
+      void sendRef.current([pending]);
+    },
+    [api, focusComposer, newClipKey, refreshCatalog],
+  );
+
+  const recorder = useVoiceRecorder({ embedded, onClip });
+  const startRecording = recorder.start;
+  const voice = useMemo<VoiceControls>(
+    () => ({
+      support: recorder.support,
+      state: recorder.state,
+      elapsed: recorder.elapsed,
+      mode: voiceMode,
+      decision: audioDecision,
+      onModeChange: (m) => setVoicePref({ model, mode: m }),
+      onStart: () => startRecording(voiceMode),
+      onStop: recorder.stop,
+      onCancel: recorder.cancel,
+    }),
+    [
+      audioDecision,
+      model,
+      recorder.cancel,
+      recorder.elapsed,
+      recorder.state,
+      recorder.stop,
+      recorder.support,
+      startRecording,
+      voiceMode,
+    ],
+  );
+  const micBusy = isCapturing(recorder.state) || recorder.state.phase === "processing";
+  const voiceNote =
+    audioDecision.canListen !== false
+      ? null
+      : audioClips.length > 0
+        ? audioDecision.attachedHint
+        : voiceMode === "voice" && (audioDecision.dictationAvailable || micBusy)
+          ? audioDecision.hint
+          : null;
+  const recorderError = recorder.state.phase === "error" ? recorder.state.message : null;
+  const error = recorderError ?? sendError;
+
+  const addAudioFiles = useCallback(
+    (picked: File[]) => {
+      const added = picked.map<PendingAudio>((file) => ({
+        key: newClipKey(),
+        file,
+        durationS: null,
+        recorded: false,
+      }));
+      setAudioClips((cur) => [...cur, ...added]);
+      for (const clip of added) {
+        void probeAudioDuration(clip.file).then((d) => {
+          if (d !== null) {
+            setAudioClips((cur) => cur.map((c) => (c.key === clip.key ? { ...c, durationS: d } : c)));
+          }
+        });
+      }
+    },
+    [newClipKey],
+  );
 
   const cancelRun = useCallback(async () => {
     const chatId = activeChatRef.current;
@@ -730,7 +919,7 @@ function AppInner() {
         projectName: viewProject?.name ?? null,
         mode,
         model,
-        models,
+        modelGroups: catalog.groups,
         themeSetting: theme.themeSetting,
         allPlans,
         toolsByMode,
@@ -750,6 +939,7 @@ function AppInner() {
           refreshPlans: () => void refreshPlans(),
           viewPlan: setPlanViewer,
           openMetrics: () => setMetricsOpen(true),
+          openProviders: () => setProvidersOpen(true),
           reindex: () => void refreshIndex(base),
           toggleSidebar: () => setSidebarCollapsed((v) => !v),
           openReport: setActiveResearchId,
@@ -765,6 +955,7 @@ function AppInner() {
       activeChatId,
       allPlans,
       base,
+      catalog.groups,
       chatProjectId,
       deleteChatDialog,
       draftKey,
@@ -772,7 +963,6 @@ function AppInner() {
       groups,
       mode,
       model,
-      models,
       openChat,
       refreshPlans,
       renameChatDialog,
@@ -836,7 +1026,7 @@ function AppInner() {
           connection={connection}
           mode={mode}
           model={model}
-          models={models}
+          modelGroups={catalog.groups}
           onModeChange={(m) => setModeByKey((cur) => ({ ...cur, [draftKey]: m }))}
           onModelChange={(m) => {
             setModelByKey((cur) => ({ ...cur, [draftKey]: m }));
@@ -862,6 +1052,7 @@ function AppInner() {
             plans={plans}
           />
           <ChatTimeline
+            audioSrc={audioSrc}
             emptyState={emptyState}
             items={timelineItems}
             key={activeChatId ?? `draft-${draftProjectId ?? ""}`}
@@ -871,30 +1062,44 @@ function AppInner() {
           />
         </div>
         <Composer
-          canSend={!running && (input.trim().length > 0 || files.length > 0)}
+          audioClips={audioClips}
+          canSend={
+            !running && (input.trim().length > 0 || files.length > 0 || audioClips.length > 0)
+          }
           compact={embedded}
-          disabled={!activeChatId && !draftProjectId}
+          disabled={composerDisabled}
           error={error}
           files={files}
           input={input}
           inputRef={composerRef}
           mode={mode}
-          onDismissError={() => setErrorFor(draftKey, null)}
+          onAddAudio={addAudioFiles}
+          onDismissError={() =>
+            recorderError ? recorder.dismissError() : setErrorFor(draftKey, null)
+          }
           onFilesChange={setFiles}
           onInputChange={(value) => setDrafts((cur) => ({ ...cur, [draftKey]: value }))}
+          onRemoveAudio={(key) => setAudioClips((cur) => cur.filter((c) => c.key !== key))}
           onSend={() => void send()}
           onStop={() => void cancelRun()}
           running={running}
+          voice={voice}
+          voiceNote={voiceNote}
         />
         <StatusBar
           budget={budget}
           healthOk={healthOk}
           model={model || undefined}
-          modelLoading={
-            !!model &&
-            loadedOllamaModels.length > 0 &&
-            !loadedOllamaModels.some((m) => m === model || m.startsWith(`${model}:`))
-          }
+          modelLoading={(() => {
+            // Only local models load into Ollama; match by runtime name.
+            const runtime = pickedModel?.runtimeName ?? model;
+            return (
+              !!runtime &&
+              pickedModel?.locality !== "cloud" &&
+              loadedOllamaModels.length > 0 &&
+              !loadedOllamaModels.some((m) => m === runtime || m.startsWith(`${runtime}:`))
+            );
+          })()}
           serverVersion={serverVersion}
           streaming={running}
           streamingMode={run?.mode ?? mode}
@@ -917,6 +1122,7 @@ function AppInner() {
         open={paletteOpen}
       />
       {metricsOpen ? <MetricsPanel base={base} onClose={() => setMetricsOpen(false)} /> : null}
+      {providersOpen ? <ProvidersDialog api={api} onClose={() => setProvidersOpen(false)} /> : null}
       <ExitConfirm
         onCancel={() => setExitOpen(false)}
         onExit={handleExit}

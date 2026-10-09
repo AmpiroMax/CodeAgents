@@ -1,9 +1,10 @@
 import type { CSSProperties } from "react";
-import type { InferenceModel } from "../lib/api";
 import { MODE_COLORS } from "../lib/modeColors";
+import type { ModelGroup } from "../lib/models";
 import type { ConnectionState } from "../lib/runStore";
 import { SESSION_MODES, type SessionMode } from "../lib/sessionsApi";
 import { IconPlus, IconSidebar, IconStop } from "./Icons";
+import { ModelPicker } from "./ModelPicker";
 
 export function ChatHeader({
   title,
@@ -12,7 +13,7 @@ export function ChatHeader({
   cwd,
   mode,
   model,
-  models,
+  modelGroups,
   running,
   awaiting,
   connection,
@@ -31,7 +32,8 @@ export function ChatHeader({
   cwd: string | null;
   mode: SessionMode;
   model: string;
-  models: InferenceModel[];
+  /** Models by provider (see ``buildModelGroups``). */
+  modelGroups: ModelGroup[];
   running: boolean;
   awaiting: boolean;
   connection: ConnectionState;
@@ -44,7 +46,6 @@ export function ChatHeader({
   /** Shown when there is no sidebar (embedded in an editor). */
   onNewChat: (() => void) | null;
 }) {
-  const modelKnown = !model || models.some((m) => (m.runtime_model || m.key) === model);
   return (
     <header className="chat-header">
       <div className="chat-header-main">
@@ -116,24 +117,7 @@ export function ChatHeader({
             </button>
           ))}
         </div>
-        <select
-          aria-label="Model"
-          className="model-select"
-          onChange={(e) => onModelChange(e.target.value)}
-          title="Model for the next message"
-          value={model}
-        >
-          <option value="">default model</option>
-          {!modelKnown ? <option value={model}>{model}</option> : null}
-          {models.map((m) => {
-            const id = m.runtime_model || m.key;
-            return (
-              <option key={`${m.key}-${id}`} value={id}>
-                {m.display_name || id}
-              </option>
-            );
-          })}
-        </select>
+        <ModelPicker groups={modelGroups} onChange={onModelChange} value={model} />
         {running ? (
           <button
             className={`stop-button${awaiting ? " awaiting" : ""}`}

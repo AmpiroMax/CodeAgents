@@ -7,8 +7,11 @@
  * - ``npm run dev`` with ``?mock=1`` (or ``VITE_MOCK=1``) runs scripted fake
  *   agent runs so the UI can be developed without the Python backend.
  */
-import type { WireChat, WireMessage } from "./api";
+import type { WireChat, WireContent, WireMessage } from "./api";
+import { baseMime, splitDataUrl, type Attachment, type AudioModelRow, type AudioModelsResult } from "./audio";
+import type { ModelInfo, ProviderInfo } from "./models";
 import {
+  ApiError,
   BusyError,
   basename,
   normalizeMode,
@@ -19,7 +22,69 @@ import {
   type SessionSummary,
   type SessionsApi,
   type SessionsEvent,
+  type TranscribeBody,
+  type TranscribeResult,
+  type UploadAttachmentBody,
 } from "./sessionsApi";
+
+/** Demo catalog for ``?mock=1``: a local default runtime, a llama-server
+ *  with an omni model and a cloud provider. */
+const MOCK_PROVIDERS: ProviderInfo[] = [
+  {
+    id: "default",
+    kind: "openai_compat",
+    base_url: "http://localhost:11434/v1",
+    locality: "local",
+    auth_scheme: "bearer",
+    key_source: "env:CODEAGENTS_API_KEY",
+    has_key: false,
+    default: true,
+    embeddings: true,
+    models: ["general", "code", "listen"],
+  },
+  {
+    id: "llamacpp",
+    kind: "openai_compat",
+    base_url: "http://127.0.0.1:8080/v1",
+    locality: "local",
+    auth_scheme: "bearer",
+    key_source: "none",
+    has_key: false,
+    default: false,
+    embeddings: false,
+    models: ["omni"],
+  },
+  {
+    id: "openrouter",
+    kind: "openai_compat",
+    base_url: "https://openrouter.ai/api/v1",
+    locality: "cloud",
+    auth_scheme: "bearer",
+    key_source: "env:OPENROUTER_API_KEY",
+    has_key: true,
+    default: false,
+    embeddings: false,
+    models: ["muse"],
+  },
+];
+
+const MOCK_MODELS: ModelInfo[] = [
+  { key: "general", name: "gemma4:31b", role: "general", context_tokens: 32768, provider: "default", locality: "local" },
+  { key: "code", name: "qwen3.6:27b-coding-nvfp4", role: "coding", context_tokens: 32768, provider: "default", locality: "local" },
+  { key: "listen", name: "gemma4:e4b", role: "general", context_tokens: 32768, provider: "default", locality: "local" },
+  { key: "omni", name: "qwen3-omni-30b-a3b-instruct", role: "general", context_tokens: 32768, provider: "llamacpp", locality: "local" },
+  { key: "muse", name: "meta/muse-spark-1.3", role: "general", context_tokens: 131072, provider: "openrouter", locality: "cloud" },
+];
+
+const MOCK_AUDIO: AudioModelRow[] = [
+  { key: "general", name: "gemma4:31b", provider: "default", can_listen: false, max_clip_s: null, source: "family" },
+  { key: "code", name: "qwen3.6:27b-coding-nvfp4", provider: "default", can_listen: false, max_clip_s: null, source: "default" },
+  { key: "listen", name: "gemma4:e4b", provider: "default", can_listen: true, max_clip_s: 30, source: "ollama /api/show" },
+  { key: "omni", name: "qwen3-omni-30b-a3b-instruct", provider: "llamacpp", can_listen: true, max_clip_s: null, source: "llama.cpp /props" },
+  { key: "muse", name: "meta/muse-spark-1.3", provider: "openrouter", can_listen: false, max_clip_s: null, source: "default" },
+];
+
+type StoredAttachment = { chatId: string; attachment: Attachment; dataUrl: string };
 
 type Subscriber<T> = {
   queue: T[];
@@ -51,6 +116,8 @@ export type MockOptions = {
   /** Re-send this many already-seen events on every connect (simulates a
    *  server that replays conservatively; clients must dedupe by seq). */
   replayOverlap?: number;
+  /** ``false``: no model can listen (``/audio/transcribe`` answers 503). */
+  listeners?: boolean;
   now?: () => Date;
 };
 
@@ -102,6 +169,7 @@ export class MockSessionsApi implements SessionsApi {
   private projects = new Map<string, Project>();
   private chats = new Map<string, ChatRecord>();
   private globalSubs = new Set<Subscriber<SessionsEvent>>();
+  private attachments = new Map<string, StoredAttachment>();
   private counter = 0;
   private failConnects = 0;
   private readonly opts: Required<Omit<MockOptions, "now">> & { now: () => Date };
@@ -114,6 +182,7 @@ export class MockSessionsApi implements SessionsApi {
       stepMs: options.stepMs ?? 120,
       seed: options.seed ?? false,
       replayOverlap: options.replayOverlap ?? 0,
+      listeners: options.listeners ?? true,
       now: options.now ?? (() => new Date()),
     };
     if (this.opts.seed) this.seedDemo();
@@ -151,17 +220,32 @@ export class MockSessionsApi implements SessionsApi {
 
   // ── test/dev controls ──────────────────────────────────────────────
   /** Start a run without the scripted agent (tests). Returns the run id. */
-  startRun(chatId: string, userText: string, mode = "agent"): string {
+  startRun(chatId: string, userText: string, mode = "agent", attachments: Attachment[] = []): string {
     const rec = this.record(chatId);
     if (rec.running) throw new BusyError();
     const runId = this.id("r");
     rec.running = true;
     rec.runId = runId;
     rec.runEvents = [];
-    this.appendMessage(rec, "user", userText);
+    const audio: WireContent[] = attachments.map((a) => ({
+      type: "audio",
+      audio: "",
+      path: `${a.attachment_id}.wav`,
+      attachment_id: a.attachment_id,
+      name: a.name,
+      duration_s: a.duration_s,
+      mime: a.mime,
+    }));
+    this.appendMessage(rec, "user", userText, audio);
     rec.summary = { ...rec.summary, inbox_unread: 0 };
     this.setStatus(rec, "running");
-    this.emit(chatId, { type: "run_start", user_text: userText, mode, model: "mock-model" });
+    this.emit(chatId, {
+      type: "run_start",
+      user_text: userText,
+      mode,
+      model: "mock-model",
+      ...(attachments.length ? { attachments } : {}),
+    });
     return runId;
   }
 
@@ -212,12 +296,13 @@ export class MockSessionsApi implements SessionsApi {
     this.broadcast({ type: "inbox", chat_id: targetChatId, from_chat_id: fromChatId, preview });
   }
 
-  private appendMessage(rec: ChatRecord, role: string, text: string): void {
+  private appendMessage(rec: ChatRecord, role: string, text: string, extra: WireContent[] = []): void {
     const index =
       rec.chat.messages.length === 0
         ? 0
         : Math.max(...rec.chat.messages.map((m) => m.index)) + 1;
-    const msg: WireMessage = { role, index, content: [{ type: "text", text }] };
+    const content: WireContent[] = text || extra.length === 0 ? [{ type: "text", text }, ...extra] : extra;
+    const msg: WireMessage = { role, index, content };
     rec.chat = { ...rec.chat, messages: [...rec.chat.messages, msg] };
     rec.summary = { ...rec.summary, updated_at: this.iso() };
   }
@@ -364,15 +449,107 @@ export class MockSessionsApi implements SessionsApi {
   async sendMessage(chatId: string, body: SendMessageBody): Promise<{ run_id: string; chat_id: string }> {
     const rec = this.record(chatId);
     if (rec.running) throw new BusyError();
+    const files: Attachment[] = [];
+    for (const id of new Set(body.attachments ?? [])) {
+      const stored = this.attachments.get(id);
+      if (!stored || stored.chatId !== chatId) {
+        throw new ApiError(400, `unknown attachment: ${id}`, `unknown attachment: ${id}`);
+      }
+      files.push(stored.attachment);
+    }
+    if (!body.text.trim() && files.length === 0) throw new ApiError(400, "text is required", "text is required");
     const mode = body.mode || rec.summary.mode;
     rec.summary = {
       ...rec.summary,
       mode: normalizeMode(mode),
       last_model: body.model || rec.summary.last_model,
     };
-    const runId = this.startRun(chatId, body.text, mode);
-    if (this.opts.autoRun) void this.script(chatId, runId, body.text, mode);
+    const runId = this.startRun(chatId, body.text, mode, files);
+    if (this.opts.autoRun) {
+      const said = body.text || `(voice message: ${files.map((f) => f.name).join(", ")})`;
+      void this.script(chatId, runId, said, mode, body.model ?? "", files.length);
+    }
     return { run_id: runId, chat_id: chatId };
+  }
+
+  // ── audio + model catalog ──────────────────────────────────────────
+  async uploadAttachment(chatId: string, body: UploadAttachmentBody): Promise<Attachment> {
+    this.record(chatId);
+    const parsed = splitDataUrl(body.content_base64);
+    const base64 = parsed ? parsed.base64 : body.content_base64.trim();
+    const mime = baseMime(body.mime) || parsed?.mime || "audio/webm";
+    if (!mime.startsWith("audio/")) {
+      throw new ApiError(400, `not an audio file (${mime})`, `not an audio file (${mime})`);
+    }
+    const bytes = Math.floor((base64.replace(/=+$/, "").length * 3) / 4);
+    if (bytes < 64) throw new ApiError(400, "recording is too short", "recording is too short");
+    // Rough opus bitrate (~48 kbit/s); the real server measures it.
+    const duration = Math.max(0.5, Math.round(bytes / 600) / 10);
+    const attachment: Attachment = {
+      attachment_id: `a_${this.id("a").slice(2).padStart(12, "0")}`,
+      kind: "audio",
+      name: body.filename?.split(/[\\/]/).pop() || `recording.webm`,
+      mime,
+      bytes,
+      duration_s: duration,
+    };
+    this.attachments.set(attachment.attachment_id, {
+      chatId,
+      attachment,
+      dataUrl: `data:${mime};base64,${base64}`,
+    });
+    return attachment;
+  }
+
+  attachmentUrl(chatId: string, attachmentId: string): string {
+    const stored = this.attachments.get(attachmentId);
+    return stored && stored.chatId === chatId ? stored.dataUrl : "";
+  }
+
+  async transcribe(body: TranscribeBody): Promise<TranscribeResult> {
+    await new Promise((r) => setTimeout(r, this.opts.stepMs * 3));
+    if (!this.opts.listeners) {
+      throw new ApiError(503, "no_audio_model", "No configured or installed model can listen to audio.");
+    }
+    const row = body.model ? this.audioRow(body.model) : null;
+    if (row && !row.can_listen) {
+      throw new ApiError(400, "model_cannot_listen", `Model '${row.name}' cannot listen to audio.`);
+    }
+    return { text: "this is a mock transcription", model: row?.name ?? "gemma4:e4b", duration_s: 2.4 };
+  }
+
+  private audioRow(model: string): AudioModelRow {
+    const found = MOCK_AUDIO.find((r) => r.key === model || r.name === model);
+    const row = found ?? {
+      key: model,
+      name: model,
+      provider: "default",
+      can_listen: /e[24]b|omni/i.test(model),
+      max_clip_s: null,
+      source: "family",
+    };
+    return this.opts.listeners ? row : { ...row, can_listen: false };
+  }
+
+  async audioModels(model?: string): Promise<AudioModelsResult> {
+    const rows = model ? [this.audioRow(model)] : MOCK_AUDIO.map((r) => this.audioRow(r.key));
+    const all = MOCK_AUDIO.map((r) => this.audioRow(r.key));
+    return { models: rows, transcribe_model: all.find((r) => r.can_listen)?.name ?? null };
+  }
+
+  async listModels(): Promise<ModelInfo[]> {
+    return MOCK_MODELS.map((m) => ({ ...m }));
+  }
+
+  async listProviders(health = false): Promise<ProviderInfo[]> {
+    if (health) await new Promise((r) => setTimeout(r, this.opts.stepMs * 4));
+    return MOCK_PROVIDERS.map((p) =>
+      health
+        ? p.id === "llamacpp"
+          ? { ...p, healthy: false, error: "<urlopen error [Errno 61] Connection refused>" }
+          : { ...p, healthy: true }
+        : { ...p },
+    );
   }
 
   async cancelRun(chatId: string): Promise<boolean> {
@@ -441,7 +618,14 @@ export class MockSessionsApi implements SessionsApi {
   }
 
   // ── scripted fake agent (dev) ──────────────────────────────────────
-  private async script(chatId: string, runId: string, text: string, mode: string): Promise<void> {
+  private async script(
+    chatId: string,
+    runId: string,
+    text: string,
+    mode: string,
+    model = "",
+    audioCount = 0,
+  ): Promise<void> {
     let cancelled = false;
     const rec = this.record(chatId);
     rec.cancel = () => {
@@ -456,7 +640,11 @@ export class MockSessionsApi implements SessionsApi {
       return live();
     };
 
-    if (!(await step({ type: "model_info", model: "mock-model" }))) return;
+    if (!(await step({ type: "model_info", model: model || "mock-model" }))) return;
+    if (audioCount > 0 && !this.audioRow(model || "general").can_listen) {
+      const message = `${audioCount} audio attachment sent to '${model || "gemma4:31b"}' as a text placeholder: this model cannot listen to audio`;
+      if (!(await step({ type: "notice", level: "warn", message }))) return;
+    }
     if (!(await step({ type: "thinking", content: `Looking at the request (${mode} mode)…` }))) return;
     if (!(await step({ type: "tool_call_start", index: 0, name: "list_dir" }))) return;
     if (!(await step({ type: "tool_call", name: "list_dir", arguments: '{"path": "src"}' }))) return;

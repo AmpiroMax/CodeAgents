@@ -1,6 +1,7 @@
 /** Command-palette menus (moved out of App.tsx). */
 import type { ThemeSetting } from "../design-system/ThemeProvider";
-import type { InferenceModel, Plan, ResearchReport, ToolInfo, ToolsByMode } from "../lib/api";
+import type { Plan, ResearchReport, ToolInfo, ToolsByMode } from "../lib/api";
+import type { ModelGroup } from "../lib/models";
 import { SESSION_MODES, type SessionMode } from "../lib/sessionsApi";
 import type { SidebarGroup } from "../lib/sidebar";
 import type { PaletteCommand } from "./CommandPalette";
@@ -176,7 +177,7 @@ export type PaletteContext = {
   projectName: string | null;
   mode: SessionMode;
   model: string;
-  models: InferenceModel[];
+  modelGroups: ModelGroup[];
   themeSetting: ThemeSetting;
   allPlans: Plan[];
   toolsByMode: ToolsByMode | null;
@@ -193,6 +194,7 @@ export type PaletteContext = {
     refreshPlans: () => void;
     viewPlan: (plan: Plan) => void;
     openMetrics: () => void;
+    openProviders: () => void;
     reindex: () => void;
     toggleSidebar: () => void;
     openReport: (reportId: string) => void;
@@ -249,16 +251,27 @@ export function buildPaletteCommands(ctx: PaletteContext): PaletteCommand[] {
           hint: model === "" ? "current" : undefined,
           action: () => a.setModel(""),
         },
-        ...ctx.models.map((m) => {
-          const id = m.runtime_model || m.key;
-          return {
-            id: `model-${m.key}-${id}`,
-            label: m.display_name || id,
-            hint: model === id ? "current" : m.backend || undefined,
-            action: () => a.setModel(id),
-          };
-        }),
+        ...ctx.modelGroups.flatMap((g) =>
+          g.models.map((m) => {
+            const current = model === m.id || m.aliases.includes(model);
+            const tags = [g.provider, g.locality === "cloud" ? "cloud" : null, m.canListen ? "listens" : null]
+              .filter(Boolean)
+              .join(" · ");
+            return {
+              id: `model-${g.provider}-${m.id}`,
+              label: m.label,
+              hint: current ? `current · ${tags}` : tags,
+              action: () => a.setModel(m.id),
+            };
+          }),
+        ),
       ],
+    },
+    {
+      id: "providers",
+      label: "Providers…",
+      hint: ctx.modelGroups.some((g) => g.locality === "cloud") ? "local + cloud" : "where models run",
+      action: a.openProviders,
     },
     {
       id: "switch-theme",

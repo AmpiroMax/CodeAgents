@@ -413,10 +413,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKScript
         panel.allowedFileTypes = [
             "png", "jpg", "jpeg", "gif", "webp", "heic", "bmp",
             "pdf", "txt", "md", "csv", "json",
+            // Recordings for audio-capable models (docs/audio.md).
+            "wav", "mp3", "m4a", "aac", "ogg", "oga", "opus", "webm", "flac", "aif", "aiff", "caf",
         ]
         panel.begin { result in
             completionHandler(result == .OK ? panel.urls : nil)
         }
+    }
+
+    // Microphone for the composer's voice button. Our own UI
+    // (http://127.0.0.1:8765) gets it without WebKit's extra per-page
+    // prompt — macOS itself still asks once (NSMicrophoneUsageDescription);
+    // any other origin, or a camera request, gets WebKit's prompt.
+    @available(macOS 12.0, *)
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        let ownOrigin = origin.protocol == "http" && origin.host == "127.0.0.1" && origin.port == 8765
+        decisionHandler(ownOrigin && type == .microphone ? .grant : .prompt)
     }
 
     @objc fileprivate func doStart() {

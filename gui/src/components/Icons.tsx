@@ -85,3 +85,22 @@ export const IconSearch = (p: IconProps) => (
     <path d="M10 10l3 3" />
   </Svg>
 );
+
+export const IconMic = (p: IconProps) => (
+  <Svg {...p}>
+    <rect x="6" y="2" width="4" height="7.5" rx="2" />
+    <path d="M3.8 7.5a4.2 4.2 0 008.4 0M8 11.7V14M5.8 14h4.4" />
+  </Svg>
+);
+
+export const IconChevronDown = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M4.5 6.5L8 10l3.5-3.5" />
+  </Svg>
+);
+
+export const IconWave = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M2.5 8h1M5 5.5v5M7.5 3.5v9M10 5.5v5M12.5 7v2" />
+  </Svg>
+);

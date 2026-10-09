@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  ApiError,
   BusyError,
   createHttpSessionsApi,
   normalizeProject,
@@ -127,5 +128,82 @@ describe("HTTP client", () => {
     expect((await api.listUnassignedChats()).map((c) => c.id)).toEqual(["x"]);
     expect(fetchMock.mock.calls[0]![0]).toBe("/chats?project_id=none");
     await expect(api.createProject("/nope")).rejects.toThrow("root does not exist");
+  });
+});
+
+describe("HTTP client — audio and models", () => {
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+
+  it("uploads a recording and sends it as an attachment id", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        json({ attachment_id: "a_0123456789ab", kind: "audio", name: "voice.webm", mime: "audio/webm", bytes: 9, duration_s: 2.5 }),
+      )
+      .mockResolvedValueOnce(json({ run_id: "r1", chat_id: "c1" }, 202));
+    vi.stubGlobal("fetch", fetchMock);
+    const api = createHttpSessionsApi("http://h");
+    const att = await api.uploadAttachment("c1", {
+      content_base64: "data:audio/webm;codecs=opus;base64,AAAA",
+      filename: "voice.webm",
+      mime: "audio/webm",
+    });
+    expect(att).toEqual({
+      attachment_id: "a_0123456789ab",
+      kind: "audio",
+      name: "voice.webm",
+      mime: "audio/webm",
+      bytes: 9,
+      duration_s: 2.5,
+    });
+    expect(fetchMock.mock.calls[0]![0]).toBe("http://h/chats/c1/attachments");
+    await api.sendMessage("c1", { text: "", mode: "ask", model: "gemma4:e4b", attachments: [att.attachment_id] });
+    expect(JSON.parse(String((fetchMock.mock.calls[1] as [string, RequestInit])[1].body))).toEqual({
+      text: "",
+      mode: "ask",
+      model: "gemma4:e4b",
+      attachments: ["a_0123456789ab"],
+    });
+    expect(api.attachmentUrl("c 1", "a_0123456789ab")).toBe("http://h/chats/c%201/attachments/a_0123456789ab");
+  });
+
+  it("maps upload and transcription failures to ApiError with code and message", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValueOnce(json({ error: "recording is too short (0.2 s; minimum 0.5 s)" }, 400))
+        .mockResolvedValueOnce(json({ error: "no_audio_model", message: "No model can listen." }, 503)),
+    );
+    const api = createHttpSessionsApi("");
+    const upload = await api.uploadAttachment("c", { content_base64: "AAAA" }).catch((e: unknown) => e);
+    expect(upload).toBeInstanceOf(ApiError);
+    expect((upload as ApiError).message).toContain("too short");
+    const err = await api.transcribe({ content_base64: "AAAA" }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect(err).toMatchObject({ status: 503, code: "no_audio_model", message: "No model can listen." });
+  });
+
+  it("reads transcription results, audio caps, models and providers", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(json({ text: "hello", model: "gemma4:e4b", duration_s: 1.2 }))
+      .mockResolvedValueOnce(
+        json({ models: [{ key: "listen", name: "gemma4:e4b", provider: "default", can_listen: true, max_clip_s: 30, source: "x" }], transcribe_model: "gemma4:e4b" }),
+      )
+      .mockResolvedValueOnce(json({ models: [{ key: "general", name: "gemma4:31b", provider: "default", locality: "local" }] }))
+      .mockResolvedValueOnce(json({ providers: [{ id: "default", kind: "openai_compat", base_url: "u", locality: "local", default: true, healthy: true }] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const api = createHttpSessionsApi("");
+    expect(await api.transcribe({ content_base64: "AAAA", model: "listen" })).toEqual({
+      text: "hello",
+      model: "gemma4:e4b",
+      duration_s: 1.2,
+    });
+    expect((await api.audioModels("gemma4:e4b")).models[0]?.can_listen).toBe(true);
+    expect(fetchMock.mock.calls[1]![0]).toBe("/audio/models?model=gemma4%3Ae4b");
+    expect((await api.listModels())[0]).toMatchObject({ key: "general", provider: "default" });
+    expect((await api.listProviders(true))[0]).toMatchObject({ id: "default", healthy: true });
+    expect(fetchMock.mock.calls[3]![0]).toBe("/providers?health=1");
   });
 });

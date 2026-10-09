@@ -100,6 +100,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
   <string>CodeAgents needs Apple Events to start and stop its local services.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>CodeAgents talks to its local API and Ollama on 127.0.0.1.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>CodeAgents records audio only when you press the microphone button, to send it to your local model.</string>
   <key>CodeAgentsRoot</key>
   <string>$INSTALL_ROOT</string>
 </dict>

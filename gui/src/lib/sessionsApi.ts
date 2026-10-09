@@ -8,6 +8,14 @@
  * tests and for ``npm run dev`` without a backend.
  */
 import { confirmTool as confirmToolHttp, type WireChat } from "./api";
+import type { Attachment, AudioModelsResult } from "./audio";
+import {
+  normalizeAudioModels,
+  normalizeModelInfo,
+  normalizeProviderInfo,
+  type ModelInfo,
+  type ProviderInfo,
+} from "./models";
 import { readNdjsonStream, type StreamRow } from "./ndjson";
 
 export type Project = {
@@ -44,8 +52,19 @@ export type SessionsEvent =
   | { type: "chat_updated"; chat_id: string; project_id: string | null; title: string }
   | { type: "ping" };
 
-export type SendMessageBody = { text: string; mode?: string; model?: string };
+export type SendMessageBody = {
+  text: string;
+  mode?: string;
+  model?: string;
+  /** Ids from ``uploadAttachment`` (``POST /chats/{id}/attachments``). */
+  attachments?: string[];
+};
 export type SendMessageResult = { run_id: string; chat_id: string };
+
+/** ``content_base64`` is raw base64 or a data URL. */
+export type UploadAttachmentBody = { content_base64: string; filename?: string; mime?: string };
+export type TranscribeBody = UploadAttachmentBody & { model?: string; language?: string };
+export type TranscribeResult = { text: string; model: string; duration_s: number | null };
 
 /** ``409 {error: "busy"}`` from ``POST /chats/{id}/messages``. */
 export class BusyError extends Error {
@@ -53,6 +72,37 @@ export class BusyError extends Error {
     super(message);
     this.name = "BusyError";
   }
+}
+
+/** A non-2xx answer with the server's ``{error, message?}`` body.
+ *  ``code`` is ``error`` (e.g. ``"no_audio_model"``); ``message`` prefers
+ *  the human ``message`` field. */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message || code || `HTTP ${status}`);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export function normalizeAttachment(raw: unknown): Attachment | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const id = typeof r.attachment_id === "string" ? r.attachment_id : "";
+  if (!id) return null;
+  const bytes = Number(r.bytes ?? 0);
+  const duration = Number(r.duration_s);
+  return {
+    attachment_id: id,
+    kind: "audio",
+    name: typeof r.name === "string" && r.name ? r.name : "recording",
+    mime: typeof r.mime === "string" ? r.mime : "",
+    bytes: Number.isFinite(bytes) ? bytes : 0,
+    duration_s: r.duration_s != null && Number.isFinite(duration) ? duration : null,
+  };
 }
 
 export interface SessionsApi {
@@ -79,6 +129,22 @@ export interface SessionsApi {
   events(chatId: string, after: number, signal: AbortSignal): AsyncIterable<RunEvent>;
   /** Yields one ``ping`` as soon as the stream is open, then server events. */
   sessionsStream(signal: AbortSignal): AsyncIterable<SessionsEvent>;
+
+  // ── audio + model catalog (docs/api-sessions-v2.md → Attachments and audio)
+  /** Store a recording for the chat's next message. Throws ``ApiError``. */
+  uploadAttachment(chatId: string, body: UploadAttachmentBody): Promise<Attachment>;
+  /** What an ``<audio src>`` plays: the original upload, or with ``wav``
+   *  the 16 kHz WAV copy (for formats the browser can't decode, e.g.
+   *  AIFF in Chrome). Both honour Range. */
+  attachmentUrl(chatId: string, attachmentId: string, opts?: { wav?: boolean }): string;
+  /** Dictation. Throws ``ApiError`` (``503 no_audio_model``, ``400 model_cannot_listen``, ``502``). */
+  transcribe(body: TranscribeBody): Promise<TranscribeResult>;
+  /** Who can listen; ``model`` narrows it to one model (key or name). */
+  audioModels(model?: string): Promise<AudioModelsResult>;
+  /** Configured model profiles with provider + locality (``GET /models``). */
+  listModels(): Promise<ModelInfo[]>;
+  /** Configured providers; ``health`` also probes each one (slower). */
+  listProviders(health?: boolean): Promise<ProviderInfo[]>;
 }
 
 // ── Normalisation ────────────────────────────────────────────────────
@@ -190,6 +256,22 @@ async function errorText(r: Response): Promise<string> {
 async function json<T>(r: Response): Promise<T> {
   if (!r.ok) throw new Error(await errorText(r));
   return (await r.json()) as T;
+}
+
+/** Like ``json`` but failures keep the status and error code. */
+async function jsonOrApiError<T>(r: Response): Promise<T> {
+  if (r.ok) return (await r.json()) as T;
+  const text = await r.text().catch(() => "");
+  let code = "";
+  let message = "";
+  try {
+    const j = JSON.parse(text) as { error?: unknown; message?: unknown };
+    code = typeof j.error === "string" ? j.error : "";
+    message = typeof j.message === "string" ? j.message : "";
+  } catch {
+    message = text;
+  }
+  throw new ApiError(r.status, code, message || code || `HTTP ${r.status}`);
 }
 
 const JSON_HEADERS = { "Content-Type": "application/json" };
@@ -314,6 +396,50 @@ export function createHttpSessionsApi(base: string): SessionsApi {
         const ev = parseSessionsEvent(row);
         if (ev) yield ev;
       }
+    },
+    async uploadAttachment(chatId, body) {
+      const r = await fetch(`${b}/chats/${enc(chatId)}/attachments`, {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify(body),
+      });
+      const att = normalizeAttachment(await jsonOrApiError<unknown>(r));
+      if (!att) throw new Error("Malformed attachment response");
+      return att;
+    },
+    attachmentUrl(chatId, attachmentId, opts = {}) {
+      const url = `${b}/chats/${enc(chatId)}/attachments/${enc(attachmentId)}`;
+      return opts.wav ? `${url}?format=wav` : url;
+    },
+    async transcribe(body) {
+      const r = await fetch(`${b}/audio/transcribe`, {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify(body),
+      });
+      const j = await jsonOrApiError<{ text?: unknown; model?: unknown; duration_s?: unknown }>(r);
+      const duration = Number(j.duration_s);
+      return {
+        text: typeof j.text === "string" ? j.text : "",
+        model: typeof j.model === "string" ? j.model : "",
+        duration_s: Number.isFinite(duration) ? duration : null,
+      };
+    },
+    async audioModels(model) {
+      const q = model ? `?model=${enc(model)}` : "";
+      return normalizeAudioModels(await jsonOrApiError<unknown>(await fetch(`${b}/audio/models${q}`)));
+    },
+    async listModels() {
+      const j = await jsonOrApiError<{ models?: unknown[] }>(await fetch(`${b}/models`));
+      return (j.models ?? []).map(normalizeModelInfo).filter((m): m is ModelInfo => m !== null);
+    },
+    async listProviders(health = false) {
+      const j = await jsonOrApiError<{ providers?: unknown[] }>(
+        await fetch(`${b}/providers${health ? "?health=1" : ""}`),
+      );
+      return (j.providers ?? [])
+        .map(normalizeProviderInfo)
+        .filter((p): p is ProviderInfo => p !== null);
     },
   };
 }
