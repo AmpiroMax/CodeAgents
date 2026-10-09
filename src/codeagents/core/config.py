@@ -1,21 +1,105 @@
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
+# Provider id of the endpoint described by ``[runtime]`` (always present).
+DEFAULT_PROVIDER_ID = "default"
+PROVIDER_KINDS = ("openai_compat", "ollama", "anthropic")
+_KIND_ALIASES = {"openai": "openai_compat", "openai-compat": "openai_compat"}
+_AUTH_SCHEMES = ("bearer", "api-key", "x-api-key", "none")
+_PROVIDER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_DEFAULT_BASE_URLS = {
+    "ollama": "http://127.0.0.1:11434",
+    "anthropic": "https://api.anthropic.com",
+}
 
 
 @dataclass(frozen=True)
 class RuntimeConfig:
     base_url: str
-    api_key: str | None
+    api_key: str | None = field(repr=False)
     default_model: str
     embedding_model: str | None = None
+    # Provider used for models without an explicit ``provider`` (and for raw
+    # model names without a ``<provider>/`` prefix).
+    default_provider: str = DEFAULT_PROVIDER_ID
+    # Provider that serves embeddings; ``default`` keeps them on [runtime].
+    embedding_provider: str = DEFAULT_PROVIDER_ID
+    api_key_env: str | None = None
+    # Provider quirks for the [runtime] endpoint (e.g. ``server = "ollama"``
+    # when Ollama listens on a non-default port).
+    quirks: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ProviderConfig:
+    """One inference endpoint from ``[providers.<id>]`` (or ``[runtime]``).
+
+    The API key is never stored here when it comes from the environment or the
+    Keychain — :meth:`resolve_api_key` looks it up at request time.
+    """
+
+    id: str
+    kind: str = "openai_compat"
+    base_url: str = ""
+    locality: str = "local"
+    api_key_env: str | None = None
+    api_key_keychain: str | None = None
+    api_key_account: str | None = None
+    # Literal key: only for dummy keys of local servers (LM Studio, vLLM).
+    api_key: str | None = field(default=None, repr=False)
+    auth_scheme: str = "bearer"
+    headers: dict[str, str] = field(default_factory=dict)
+    quirks: dict[str, Any] = field(default_factory=dict)
+    embedding_model: str | None = None
+    keep_alive: str | int | None = None
+    timeout: float = 1800.0
+
+    @classmethod
+    def from_runtime(cls, runtime: RuntimeConfig) -> "ProviderConfig":
+        return cls(
+            id=DEFAULT_PROVIDER_ID,
+            kind="openai_compat",
+            base_url=runtime.base_url,
+            locality=_guess_locality(runtime.base_url),
+            api_key=runtime.api_key,
+            api_key_env=runtime.api_key_env,
+            embedding_model=runtime.embedding_model,
+            quirks=dict(runtime.quirks),
+        )
+
+    def resolve_api_key(self) -> str | None:
+        from codeagents.core.secrets import read_env_secret, read_keychain_secret
+
+        if self.api_key:
+            return self.api_key
+        value = read_env_secret(self.api_key_env)
+        if value:
+            return value
+        if self.api_key_keychain:
+            return read_keychain_secret(self.api_key_keychain, self.api_key_account)
+        return None
+
+    @property
+    def key_source(self) -> str:
+        """Where the key comes from (for display; never the key itself)."""
+        if self.api_key_env:
+            return f"env:{self.api_key_env}"
+        if self.api_key:
+            return "inline"
+        if self.api_key_keychain:
+            return "keychain"
+        return "none"
 
 
 @dataclass(frozen=True)
@@ -26,12 +110,16 @@ class ModelProfile:
     context_tokens: int
     temperature: float
     notes: str = ""
+    # Provider id serving this model; None = ``[runtime].default_provider``.
+    provider: str | None = None
 
 
 @dataclass(frozen=True)
 class AppConfig:
     runtime: RuntimeConfig
     models: dict[str, ModelProfile]
+    # Configured ``[providers.*]`` (without the implicit ``default``).
+    providers: dict[str, ProviderConfig] = field(default_factory=dict)
 
     def model(self, key: str | None = None) -> ModelProfile:
         selected = key or self.runtime.default_model
@@ -40,6 +128,22 @@ class AppConfig:
         except KeyError as exc:
             available = ", ".join(sorted(self.models))
             raise ValueError(f"Unknown model profile '{selected}'. Available: {available}") from exc
+
+    def provider(self, provider_id: str | None = None) -> ProviderConfig:
+        selected = provider_id or self.runtime.default_provider or DEFAULT_PROVIDER_ID
+        if selected == DEFAULT_PROVIDER_ID:
+            return ProviderConfig.from_runtime(self.runtime)
+        try:
+            return self.providers[selected]
+        except KeyError as exc:
+            available = ", ".join(self.provider_ids())
+            raise ValueError(f"Unknown provider '{selected}'. Available: {available}") from exc
+
+    def provider_ids(self) -> list[str]:
+        return [DEFAULT_PROVIDER_ID, *sorted(self.providers)]
+
+    def provider_for(self, model: ModelProfile) -> ProviderConfig:
+        return self.provider(model.provider)
 
 
 def load_toml(path: Path) -> dict[str, Any]:
@@ -51,6 +155,9 @@ def load_app_config(path: Path | None = None) -> AppConfig:
     config_path = path or PROJECT_ROOT / "config" / "models.toml"
     raw = load_toml(config_path)
 
+    providers = _parse_providers(raw.get("providers", {}), config_path)
+    known = {DEFAULT_PROVIDER_ID, *providers}
+
     runtime_raw = raw.get("runtime", {})
     api_key_env = runtime_raw.get("api_key_env", "CODEAGENTS_API_KEY")
     runtime = RuntimeConfig(
@@ -58,10 +165,25 @@ def load_app_config(path: Path | None = None) -> AppConfig:
         api_key=os.getenv(api_key_env),
         default_model=runtime_raw.get("default_model", "general"),
         embedding_model=runtime_raw.get("embedding_model"),
+        default_provider=_known_provider(
+            runtime_raw.get("default_provider", DEFAULT_PROVIDER_ID),
+            known,
+            "[runtime].default_provider",
+        ),
+        embedding_provider=_known_provider(
+            runtime_raw.get("embedding_provider", DEFAULT_PROVIDER_ID),
+            known,
+            "[runtime].embedding_provider",
+        ),
+        api_key_env=api_key_env,
+        quirks=dict(runtime_raw.get("quirks") or {}),
     )
 
     models: dict[str, ModelProfile] = {}
     for key, value in raw.get("models", {}).items():
+        provider = value.get("provider")
+        if provider is not None:
+            provider = _known_provider(str(provider), known, f"[models.{key}].provider")
         models[key] = ModelProfile(
             key=key,
             name=value["name"],
@@ -69,9 +191,107 @@ def load_app_config(path: Path | None = None) -> AppConfig:
             context_tokens=int(value.get("context_tokens", 8192)),
             temperature=float(value.get("temperature", 0.2)),
             notes=value.get("notes", ""),
+            provider=provider,
         )
 
     if not models:
         raise ValueError(f"No model profiles configured in {config_path}")
 
-    return AppConfig(runtime=runtime, models=models)
+    return AppConfig(runtime=runtime, models=models, providers=providers)
+
+
+def _parse_providers(raw: Any, config_path: Path) -> dict[str, ProviderConfig]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"[providers] must be a table in {config_path}")
+    providers: dict[str, ProviderConfig] = {}
+    for provider_id, value in raw.items():
+        where = f"[providers.{provider_id}]"
+        if provider_id == DEFAULT_PROVIDER_ID:
+            raise ValueError(
+                f"{where}: the id '{DEFAULT_PROVIDER_ID}' is reserved for the [runtime] endpoint"
+            )
+        if not _PROVIDER_ID_RE.match(provider_id):
+            raise ValueError(f"{where}: provider ids may only use letters, digits, '_', '-', '.'")
+        if not isinstance(value, dict):
+            raise ValueError(f"{where} must be a table")
+        kind = str(value.get("kind", "openai_compat")).strip().lower()
+        kind = _KIND_ALIASES.get(kind, kind)
+        if kind not in PROVIDER_KINDS:
+            raise ValueError(f"{where}: kind must be one of {', '.join(PROVIDER_KINDS)}")
+        base_url = str(value.get("base_url") or _DEFAULT_BASE_URLS.get(kind, "")).strip()
+        if not base_url:
+            raise ValueError(f"{where}: base_url is required")
+        locality = str(value.get("locality") or _guess_locality(base_url)).lower()
+        if locality not in {"local", "cloud"}:
+            raise ValueError(f"{where}: locality must be 'local' or 'cloud'")
+        auth_scheme = str(
+            value.get("auth_scheme") or ("x-api-key" if kind == "anthropic" else "bearer")
+        ).lower()
+        if auth_scheme not in _AUTH_SCHEMES:
+            raise ValueError(f"{where}: auth_scheme must be one of {', '.join(_AUTH_SCHEMES)}")
+        service, account = _parse_keychain(value.get("api_key_keychain"), where)
+        headers = value.get("headers", {})
+        quirks = value.get("quirks", {})
+        if not isinstance(headers, dict) or not isinstance(quirks, dict):
+            raise ValueError(f"{where}: headers and quirks must be tables")
+        keep_alive = value.get("keep_alive")
+        providers[provider_id] = ProviderConfig(
+            id=provider_id,
+            kind=kind,
+            base_url=base_url,
+            locality=locality,
+            api_key_env=value.get("api_key_env") or None,
+            api_key_keychain=service,
+            api_key_account=account or value.get("api_key_account") or None,
+            api_key=value.get("api_key") or None,
+            auth_scheme=auth_scheme,
+            headers={str(k): str(v) for k, v in headers.items()},
+            quirks=dict(quirks),
+            embedding_model=value.get("embedding_model") or None,
+            keep_alive=keep_alive if isinstance(keep_alive, (str, int)) else None,
+            timeout=float(value.get("timeout", 1800)),
+        )
+    return providers
+
+
+def _parse_keychain(raw: Any, where: str) -> tuple[str | None, str | None]:
+    """``"service"`` or ``{ service = "...", account = "..." }``."""
+    if raw is None or raw == "":
+        return None, None
+    if isinstance(raw, str):
+        return raw, None
+    if isinstance(raw, dict) and raw.get("service"):
+        account = raw.get("account")
+        return str(raw["service"]), str(account) if account else None
+    raise ValueError(f"{where}: api_key_keychain must be a service name or {{service, account}}")
+
+
+def _known_provider(provider_id: str, known: set[str], where: str) -> str:
+    if provider_id not in known:
+        raise ValueError(
+            f"{where}: unknown provider '{provider_id}'. Configured: {', '.join(sorted(known))}"
+        )
+    return provider_id
+
+
+def _guess_locality(base_url: str) -> str:
+    host = (urlparse(base_url).hostname or "").lower()
+    if not host or host == "localhost" or host.endswith(".local"):
+        return "local"
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return "cloud"
+    return "local" if (address.is_loopback or address.is_private) else "cloud"
+
+
+def split_provider_prefix(name: str, provider_ids: list[str] | set[str]) -> tuple[str | None, str]:
+    """Split ``"<provider>/<model>"`` on the first slash when the prefix is a
+    configured provider id; otherwise return ``(None, name)`` unchanged
+    (Hugging Face style ``org/model`` names stay intact)."""
+    if "/" not in name:
+        return None, name
+    prefix, rest = name.split("/", 1)
+    if prefix in provider_ids and rest:
+        return prefix, rest
+    return None, name

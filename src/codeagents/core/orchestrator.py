@@ -34,7 +34,7 @@ from codeagents.core.permissions import (
     WorkspaceApprovalStore,
     load_permission_policy,
 )
-from codeagents.core.runtime.openai_client import OpenAICompatibleRuntime
+from codeagents.core.runtime.providers import RoutedRuntime
 from codeagents.core.schemas import (
     Chat,
     FunctionParameter,
@@ -276,7 +276,8 @@ class AgentCore:
         )
         self.approvals = WorkspaceApprovalStore(workspace.root)
         self.router = ModelRouter(self.config)
-        self.runtime = OpenAICompatibleRuntime(self.config.runtime)
+        # Dispatches every call to the provider of the model it is for.
+        self.runtime = RoutedRuntime(self.config)
         self.audit = AuditLog(workspace.root / ".codeagents" / "audit.jsonl")
         self.lsp = self._build_lsp_manager(workspace)
         self.tools = ToolRegistry()
@@ -416,6 +417,15 @@ class AgentCore:
 
         yield StreamModelInfoEvent(model=model_name)
 
+        # Cloud / non-Ollama providers cannot be asked what window they
+        # allocated; budget with the configured one from the first turn.
+        try:
+            hinted_ctx = self.runtime.context_window_hint(model)
+            if hinted_ctx:
+                self.token_budget.observe_context_window(model_name, hinted_ctx)
+        except Exception:
+            pass
+
         max_turns = 1000
         # Consecutive empty/errored turns tolerated before giving up; reset
         # whenever the model makes progress.
@@ -424,6 +434,7 @@ class AgentCore:
         for turn in range(max_turns):
             full_content = ""
             had_thinking = False
+            thinking_parts: list[str] = []
             collected_tool_calls: list[dict[str, Any]] = []
             # Captured runtime error (e.g. HTTP 500 "invalid JSON in tool
             # call"). When set, we feed it back to the model as a
@@ -453,6 +464,7 @@ class AgentCore:
                     yield StreamDeltaEvent(content=event.get("content", ""))
                 elif etype == "thinking":
                     had_thinking = True
+                    thinking_parts.append(str(event.get("content", "")))
                     yield StreamThinkingEvent(content=event.get("content", ""))
                 elif etype == "tool_call":
                     # Assign the id before announcing the call so clients,
@@ -478,7 +490,7 @@ class AgentCore:
                 elif etype == "context_usage":
                     real_pt = int(event.get("prompt_tokens", 0) or 0)
                     cw = int(event.get("context_window", 0) or 0)
-                    observed_ctx = self.runtime.loaded_context_length(model_name)
+                    observed_ctx = self.runtime.loaded_context_length(model)
                     if observed_ctx:
                         self.token_budget.observe_context_window(model_name, observed_ctx)
                         cw = observed_ctx
@@ -622,6 +634,10 @@ class AgentCore:
                 assistant_msg["content"] = full_content
             if tc_openai:
                 assistant_msg["tool_calls"] = tc_openai
+            if thinking_parts:
+                # Providers drop this unless they need it back
+                # (``quirks.send_back_reasoning``, e.g. DeepSeek + tools).
+                assistant_msg["reasoning_content"] = "".join(thinking_parts)
             messages.append(assistant_msg)
 
             for tc in collected_tool_calls:

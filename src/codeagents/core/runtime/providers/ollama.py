@@ -1,0 +1,402 @@
+"""Native Ollama adapter: ``POST /api/chat`` with NDJSON streaming.
+
+Unlike Ollama's ``/v1`` endpoint, the native API honours ``options.num_ctx``,
+``keep_alive`` and ``think`` — so the context window the agent budgets for is
+the one the runtime really allocates. Opt in with ``kind = "ollama"``.
+
+Provider quirks:
+
+* ``think`` — default thinking switch when the caller passes no reasoning
+  effort (``true`` / ``false`` / ``"low"|"medium"|"high"``);
+* ``think_levels`` — send effort levels as strings for every model (by
+  default only gpt-oss gets strings, others get ``true``);
+* ``max_num_ctx`` — cap for ``num_ctx`` from ``registry/model_params``;
+* ``options`` — extra Ollama options merged into every request
+  (``num_gpu``, ``num_batch``, ...);
+* ``send_back_reasoning`` — replay captured thinking as ``message.thinking``.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+import urllib.error
+from collections.abc import Generator
+from typing import Any
+
+from codeagents.core.budget.params import load_params
+from codeagents.core.config import ModelProfile
+from codeagents.core.runtime.providers.base import (
+    BaseProvider,
+    RuntimeErrorWithHint,
+    emit_tool_calls,
+    humanize_runtime_error,
+    iter_lines,
+    parse_embedding_response,
+    pop_reasoning,
+    rechunk_for_animation,
+    resolve_messages,
+    resolve_tool_schemas,
+    tool_arguments_to_json,
+    tool_arguments_to_object,
+)
+from codeagents.core.schemas import Chat, FunctionSpec
+
+_EFFORT_LEVELS = {"low", "medium", "high"}
+
+
+class OllamaNativeProvider(BaseProvider):
+    kind = "ollama"
+
+    @property
+    def _root(self) -> str:
+        root = self.config.base_url.rstrip("/")
+        for suffix in ("/v1", "/api"):
+            if root.endswith(suffix):
+                root = root[: -len(suffix)]
+        return root
+
+    # Payload ───────────────────────────────────────────────────────────
+
+    def _num_ctx(self, params: Any) -> int:
+        num_ctx = int(getattr(params, "num_ctx", 0) or 0)
+        cap = self.quirks.get("max_num_ctx")
+        if isinstance(cap, int) and cap > 0 and (num_ctx <= 0 or num_ctx > cap):
+            num_ctx = cap
+        return num_ctx
+
+    def _options(
+        self, params: Any, *, temperature: float | None, max_tokens: int | None
+    ) -> dict[str, Any]:
+        options: dict[str, Any] = {
+            "temperature": params.temperature if temperature is None else temperature,
+            "top_p": params.top_p,
+            "top_k": params.top_k,
+            "min_p": params.min_p,
+            "repeat_penalty": params.repeat_penalty,
+            "repeat_last_n": params.repeat_last_n,
+        }
+        num_ctx = self._num_ctx(params)
+        if num_ctx > 0:
+            options["num_ctx"] = num_ctx
+        if max_tokens is not None:
+            options["num_predict"] = max_tokens
+        elif params.num_predict:
+            options["num_predict"] = params.num_predict
+        if params.presence_penalty:
+            options["presence_penalty"] = params.presence_penalty
+        if params.frequency_penalty:
+            options["frequency_penalty"] = params.frequency_penalty
+        if params.seed:
+            options["seed"] = params.seed
+        if params.stop:
+            options["stop"] = list(params.stop)
+        extra = self.quirks.get("options")
+        if isinstance(extra, dict):
+            options.update(extra)
+        return options
+
+    def _think(self, model_name: str, reasoning_effort: str | None) -> bool | str | None:
+        effort: Any = reasoning_effort
+        if effort is None:
+            effort = self.quirks.get("think")
+        if effort is None:
+            return None  # model default
+        if isinstance(effort, bool):
+            return effort
+        level = str(effort).strip().lower()
+        if level in {"none", "off", "false", "0", "disabled"}:
+            return False
+        if level == "minimal":
+            level = "low"
+        if level in _EFFORT_LEVELS:
+            if self.quirks.get("think_levels") or "gpt-oss" in model_name.lower():
+                return level
+            return True
+        if level in {"true", "on", "1", "enabled"}:
+            return True
+        return None
+
+    def _convert_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        send_back = bool(self.quirks.get("send_back_reasoning", False))
+        names_by_id: dict[str, str] = {}
+        out: list[dict[str, Any]] = []
+        for message in messages:
+            role = message.get("role")
+            if role == "assistant":
+                message, reasoning = pop_reasoning(message)
+                text, images = _split_content(message.get("content"))
+                converted: dict[str, Any] = {"role": "assistant", "content": text}
+                if send_back and reasoning:
+                    converted["thinking"] = reasoning
+                calls = []
+                for tc in message.get("tool_calls") or []:
+                    fn = tc.get("function") or {}
+                    name = str(fn.get("name", ""))
+                    if tc.get("id"):
+                        names_by_id[str(tc["id"])] = name
+                    calls.append(
+                        {
+                            "function": {
+                                "name": name,
+                                "arguments": tool_arguments_to_object(fn.get("arguments")),
+                            }
+                        }
+                    )
+                if calls:
+                    converted["tool_calls"] = calls
+            elif role in {"tool", "function"}:
+                text, _ = _split_content(message.get("content"))
+                converted = {"role": "tool", "content": text}
+                name = names_by_id.get(str(message.get("tool_call_id") or "")) or message.get("name")
+                if name:
+                    converted["tool_name"] = name
+            else:
+                text, images = _split_content(message.get("content"))
+                converted = {"role": role or "user", "content": text}
+                if images:
+                    converted["images"] = images
+            out.append(converted)
+        return out
+
+    def _build_payload(
+        self,
+        *,
+        model: ModelProfile,
+        messages: list[dict[str, Any]],
+        temperature: float | None,
+        max_tokens: int | None,
+        reasoning_effort: str | None,
+        tool_schemas: list[dict[str, Any]] | None,
+    ) -> dict[str, Any]:
+        params = load_params(model.name, default_temperature=model.temperature)
+        payload: dict[str, Any] = {
+            "model": model.name,
+            "messages": self._convert_messages(messages),
+            "stream": True,
+            "options": self._options(params, temperature=temperature, max_tokens=max_tokens),
+        }
+        if tool_schemas:
+            payload["tools"] = tool_schemas
+        think = self._think(model.name, reasoning_effort)
+        if think is not None:
+            payload["think"] = think
+        keep_alive = self.config.keep_alive
+        if keep_alive is None:
+            keep_alive = self.quirks.get("keep_alive")
+        if keep_alive is not None:
+            payload["keep_alive"] = keep_alive
+        extra = self.quirks.get("extra_body")
+        if isinstance(extra, dict):
+            payload.update(extra)
+        return payload
+
+    # Chat ──────────────────────────────────────────────────────────────
+
+    def chat_stream(
+        self,
+        *,
+        model: ModelProfile,
+        chat: Chat | None = None,
+        messages: list[dict[str, Any]] | None = None,
+        temperature: float | None = None,
+        tools: list[FunctionSpec] | None = None,
+        tool_schemas: list[dict[str, Any]] | None = None,
+        max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
+    ) -> Generator[dict[str, Any], None, None]:
+        payload = self._build_payload(
+            model=model,
+            messages=resolve_messages(chat, messages),
+            temperature=temperature,
+            max_tokens=max_tokens,
+            reasoning_effort=reasoning_effort,
+            tool_schemas=resolve_tool_schemas(tools, tool_schemas),
+        )
+        request = self._request(f"{self._root}/api/chat", payload)
+        started = time.perf_counter()
+        try:
+            response = self.opener.open(request, timeout=self.config.timeout)
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            yield {"type": "error", "message": humanize_runtime_error(exc.code, detail)}
+            return
+        except urllib.error.URLError as exc:
+            yield {"type": "error", "message": f"Runtime unavailable ({self.id}): {exc}"}
+            return
+
+        content_len = 0
+        final: dict[str, Any] | None = None
+        accumulated: dict[int, dict[str, Any]] = {}
+        try:
+            for event in parse_ollama_stream(iter_lines(response), accumulated):
+                if event.get("type") == "_final":
+                    final = event["chunk"]
+                    continue
+                if event.get("type") == "delta":
+                    content_len += len(event.get("content", ""))
+                yield event
+            if accumulated:
+                yield from emit_tool_calls(accumulated)
+        except (TimeoutError, OSError) as exc:
+            yield {"type": "error", "message": f"Runtime stream interrupted: {exc}"}
+        finally:
+            response.close()
+            self._log(
+                model=model.name,
+                payload={k: v for k, v in payload.items() if k != "stream"},
+                started=started,
+                response={"streamed": True, "content_length": content_len},
+            )
+
+        if final is not None:
+            prompt_tokens = int(final.get("prompt_eval_count", 0) or 0)
+            completion_tokens = int(final.get("eval_count", 0) or 0)
+            yield {
+                "type": "context_usage",
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+                "context_window": self.loaded_context_length(model.name)
+                or int(payload["options"].get("num_ctx", 0) or 0),
+            }
+        yield {"type": "done"}
+
+    # Embeddings / discovery ────────────────────────────────────────────
+
+    def embed(self, texts: list[str], *, model: str | None = None) -> list[list[float]]:
+        if not texts:
+            return []
+        selected = model or self.config.embedding_model
+        if not selected:
+            raise RuntimeErrorWithHint(
+                f"No embedding model configured for provider '{self.id}'."
+            )
+        payload: dict[str, Any] = {"model": selected, "input": texts}
+        started = time.perf_counter()
+        try:
+            with self.opener.open(self._request(f"{self._root}/api/embed", payload), timeout=120) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            message = self._http_error_message(exc)
+            self._log(model=selected, payload={**payload, "input": f"{len(texts)} texts"},
+                      started=started, error=message)
+            raise RuntimeErrorWithHint(f"Embedding failed on '{self.id}': {message}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeErrorWithHint(
+                f"Embedding runtime is unavailable at {self.config.base_url}."
+            ) from exc
+        vectors = parse_embedding_response(raw)
+        if len(vectors) != len(texts):
+            raise RuntimeErrorWithHint(
+                f"Embedding runtime returned {len(vectors)} vectors for {len(texts)} inputs."
+            )
+        return vectors
+
+    def list_models(self) -> list[str]:
+        try:
+            raw = self._get_json(f"{self._root}/api/tags", timeout=10)
+        except urllib.error.HTTPError as exc:
+            raise RuntimeErrorWithHint(
+                f"Ollama returned {self._http_error_message(exc)} at {self.config.base_url}"
+            ) from exc
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise RuntimeErrorWithHint(f"Ollama is unavailable at {self.config.base_url}.") from exc
+        models = raw.get("models", []) if isinstance(raw, dict) else []
+        names = [m.get("name") or m.get("model") for m in models if isinstance(m, dict)]
+        return sorted(n for n in names if n)
+
+    def loaded_context_length(self, model_name: str) -> int | None:
+        try:
+            raw = self._get_json(f"{self._root}/api/ps", timeout=2)
+        except Exception:
+            return None
+        for item in raw.get("models", []) if isinstance(raw, dict) else []:
+            if item.get("name") == model_name or item.get("model") == model_name:
+                n = item.get("context_length")
+                return int(n) if isinstance(n, int) and n > 0 else None
+        return None
+
+    def context_window_hint(self, model: ModelProfile) -> int | None:
+        override = self.quirks.get("context_window")
+        if isinstance(override, int) and override > 0:
+            return override
+        if isinstance(self.quirks.get("max_num_ctx"), int):
+            # The budget reads num_ctx from the params file; tell it the cap.
+            params = load_params(model.name, default_temperature=model.temperature)
+            return self._num_ctx(params) or None
+        # Otherwise the params file's num_ctx is exactly what we send.
+        return None
+
+
+def parse_ollama_stream(
+    lines: Any, accumulated: dict[int, dict[str, Any]]
+) -> Generator[dict[str, Any], None, None]:
+    """NDJSON chunks of ``/api/chat`` → normalized events.
+
+    Tool calls arrive whole (arguments as an object); they are announced
+    immediately and collected into ``accumulated`` for the caller to flush.
+    The final ``done`` chunk is surfaced as ``{"type": "_final", "chunk": ...}``.
+    """
+    next_index = len(accumulated)
+    for line in lines:
+        if not line:
+            continue
+        try:
+            chunk = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        if chunk.get("error"):
+            err = chunk["error"]
+            yield {"type": "error", "message": str(err.get("message", err) if isinstance(err, dict) else err)}
+            continue
+        message = chunk.get("message") or {}
+        thinking = message.get("thinking") or ""
+        if isinstance(thinking, str) and thinking:
+            yield {"type": "thinking", "content": thinking}
+        content = message.get("content") or ""
+        if isinstance(content, str) and content:
+            yield {"type": "delta", "content": content}
+        for tc in message.get("tool_calls") or []:
+            fn = (tc or {}).get("function") or {}
+            name = str(fn.get("name", ""))
+            arguments = tool_arguments_to_json(fn.get("arguments"))
+            index = next_index
+            next_index += 1
+            accumulated[index] = {"name": name, "arguments": arguments}
+            yield {"type": "tool_call_start", "index": index, "name": name}
+            for sub in rechunk_for_animation(arguments):
+                yield {"type": "tool_call_delta", "index": index, "delta": sub, "name": name}
+        if chunk.get("done"):
+            yield {"type": "_final", "chunk": chunk}
+
+
+def _split_content(content: Any) -> tuple[str, list[str]]:
+    """OpenAI content (str or parts) → (text, base64 images) for Ollama."""
+    if content is None:
+        return "", []
+    if isinstance(content, str):
+        return content, []
+    texts: list[str] = []
+    images: list[str] = []
+    for part in content if isinstance(content, list) else [content]:
+        if isinstance(part, str):
+            texts.append(part)
+            continue
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "text" and isinstance(part.get("text"), str):
+            texts.append(part["text"])
+        elif part.get("type") == "image_url":
+            ref = part.get("image_url")
+            url = ref.get("url") if isinstance(ref, dict) else ref
+            if isinstance(url, str) and url.startswith("data:") and "," in url:
+                images.append(url.split(",", 1)[1])
+            elif isinstance(url, str):
+                texts.append(f"[image: {url}]")
+    return "\n".join(texts), images
+
+
+__all__ = ["OllamaNativeProvider", "parse_ollama_stream"]

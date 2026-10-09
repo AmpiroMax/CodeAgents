@@ -33,6 +33,7 @@ def search_code(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     from codeagents.core.config import load_app_config
     from codeagents.rag.workspace_index import WorkspaceIndexer
     from codeagents.core.runtime.openai_client import OpenAICompatibleRuntime, RuntimeErrorWithHint
+    from codeagents.core.runtime.providers import embedding_runtime
 
     query = _require_str(args, "query")
     k = max(1, min(int(args.get("k", 8)), 50))
@@ -44,7 +45,7 @@ def search_code(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     embedder: OpenAICompatibleRuntime | None = None
     embedding_error: str | None = None
     try:
-        embedder = OpenAICompatibleRuntime(cfg.runtime)
+        embedder = embedding_runtime(cfg)
     except Exception as exc:
         embedding_error = f"runtime not available: {exc}"
     try:
@@ -98,7 +99,7 @@ def recall_chat(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     from codeagents.rag.chat_embeddings import ChatEmbeddingStore
     from codeagents.stores.chat import default_chats_dir
     from codeagents.core.config import load_app_config
-    from codeagents.core.runtime.openai_client import OpenAICompatibleRuntime
+    from codeagents.core.runtime.providers import embedding_runtime
 
     query = _require_str(args, "query")
     k = max(1, min(int(args.get("k", 5)), 20))
@@ -111,7 +112,7 @@ def recall_chat(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
 
     cfg = load_app_config()
     try:
-        embedder = OpenAICompatibleRuntime(cfg.runtime)
+        embedder = embedding_runtime(cfg)
     except Exception as exc:
         return {"hits": [], "embedding_error": str(exc)}
 

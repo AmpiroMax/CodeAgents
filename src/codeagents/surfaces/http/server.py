@@ -242,6 +242,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
 
     def _get_models(self) -> None:
         config = load_app_config()
+        default_provider = config.runtime.default_provider
         self._send_json(
             {
                 "models": [
@@ -250,11 +251,25 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                         "name": model.name,
                         "role": model.role,
                         "context_tokens": model.context_tokens,
+                        "provider": model.provider or default_provider,
+                        "locality": config.provider_for(model).locality,
                     }
                     for model in config.models.values()
                 ]
             }
         )
+        self._log_request("GET", {}, 200, self._req_started)
+
+    def _get_providers(self) -> None:
+        # Inference Gateway: configured providers (never their keys).
+        # ``?health=1`` also probes each one (lists models, short timeout).
+        from urllib.parse import parse_qs, urlparse
+
+        from codeagents.core.runtime.providers import describe_providers
+
+        query = parse_qs(urlparse(self.path).query)
+        health = (query.get("health") or ["0"])[0].lower() in {"1", "true", "yes"}
+        self._send_json({"providers": describe_providers(load_app_config(), health=health)})
         self._log_request("GET", {}, 200, self._req_started)
 
     def _get_tools(self) -> None:
@@ -782,6 +797,19 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"answer": answer})
                 self._log_request("POST", payload, 200, started)
                 return
+            if self.path.startswith("/providers/") and self.path.endswith("/test"):
+                from codeagents.core.runtime.providers import probe_provider
+
+                provider_id = self.path[len("/providers/"):-len("/test")].strip("/")
+                try:
+                    result = probe_provider(load_app_config(), provider_id)
+                except KeyError:
+                    self._send_json({"error": "unknown_provider"}, status=HTTPStatus.NOT_FOUND)
+                    self._log_request("POST", payload, 404, started, error="unknown_provider")
+                    return
+                self._send_json(result)
+                self._log_request("POST", payload, 200, started)
+                return
             if self.path == "/chats":
                 title = str(payload.get("title", "New chat"))
                 meta = payload.get("meta", {})
@@ -1293,6 +1321,7 @@ AgentRequestHandler._GET_ROUTES = (  # type: ignore[attr-defined]
     _Route("GET", "_get_health", path="/health"),
     _Route("GET", "_get_version", path="/version"),
     _Route("GET", "_get_models", path="/models"),
+    _Route("GET", "_get_providers", path="/providers"),
     _Route("GET", "_get_tools", path="/tools"),
     _Route("GET", "_get_modes", path="/modes"),
     _Route("GET", "_get_inference_models", path="/inference/models"),

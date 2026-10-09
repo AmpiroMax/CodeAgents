@@ -223,7 +223,7 @@ def index_new_messages_async(chat: Chat, new_messages: list[Any]) -> None:
     def _run() -> None:
         try:
             from codeagents.core.config import load_app_config
-            from codeagents.core.runtime.openai_client import OpenAICompatibleRuntime
+            from codeagents.core.runtime.providers import embedding_runtime
             from codeagents.rag.chat_embeddings import index_pending_chat_messages
             from codeagents.stores.chat import default_chats_dir
 
@@ -244,7 +244,7 @@ def index_new_messages_async(chat: Chat, new_messages: list[Any]) -> None:
             index_pending_chat_messages(
                 chat_dir=default_chats_dir() / chat.id,
                 messages=pending,
-                embedding_client=OpenAICompatibleRuntime(cfg.runtime),
+                embedding_client=embedding_runtime(cfg),
                 embedding_model=cfg.runtime.embedding_model,
             )
         except Exception:

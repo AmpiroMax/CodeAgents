@@ -1,3 +1,9 @@
+# Models below are served by [runtime] (provider id "default").
+# To serve a model from another provider — native Ollama, llama.cpp, LM Studio,
+# mlx_lm, OpenRouter, Meta Muse, Groq, DeepSeek, Gemini, Yandex, Anthropic —
+# add a [providers.<id>] table and set `provider = "<id>"` on the model.
+# Presets: config/providers.example.toml.
+
 [runtime]
 base_url = "http://localhost:11434/v1"
 api_key_env = "CODEAGENTS_API_KEY"
