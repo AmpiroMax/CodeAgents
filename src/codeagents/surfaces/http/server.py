@@ -92,6 +92,28 @@ def chat_summary_payload(
 _LAZY_LOCK = threading.RLock()
 
 
+# Browser-borne requests are the threat model for a localhost API: any web
+# page can POST "simple" requests (text/plain, form) without a CORS
+# preflight, and DNS rebinding makes a hostile page same-origin with
+# 127.0.0.1. The agent behind this API can write files and run commands.
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+_SIMPLE_BODY_TYPES = frozenset(
+    {"text/plain", "application/x-www-form-urlencoded", "multipart/form-data"}
+)
+
+
+def _host_only(netloc: str) -> str:
+    value = netloc.strip().lower()
+    if value.startswith("["):
+        return value.split("]", 1)[0] + "]"
+    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+
+
+def _extra_allowed_hosts() -> frozenset[str]:
+    raw = os.environ.get("CODEAGENTS_ALLOWED_HOSTS", "")
+    return frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
+
+
 def cors_origins_from_env() -> frozenset[str]:
     """Origins allowed for browser clients (Vite dev server, etc.).
 
@@ -216,7 +238,48 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.NO_CONTENT)
         self.end_headers()
 
+    def _origin_allowed(self, origin: str) -> bool:
+        if origin in self.allowed_cors_origins:
+            return True
+        parts = urlsplit(origin)
+        try:
+            port = parts.port
+        except ValueError:
+            return False
+        return (
+            parts.scheme in ("http", "https")
+            and _host_only(parts.netloc) in _LOOPBACK_HOSTS
+            and port == self.server.server_address[1]
+        )
+
+    def _reject_untrusted_request(self) -> bool:
+        """Refuse cross-site / rebinding requests; True when a response was sent."""
+        self._req_started = getattr(self, "_req_started", time.perf_counter())
+        self._payload = {}
+        bound = str(self.server.server_address[0])
+        host = _host_only(self.headers.get("Host", ""))
+        if (
+            bound in _LOOPBACK_HOSTS
+            and host
+            and host not in _LOOPBACK_HOSTS
+            and host not in _extra_allowed_hosts()
+        ):
+            self._respond_error(HTTPStatus.FORBIDDEN, "host_not_allowed")
+            return True
+        origin = self.headers.get("Origin")
+        if origin and not self._origin_allowed(origin):
+            self._respond_error(HTTPStatus.FORBIDDEN, "origin_not_allowed")
+            return True
+        if self.command in ("POST", "PATCH", "DELETE", "PUT"):
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype in _SIMPLE_BODY_TYPES:
+                self._respond_error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "json_body_required")
+                return True
+        return False
+
     def do_GET(self) -> None:
+        if self._reject_untrusted_request():
+            return
         started = time.perf_counter()
         self._req_started = started
         if self._serve_gui_static(started):
@@ -904,6 +967,8 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
     # follow-up once their bodies are extracted into helper methods.
 
     def do_POST(self) -> None:
+        if self._reject_untrusted_request():
+            return
         from codeagents.surfaces.http.router import dispatch
 
         started = time.perf_counter()
@@ -1035,8 +1100,9 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 return
             if self.path == "/inference/download":
                 key = _require_str(payload, "model")
-                output_dir = Path(str(payload["output_dir"])) if payload.get("output_dir") else None
-                self._send_json(self.model_service.download(key, output_dir=output_dir))
+                # Weights always land in the default weights dir: a caller-chosen
+                # output_dir turned this endpoint into "write any URL to any path".
+                self._send_json(self.model_service.download(key))
                 self._log_request("POST", payload, 200, started)
                 return
             if self.path == "/inference/register":
@@ -1184,6 +1250,8 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             self._log_request("POST", payload, 400, started, error=str(exc))
 
     def do_PATCH(self) -> None:
+        if self._reject_untrusted_request():
+            return
         from codeagents.surfaces.http.router import dispatch
 
         started = time.perf_counter()
@@ -1226,6 +1294,8 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             self._log_request("PATCH", payload, 400, started, error=str(exc))
 
     def do_DELETE(self) -> None:
+        if self._reject_untrusted_request():
+            return
         from codeagents.surfaces.http.router import dispatch
 
         started = time.perf_counter()

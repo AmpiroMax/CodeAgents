@@ -89,13 +89,51 @@ def test_get_health_reflects_origin_only_when_allowed(tmp_path: Path) -> None:
         assert r.getheader("Access-Control-Allow-Origin") == allowed
         conn.close()
 
+        # Foreign origins are refused outright (and never get CORS headers).
         conn2 = http.client.HTTPConnection(host, port, timeout=5)
         conn2.request("GET", "/health", headers={"Origin": "http://evil.test"})
         r2 = conn2.getresponse()
         r2.read()
-        assert r2.status == 200
+        assert r2.status == 403
         assert r2.getheader("Access-Control-Allow-Origin") is None
         conn2.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_rejects_dns_rebinding_host_and_simple_csrf_bodies(tmp_path: Path) -> None:
+    server = _start_test_server(tmp_path, allowed=frozenset())
+    try:
+        host, port = server.server_address[:2]
+        # DNS rebinding: the page's own (attacker) hostname arrives in Host.
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        conn.request("GET", "/health", headers={"Host": f"evil.test:{port}"})
+        r = conn.getresponse()
+        r.read()
+        assert r.status == 403
+        conn.close()
+
+        # Same-origin GUI requests keep working.
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        conn.request("GET", "/health", headers={"Origin": f"http://127.0.0.1:{port}"})
+        r = conn.getresponse()
+        r.read()
+        assert r.status == 200
+        conn.close()
+
+        # A cross-site form/text POST needs no preflight — refuse it.
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        conn.request(
+            "POST",
+            "/tool",
+            body='{"name": "ls", "arguments": {}}',
+            headers={"Content-Type": "text/plain"},
+        )
+        r = conn.getresponse()
+        r.read()
+        assert r.status == 415
+        conn.close()
     finally:
         server.shutdown()
         server.server_close()
