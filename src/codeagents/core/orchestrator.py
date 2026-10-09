@@ -62,6 +62,8 @@ from codeagents.core.stream_events import (
 )
 
 
+from codeagents.capabilities import capability_prompt_sections
+from codeagents.capabilities.subagents import run_task
 from codeagents.core.conversation.auto_recall import maybe_recall
 from codeagents.surfaces.mcp.bridge import register_mcp_tools
 from codeagents.core.modes import filter_for_mode
@@ -755,7 +757,12 @@ class AgentCore:
                             )
 
                 try:
-                    if needs_confirm:
+                    if name == "task":
+                        # The sub-agent loop runs here, not in a tool handler, so
+                        # its progress streams as notices; only its final answer
+                        # becomes the tool result.
+                        result_value = yield from run_task(self, args, model=model)
+                    elif needs_confirm:
                         # User-approved: execute directly to bypass policy gate.
                         spec = self.tools.get(name)
                         invalid_args = self._invalid_tool_arguments(name, args, spec)
@@ -892,13 +899,20 @@ class AgentCore:
         situational = ""
         if mode != "plan" and self._has_active_plan_for_chat(chat):
             situational += EXECUTE_PLAN_SYSTEM_ADDENDUM
+        # Skills and AGENTS.md change only when files on disk do, so they go
+        # before the environment block (whose directory listing changes as
+        # the agent creates files) to keep more of the prefix cacheable.
+        capabilities = capability_prompt_sections(self.workspace)
         # The mode prompt is always first; a client-supplied system message
         # (if any) stays right after it instead of replacing it.
         sys_msg = SystemMessage(
             index=0,
             content=[
                 TextContent(
-                    text=f"{base_prompt.rstrip()}\n\n{self._environment_block()}{situational}"
+                    text=(
+                        f"{base_prompt.rstrip()}\n\n{capabilities}"
+                        f"{self._environment_block()}{situational}"
+                    )
                 )
             ],
         )

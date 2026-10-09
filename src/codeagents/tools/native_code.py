@@ -11,6 +11,7 @@ The actual handler implementations live in dedicated subsystem modules:
 - ``codeagents.tools.workspace_ctl``   — cd / change_workspace
 - ``codeagents.tools.rag``             — recall_chat / search_code
 - ``codeagents.tools.sessions``        — list_sessions / read_session / send_to_session
+- ``codeagents.tools.capabilities``    — use_skill / task (sub-agent)
 
 This module only wires those handlers into the ``ToolRegistry`` and owns
 the "compact tool surface" decisions (``enabled=False`` to hide aliases
@@ -24,6 +25,7 @@ from typing import Any
 from codeagents.core.permissions import Permission
 from codeagents.core.workspace import Workspace
 from codeagents.tools import ParamSpec, ToolRegistry, ToolSpec
+from codeagents.tools.capabilities import register_capability_tools
 from codeagents.tools.filesystem import (
     cat,
     create_file,
@@ -891,3 +893,7 @@ def register_code_tools(
     # Legacy ``lsp_query`` fallback was removed in the honest refactor.
     # When ``lsp`` is None the agent simply has no LSP tools (degrades to
     # read_file / search_code).
+
+    # Capability layer: use_skill (load a SKILL.md on demand) and task
+    # (sub-agent in an isolated context; driven by the agent loop).
+    register_capability_tools(registry, workspace)
