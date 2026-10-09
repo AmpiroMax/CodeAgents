@@ -10,6 +10,12 @@ function formatTokens(value: number): string {
   return String(value);
 }
 
+/** "3.1.0" → "v3.1.0"; non-numeric builds (e.g. "mock") are shown as-is. */
+export function versionLabel(version: string | undefined): string {
+  if (!version) return "v?";
+  return /^\d/.test(version) ? `v${version}` : version;
+}
+
 export function StatusBar({
   streaming,
   usage,
@@ -75,7 +81,7 @@ export function StatusBar({
             {healthOk === null
               ? "checking…"
               : healthOk
-                ? `v${serverVersion || "?"}`
+                ? versionLabel(serverVersion)
                 : "api offline"}
           </span>
         )}

@@ -1,197 +1,87 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppProviders } from "./components/AppProviders";
+import { ChatHeader } from "./components/ChatHeader";
 import { ChatTimeline } from "./components/ChatTimeline";
-import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
+import { CommandPalette } from "./components/CommandPalette";
 import { Composer } from "./components/Composer";
+import { ConfirmDialog, PromptDialog } from "./components/ConfirmDialog";
+import { ContextMenu, type MenuRequest } from "./components/ContextMenu";
 import { ExitConfirm } from "./components/ExitConfirm";
+import { MetricsPanel } from "./components/MetricsPanel";
+import { ModeStyles } from "./components/ModeStyles";
+import { EmptyState } from "./components/EmptyState";
+import { buildPaletteCommands } from "./components/paletteMenus";
 import { PermissionDialog } from "./components/PermissionDialog";
-import { ResearchViewer } from "./components/ResearchViewer";
 import { PlanBanner } from "./components/PlanBanner";
 import { PlanDismissConfirm } from "./components/PlanDismissConfirm";
 import { PlanViewer } from "./components/PlanViewer";
-import { SessionHeader } from "./components/SessionHeader";
-import { MetricsPanel } from "./components/MetricsPanel";
+import { ProjectDialog } from "./components/ProjectDialog";
+import { ResearchViewer } from "./components/ResearchViewer";
+import { SIDEBAR_DEFAULT, Sidebar, clampSidebarWidth } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
-import { refreshIndex, subscribeMetrics } from "./lib/api";
-import { useTheme, type ThemeSetting } from "./design-system/ThemeProvider";
+import { useTheme } from "./design-system/ThemeProvider";
+import { useBackendInfo, useBudgetPreview } from "./hooks/useBackendInfo";
+import { useChatMenus, type ChatDialog } from "./hooks/useChatMenus";
+import { useEmbedHost } from "./hooks/useEmbedHost";
 import { usePersistentState } from "./hooks/usePersistentState";
+import { usePlans } from "./hooks/usePlans";
+import { useProjects } from "./hooks/useProjects";
+import { useSessionStream } from "./hooks/useSessionStream";
+import { useSessionsStatus } from "./hooks/useSessionsStatus";
+import { useShortcuts } from "./hooks/useShortcuts";
 import {
-  type BudgetPreview,
-  type ChatSummary,
-  type ContextUsage,
-  type InferenceModel,
-  type WireChat,
-  type WireContent,
-  type WireMessage,
-  confirmTool,
-  createChat,
   defaultApiBase,
-  deleteChat,
-  fetchBudgetPreview,
-  fetchHealth,
-  fetchModes,
-  fetchTools,
-  type ToolInfo,
-  type ToolsByMode,
-  listChats,
-  listInferenceModels,
-  listPlans,
-  loadChat,
-  nextMessageIndex,
-  postChatStream,
+  listResearchReports,
+  refreshIndex,
   rejectPlan,
-  renameChat,
-  requestAutoTitle,
-  streamRequestBody,
   uploadBase64,
   type Plan,
+  type ResearchReport,
 } from "./lib/api";
-import { readNdjsonStream, type StreamRow } from "./lib/ndjson";
+import { hasNativeFeature, installBridge } from "./lib/bridge";
+import { appendInsertedText, parseEmbedParams, resolveFilePath, type FileRef } from "./lib/embed";
 import {
-  appendStreamRow,
-  contextUsageFromRow,
-  pendingToolFromItem,
-  wireMessagesToTimeline,
-  type PendingTool,
-  type TimelineItem,
-} from "./lib/timeline";
+  isRunActive,
+  mergePersistedWithRun,
+  pendingToolOf,
+  type ChatRunState,
+} from "./lib/runState";
+import { RunStore } from "./lib/runStore";
+import {
+  BusyError,
+  SESSION_MODES,
+  createHttpSessionsApi,
+  normalizeMode,
+  type Project,
+  type RunEvent,
+  type SessionMode,
+  type SessionStatus,
+  type SessionsApi,
+  type SessionsEvent,
+} from "./lib/sessionsApi";
+import { createMockSessionsApi } from "./lib/sessionsMock";
+import {
+  NO_PROJECT,
+  buildSidebarGroups,
+  findChat,
+  flattenVisibleChats,
+  nextUnseen,
+} from "./lib/sidebar";
+import { buildAppShortcuts } from "./lib/shortcuts";
+import { wireMessagesToTimeline, type TimelineItem } from "./lib/timeline";
+import type { WireChat } from "./lib/api";
 
-const MODES = ["agent", "plan", "ask", "research"] as const;
-type Mode = (typeof MODES)[number];
+const ACTIVE_CHAT_KEY = "codeagents.activeChat";
+const PLAN_TOOLS = new Set(["create_plan", "patch_plan", "mark_step"]);
+const PLACEHOLDER_TITLES = new Set(["", "New chat", "Untitled chat"]);
 
-/** Build the nested palette tree for "Available tools".
- *
- *   Available tools
- *     → <mode>             (one row per mode, hint: tool count)
- *         → <tool name>    (just the name, with a ``›`` chevron)
- *             → description (label left, value right; wraps)
- *             → permission  (label left, value right)
- *             → kind        (label left, value right)
- *             → arguments   (sub-page when the tool has parameters)
- *                 → <arg>   (label = name, hint = "type · required",
- *                             drills into the arg description)
- *
- * Nothing here is truncated — descriptions are shown verbatim so the
- * user sees exactly what the agent sees. */
-function buildToolsMenu(data: ToolsByMode | null): PaletteCommand[] {
-  if (!data) {
-    // Should be rare: the parent fetches eagerly on mount + on health-ok.
-    // We only land here if the backend is unreachable.
-    return [{ id: "tools-loading", label: "tools unavailable — backend offline" }];
-  }
-  const modes = Object.keys(data.modes);
-  return modes.map((mode) => {
-    const tools = data.modes[mode] ?? [];
-    return {
-      id: `tools-mode-${mode}`,
-      label: mode,
-      hint: `${tools.length} tools`,
-      children: () =>
-        tools.length === 0
-          ? [{ id: `tools-empty-${mode}`, label: "(no tools)" }]
-          : tools.map((tool) => ({
-              id: `tool-${mode}-${tool.name}`,
-              label: tool.name,
-              // No ``hint`` — the full row goes to the tool name; the
-              // automatic ``›`` chevron signals "open for details".
-              children: () => buildToolDetailRows(tool),
-            })),
-    } as PaletteCommand;
-  });
-}
-
-function buildToolDetailRows(tool: ToolInfo): PaletteCommand[] {
-  const rows: PaletteCommand[] = [];
-  rows.push({
-    id: `desc-${tool.name}`,
-    label: "description",
-    hint: tool.description || "(no description)",
-    wrapHint: true,
-  });
-  rows.push({
-    id: `perm-${tool.name}`,
-    label: "permission",
-    hint: tool.permission,
-  });
-  rows.push({
-    id: `kind-${tool.name}`,
-    label: "kind",
-    hint: tool.kind,
-  });
-  if (tool.parameters.length === 0) {
-    rows.push({
-      id: `noargs-${tool.name}`,
-      label: "arguments",
-      hint: "(none)",
-    });
-  } else {
-    rows.push({
-      id: `args-${tool.name}`,
-      label: "arguments",
-      hint: `${tool.parameters.length}`,
-      children: () => buildToolArgumentRows(tool),
-    });
-  }
-  return rows;
-}
-
-/** Sub-page rows for a tool's parameters.
- *
- * Each parameter is one drill-in row: ``name`` on the left, type info
- * on the right. Drilling in shows the full argument description plus
- * type / required / enum metadata as label/value pairs. */
-function buildToolArgumentRows(tool: ToolInfo): PaletteCommand[] {
-  return tool.parameters.map((p) => {
-    const flags: string[] = [p.type];
-    if (p.required) flags.push("required");
-    if (p.enum && p.enum.length > 0) flags.push(`enum: ${p.enum.join("|")}`);
-    return {
-      id: `arg-${tool.name}-${p.name}`,
-      label: p.name,
-      hint: flags.join(" · "),
-      children: () => buildArgumentDetailRows(tool, p),
-    };
-  });
-}
-
-function buildArgumentDetailRows(
-  tool: ToolInfo,
-  p: ToolInfo["parameters"][number],
-): PaletteCommand[] {
-  const rows: PaletteCommand[] = [
-    {
-      id: `argdesc-${tool.name}-${p.name}`,
-      label: "description",
-      hint: p.description || "(no description)",
-      wrapHint: true,
-    },
-    {
-      id: `argtype-${tool.name}-${p.name}`,
-      label: "type",
-      hint: p.type,
-    },
-    {
-      id: `argreq-${tool.name}-${p.name}`,
-      label: "required",
-      hint: p.required ? "yes" : "no",
-    },
-  ];
-  if (p.enum && p.enum.length > 0) {
-    rows.push({
-      id: `argenum-${tool.name}-${p.name}`,
-      label: "enum",
-      hint: p.enum.join(" | "),
-      wrapHint: true,
-    });
-  }
-  return rows;
-}
+type DialogState = ChatDialog | null;
 
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
-      const result = reader.result as string;
+      const result = String(reader.result ?? "");
       const comma = result.indexOf(",");
       resolve(comma >= 0 ? result.slice(comma + 1) : result);
     };
@@ -200,838 +90,770 @@ function fileToBase64(file: File): Promise<string> {
   });
 }
 
+function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+function readStoredChat(): string | null {
+  try {
+    return window.localStorage.getItem(ACTIVE_CHAT_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function metaString(chat: WireChat | null, key: string): string {
+  const v = chat?.meta?.[key];
+  return typeof v === "string" ? v : "";
+}
+
 function AppInner() {
-  const apiBase = useMemo(() => defaultApiBase(), []);
-  // Mode intentionally NOT persisted: every fresh launch starts in ``agent``
-  // mode (the safe-default for "do something for me"). Users press Tab to
-  // switch within a session.
-  const [mode, setMode] = useState<Mode>("agent");
-  const [selectedModel, setSelectedModel] = usePersistentState<string>(
-    "codeagents.model",
-    "",
+  const params = useMemo(() => parseEmbedParams(window.location.search), []);
+  const embedded = params.embed !== null;
+  const base = useMemo(() => defaultApiBase(), []);
+  const mock = params.mock || import.meta.env.VITE_MOCK === "1";
+  const api = useMemo<SessionsApi>(
+    () => (mock ? createMockSessionsApi({ autoRun: true, seed: true }) : createHttpSessionsApi(base)),
+    [base, mock],
   );
-  const [healthOk, setHealthOk] = useState<boolean | null>(null);
-  // Backend build version (e.g. "3.0.0") — surfaced in StatusBar in place
-  // of the old "api ready" string. Empty until the first /health succeeds.
-  const [serverVersion, setServerVersion] = useState<string>("");
-  const [chats, setChats] = useState<ChatSummary[]>([]);
-  const [models, setModels] = useState<InferenceModel[]>([]);
-  const [active, setActive] = useState<WireChat | null>(null);
-  const [input, setInput] = useState("");
+  const bridge = useMemo(() => installBridge(window), []);
+  const canPickFolder = useMemo(() => hasNativeFeature(window, "pickFolder"), []);
+  const store = useMemo(() => new RunStore(), []);
+  const theme = useTheme();
+
+  // ── selection ──────────────────────────────────────────────────────
+  const [activeChatId, setActiveChatId] = useState<string | null>(
+    () => params.chatId ?? (embedded ? null : readStoredChat()),
+  );
+  const [draftProjectId, setDraftProjectId] = useState<string | null>(params.projectId);
+  const activeChatRef = useRef(activeChatId);
+  activeChatRef.current = activeChatId;
+
+  useEffect(() => {
+    if (embedded) return;
+    try {
+      if (activeChatId) window.localStorage.setItem(ACTIVE_CHAT_KEY, activeChatId);
+      else window.localStorage.removeItem(ACTIVE_CHAT_KEY);
+    } catch {
+      // storage unavailable — fine
+    }
+  }, [activeChatId, embedded]);
+
+  // ── layout ─────────────────────────────────────────────────────────
+  const [sidebarWidth, setSidebarWidth] = usePersistentState<number>(
+    "codeagents.sidebarWidth",
+    SIDEBAR_DEFAULT,
+  );
+  const [sidebarCollapsed, setSidebarCollapsed] = usePersistentState<boolean>(
+    "codeagents.sidebarCollapsed",
+    false,
+  );
+  const [collapsedGroups, setCollapsedGroups] = usePersistentState<Record<string, boolean>>(
+    "codeagents.collapsedGroups",
+    {},
+  );
+  const showSidebar = !embedded && !sidebarCollapsed;
+
+  // ── per-chat UI state (all keyed so nothing leaks between chats) ───
+  const draftKey = activeChatId ?? `new:${draftProjectId ?? ""}`;
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [modeByKey, setModeByKey] = useState<Record<string, SessionMode>>({});
+  const [modelByKey, setModelByKey] = useState<Record<string, string>>({});
+  const [errorByKey, setErrorByKey] = useState<Record<string, string>>({});
   const [files, setFiles] = useState<File[]>([]);
-  const [streaming, setStreaming] = useState(false);
-  // Mode the currently-streaming response was triggered with. Captured at
-  // send-time so toggling Tab mid-response doesn't recolour this turn's
-  // progress bar.
-  const [streamingMode, setStreamingMode] = useState<Mode>("agent");
-  const [streamItems, setStreamItems] = useState<TimelineItem[]>([]);
-  const [error, setError] = useState<string | null>(null);
-  const [contextUsage, setContextUsage] = useState<ContextUsage | null>(null);
-  const [budget, setBudget] = useState<BudgetPreview | null>(null);
-  const [paletteOpen, setPaletteOpen] = useState(false);
-  const [metricsOpen, setMetricsOpen] = useState(false);
-  // Names of models currently loaded into Ollama (from /metrics/stream).
-  // Used by StatusBar to render "loading…" next to a model name that
-  // isn't yet in `/api/ps`.
-  const [loadedOllamaModels, setLoadedOllamaModels] = useState<string[]>([]);
-  const [exitOpen, setExitOpen] = useState(false);
-  const [shuttingDown, setShuttingDown] = useState(false);
-  // Plans subsystem state.
-  const [plans, setPlans] = useState<Plan[]>([]);
+  const [defaultModel, setDefaultModel] = usePersistentState<string>("codeagents.model", "");
+  const [unseen, setUnseen] = useState<ReadonlySet<string>>(() => new Set());
+  const [dismissedDecision, setDismissedDecision] = useState<string | null>(null);
+  const pendingTitles = useRef(new Map<string, { prompt: string; model: string }>());
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const setErrorFor = useCallback((key: string, message: string | null) => {
+    setErrorByKey((cur) => {
+      if (!message) {
+        if (!(key in cur)) return cur;
+        const next = { ...cur };
+        delete next[key];
+        return next;
+      }
+      return { ...cur, [key]: message };
+    });
+  }, []);
+
+  useEffect(() => {
+    setFiles([]);
+    setDismissedDecision(null);
+  }, [draftKey]);
+
+  // ── backend extras (old endpoints) ─────────────────────────────────
+  const { healthOk, serverVersion, models, modesVersion, loadedOllamaModels, toolsByMode } =
+    useBackendInfo(base, mock);
+
+  // ── projects + live statuses ───────────────────────────────────────
+  const projects = useProjects(api);
+  const {
+    data,
+    applyEvent,
+    refresh: refreshProjects,
+    refreshGroup,
+    patchChat,
+    createChat,
+    renameChat,
+    deleteChat,
+    renameProject,
+    deleteProject,
+  } = projects;
+  const dataRef = useRef(data);
+  dataRef.current = data;
+  const refreshTimers = useRef(new Map<string, number>());
+
+  const scheduleGroupRefresh = useCallback(
+    (groupKey: string) => {
+      const timers = refreshTimers.current;
+      if (timers.has(groupKey)) return;
+      timers.set(
+        groupKey,
+        window.setTimeout(() => {
+          timers.delete(groupKey);
+          void refreshGroup(groupKey);
+        }, 300),
+      );
+    },
+    [refreshGroup],
+  );
+
+  const { run, chat, chatError, connection, wake } = useSessionStream(api, store, activeChatId, {
+    onEvent: (chatId: string, ev: RunEvent) => {
+      if (
+        chatId === activeChatRef.current &&
+        (ev.type === "tool_result" || ev.type === "tool_call") &&
+        PLAN_TOOLS.has(String(ev.name ?? ""))
+      ) {
+        void refreshPlansRef.current();
+      }
+    },
+    onSettled: (chatId: string, chat: WireChat | null, run: ChatRunState) => {
+      const endStatus: SessionStatus = run.endStatus === "error" ? "error" : "idle";
+      patchChat(chatId, { status: endStatus });
+      const pending = pendingTitles.current.get(chatId);
+      if (pending && run.runId) {
+        pendingTitles.current.delete(chatId);
+        const current = metaString(chat, "title");
+        if (PLACEHOLDER_TITLES.has(current.trim())) {
+          void api
+            .autoTitle(chatId, pending.prompt, pending.model || undefined)
+            .then((title) => {
+              if (title) patchChat(chatId, { title });
+            })
+            .catch(() => undefined);
+        }
+      }
+      if (chatId === activeChatRef.current) {
+        setBuildingPlanId(null);
+        void refreshPlansRef.current();
+      }
+    },
+    onIdle: (chatId: string) => {
+      // The list may still say "running" (e.g. the status stream was down
+      // when the run ended); the chat's own event stream is authoritative.
+      const hit = findChat(dataRef.current, chatId);
+      if (hit && (hit.chat.status === "running" || hit.chat.status === "awaiting_approval")) {
+        patchChat(chatId, { status: "idle" });
+      }
+    },
+  });
+
+  const onSessionsEvent = useCallback(
+    (ev: SessionsEvent) => {
+      const result = applyEvent(ev);
+      if (!result) return;
+      if (result.refreshGroup) scheduleGroupRefresh(result.refreshGroup);
+      if (ev.type === "session_status") {
+        setUnseen((cur) =>
+          nextUnseen(cur, ev.chat_id, result.previousStatus, ev.status, activeChatRef.current),
+        );
+        if (ev.status === "running" || ev.status === "awaiting_approval") {
+          wake(ev.chat_id);
+        }
+      }
+    },
+    [applyEvent, scheduleGroupRefresh, wake],
+  );
+  const status = useSessionsStatus(api, {
+    onEvent: onSessionsEvent,
+    onReconnect: () => void refreshProjects(),
+  });
+
+  // ── derived view of the open chat ──────────────────────────────────
+  const activeHit = activeChatId ? findChat(data, activeChatId) : null;
+  const activeSummary = activeHit?.chat ?? null;
+  const chatProjectId =
+    activeSummary?.project_id ??
+    (metaString(chat, "project_id") || null) ??
+    null;
+  const viewProjectId = activeChatId ? chatProjectId : draftProjectId;
+  const viewProject: Project | null =
+    data.projects.find((p) => p.id === viewProjectId) ?? null;
+  // The open chat's own event stream is the source of truth; ``sending``
+  // covers the gap between the POST and the run's first event.
+  const [sending, setSending] = useState(false);
+  const running = isRunActive(run) || sending;
+  const pendingTool = pendingToolOf(run);
+
+  const mode: SessionMode =
+    modeByKey[draftKey] ??
+    (activeSummary ? activeSummary.mode : null) ??
+    normalizeMode(metaString(chat, "mode") || "agent");
+  const model =
+    modelByKey[draftKey] ?? activeSummary?.last_model ?? (metaString(chat, "last_model") || defaultModel);
+  const title = activeChatId
+    ? activeSummary?.title || metaString(chat, "title") || "New chat"
+    : viewProject
+      ? `New chat in ${viewProject.name}`
+      : "New chat";
+  const input = drafts[draftKey] ?? "";
+  const error = errorByKey[draftKey] ?? (activeChatId && !chat ? chatError : null);
+
+  // Clear the "finished while away" dot once the chat is opened.
+  useEffect(() => {
+    if (!activeChatId) return;
+    setUnseen((cur) => {
+      if (!cur.has(activeChatId)) return cur;
+      const next = new Set(cur);
+      next.delete(activeChatId);
+      return next;
+    });
+  }, [activeChatId]);
+
+  // Default the draft view to the first project once projects are known,
+  // and drop a remembered chat that no longer exists.
+  useEffect(() => {
+    if (!projects.loaded || projects.error) return;
+    if (activeChatId && chatError && !findChat(data, activeChatId)) {
+      setActiveChatId(null);
+    }
+    if (!activeChatId && !draftProjectId && data.projects.length > 0) {
+      setDraftProjectId(data.projects[0]!.id);
+    }
+  }, [activeChatId, chatError, data, draftProjectId, projects.error, projects.loaded]);
+
+  // Persisted items only change when the chat is reloaded or the cut
+  // point moves, so their objects stay stable while live events stream in
+  // (memoised timeline rows then skip re-rendering their markdown).
+  const merged = useMemo(() => mergePersistedWithRun(chat?.messages ?? [], run), [chat, run]);
+  const persistedCount = merged.messages.length;
+  const persistedItems = useMemo(
+    () => wireMessagesToTimeline((chat?.messages ?? []).slice(0, persistedCount), chat?.meta),
+    [chat, persistedCount],
+  );
+  const echoText = merged.echoUserText;
+  const echoRunId = run?.runId ?? "run";
+  const echoMode = run?.mode ?? undefined;
+  const echoItem = useMemo<TimelineItem | null>(
+    () =>
+      echoText
+        ? {
+            id: `echo-${echoRunId}`,
+            kind: "message",
+            role: "user",
+            text: echoText,
+            attachments: [],
+            mode: echoMode,
+          }
+        : null,
+    [echoMode, echoRunId, echoText],
+  );
+  const liveItems = merged.liveItems;
+  const timelineItems = useMemo<TimelineItem[]>(() => {
+    if (!activeChatId) return [];
+    return echoItem
+      ? [...persistedItems, echoItem, ...liveItems]
+      : [...persistedItems, ...liveItems];
+  }, [activeChatId, echoItem, liveItems, persistedItems]);
+
+  // ── plans ──────────────────────────────────────────────────────────
+  const { plans, allPlans, refresh: refreshPlans } = usePlans(base, mock, activeChatId);
+  const refreshPlansRef = useRef(refreshPlans);
+  refreshPlansRef.current = refreshPlans;
   const [planViewer, setPlanViewer] = useState<Plan | null>(null);
   const [planDismiss, setPlanDismiss] = useState<Plan | null>(null);
   const [buildingPlanId, setBuildingPlanId] = useState<string | null>(null);
-  // Full archive — completed + rejected too. Loaded lazily for the
-  // "Plans" submenu of the command palette; the banner only ever needs
-  // the active subset.
-  const [allPlans, setAllPlans] = useState<Plan[]>([]);
-  // Phase 2.B.5: active deep-research report id (full-screen viewer).
+
+  // ── research reports (palette → viewer) ────────────────────────────
+  const [reports, setReports] = useState<ResearchReport[]>([]);
   const [activeResearchId, setActiveResearchId] = useState<string | null>(null);
-  // Per-mode tool inventory exposed to the command palette so the user
-  // can browse exactly what the agent sees (description, params,
-  // permission). Loaded lazily on first palette open.
-  const [toolsByMode, setToolsByMode] = useState<ToolsByMode | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
-  const theme = useTheme();
 
-  const base = apiBase.trim().replace(/\/$/, "");
+  // ── overlays ───────────────────────────────────────────────────────
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [metricsOpen, setMetricsOpen] = useState(false);
+  const [exitOpen, setExitOpen] = useState(false);
+  const [shuttingDown, setShuttingDown] = useState(false);
+  const [dialog, setDialog] = useState<DialogState>(null);
+  const [menu, setMenu] = useState<MenuRequest | null>(null);
+  const permissionVisible = !!pendingTool && pendingTool.decision_id !== dismissedDecision;
+  const modalOpen =
+    paletteOpen ||
+    metricsOpen ||
+    exitOpen ||
+    !!dialog ||
+    !!menu ||
+    !!planViewer ||
+    !!planDismiss ||
+    !!activeResearchId ||
+    permissionVisible ||
+    shuttingDown;
 
-  // Phase 2.A.5: debounced poll of /budget/preview while the user is typing
-  // OR after a stream finishes (so "tokens: last X" updates immediately).
-  // NOTE: ``base`` is "" when the GUI is served from ``/ui`` (relative URLs
-  // — same origin as the Python backend). Don't early-return on falsy base.
   useEffect(() => {
+    if (!paletteOpen || !activeChatId || mock) return;
     let cancelled = false;
-    const handle = window.setTimeout(() => {
-      void fetchBudgetPreview(base).then((b) => {
-        if (!cancelled) setBudget(b);
-      });
-    }, 500);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(handle);
-    };
-  }, [base, input, streaming]);
-
-  const timelineItems = useMemo(
-    () => [
-      ...wireMessagesToTimeline(active?.messages ?? [], active?.meta),
-      ...streamItems,
-    ],
-    [active?.messages, active?.meta, streamItems],
-  );
-
-  const pendingTool = useMemo<PendingTool | null>(() => {
-    for (let i = timelineItems.length - 1; i >= 0; i -= 1) {
-      const pending = pendingToolFromItem(timelineItems[i]!);
-      if (pending) {
-        return pending;
-      }
-    }
-    return null;
-  }, [timelineItems]);
-
-  const canSend = useMemo(
-    () => (input.trim().length > 0 || files.length > 0) && !streaming,
-    [input, files.length, streaming],
-  );
-
-  const ping = useCallback(async () => {
-    try {
-      const info = await fetchHealth(base);
-      setHealthOk(info.ok);
-      setServerVersion(info.version);
-    } catch {
-      setHealthOk(false);
-      setServerVersion("");
-    }
-  }, [base]);
-
-  const refreshChats = useCallback(async () => {
-    const list = await listChats(base);
-    setChats(list);
-  }, [base]);
-
-  const refreshPlans = useCallback(async () => {
-    try {
-      const full = await listPlans(base, { status: "all" });
-      setAllPlans(full);
-      const ACTIVE = new Set(["draft", "building"]);
-      const activeId = active?.id ?? "";
-      // The right-side banner is per-chat: only show plans owned by the chat
-      // currently in focus. Without an active chat (the "Start a session"
-      // placeholder) the banner stays empty so plans from other chats don't
-      // bleed in. The command palette's "Plans" submenu still uses
-      // ``allPlans`` for cross-chat browsing.
-      setPlans(
-        full.filter(
-          (p) => ACTIVE.has(p.status) && (p.chat_id || "") === activeId,
-        ),
-      );
-    } catch {
-      setPlans([]);
-      setAllPlans([]);
-    }
-  }, [active?.id, base]);
-
-  const refreshModels = useCallback(async () => {
-    try {
-      setModels(await listInferenceModels(base));
-    } catch {
-      setModels([]);
-    }
-  }, [base]);
-
-  useEffect(() => {
-    void ping();
-  }, [ping]);
-
-  // Subscribe to /metrics/stream once the API base is known. The set of
-  // ollama models currently loaded into memory drives the StatusBar's
-  // "loading…" badge — when the picker's model isn't in this list we know
-  // ollama hasn't pulled it into RAM/VRAM yet.
-  useEffect(() => {
-    const unsub = subscribeMetrics(base, (snap) => {
-      const names = (snap.ollama_ps?.models || [])
-        .map((m) => (m.name || m.model || "").trim())
-        .filter(Boolean);
-      setLoadedOllamaModels(names);
+    void listResearchReports(base, activeChatId).then((r) => {
+      if (!cancelled) setReports(r);
     });
     return () => {
-      unsub();
+      cancelled = true;
     };
-  }, [base]);
+  }, [activeChatId, base, mock, paletteOpen]);
 
-  useEffect(() => {
-    void refreshChats().catch(() => setChats([]));
-  }, [refreshChats]);
+  const budget = useBudgetPreview(base, mock, input, running);
 
-  useEffect(() => {
-    void refreshModels();
-  }, [refreshModels]);
-
-  useEffect(() => {
-    void refreshPlans();
-  }, [refreshPlans]);
-
-  const openChat = useCallback(
-    async (id: string) => {
-      setError(null);
-      setStreamItems([]);
-      setContextUsage(null);
-      try {
-        setActive(await loadChat(base, id));
-      } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
-      }
-    },
-    [base],
-  );
-
-  const createNewChat = useCallback(async (): Promise<WireChat | null> => {
-    setError(null);
-    try {
-      const placeholder = `Chat ${new Date().toISOString().slice(0, 19)}`;
-      const chat = await createChat(base, placeholder, "");
-      setActive(chat);
-      setStreamItems([]);
-      setContextUsage(null);
-      await refreshChats();
-      return chat;
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-      return null;
-    }
-  }, [base, refreshChats]);
-
-  const ensureChat = useCallback(async (): Promise<WireChat | null> => {
-    return active ?? (await createNewChat());
-  }, [active, createNewChat]);
-
-  const stopStream = useCallback(() => {
-    abortRef.current?.abort();
-    abortRef.current = null;
-    setStreaming(false);
+  // ── actions ────────────────────────────────────────────────────────
+  const focusComposer = useCallback(() => {
+    window.requestAnimationFrame(() => composerRef.current?.focus());
   }, []);
 
-  const applyStreamRow = useCallback(
-    (row: StreamRow) => {
-      const usage = contextUsageFromRow(row);
-      if (usage) {
-        setContextUsage(usage);
-        return;
-      }
-      setStreamItems((items) => appendStreamRow(items, row));
-      if (row.type === "error") {
-        setError(String(row.message ?? "stream error"));
-      }
-      // No auto-open on research_progress: per UX direction, all
-      // research interaction happens in the chat itself. The viewer
-      // is only opened when the user explicitly clicks a preview card.
-      // Plan tools mutate plan_store on the backend → re-pull the banner so
-      // the live "n/m" count + per-step status reflect agent progress.
-      const name = String(row.name ?? "");
-      if (
-        (row.type === "tool_result" || row.type === "tool_call") &&
-        (name === "create_plan" ||
-          name === "patch_plan" ||
-          name === "mark_step")
-      ) {
-        void refreshPlans();
-      }
+  const openChat = useCallback(
+    (chatId: string) => {
+      setMenu(null);
+      setActiveChatId(chatId);
+      focusComposer();
     },
-    [refreshPlans],
+    [focusComposer],
   );
 
-  const handleAutoTitle = useCallback(
-    async (chatId: string, prompt: string) => {
-      try {
-        await requestAutoTitle(base, chatId, prompt, selectedModel || undefined);
-        const updated = await loadChat(base, chatId);
-        setActive((current) =>
-          current && current.id === chatId ? updated : current,
-        );
-        await refreshChats();
-      } catch {
-        // Naming is best-effort; never surface to the user.
+  const startDraft = useCallback(
+    (projectId: string | null) => {
+      setActiveChatId(null);
+      if (projectId) {
+        setDraftProjectId(projectId);
+        setCollapsedGroups((cur) => (cur[projectId] ? { ...cur, [projectId]: false } : cur));
       }
+      focusComposer();
     },
-    [base, refreshChats, selectedModel],
+    [focusComposer, setCollapsedGroups],
   );
 
-  const runStream = useCallback(
-    async (
-      chat: WireChat,
-      isFirstUserMessage: boolean,
-      firstPrompt: string,
-      modeOverride?: Mode,
-    ) => {
-      // Build/Continue actions need to run the turn in agent mode regardless
-      // of the picker state. Don't read ``mode`` from the closure here — the
-      // caller knows which mode this turn really belongs to.
-      const effectiveMode: Mode = modeOverride ?? mode;
-      setStreaming(true);
-      setStreamingMode(effectiveMode);
-      setStreamItems([]);
-      const controller = new AbortController();
-      abortRef.current = controller;
+  const sendText = useCallback(
+    async (text: string, opts: { mode?: SessionMode; withFiles?: boolean } = {}) => {
+      const key = draftKey;
+      const attach = opts.withFiles ? files : [];
+      const trimmed = text.trim();
+      if (!trimmed && attach.length === 0) return { ok: false, key };
+      const sendMode = opts.mode ?? mode;
+      const sendModel = model;
+      setErrorFor(key, null);
+      let chatId = activeChatId;
       try {
-        // Workspace stays empty; backend falls back to $HOME.
-        // Pass selected model name as ``task`` so ModelRouter routes through
-        // it via its "direct Ollama model" branch; falls back to "code".
-        const taskOrModel = selectedModel.trim() || "code";
-        const body = streamRequestBody(chat, taskOrModel, "", effectiveMode);
-        const stream = await postChatStream(base, body, controller.signal);
-        for await (const row of readNdjsonStream(stream)) {
-          applyStreamRow(row);
+        const saved: string[] = [];
+        for (const file of attach) {
+          saved.push(mock ? file.name : await uploadBase64(base, file.name, await fileToBase64(file)));
         }
-        if (chat.id) {
-          setActive(await loadChat(base, chat.id));
-          setStreamItems([]);
+        const fullText = saved.length
+          ? `${trimmed}\n\nAttached files:\n${saved.map((p) => `- ${p}`).join("\n")}`.trim()
+          : trimmed;
+        if (!chatId) {
+          const projectId = draftProjectId;
+          if (!projectId) throw new Error("Create a project first (New project in the sidebar).");
+          const created = await createChat(projectId, {
+            title: "New chat",
+            mode: sendMode,
+            ...(sendModel ? { model: sendModel } : {}),
+          });
+          chatId = created.id;
+          pendingTitles.current.set(chatId, { prompt: trimmed || fullText, model: sendModel });
+          setModeByKey((cur) => ({ ...cur, [created.id]: sendMode }));
+          if (sendModel) setModelByKey((cur) => ({ ...cur, [created.id]: sendModel }));
+          setActiveChatId(created.id);
         }
-        await refreshChats();
-        if (isFirstUserMessage && chat.id) {
-          void handleAutoTitle(chat.id, firstPrompt);
-        }
-      } catch (e) {
-        if ((e as Error).name !== "AbortError") {
-          setError(e instanceof Error ? e.message : String(e));
-        }
-      } finally {
-        abortRef.current = null;
-        setStreaming(false);
-      }
-    },
-    [applyStreamRow, base, handleAutoTitle, mode, refreshChats, selectedModel],
-  );
-
-  const sendMessage = useCallback(async (overrideText?: string) => {
-    setError(null);
-    const chat = await ensureChat();
-    if (!chat) {
-      return;
-    }
-
-    const content: WireContent[] = [];
-    // ``overrideText`` lets callers (e.g. clarify-answers Submit) push a
-    // synthetic user turn without racing the async ``setInput`` update.
-    const trimmed = (overrideText ?? input).trim();
-    if (trimmed) {
-      content.push({ type: "text", text: trimmed });
-    }
-    for (const file of files) {
-      try {
-        const saved = await uploadBase64(base, file.name, await fileToBase64(file));
-        content.push({
-          type: "file",
-          file: { path: saved, media_type: file.type || "application/octet-stream" },
+        await api.sendMessage(chatId, {
+          text: fullText,
+          mode: sendMode,
+          ...(sendModel ? { model: sendModel } : {}),
         });
+        patchChat(chatId, {
+          status: "running",
+          mode: sendMode,
+          updated_at: new Date().toISOString(),
+          ...(sendModel ? { last_model: sendModel } : {}),
+        });
+        wake(chatId);
+        return { ok: true, key: chatId };
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
-        return;
-      }
-    }
-    if (content.length === 0) {
-      return;
-    }
-
-    const isFirstUserMessage = !chat.messages.some(
-      (message) => message.role === "user",
-    );
-    const userIndex = nextMessageIndex(chat.messages);
-    const userMsg: WireMessage = {
-      role: "user",
-      index: userIndex,
-      content,
-    };
-    // Persist the active mode for this specific user message so the timeline
-    // can colour the left border accordingly. Stored on chat meta because
-    // ``WireMessage`` itself doesn't carry per-message metadata.
-    const prevModes =
-      (chat.meta?.message_modes as Record<string, string> | undefined) ?? {};
-    const nextChat: WireChat = {
-      id: chat.id,
-      messages: [...chat.messages, userMsg],
-      meta: {
-        ...chat.meta,
-        message_modes: { ...prevModes, [String(userIndex)]: mode },
-      },
-    };
-    setActive(nextChat);
-    setInput("");
-    setFiles([]);
-    await runStream(nextChat, isFirstUserMessage, trimmed || files[0]?.name || "");
-  }, [base, ensureChat, files, input, runStream]);
-
-  const confirmPendingTool = useCallback(
-    async (approved: boolean) => {
-      if (!pendingTool) {
-        return;
-      }
-      try {
-        await confirmTool(base, pendingTool.decision_id, approved, false);
-        setStreamItems((items) =>
-          items.map((item) =>
-            item.kind === "tool" && item.decisionId === pendingTool.decision_id
-              ? { ...item, status: approved ? "running" : "error" }
-              : item,
-          ),
-        );
-      } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
+        const message =
+          e instanceof BusyError
+            ? "This chat is still running — wait for it to finish or press Stop."
+            : errorText(e);
+        setErrorFor(chatId ?? key, message);
+        return { ok: false, key: chatId ?? key };
       }
     },
-    [base, pendingTool],
+    [
+      activeChatId,
+      api,
+      base,
+      createChat,
+      draftKey,
+      draftProjectId,
+      files,
+      mock,
+      mode,
+      model,
+      patchChat,
+      setErrorFor,
+      wake,
+    ],
   );
+
+  const send = useCallback(async () => {
+    if (running) return;
+    const key = draftKey;
+    const text = drafts[key] ?? "";
+    if (!text.trim() && files.length === 0) return;
+    // Clear optimistically; restore the text if sending failed.
+    setDrafts((cur) => ({ ...cur, [key]: "" }));
+    const sentFiles = files;
+    setFiles([]);
+    setSending(true);
+    const result = await sendText(text, { withFiles: true }).finally(() => setSending(false));
+    if (!result.ok) {
+      // Put the text back where the user will see it (the freshly created
+      // chat if the chat was created but the message was refused).
+      setDrafts((cur) => (cur[result.key] ? cur : { ...cur, [result.key]: text }));
+      if (result.key === key) setFiles((cur) => (cur.length ? cur : sentFiles));
+    }
+  }, [draftKey, drafts, files, running, sendText]);
+
+  const cancelRun = useCallback(async () => {
+    const chatId = activeChatRef.current;
+    if (!chatId) return;
+    try {
+      await api.cancelRun(chatId);
+    } catch (e) {
+      setErrorFor(chatId, `Couldn't cancel: ${errorText(e)}`);
+    }
+  }, [api, setErrorFor]);
+
+  const answerTool = useCallback(
+    async (decisionId: string, approved: boolean) => {
+      const chatId = activeChatRef.current;
+      if (!chatId) return;
+      // Optimistic: the card goes back to "running" and receives the
+      // result (or the rejection) from the stream.
+      store.resolvePending(chatId, decisionId, true);
+      try {
+        await api.confirmTool(decisionId, approved, false);
+      } catch (e) {
+        setErrorFor(chatId, `Couldn't deliver the decision: ${errorText(e)}`);
+      }
+    },
+    [api, setErrorFor, store],
+  );
+
+  const approveTool = useCallback((id: string) => void answerTool(id, true), [answerTool]);
+  const rejectTool = useCallback((id: string) => void answerTool(id, false), [answerTool]);
 
   const handleBuildPlan = useCallback(
     async (plan: Plan) => {
-      // We do NOT add a new HTTP endpoint for "build" — instead we drop a
-      // user message into the active chat that tells the agent to execute
-      // the plan. The agent's system prompt already gets the
-      // "Plan execution" addendum when an active plan exists, so this just
-      // gives the model an explicit trigger.
-      let chat = active;
-      if (!chat) {
-        chat = await createNewChat();
-        if (!chat) return;
-      }
-      const done = plan.steps.filter(
-        (s) => s.status === "done" || s.status === "skipped",
-      ).length;
+      const done = plan.steps.filter((s) => s.status === "done" || s.status === "skipped").length;
       const text =
         done === 0
           ? `Build the plan "${plan.title}" (plan_id=${plan.id}). Execute every step in order. Before each step call mark_step(plan_id, step_n, status="in_progress"); when done call status="done". Do not stop until all ${plan.steps.length} steps are done.`
           : `Continue the plan "${plan.title}" (plan_id=${plan.id}). ${done} of ${plan.steps.length} steps already completed. Resume from the first step whose status is not "done" or "skipped" and finish all remaining steps. Use mark_step on every transition.`;
-      const userIndex = nextMessageIndex(chat.messages);
-      const prevModes =
-        (chat.meta?.message_modes as Record<string, string> | undefined) ?? {};
-      const userMsg: WireMessage = {
-        role: "user",
-        index: userIndex,
-        content: [{ type: "text", text }],
-      };
-      const nextChat: WireChat = {
-        id: chat.id,
-        messages: [...chat.messages, userMsg],
-        meta: {
-          ...chat.meta,
-          message_modes: { ...prevModes, [String(userIndex)]: "agent" },
-        },
-      };
-      setActive(nextChat);
-      setMode("agent");
+      setModeByKey((cur) => ({ ...cur, [draftKey]: "agent" }));
       setBuildingPlanId(plan.id);
-      try {
-        // Force agent mode even if the picker is still on plan/ask — the
-        // setMode call above only takes effect on the next render, while
-        // runStream's closure already has the previous ``mode``.
-        await runStream(nextChat, false, text, "agent");
-      } finally {
-        setBuildingPlanId(null);
-        void refreshPlans();
-      }
+      const result = await sendText(text, { mode: "agent" });
+      if (!result.ok) setBuildingPlanId(null);
     },
-    [active, createNewChat, runStream, refreshPlans],
+    [draftKey, sendText],
   );
 
-  const handleDismissPlan = useCallback(
-    async (plan: Plan) => {
-      try {
-        await rejectPlan(base, plan.id);
-        await refreshPlans();
-      } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
-      }
+  const host = useEmbedHost(params, {
+    onInsertText: (text) => {
+      setDrafts((cur) => ({ ...cur, [draftKey]: appendInsertedText(cur[draftKey] ?? "", text) }));
+      focusComposer();
     },
-    [base, refreshPlans],
-  );
+    onThemeKind: (kind) => theme.setPreviewTheme(kind),
+  });
 
-  const handleDeleteChat = useCallback(
-    async (id: string) => {
-      try {
-        await deleteChat(base, id);
-        if (active?.id === id) {
-          setActive(null);
-          setStreamItems([]);
-          setContextUsage(null);
-        }
-        await refreshChats();
-      } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
-      }
-    },
-    [active?.id, base, refreshChats],
-  );
-
-  const handleRenameChat = useCallback(async () => {
-    if (!active?.id) {
-      return;
-    }
-    const current =
-      (typeof active.meta?.title === "string" && active.meta.title) || "";
-    const next = window.prompt("Rename chat", current);
-    if (!next || next.trim() === current) {
-      return;
-    }
-    try {
-      const updated = await renameChat(base, active.id, next.trim());
-      setActive(updated);
-      await refreshChats();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    }
-  }, [active, base, refreshChats]);
-
-  // Tab cycles the mode globally — including while typing in the composer
-  // textarea. We always preventDefault so focus stays put (otherwise Tab
-  // would jump to the next focusable button and the user would lose the
-  // text cursor mid-sentence). Skip only when the palette is open.
+  const setPreviewTheme = theme.setPreviewTheme;
   useEffect(() => {
-    const handler = (event: KeyboardEvent) => {
-      if (event.key !== "Tab" || event.metaKey || event.ctrlKey || event.altKey) {
-        return;
-      }
-      if (paletteOpen) {
-        return;
-      }
-      // Allow Shift+Tab to behave normally (focus traversal backwards) so
-      // power users still have a way out of the textarea if they want.
-      if (event.shiftKey) {
-        return;
-      }
-      event.preventDefault();
-      setMode((current) => {
-        const idx = MODES.indexOf(current as Mode);
-        const nextIndex = (idx + 1 + MODES.length) % MODES.length;
-        return MODES[nextIndex]!;
+    if (embedded && params.theme) setPreviewTheme(params.theme);
+  }, [embedded, params.theme, setPreviewTheme]);
+
+  const onOpenFile = useCallback(
+    (ref: FileRef) => {
+      const baseDir = metaString(chat, "cwd") || metaString(chat, "workspace") || viewProject?.root || "";
+      host.post({
+        type: "openFile",
+        path: resolveFilePath(ref.path, baseDir),
+        ...(ref.line ? { line: ref.line } : {}),
       });
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [paletteOpen, setMode]);
+    },
+    [chat, host, viewProject?.root],
+  );
 
-  // Cmd/Ctrl + P opens the palette anywhere.
-  useEffect(() => {
-    const handler = (event: KeyboardEvent) => {
-      const isPalette =
-        (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "p";
-      if (!isPalette) {
-        return;
-      }
-      event.preventDefault();
-      setPaletteOpen((current) => !current);
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
+  // ── dialogs for sidebar actions ────────────────────────────────────
+  const onChatDeleted = useCallback(
+    (chatId: string, projectId: string | null) => {
+      store.forget(chatId);
+      if (activeChatRef.current === chatId) startDraft(projectId);
+    },
+    [startDraft, store],
+  );
+  const onProjectDeleted = useCallback((projectId: string) => {
+    setDraftProjectId((cur) => (cur === projectId ? null : cur));
   }, []);
+  const { renameChatDialog, deleteChatDialog, chatMenuItems, projectMenuItems } = useChatMenus({
+    openDialog: setDialog,
+    openChat,
+    startDraft,
+    renameChat,
+    deleteChat,
+    renameProject,
+    deleteProject,
+    onChatDeleted,
+    onProjectDeleted,
+  });
 
-  // Tool inventory is static for the lifetime of the backend process,
-  // so we fetch eagerly. If the very first attempt loses the race with
-  // the Swift launcher's services start, retry every 2s until success.
-  // Once we have data, the effect short-circuits.
-  // NOTE: ``base`` is "" (falsy!) when the GUI is served from ``/ui``;
-  // that's a valid value (use relative URLs), not "backend missing".
-  useEffect(() => {
-    if (toolsByMode) return;
-    let cancelled = false;
-    const attempt = async () => {
-      const data = await fetchTools(base);
-      if (!cancelled && data) setToolsByMode(data);
-    };
-    void attempt();
-    const handle = window.setInterval(() => void attempt(), 2000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(handle);
-    };
-  }, [base, toolsByMode]);
+  const createProjectFn = projects.createProject;
+  const handleCreateProject = useCallback(
+    async (root: string, name?: string) => {
+      const project = await createProjectFn(root, name);
+      startDraft(project.id);
+    },
+    [createProjectFn, startDraft],
+  );
 
-  // Hydrate ``MODE_COLORS`` from ``GET /modes`` once the backend responds.
-  // Keeps the GUI palette in sync with ``codeagents.core.modes._MODE_COLORS``
-  // without a deploy of the frontend. Imported lazily so the initial bundle
-  // is unchanged.
-  useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      const data = await fetchModes(base);
-      if (cancelled || !data) return;
-      const { hydrateModes } = await import("./lib/modeColors");
-      hydrateModes(data.modes);
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [base]);
+  // ── sidebar model ──────────────────────────────────────────────────
+  const liveStatus: SessionStatus | null = isRunActive(run)
+    ? pendingTool
+      ? "awaiting_approval"
+      : "running"
+    : null;
+  const statusOverrides = useMemo<Record<string, SessionStatus>>(
+    () => (activeChatId && liveStatus ? { [activeChatId]: liveStatus } : {}),
+    [activeChatId, liveStatus],
+  );
 
-  // Esc anywhere outside an open modal opens an Exit? confirmation.
-  // The dialog itself owns Esc/Enter/Arrow handling once visible (see
-  // ExitConfirm), so we only react to the *first* Esc here.
-  useEffect(() => {
-    const handler = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") {
-        return;
-      }
-      if (paletteOpen || exitOpen || planViewer || planDismiss || metricsOpen) {
-        // Sub-modals own their own Esc handling.
-        return;
-      }
-      // If the user is in the middle of a streaming reply, treat the first
-      // Esc as a stream stop (familiar terminal behaviour) and only the
-      // second Esc opens the exit dialog.
-      if (streaming) {
-        event.preventDefault();
-        stopStream();
-        return;
-      }
-      event.preventDefault();
-      setExitOpen(true);
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [
-    exitOpen,
-    metricsOpen,
-    paletteOpen,
-    planViewer,
-    planDismiss,
-    stopStream,
-    streaming,
-  ]);
+  const groups = useMemo(
+    () =>
+      buildSidebarGroups(data, {
+        activeChatId,
+        unseen,
+        collapsed: collapsedGroups,
+        statusOverrides,
+      }),
+    [activeChatId, collapsedGroups, data, statusOverrides, unseen],
+  );
+
+  const runningCount = useMemo(
+    () => groups.reduce((n, g) => n + g.running + g.awaiting, 0),
+    [groups],
+  );
+
+  const stepChat = useCallback(
+    (dir: 1 | -1) => {
+      const list = flattenVisibleChats(groups);
+      if (list.length === 0) return;
+      const idx = list.findIndex((c) => c.id === activeChatId);
+      const next = list[(idx + dir + list.length) % list.length];
+      if (next) openChat(next.id);
+    },
+    [activeChatId, groups, openChat],
+  );
+
+  const cycleMode = useCallback(() => {
+    setModeByKey((cur) => {
+      const current = cur[draftKey] ?? mode;
+      const idx = SESSION_MODES.indexOf(current);
+      return { ...cur, [draftKey]: SESSION_MODES[(idx + 1) % SESSION_MODES.length]! };
+    });
+  }, [draftKey, mode]);
 
   const handleExit = useCallback(() => {
     setExitOpen(false);
-    // Show a "shutting down" overlay so the user knows the click was
-    // accepted while the Swift launcher tears down ``ca-services``.
     setShuttingDown(true);
-    // Cut any in-flight stream so we don't fight the launcher's stop hook.
-    abortRef.current?.abort();
+    if (!bridge.quit()) window.close();
+    window.setTimeout(() => setShuttingDown(false), 6000);
+  }, [bridge]);
 
-    // Preferred path: Swift launcher's JS bridge → NSApp.terminate(nil).
-    // Fallback to window.close() for plain browser use.
-    if (typeof window !== "undefined") {
-      const bridge = (
-        window as unknown as {
-          webkit?: {
-            messageHandlers?: {
-              codeagents?: { postMessage: (data: unknown) => void };
-            };
-          };
-        }
-      ).webkit?.messageHandlers?.codeagents;
-      if (bridge && typeof bridge.postMessage === "function") {
-        bridge.postMessage({ action: "quit" });
-      } else {
-        window.close();
-      }
-    }
-    // Hard-stop fallback in case the host doesn't tear the page down. After
-    // 6s we just hide the overlay so the user can manually quit if needed.
-    window.setTimeout(() => {
-      setShuttingDown(false);
-    }, 6000);
-  }, []);
+  // ── keyboard: one global handler, silent while a modal is open ─────
+  const shortcuts = useMemo(
+    () =>
+      buildAppShortcuts({
+        paletteOpen,
+        modalOpen,
+        embedded,
+        running,
+        isComposerFocused: () =>
+          document.activeElement === composerRef.current ||
+          document.activeElement === document.body ||
+          document.activeElement === null,
+        togglePalette: () => setPaletteOpen((v) => !v),
+        newChat: () => startDraft(viewProjectId),
+        toggleSidebar: () => setSidebarCollapsed((v) => !v),
+        stepChat,
+        cycleMode,
+        cancelRun: () => void cancelRun(),
+        askExit: () => setExitOpen(true),
+      }),
+    [
+      cancelRun,
+      cycleMode,
+      embedded,
+      modalOpen,
+      paletteOpen,
+      running,
+      setSidebarCollapsed,
+      startDraft,
+      stepChat,
+      viewProjectId,
+    ],
+  );
+  useShortcuts(shortcuts, modalOpen);
 
-  const activeTitle =
-    (typeof active?.meta?.title === "string" && active.meta.title) ||
-    active?.id ||
-    "New session";
-
-  const chatCommands = useCallback((): PaletteCommand[] => {
-    if (chats.length === 0) {
-      return [{ id: "no-chats", label: "(no chats yet)", action: () => {} }];
-    }
-    return chats.map((chat) => ({
-      id: `open-${chat.id}`,
-      label: chat.title || chat.id,
-      hint: `${chat.message_count} msg`,
-      secondaryHint: "⌘D delete",
-      action: () => void openChat(chat.id),
-      onSecondary: () => {
-        if (window.confirm(`Delete chat "${chat.title || chat.id}"?`)) {
-          void handleDeleteChat(chat.id);
-        }
-      },
-    }));
-  }, [chats, handleDeleteChat, openChat]);
-
-  const themeCommands = useCallback((): PaletteCommand[] =>
-    (["dark", "light", "auto"] as const).map((candidate) => ({
-      id: `theme-${candidate}`,
-      label: candidate,
-      hint: candidate === theme.themeSetting ? "current" : undefined,
-      action: () => theme.setThemeSetting(candidate as ThemeSetting),
-    })),
-  [theme]);
-
-  const modelCommands = useCallback((): PaletteCommand[] => {
-    const items: PaletteCommand[] = [
-      {
-        id: "model-default",
-        label: "default (router decides)",
-        hint: selectedModel === "" ? "current" : undefined,
-        action: () => setSelectedModel(""),
-      },
-    ];
-    for (const model of models) {
-      const id = model.runtime_model || model.key;
-      items.push({
-        id: `model-${id}`,
-        label: model.display_name || id,
-        hint:
-          selectedModel === id
-            ? "current"
-            : model.backend
-              ? model.backend
-              : undefined,
-        action: () => setSelectedModel(id),
-      });
-    }
-    return items;
-  }, [models, selectedModel, setSelectedModel]);
-
-  const planCommands = useMemo<PaletteCommand[]>(() => {
-    const groups: { label: string; statuses: string[] }[] = [
-      { label: "Active", statuses: ["draft", "building"] },
-      { label: "Completed", statuses: ["completed"] },
-      { label: "Rejected", statuses: ["rejected"] },
-    ];
-    const cmds: PaletteCommand[] = [];
-    // Refresh-on-open by also surfacing a re-fetch action — useful while
-    // the agent edits plans in the background.
-    cmds.push({
-      id: "plans-refresh",
-      label: "Refresh plan list",
-      action: () => void refreshPlans(),
-    });
-    for (const group of groups) {
-      const inGroup = allPlans.filter((p) => group.statuses.includes(p.status));
-      if (inGroup.length === 0) continue;
-      const groupItems = inGroup.map((plan) => {
-        const done = plan.steps.filter(
-          (s) => s.status === "done" || s.status === "skipped",
-        ).length;
-        return {
-          id: `plan-${plan.id}`,
-          label: plan.title || "(untitled)",
-          hint: `${done}/${plan.steps.length} · ${plan.status}`,
-          action: () => setPlanViewer(plan),
-        } as PaletteCommand;
-      });
-      cmds.push({
-        id: `plans-group-${group.label.toLowerCase()}`,
-        label: group.label,
-        hint: `${inGroup.length}`,
-        children: () => groupItems,
-      });
-    }
-    return cmds;
-  }, [allPlans, refreshPlans]);
-
-  const paletteCommands = useMemo<PaletteCommand[]>(() => {
-    const cmds: PaletteCommand[] = [
-      {
-        id: "new-chat",
-        label: "New chat",
-        hint: "create empty session",
-        action: () => void createNewChat(),
-      },
-      {
-        id: "open-chat",
-        label: "Open chat",
-        hint: `${chats.length} saved`,
-        children: chatCommands,
-      },
-      {
-        id: "switch-model",
-        label: "Switch model",
-        hint: selectedModel || "default",
-        children: modelCommands,
-      },
-      {
-        id: "switch-theme",
-        label: "Theme",
-        hint: theme.themeSetting,
-        children: themeCommands,
-      },
-      {
-        id: "plans",
-        label: "Plans",
-        hint: `${allPlans.length} stored`,
-        children: () => planCommands,
-      },
-      {
-        id: "metrics",
-        label: "Metrics",
-        hint: "CPU / RAM / GPU / Ollama",
-        action: () => setMetricsOpen(true),
-      },
-      {
-        id: "available-tools",
-        label: "Available tools",
-        hint: toolsByMode
-          ? `${Object.keys(toolsByMode.modes).length} modes`
-          : "loading…",
-        children: () => buildToolsMenu(toolsByMode),
-      },
-      {
-        id: "reindex-workspace",
-        label: "Reindex workspace",
-        hint: "rebuild semantic search",
-        action: () => {
-          void refreshIndex(base);
+  // ── command palette ────────────────────────────────────────────────
+  const paletteCommands = useMemo(
+    () =>
+      buildPaletteCommands({
+        groups,
+        activeChatId,
+        activeTitle: title,
+        projectName: viewProject?.name ?? null,
+        mode,
+        model,
+        models,
+        themeSetting: theme.themeSetting,
+        allPlans,
+        toolsByMode,
+        reports,
+        embedded,
+        sidebarCollapsed,
+        actions: {
+          newChat: () => startDraft(viewProjectId),
+          newProject: () => setDialog({ kind: "project" }),
+          openChat,
+          setMode: (m) => setModeByKey((cur) => ({ ...cur, [draftKey]: m })),
+          setModel: (m) => {
+            setModelByKey((cur) => ({ ...cur, [draftKey]: m }));
+            if (m) setDefaultModel(m);
+          },
+          setTheme: (t) => theme.setThemeSetting(t),
+          refreshPlans: () => void refreshPlans(),
+          viewPlan: setPlanViewer,
+          openMetrics: () => setMetricsOpen(true),
+          reindex: () => void refreshIndex(base),
+          toggleSidebar: () => setSidebarCollapsed((v) => !v),
+          openReport: setActiveResearchId,
+          renameActiveChat: () => {
+            if (activeChatId) renameChatDialog(activeChatId, title);
+          },
+          deleteActiveChat: () => {
+            if (activeChatId) deleteChatDialog(activeChatId, title, chatProjectId);
+          },
         },
-      },
-    ];
-    if (active?.id) {
-      cmds.push({
-        id: "rename-chat",
-        label: "Rename current chat",
-        action: () => void handleRenameChat(),
-      });
-      cmds.push({
-        id: "delete-chat",
-        label: "Delete current chat",
-        hint: "removes from disk",
-        action: () => {
-          if (window.confirm("Delete this chat?")) {
-            void handleDeleteChat(active.id!);
-          }
-        },
-      });
-    }
-    return cmds;
-  }, [
-    active?.id,
-    allPlans.length,
-    base,
-    chatCommands,
-    chats.length,
-    createNewChat,
-    handleDeleteChat,
-    handleRenameChat,
-    mode,
-    modelCommands,
-    planCommands,
-    selectedModel,
-    theme.themeSetting,
-    themeCommands,
-    toolsByMode,
-  ]);
+      }),
+    [
+      activeChatId,
+      allPlans,
+      base,
+      chatProjectId,
+      deleteChatDialog,
+      draftKey,
+      embedded,
+      groups,
+      mode,
+      model,
+      models,
+      openChat,
+      refreshPlans,
+      renameChatDialog,
+      reports,
+      setDefaultModel,
+      setSidebarCollapsed,
+      sidebarCollapsed,
+      startDraft,
+      theme,
+      title,
+      toolsByMode,
+      viewProject,
+      viewProjectId,
+    ],
+  );
+
+  // ── render ─────────────────────────────────────────────────────────
+  const emptyState = (
+    <EmptyState
+      chatLoaded={!!chat}
+      hasChat={!!activeChatId}
+      noProjects={projects.loaded && data.projects.length === 0}
+      onNewProject={embedded ? null : () => setDialog({ kind: "project" })}
+      project={viewProject}
+    />
+  );
 
   return (
-    <div className="desktop-shell" data-mode={mode}>
-      <main className="session-shell">
-        {/* Drag strip is rendered by the native Swift launcher (a real
-            NSView with mouseDownCanMoveWindow=true). We only render chat
-            content inside the WebView. */}
-        <SessionHeader
-          activeTitle={activeTitle}
+    <div className={`app-shell${embedded ? " embedded" : ""}`} data-mode={mode}>
+      <ModeStyles version={modesVersion} />
+      {showSidebar ? (
+        <Sidebar
+          chatMenuItems={chatMenuItems}
+          connected={status.connected}
+          draftProjectId={activeChatId ? null : draftProjectId}
+          error={projects.error}
+          groups={groups}
+          healthOk={healthOk}
+          loaded={projects.loaded}
+          onCollapse={() => setSidebarCollapsed(true)}
+          onNewChat={startDraft}
+          onNewProject={() => setDialog({ kind: "project" })}
+          onOpenMenu={setMenu}
           onOpenPalette={() => setPaletteOpen(true)}
-          onStop={stopStream}
-          streaming={streaming}
+          onResize={(w) => setSidebarWidth(clampSidebarWidth(w))}
+          onSelectChat={(c) => openChat(c.id)}
+          onToggleGroup={(key) =>
+            setCollapsedGroups((cur) => ({
+              ...cur,
+              [key]: !(cur[key] ?? key === NO_PROJECT),
+            }))
+          }
+          projectMenuItems={projectMenuItems}
+          serverVersion={serverVersion}
+          width={clampSidebarWidth(sidebarWidth)}
         />
-        <div className="session-workspace">
+      ) : null}
+      <main className="main-pane">
+        <ChatHeader
+          awaiting={!!pendingTool}
+          connection={connection}
+          mode={mode}
+          model={model}
+          models={models}
+          onModeChange={(m) => setModeByKey((cur) => ({ ...cur, [draftKey]: m }))}
+          onModelChange={(m) => {
+            setModelByKey((cur) => ({ ...cur, [draftKey]: m }));
+            setDefaultModel(m);
+          }}
+          onNewChat={embedded && viewProjectId ? () => startDraft(viewProjectId) : null}
+          onRename={activeChatId ? () => renameChatDialog(activeChatId, title) : null}
+          onStop={() => void cancelRun()}
+          onToggleSidebar={() => setSidebarCollapsed(false)}
+          projectName={viewProject?.name ?? null}
+          cwd={metaString(chat, "cwd") || null}
+          projectPath={viewProject?.root || metaString(chat, "workspace") || null}
+          running={running}
+          showSidebarToggle={!embedded && sidebarCollapsed}
+          title={title}
+        />
+        <div className="chat-body">
           <PlanBanner
             building={buildingPlanId}
             onBuild={(plan) => void handleBuildPlan(plan)}
@@ -1040,100 +862,110 @@ function AppInner() {
             plans={plans}
           />
           <ChatTimeline
+            emptyState={emptyState}
             items={timelineItems}
-            onApproveTool={(decisionId) => {
-              if (pendingTool?.decision_id === decisionId) {
-                void confirmPendingTool(true);
-              }
-            }}
-            onRejectTool={(decisionId) => {
-              if (pendingTool?.decision_id === decisionId) {
-                void confirmPendingTool(false);
-              }
-            }}
+            key={activeChatId ?? `draft-${draftProjectId ?? ""}`}
+            onApproveTool={approveTool}
+            onOpenFile={embedded ? onOpenFile : undefined}
+            onRejectTool={rejectTool}
           />
         </div>
         <Composer
-          canSend={canSend}
+          canSend={!running && (input.trim().length > 0 || files.length > 0)}
+          compact={embedded}
+          disabled={!activeChatId && !draftProjectId}
           error={error}
           files={files}
           input={input}
+          inputRef={composerRef}
           mode={mode}
+          onDismissError={() => setErrorFor(draftKey, null)}
           onFilesChange={setFiles}
-          onInputChange={setInput}
-          onSend={() => void sendMessage()}
-          streaming={streaming}
+          onInputChange={(value) => setDrafts((cur) => ({ ...cur, [draftKey]: value }))}
+          onSend={() => void send()}
+          onStop={() => void cancelRun()}
+          running={running}
         />
         <StatusBar
+          budget={budget}
           healthOk={healthOk}
-          model={selectedModel || undefined}
+          model={model || undefined}
           modelLoading={
-            !!selectedModel &&
+            !!model &&
             loadedOllamaModels.length > 0 &&
-            !loadedOllamaModels.some(
-              (m) => m === selectedModel || m.startsWith(selectedModel + ":"),
-            )
+            !loadedOllamaModels.some((m) => m === model || m.startsWith(`${model}:`))
           }
           serverVersion={serverVersion}
-          streaming={streaming}
-          streamingMode={streamingMode}
-          usage={contextUsage}
-          budget={budget}
+          streaming={running}
+          streamingMode={run?.mode ?? mode}
+          usage={run?.usage ?? null}
         />
       </main>
-      <PermissionDialog
-        onApprove={() => void confirmPendingTool(true)}
-        onReject={() => void confirmPendingTool(false)}
-        pending={pendingTool}
-      />
+
+      {permissionVisible && pendingTool ? (
+        <PermissionDialog
+          chatTitle={title}
+          onApprove={() => answerTool(pendingTool.decision_id, true)}
+          onLater={() => setDismissedDecision(pendingTool.decision_id)}
+          onReject={() => answerTool(pendingTool.decision_id, false)}
+          pending={pendingTool}
+        />
+      ) : null}
       <CommandPalette
         commands={paletteCommands}
         onClose={() => setPaletteOpen(false)}
         open={paletteOpen}
       />
-      {metricsOpen ? (
-        <MetricsPanel base={base} onClose={() => setMetricsOpen(false)} />
-      ) : null}
+      {metricsOpen ? <MetricsPanel base={base} onClose={() => setMetricsOpen(false)} /> : null}
       <ExitConfirm
         onCancel={() => setExitOpen(false)}
         onExit={handleExit}
         open={exitOpen}
+        runningCount={runningCount}
       />
-      <PlanViewer
-        base={base}
-        onClose={() => setPlanViewer(null)}
-        plan={planViewer}
-      />
+      <PlanViewer base={base} onClose={() => setPlanViewer(null)} plan={planViewer} />
       <PlanDismissConfirm
         onCancel={() => setPlanDismiss(null)}
         onConfirm={(plan) => {
           setPlanDismiss(null);
-          void handleDismissPlan(plan);
+          void rejectPlan(base, plan.id)
+            .then(() => refreshPlans())
+            .catch((e: unknown) => setErrorFor(draftKey, errorText(e)));
         }}
         plan={planDismiss}
       />
-      {activeResearchId && active?.id ? (
+      {activeResearchId && activeChatId ? (
         <ResearchViewer
           base={base}
-          chatId={active.id}
-          reportId={activeResearchId}
+          chatId={activeChatId}
           onClose={() => setActiveResearchId(null)}
           onSubmitClarify={(payload) => {
-            // Send a synthetic user turn so the agent picks up the
-            // answers via submit_clarify_answers and continues the flow.
             const text =
               "skipped" in payload
                 ? `submit_clarify_answers: skipped report_id=${payload.reportId}`
                 : `Here are my clarifying answers for report ${payload.reportId}:\n${payload.answers
                     .map((a) => `- Q: ${a.question}\n  A: ${a.answer}`)
                     .join("\n")}`;
-            // Close the viewer right away so the user sees their turn
-            // land in the chat instead of staring at the now-stale form.
             setActiveResearchId(null);
-            void sendMessage(text);
+            void sendText(text);
           }}
+          reportId={activeResearchId}
         />
       ) : null}
+      {dialog?.kind === "confirm" ? (
+        <ConfirmDialog onClose={() => setDialog(null)} request={dialog.request} />
+      ) : null}
+      {dialog?.kind === "prompt" ? (
+        <PromptDialog onClose={() => setDialog(null)} request={dialog.request} />
+      ) : null}
+      {dialog?.kind === "project" ? (
+        <ProjectDialog
+          onClose={() => setDialog(null)}
+          onCreate={handleCreateProject}
+          pickFolder={canPickFolder ? bridge.pickFolder : null}
+        />
+      ) : null}
+      {menu ? <ContextMenu onClose={() => setMenu(null)} request={menu} /> : null}
       {shuttingDown ? (
         <div className="shutdown-overlay" role="alert" aria-live="assertive">
           <div className="shutdown-card">
@@ -1144,7 +976,7 @@ function AppInner() {
               <span className="dot dot-4" />
               <span className="dot dot-5" />
             </div>
-            <div className="shutdown-label">Завершаем работу…</div>
+            <div className="shutdown-label">Shutting down…</div>
           </div>
         </div>
       ) : null}

@@ -1,16 +1,88 @@
-import { useEffect, useLayoutEffect, useRef } from "react";
-import ReactMarkdown from "react-markdown";
+import {
+  createContext,
+  memo,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  type ReactNode,
+} from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { StatusIcon } from "../design-system/primitives";
+import { parseFileRef, type FileRef } from "../lib/embed";
 import { summarizeToolArgs, type TimelineItem } from "../lib/timeline";
 
 const STICK_THRESHOLD_PX = 80;
 const PIN_TOP_OFFSET_PX = 12;
 
+/** When set (embedded in VS Code / Cursor), file references in markdown and
+ *  tool cards become buttons that ask the host to open the file. */
+const OpenFileContext = createContext<((ref: FileRef) => void) | null>(null);
+
+function FileRefButton({ fileRef, children }: { fileRef: FileRef; children: ReactNode }) {
+  const open = useContext(OpenFileContext);
+  if (!open) return <>{children}</>;
+  return (
+    <button
+      className="file-ref"
+      onClick={(e) => {
+        e.preventDefault();
+        open(fileRef);
+      }}
+      title={`Open ${fileRef.path}${fileRef.line ? `:${fileRef.line}` : ""} in the editor`}
+      type="button"
+    >
+      {children}
+    </button>
+  );
+}
+
+function textOf(children: ReactNode): string {
+  if (typeof children === "string" || typeof children === "number") return String(children);
+  if (Array.isArray(children)) return children.map(textOf).join("");
+  return "";
+}
+
+const MARKDOWN_LINKS: Components = {
+  a({ href, children }) {
+    const ref = href ? parseFileRef(href) : null;
+    if (ref) return <FileRefButton fileRef={ref}>{children}</FileRefButton>;
+    return (
+      <a href={href} rel="noreferrer" target="_blank">
+        {children}
+      </a>
+    );
+  },
+};
+
+const MARKDOWN_FILE_REFS: Components = {
+  ...MARKDOWN_LINKS,
+  code({ className, children }) {
+    const text = textOf(children);
+    const ref = !className && !text.includes("\n") ? parseFileRef(text) : null;
+    if (ref) {
+      return (
+        <FileRefButton fileRef={ref}>
+          <code>{children}</code>
+        </FileRefButton>
+      );
+    }
+    return <code className={className}>{children}</code>;
+  },
+};
+
 function Markdown({ source }: { source: string }) {
+  const open = useContext(OpenFileContext);
   return (
     <div className="md">
-      <ReactMarkdown remarkPlugins={[remarkGfm]}>{source}</ReactMarkdown>
+      <ReactMarkdown
+        components={open ? MARKDOWN_FILE_REFS : MARKDOWN_LINKS}
+        remarkPlugins={[remarkGfm]}
+      >
+        {source}
+      </ReactMarkdown>
     </div>
   );
 }
@@ -29,10 +101,14 @@ export function ChatTimeline({
   items,
   onApproveTool,
   onRejectTool,
+  onOpenFile,
+  emptyState,
 }: {
   items: TimelineItem[];
   onApproveTool: (decisionId: string) => void;
   onRejectTool: (decisionId: string) => void;
+  onOpenFile?: (ref: FileRef) => void;
+  emptyState?: ReactNode;
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   // Spacer at the very bottom of the timeline. We size it imperatively so
@@ -140,30 +216,39 @@ export function ChatTimeline({
     }
   }, [items]);
 
+  const openFile = useMemo(() => onOpenFile ?? null, [onOpenFile]);
   return (
-    <div className="timeline" ref={scrollRef}>
-      {items.length === 0 ? (
-        <div className="empty-timeline">
-          <div className="empty-title">Start a session</div>
-          <p>Ask CodeAgents to inspect, edit, test, or explain this workspace.</p>
+    <OpenFileContext.Provider value={openFile}>
+      <div className="timeline" ref={scrollRef}>
+        <div className="timeline-inner">
+          {items.length === 0
+            ? (emptyState ?? (
+                <div className="empty-timeline">
+                  <div className="empty-title">Start a session</div>
+                  <p>Ask CodeAgents to inspect, edit, test, or explain this workspace.</p>
+                </div>
+              ))
+            : null}
+          {items.map((item) => (
+            <TimelineEntry
+              item={item}
+              key={item.id}
+              onApproveTool={onApproveTool}
+              onRejectTool={onRejectTool}
+            />
+          ))}
+          {/* Empty growth area beneath the chat: lets the pinned user message
+              scroll to the top edge of the viewport on short conversations. */}
+          <div className="timeline-tail" ref={tailRef} aria-hidden />
         </div>
-      ) : null}
-      {items.map((item) => (
-        <TimelineEntry
-          item={item}
-          key={item.id}
-          onApproveTool={onApproveTool}
-          onRejectTool={onRejectTool}
-        />
-      ))}
-      {/* Empty growth area beneath the chat: lets the pinned user message
-          scroll to the top edge of the viewport on short conversations. */}
-      <div className="timeline-tail" ref={tailRef} aria-hidden />
-    </div>
+      </div>
+    </OpenFileContext.Provider>
   );
 }
 
-function TimelineEntry({
+// Memoised: unchanged items keep their identity across live events, so
+// only the rows that actually changed re-render (and re-parse markdown).
+const TimelineEntry = memo(function TimelineEntry({
   item,
   onApproveTool,
   onRejectTool,
@@ -254,7 +339,7 @@ function TimelineEntry({
         </article>
       );
   }
-}
+});
 
 function ToolCard({
   item,
@@ -294,7 +379,7 @@ function ToolCard({
           }
         />
         <strong className="tool-name">{item.name}</strong>
-        {summary ? <span className="tool-summary">{summary}</span> : null}
+        {summary ? <ToolSummary summary={summary} /> : null}
         <span className="tool-meta">
           {isRunning ? "running" : item.status}
           {elapsed !== null ? ` · ${elapsed}s` : null}
@@ -321,6 +406,19 @@ function ToolCard({
       ) : null}
     </article>
   );
+}
+
+function ToolSummary({ summary }: { summary: string }) {
+  const open = useContext(OpenFileContext);
+  const ref = open ? parseFileRef(summary) : null;
+  if (ref) {
+    return (
+      <span className="tool-summary">
+        <FileRefButton fileRef={ref}>{summary}</FileRefButton>
+      </span>
+    );
+  }
+  return <span className="tool-summary">{summary}</span>;
 }
 
 function DiffCard({ diff }: { diff: NonNullable<Extract<TimelineItem, { kind: "tool" }>["diff"]> }) {

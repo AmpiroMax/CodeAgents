@@ -278,3 +278,32 @@ describe("extractDiffSummary", () => {
     expect(diff).toMatchObject({ added: 1, removed: 1 });
   });
 });
+
+describe("tool_pending", () => {
+  it("turns the announced running call into the pending card", () => {
+    let items = appendStreamRow([], { type: "tool_call_start", name: "shell", index: 0 }, 1);
+    items = appendStreamRow(items, { type: "tool_call", name: "shell", arguments: '{"command":"ls"}' }, 2);
+    items = appendStreamRow(
+      items,
+      {
+        type: "tool_pending",
+        name: "shell",
+        arguments: '{"command":"ls"}',
+        decision_id: "d1",
+        warning: "w",
+      },
+      3,
+    );
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ kind: "tool", status: "pending", decisionId: "d1", warning: "w" });
+  });
+
+  it("adds a standalone pending card when no call was announced", () => {
+    const items = appendStreamRow(
+      [],
+      { type: "tool_pending", name: "shell", arguments: "{}", decision_id: "d2" },
+      1,
+    );
+    expect(items[0]).toMatchObject({ id: "pending-d2", status: "pending" });
+  });
+});
