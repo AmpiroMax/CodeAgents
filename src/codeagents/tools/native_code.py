@@ -10,6 +10,7 @@ The actual handler implementations live in dedicated subsystem modules:
 - ``codeagents.tools.plans``           — create_plan / patch_plan / mark_step / list_plans
 - ``codeagents.tools.workspace_ctl``   — cd / change_workspace
 - ``codeagents.tools.rag``             — recall_chat / search_code
+- ``codeagents.tools.sessions``        — list_sessions / read_session / send_to_session
 
 This module only wires those handlers into the ``ToolRegistry`` and owns
 the "compact tool surface" decisions (``enabled=False`` to hide aliases
@@ -53,6 +54,7 @@ from codeagents.tools.plans import (
     patch_plan_tool,
 )
 from codeagents.tools.rag import recall_chat, search_code
+from codeagents.tools.sessions import list_sessions, read_session, send_to_session
 from codeagents.tools.shell import (
     SAFE_COMMANDS,
     conda_activate,
@@ -535,6 +537,69 @@ def register_code_tools(
             },
         ),
         handler=lambda args: list_plans_tool(workspace, args),
+    )
+
+    # Inter-session tools (Sessions API v2): see/message the other chats of
+    # this project. Whitelisted in every mode; send_to_session is PROPOSE
+    # (never needs confirmation) and therefore hidden in read-only ask mode.
+    registry.register(
+        ToolSpec(
+            name="list_sessions",
+            kind="native",
+            permission=Permission.READ_ONLY,
+            description=(
+                "List the other chat sessions (agents) of this project: chat_id, title, "
+                "status (idle/running/awaiting_approval/error), mode and a preview of the "
+                "last message. Params: none."
+            ),
+        ),
+        handler=lambda args: list_sessions(workspace, args),
+    )
+    registry.register(
+        ToolSpec(
+            name="read_session",
+            kind="native",
+            permission=Permission.READ_ONLY,
+            description=(
+                "Read the last messages (text only) of another session of this project, "
+                "e.g. to see what it found or decided. "
+                "Params: chat_id (required, from list_sessions), last_n=6."
+            ),
+            params=(
+                ParamSpec(name="chat_id", description="Target session id (from list_sessions)."),
+                ParamSpec(
+                    name="last_n",
+                    type="integer",
+                    description="How many of the latest messages to return (default 6, max 30).",
+                    required=False,
+                ),
+            ),
+        ),
+        handler=lambda args: read_session(workspace, args),
+    )
+    registry.register(
+        ToolSpec(
+            name="send_to_session",
+            kind="native",
+            permission=Permission.PROPOSE,
+            description=(
+                "Send a message to another session of this project. It lands in that "
+                "session's inbox and is shown to its agent as a user message at the start "
+                "of its next run. start=true also starts that run right away when the "
+                "session is idle. Params: chat_id (required), message (required), start=false."
+            ),
+            params=(
+                ParamSpec(name="chat_id", description="Target session id (from list_sessions)."),
+                ParamSpec(name="message", description="What to tell the other session."),
+                ParamSpec(
+                    name="start",
+                    type="boolean",
+                    description="Start a run in the target now if it is idle (default false).",
+                    required=False,
+                ),
+            ),
+        ),
+        handler=lambda args: send_to_session(workspace, args),
     )
 
     # Filesystem write tools.

@@ -2,6 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import threading
+import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -35,6 +39,47 @@ def default_chats_dir() -> Path:
     if raw:
         return Path(raw).expanduser().resolve()
     return HARDCODED_CHATS_DIR.resolve()
+
+
+# Chat ids become directory names under the chats root, so anything outside
+# this alphabet (``..``, ``/``, ``%2F``…) could escape it. Ids we mint are
+# 24 hex chars; the wider set keeps hand-made/legacy ids working.
+_CHAT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+class InvalidChatIdError(ValueError):
+    """Raised for a chat id that is not a safe single path component."""
+
+
+class ChatNotFoundError(FileNotFoundError):
+    """Raised by :meth:`ChatStore.load` when the chat does not exist."""
+
+    def __str__(self) -> str:  # stable, path-free message for API errors
+        return "chat_not_found"
+
+
+def validate_chat_id(chat_id: Any) -> str:
+    """Return ``chat_id`` if it is a safe id, else raise :class:`InvalidChatIdError`."""
+    if not isinstance(chat_id, str) or not _CHAT_ID_RE.fullmatch(chat_id):
+        raise InvalidChatIdError(f"Invalid chat id: {chat_id!r}")
+    return chat_id
+
+
+# One re-entrant lock per chat file, shared by every ChatStore instance in
+# the process (the HTTP server, background runs and agent tools each build
+# their own store over the same directory). Read-modify-write sequences —
+# run persistence, inbox delivery, renames — take it so none of them can
+# silently drop another's change.
+_CHAT_LOCKS: dict[str, threading.RLock] = {}
+_CHAT_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for(key: str) -> threading.RLock:
+    with _CHAT_LOCKS_GUARD:
+        lock = _CHAT_LOCKS.get(key)
+        if lock is None:
+            lock = _CHAT_LOCKS[key] = threading.RLock()
+        return lock
 
 
 class ChatSummary(BaseModel):
@@ -121,8 +166,18 @@ class ChatStore:
         if isinstance(meta_payload, dict):
             meta_payload.setdefault("codeagents_version", CODEAGENTS_VERSION)
             meta_payload["last_codeagents_version"] = CODEAGENTS_VERSION
-        path = self._path(chat.id)
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        path = self._path(chat.id, create=True)
+        body = json.dumps(payload, ensure_ascii=False, indent=2)
+        with self.lock(chat.id):
+            # Write-then-rename: chats are re-saved every ~1.5 s during a run
+            # while other threads list/load them, so a reader must never see
+            # a half-written file.
+            tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                tmp.write_text(body, encoding="utf-8")
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
         meta = chat.meta or {}
         _register_global(
             chat_id=chat.id,
@@ -136,15 +191,47 @@ class ChatStore:
 
     def load(self, chat_id: str) -> Chat:
         path = self._path(chat_id)
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return Chat.model_validate(raw)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError as exc:
+            raise ChatNotFoundError(chat_id) from exc
+        return Chat.model_validate(json.loads(text))
+
+    def exists(self, chat_id: str) -> bool:
+        return self._path(chat_id).is_file()
+
+    def lock(self, chat_id: str) -> threading.RLock:
+        """Process-wide lock guarding read-modify-write of one chat file."""
+        return _lock_for(str(self.root / validate_chat_id(chat_id)))
+
+    def mutate(self, chat_id: str, fn: Callable[[Chat], Chat | None]) -> Chat:
+        """Atomically load ``chat_id``, apply ``fn`` and save the result.
+
+        ``fn`` returns the new chat, or ``None`` to leave the file untouched.
+        Exceptions from ``fn`` abort without writing. Raises
+        :class:`ChatNotFoundError` if the chat does not exist.
+        """
+        with self.lock(chat_id):
+            chat = self.load(chat_id)
+            updated = fn(chat)
+            if updated is None:
+                return chat
+            self.save(updated)
+            return updated
 
     def list(self) -> list[ChatSummary]:
         summaries: list[ChatSummary] = []
-        for path in sorted(self._iter_chat_files(), key=lambda item: item.stat().st_mtime, reverse=True):
+
+        def _mtime(item: Path) -> float:
+            try:
+                return item.stat().st_mtime
+            except OSError:  # deleted between iterdir() and stat()
+                return 0.0
+
+        for path in sorted(self._iter_chat_files(), key=_mtime, reverse=True):
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, OSError):
                 continue
             meta = raw.get("meta", {})
             summaries.append(
@@ -194,18 +281,19 @@ class ChatStore:
 
         path = self._path(chat_id)
         existed = False
-        if path.exists():
-            existed = True
-            path.unlink()
-            # Drop the now-empty (or near-empty) per-chat dir + its plans.
-            chat_dir = path.parent
-            if chat_dir != self.root and chat_dir.is_dir():
-                shutil.rmtree(chat_dir, ignore_errors=True)
-        else:
-            legacy = self.root / f"{chat_id}.json"
-            if legacy.exists():
+        with self.lock(chat_id):
+            if path.exists():
                 existed = True
-                legacy.unlink(missing_ok=True)
+                path.unlink()
+                # Drop the now-empty (or near-empty) per-chat dir + its plans.
+                chat_dir = path.parent
+                if chat_dir != self.root and chat_dir.is_dir():
+                    shutil.rmtree(chat_dir, ignore_errors=True)
+            else:
+                legacy = self.root / f"{chat_id}.json"
+                if legacy.exists():
+                    existed = True
+                    legacy.unlink(missing_ok=True)
         if not existed:
             return False
         _register_global(
@@ -226,20 +314,21 @@ class ChatStore:
         meta: dict[str, Any] | None = None,
     ) -> Chat:
         """Patch ``meta`` (and optionally ``meta.title``) without rewriting messages."""
-        chat = self.load(chat_id)
-        merged = dict(chat.meta or {})
-        if meta:
-            merged.update(meta)
-        if title is not None:
-            merged["title"] = title
-        patched = Chat(
-            id=chat.id,
-            messages=chat.messages,
-            meta=merged,
-            functions=chat.functions,
-        )
-        self.save(patched)
-        return patched
+
+        def _patch(chat: Chat) -> Chat:
+            merged = dict(chat.meta or {})
+            if meta:
+                merged.update(meta)
+            if title is not None:
+                merged["title"] = title
+            return Chat(
+                id=chat.id,
+                messages=chat.messages,
+                meta=merged,
+                functions=chat.functions,
+            )
+
+        return self.mutate(chat_id, _patch)
 
     def save_assistant_reply(self, chat: Chat, answer: str) -> Chat:
         messages = [message for message in chat.messages if not _is_placeholder_message(message)]
@@ -264,7 +353,7 @@ class ChatStore:
     # filename — title-based filenames break on every rename).
     _INNER_FILENAME = "chat.json"
 
-    def _path(self, chat_id: str) -> Path:
+    def _path(self, chat_id: str, *, create: bool = False) -> Path:
         """Resolve the on-disk path for ``chat_id``.
 
         New layout: ``<root>/<chat_id>/chat.json`` (with a sibling ``plans/``
@@ -273,7 +362,11 @@ class ChatStore:
         Backward compat: if a legacy flat file ``<root>/<chat_id>.json``
         exists and the new path doesn't, migrate it transparently so old
         installs keep working without a separate migration step.
+
+        The chat folder is only created when ``create`` is set (saves), so
+        lookups of unknown ids don't litter the library with empty dirs.
         """
+        validate_chat_id(chat_id)
         new_dir = self.root / chat_id
         new_path = new_dir / self._INNER_FILENAME
         legacy_path = self.root / f"{chat_id}.json"
@@ -285,7 +378,8 @@ class ChatStore:
                 # Fall back to copy if cross-device rename fails.
                 new_path.write_bytes(legacy_path.read_bytes())
                 legacy_path.unlink(missing_ok=True)
-        new_dir.mkdir(parents=True, exist_ok=True)
+        if create:
+            new_dir.mkdir(parents=True, exist_ok=True)
         return new_path
 
     @staticmethod

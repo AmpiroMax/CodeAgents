@@ -3,17 +3,31 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import queue
+import select
 import signal
+import socket
 import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from codeagents.core.orchestrator import AgentCore
 from codeagents.core.chat_attachments import save_chat_base64_upload
-from codeagents.stores.chat import ChatStore
+from codeagents.core.sessions import ChatBusyError, set_session_host, unread_inbox_count
+from codeagents.stores.chat import ChatNotFoundError, ChatStore, validate_chat_id
+from codeagents.stores.projects import ProjectNotFoundError, ProjectStore
+from codeagents.surfaces.http.persistence import (
+    BOUNDARY_TYPES,
+    FLUSH_INTERVAL,
+    append_compact,
+    index_new_messages_async,
+    persist_client_chat,
+)
+from codeagents.surfaces.http.runs import VALID_MODES, RunManager, default_agent_pool
 from codeagents.stores.plan import (
     PlanLimitError,
     PlanNotFoundError,
@@ -30,31 +44,37 @@ from codeagents.core.stream_events import StreamErrorEvent, stream_event_to_json
 from codeagents.core.schemas import BatchInferenceRequest, Chat, InferenceRequest
 
 
-# One long-lived AgentCore per (workspace, chat): the agent's cwd, LSP
-# servers and tool state survive between messages of the same chat instead
-# of being rebuilt (and leaked) on every request.
-_AGENT_CACHE_MAX = 8
-_agent_cache: "dict[tuple[str, str], AgentCore]" = {}
-_agent_cache_lock = threading.Lock()
-
-
 def _agent_for(workspace: Path, chat_id: str) -> AgentCore:
-    root = workspace.expanduser().resolve()
-    root.mkdir(parents=True, exist_ok=True)
-    key = (str(root), chat_id or "")
-    with _agent_cache_lock:
-        agent = _agent_cache.pop(key, None)
-        if agent is None:
-            agent = AgentCore.from_workspace(root)
-        _agent_cache[key] = agent  # re-insert as most recently used
-        while len(_agent_cache) > _AGENT_CACHE_MAX:
-            oldest = next(iter(_agent_cache))
-            evicted = _agent_cache.pop(oldest)
-            try:
-                evicted.shutdown()
-            except Exception:
-                pass
-    return agent
+    """One long-lived AgentCore per (workspace, chat).
+
+    The agent's cwd, LSP servers and tool state survive between messages of
+    the same chat instead of being rebuilt (and leaked) on every request.
+    Shares the pool with server-owned runs (see :mod:`.runs`).
+    """
+    return default_agent_pool().get(workspace, chat_id)
+
+
+def chat_summary_payload(
+    *, chat_id: str, title: str, updated_at: str, meta: dict[str, Any], status: str
+) -> dict[str, Any]:
+    """``ChatSummary`` as defined in ``docs/api-sessions-v2.md``."""
+    mode = meta.get("mode")
+    return {
+        "id": chat_id,
+        "project_id": meta.get("project_id") or None,
+        "title": title,
+        "updated_at": updated_at,
+        "status": status,
+        "mode": mode if mode in VALID_MODES else "agent",
+        "last_model": meta.get("last_model") or None,
+        "inbox_unread": unread_inbox_count(meta),
+    }
+
+
+# Guards lazy creation of per-handler-class stores/managers (tests build
+# handler subclasses without going through ``serve()``). Re-entrant because
+# building the run manager also builds the project store.
+_LAZY_LOCK = threading.RLock()
 
 
 def cors_origins_from_env() -> frozenset[str]:
@@ -82,6 +102,33 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
     request_logger: ServiceRequestLogger
     allowed_cors_origins: frozenset[str] = frozenset()
     gui_static_dir: Path | None = None
+    # Sessions API v2. ``serve()`` sets both; handler subclasses built
+    # elsewhere (tests) get lazily-created ones next to their chat store.
+    project_store: ProjectStore | None = None
+    run_manager: RunManager | None = None
+    sessions_ping_interval: float = 15.0
+
+    def _projects(self) -> ProjectStore:
+        cls = type(self)
+        if cls.project_store is None:
+            with _LAZY_LOCK:
+                if cls.project_store is None:
+                    cls.project_store = ProjectStore(
+                        self.chat_store.root.parent / "projects.json"
+                    )
+        return cls.project_store
+
+    def _runs(self) -> RunManager:
+        cls = type(self)
+        if cls.run_manager is None:
+            with _LAZY_LOCK:
+                if cls.run_manager is None:
+                    cls.run_manager = RunManager(
+                        chat_store=self.chat_store,
+                        default_workspace=self.agent.workspace.root,
+                        projects=self._projects(),
+                    )
+        return cls.run_manager
 
     def _serve_gui_static(self, started: float) -> bool:
         """Serve the built SPA from ``Handler.gui_static_dir`` under ``/ui/``."""
@@ -161,7 +208,15 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             return
         from codeagents.surfaces.http.router import dispatch
 
-        if dispatch(self, self._GET_ROUTES, "GET", self.path):
+        self._payload = {}
+        try:
+            if dispatch(self, self._GET_ROUTES, "GET", self.path):
+                return
+        except (ChatNotFoundError, ProjectNotFoundError) as exc:
+            self._respond_error(HTTPStatus.NOT_FOUND, str(exc))
+            return
+        except ValueError as exc:
+            self._respond_error(HTTPStatus.BAD_REQUEST, str(exc))
             return
         self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
         self._log_request("GET", {}, 404, started, error="not_found")
@@ -370,7 +425,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
             self._log_request("GET", {}, 404, self._req_started, error="not_found")
             return
-        chat_id = tail[0]
+        chat_id = validate_chat_id(tail[0])
         from codeagents.stores.chat import default_chats_dir
         from codeagents.stores.research import ResearchStore
 
@@ -391,21 +446,256 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         self._log_request("GET", {}, 200, self._req_started)
 
     def _get_chats_list(self) -> None:
-        self._send_json(
-            {
-                "chats": [
-                    item.model_dump(mode="json", exclude_none=True)
-                    for item in self.chat_store.list()
-                ]
-            }
-        )
-        self._log_request("GET", {}, 200, self._req_started)
+        # ``?project_id=<id>`` filters to one project, ``?project_id=none``
+        # to chats without one. Items keep the legacy fields (path,
+        # message_count, meta, …) and gain the v2 ``ChatSummary`` ones.
+        wanted = (parse_qs(urlsplit(self.path).query).get("project_id") or [None])[0]
+        chats: list[dict[str, Any]] = []
+        for item in self.chat_store.list():
+            project_id = (item.meta or {}).get("project_id") or None
+            if wanted == "none" and project_id is not None:
+                continue
+            if wanted not in (None, "none") and project_id != wanted:
+                continue
+            row = item.model_dump(mode="json", exclude_none=True)
+            row.update(self._chat_summary(item))
+            chats.append(row)
+        self._respond({"chats": chats})
 
-    def _get_chat_one(self) -> None:
-        chat_id = self.path.removeprefix("/chats/").strip("/")
+    def _get_chat_one(self, chat_id: str) -> None:
         chat = self.chat_store.load(chat_id)
         self._send_json({"chat": chat.model_dump(mode="json", exclude_none=True)})
         self._log_request("GET", {}, 200, self._req_started)
+
+    # ── Sessions API v2: projects, runs, status stream ─────────────────
+
+    def _chat_summary(self, item: Any) -> dict[str, Any]:
+        return chat_summary_payload(
+            chat_id=item.id,
+            title=item.title,
+            updated_at=item.updated_at,
+            meta=item.meta or {},
+            status=self._runs().status(item.id),
+        )
+
+    def _get_projects(self) -> None:
+        store = self._projects()
+        projects = store.list()
+        if not projects:
+            # First contact: adopt the folder the server was started with.
+            store.create(self.agent.workspace.root)
+            projects = store.list()
+        self._respond({"projects": [p.to_dict() for p in projects]})
+
+    def _get_project_chats(self, project_id: str) -> None:
+        project = self._projects().get(project_id)
+        chats = [
+            self._chat_summary(item)
+            for item in self.chat_store.list()
+            if (item.meta or {}).get("project_id") == project.id
+        ]
+        self._respond({"chats": chats})
+
+    def _get_chat_events(self, chat_id: str) -> None:
+        validate_chat_id(chat_id)
+        raw_after = (parse_qs(urlsplit(self.path).query).get("after") or ["0"])[0]
+        try:
+            after = int(raw_after)
+        except ValueError:
+            raise ValueError("after must be an integer") from None
+        runs = self._runs()
+        if not runs.is_active(chat_id) and not self.chat_store.exists(chat_id):
+            raise ChatNotFoundError(chat_id)
+        self._begin_ndjson()
+        for event in runs.iter_events(chat_id, after, should_stop=self._client_gone):
+            if not self._write_ndjson(event):
+                break
+        self._log_request("GET", {}, 200, self._req_started)
+
+    def _get_sessions_stream(self) -> None:
+        runs = self._runs()
+        sub = runs.bus.subscribe()
+        interval = max(0.05, float(self.sessions_ping_interval))
+        try:
+            self._begin_ndjson()
+            # Late joiners first learn what is already busy.
+            for event in runs.status_snapshot():
+                if not self._write_ndjson(event):
+                    return
+            next_ping = time.monotonic() + interval
+            while True:
+                wait = min(1.0, max(0.0, next_ping - time.monotonic()))
+                try:
+                    event = sub.get(timeout=wait)
+                except queue.Empty:
+                    event = None
+                if event is not None:
+                    if not self._write_ndjson(event):
+                        return
+                if time.monotonic() >= next_ping:
+                    if not self._write_ndjson({"type": "ping"}):
+                        return
+                    next_ping = time.monotonic() + interval
+                elif event is None and self._client_gone():
+                    return
+        finally:
+            runs.bus.unsubscribe(sub)
+            self._log_request("GET", {}, 200, self._req_started)
+
+    def _post_projects(self) -> None:
+        payload = self._payload
+        root = payload.get("root")
+        if not isinstance(root, str) or not root.strip():
+            raise ValueError("Missing required string field: root")
+        name = payload.get("name")
+        if name is not None and not isinstance(name, str):
+            raise ValueError("name must be a string")
+        project = self._projects().create(root, name=name)
+        self._respond(project.to_dict())
+
+    def _patch_project(self, project_id: str) -> None:
+        name = self._payload.get("name")
+        store = self._projects()
+        if name is None:
+            project = store.get(project_id)
+        elif not isinstance(name, str):
+            raise ValueError("name must be a string")
+        else:
+            project = store.rename(project_id, name)
+        self._respond(project.to_dict())
+
+    def _delete_project(self, project_id: str) -> None:
+        if not self._projects().delete(project_id):
+            raise ProjectNotFoundError(project_id)
+        # Chats outlive their project; they just become project-less.
+        for item in self.chat_store.list():
+            if (item.meta or {}).get("project_id") != project_id:
+                continue
+
+            def _unlink(chat: Chat) -> Chat | None:
+                meta = dict(chat.meta or {})
+                if meta.get("project_id") != project_id:
+                    return None
+                meta.pop("project_id", None)
+                return Chat(id=chat.id, messages=chat.messages, meta=meta, functions=chat.functions)
+
+            try:
+                chat = self.chat_store.mutate(item.id, _unlink)
+            except (ChatNotFoundError, ValueError):
+                continue
+            self._publish_chat_updated(chat)
+        self._respond({"deleted": True})
+
+    def _post_project_chats(self, project_id: str) -> None:
+        project = self._projects().get(project_id)
+        payload = self._payload
+        title, mode, model = payload.get("title"), payload.get("mode"), payload.get("model")
+        if title is not None and not isinstance(title, str):
+            raise ValueError("title must be a string")
+        if mode is not None and mode not in VALID_MODES:
+            raise ValueError(f"mode must be one of {', '.join(VALID_MODES)}")
+        if model is not None and not isinstance(model, str):
+            raise ValueError("model must be a string")
+        meta: dict[str, Any] = {
+            "project_id": project.id,
+            "workspace": project.root,
+            "mode": mode or "agent",
+        }
+        if model:
+            meta["last_model"] = model
+        chat = self.chat_store.create(title=(title or "").strip() or "New chat", meta=meta)
+        self._publish_chat_updated(chat)
+        self._respond(
+            chat_summary_payload(
+                chat_id=chat.id,
+                title=str(chat.meta.get("title") or ""),
+                updated_at=str(chat.meta.get("created_at") or ""),
+                meta=chat.meta,
+                status="idle",
+            )
+        )
+
+    def _post_chat_messages(self, chat_id: str) -> None:
+        payload = self._payload
+        text = payload.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Missing required string field: text")
+        mode, model = payload.get("mode"), payload.get("model")
+        if model is not None and not isinstance(model, str):
+            raise ValueError("model must be a string")
+        try:
+            started = self._runs().start_run(
+                chat_id, text=text, mode=mode, model=model or None
+            )
+        except ChatBusyError:
+            self._respond_error(HTTPStatus.CONFLICT, "busy")
+            return
+        self._respond(started, status=HTTPStatus.ACCEPTED)
+
+    def _post_chat_cancel(self, chat_id: str) -> None:
+        validate_chat_id(chat_id)
+        self._respond({"cancelled": self._runs().cancel(chat_id)})
+
+    def _publish_chat_updated(self, chat: Chat) -> None:
+        meta = chat.meta or {}
+        self._runs().bus.publish(
+            {
+                "type": "chat_updated",
+                "chat_id": chat.id,
+                "project_id": meta.get("project_id") or None,
+                "title": meta.get("title") or "",
+            }
+        )
+
+    # ── response helpers ───────────────────────────────────────────────
+
+    def _respond(self, body: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
+        self._send_json(body, status=status)
+        self._log_request(
+            self.command, getattr(self, "_payload", {}), int(status), self._req_started
+        )
+
+    def _respond_error(self, status: HTTPStatus, error: str) -> None:
+        self._send_json({"error": error}, status=status)
+        self._log_request(
+            self.command,
+            getattr(self, "_payload", {}),
+            int(status),
+            self._req_started,
+            error=error,
+        )
+
+    def _begin_ndjson(self) -> None:
+        """Start a long-lived NDJSON response delimited by connection close."""
+        self.protocol_version = "HTTP/1.1"
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+    def _write_ndjson(self, row: dict[str, Any]) -> bool:
+        try:
+            self.wfile.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
+            self.wfile.flush()
+            return True
+        except OSError:  # BrokenPipe / ConnectionReset: the client left
+            return False
+
+    def _client_gone(self) -> bool:
+        """True once the peer closed its end (readable socket with EOF).
+
+        Lets idle streams notice a disconnect without writing to it.
+        """
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            if not readable:
+                return False
+            return self.connection.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):
+            return True
 
     def _get_plans_list(self) -> None:
         from urllib.parse import parse_qs, urlsplit
@@ -451,17 +741,24 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         self._log_request("GET", {}, 200, self._req_started)
 
     # ── POST/PATCH/DELETE ──────────────────────────────────────────────
-    # These methods still use an inline ``if/elif`` dispatch chain. They
-    # mostly route to a single endpoint (``/chat``, ``/chats/<id>``,
-    # ``/plans/<id>``) with substantial inline logic; converting them to
-    # the same router-table pattern as :meth:`do_GET` is a follow-up
-    # pass once those bodies have been extracted into helper methods.
+    # New endpoints go into the ``_POST_ROUTES`` / ``_PATCH_ROUTES`` /
+    # ``_DELETE_ROUTES`` tables at the bottom of this module (handlers read
+    # the parsed body from ``self._payload``). The older endpoints below
+    # still use an inline ``if/elif`` chain; moving them over is a
+    # follow-up once their bodies are extracted into helper methods.
 
     def do_POST(self) -> None:
+        from codeagents.surfaces.http.router import dispatch
+
         started = time.perf_counter()
+        self._req_started = started
         payload: dict[str, Any] = {}
+        self._payload = payload
         try:
             payload = self._read_json()
+            self._payload = payload
+            if dispatch(self, self._POST_ROUTES, "POST", self.path):
+                return
             if self.path == "/chat":
                 if "chat" in payload:
                     chat = Chat.model_validate(payload["chat"])
@@ -491,6 +788,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 if not isinstance(meta, dict):
                     raise ValueError("meta must be an object")
                 chat = self.chat_store.create(title=title, meta=meta)
+                self._publish_chat_updated(chat)
                 self._send_json({"chat": chat.model_dump(mode="json", exclude_none=True)})
                 self._log_request("POST", payload, 200, started)
                 return
@@ -499,6 +797,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 trimmed = self.path[len("/research/"):-len("/cancel")].strip("/").split("/")
                 if len(trimmed) == 2 and all(trimmed):
                     chat_id, report_id = trimmed
+                    validate_chat_id(chat_id)
                     from codeagents.stores.chat import default_chats_dir
                     from codeagents.stores.research import ResearchStore
 
@@ -541,6 +840,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                     model_name if isinstance(model_name, str) else None,
                 )
                 patched = self.chat_store.update_meta(chat_id, title=title)
+                self._publish_chat_updated(patched)
                 self._send_json({
                     "title": title,
                     "chat": patched.model_dump(mode="json", exclude_none=True),
@@ -593,6 +893,11 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                     or (chat.meta or {}).get("workspace")
                     or str(self.agent.workspace.root)
                 )
+                # A chat runs at most one turn at a time, whichever API
+                # started it.
+                if chat.id and self._runs().is_active(chat.id):
+                    self._respond_error(HTTPStatus.CONFLICT, "busy")
+                    return
                 agent = _agent_for(Path(str(workspace)), chat.id)
                 self._stream_ndjson(agent, chat, str(task))
                 self._log_request("POST", payload, 200, started)
@@ -700,6 +1005,8 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
             self._log_request("POST", payload, 404, started, error="not_found")
+        except (ChatNotFoundError, ProjectNotFoundError) as exc:
+            self._respond_error(HTTPStatus.NOT_FOUND, str(exc))
         except RuntimeErrorWithHint as exc:
             self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_GATEWAY)
             self._log_request("POST", payload, 502, started, error=str(exc))
@@ -708,10 +1015,17 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             self._log_request("POST", payload, 400, started, error=str(exc))
 
     def do_PATCH(self) -> None:
+        from codeagents.surfaces.http.router import dispatch
+
         started = time.perf_counter()
+        self._req_started = started
         payload: dict[str, Any] = {}
+        self._payload = payload
         try:
             payload = self._read_json()
+            self._payload = payload
+            if dispatch(self, self._PATCH_ROUTES, "PATCH", self.path):
+                return
             if self.path.startswith("/chats/"):
                 chat_id = self.path.removeprefix("/chats/").strip("/")
                 if not chat_id:
@@ -727,11 +1041,14 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                     title=title if isinstance(title, str) else None,
                     meta=meta if isinstance(meta, dict) else None,
                 )
+                self._publish_chat_updated(chat)
                 self._send_json({"chat": chat.model_dump(mode="json", exclude_none=True)})
                 self._log_request("PATCH", payload, 200, started)
                 return
             self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
             self._log_request("PATCH", payload, 404, started, error="not_found")
+        except ProjectNotFoundError as exc:
+            self._respond_error(HTTPStatus.NOT_FOUND, str(exc))
         except FileNotFoundError as exc:
             self._send_json({"error": str(exc) or "chat_not_found"}, status=HTTPStatus.NOT_FOUND)
             self._log_request("PATCH", payload, 404, started, error=str(exc))
@@ -740,8 +1057,14 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             self._log_request("PATCH", payload, 400, started, error=str(exc))
 
     def do_DELETE(self) -> None:
+        from codeagents.surfaces.http.router import dispatch
+
         started = time.perf_counter()
+        self._req_started = started
+        self._payload = {}
         try:
+            if dispatch(self, self._DELETE_ROUTES, "DELETE", self.path):
+                return
             if self.path.startswith("/plans/"):
                 plan_id = self.path.removeprefix("/plans/").strip("/")
                 if not plan_id:
@@ -758,6 +1081,8 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 chat_id = self.path.removeprefix("/chats/").strip("/")
                 if not chat_id:
                     raise ValueError("Missing chat id in path")
+                # Stop a run first; its final flush skips deleted chats.
+                self._runs().cancel(validate_chat_id(chat_id))
                 removed = self.chat_store.delete(chat_id)
                 if not removed:
                     self._send_json({"error": "chat_not_found"}, status=HTTPStatus.NOT_FOUND)
@@ -768,6 +1093,8 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
             self._log_request("DELETE", {}, 404, started, error="not_found")
+        except ProjectNotFoundError as exc:
+            self._respond_error(HTTPStatus.NOT_FOUND, str(exc))
         except ValueError as exc:
             self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
             self._log_request("DELETE", {}, 400, started, error=str(exc))
@@ -835,45 +1162,45 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/x-ndjson")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        events: list[dict[str, Any]] = []
         # Persist the chat incrementally during long agent turns so users
         # don't lose work if the client disconnects, the daemon crashes, or
-        # the agent times out. We rewrite the chat JSON file in two cases:
-        #   1. After a "boundary" event (tool_result, tool_call, notice, done)
-        #      — these mark the end of a logical block, so the snapshot is
-        #      stable and worth flushing.
-        #   2. Every CHAT_FLUSH_INTERVAL seconds during a delta/thinking
-        #      stream, so even a single very long generation is durable.
-        import time as _time
+        # the agent times out: after every "boundary" event (tool_result,
+        # tool_call, notice, done, error) and every FLUSH_INTERVAL seconds
+        # while tokens stream. ``log`` folds token runs so each flush is
+        # cheap even on very long generations.
+        log: list[dict[str, Any]] = []
+        last_flush = time.monotonic()
 
-        CHAT_FLUSH_INTERVAL = 1.5  # seconds
-        BOUNDARY_TYPES = {"tool_result", "tool_call", "notice", "done", "error"}
-        last_flush = _time.monotonic()
-
-        def _try_persist() -> None:
+        def _try_persist(*, final: bool = False) -> None:
             try:
-                self._persist_chat_from_events(chat, events, agent=agent)
+                saved, new_messages = persist_client_chat(
+                    self.chat_store, chat, log, agent=agent
+                )
             except Exception:
                 # Persistence must never break the live stream.
-                pass
+                return
+            if final and saved is not None:
+                index_new_messages_async(saved, new_messages)
+                self._publish_chat_updated(saved)
 
         try:
             for event in agent.complete_chat_stream(chat, task=task):
                 row = stream_event_to_json(event)
-                events.append(row)
+                append_compact(log, row)
                 line = json.dumps(row, ensure_ascii=False) + "\n"
                 try:
                     self.wfile.write(line.encode("utf-8"))
                     self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
-                    # Client went away — keep consuming so the agent finishes
-                    # its tool calls cleanly, and persist what we have.
-                    _try_persist()
+                    # Client went away — persist what we have. (Clients that
+                    # need turns to outlive the connection use the v2
+                    # ``POST /chats/{id}/messages`` runs instead.)
+                    _try_persist(final=True)
                     return
 
                 etype = row.get("type")
-                now = _time.monotonic()
-                if etype in BOUNDARY_TYPES or (now - last_flush) >= CHAT_FLUSH_INTERVAL:
+                now = time.monotonic()
+                if etype in BOUNDARY_TYPES or (now - last_flush) >= FLUSH_INTERVAL:
                     _try_persist()
                     last_flush = now
         except Exception as exc:
@@ -886,7 +1213,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             except Exception:
                 pass
-        _try_persist()
+        _try_persist(final=True)
 
     def _stream_metrics_ndjson(self, started: float) -> None:
         """NDJSON stream for ``GET /metrics/stream`` — one snapshot per second.
@@ -919,162 +1246,6 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             stop.set()
         self._log_request("GET", {}, 200, started)
 
-    def _persist_chat_from_events(
-        self, chat: Chat, events: list[dict[str, Any]], *, agent: AgentCore | None = None
-    ) -> None:
-        """Build Pydantic messages from stream events and save the full chat.
-
-        Consecutive delta tokens are merged into a single TextContent block.
-        Consecutive thinking tokens are merged into a single ThinkingContent block.
-        """
-        from codeagents.core.schemas import (
-            AssistantMessage,
-            FunctionCall,
-            FunctionCallContent,
-            FunctionContent,
-            FunctionMessage,
-            TextContent,
-            ThinkingContent,
-        )
-
-        new_messages: list[Any] = []
-        current_content: list[Any] = []
-        buf_thinking = ""
-        buf_text = ""
-        current_model: str | None = None
-
-        def _flush_buffers() -> None:
-            nonlocal buf_thinking, buf_text
-            if buf_thinking.strip():
-                current_content.append(ThinkingContent(thinking=buf_thinking))
-            buf_thinking = ""
-            if buf_text:
-                current_content.append(TextContent(text=buf_text))
-            buf_text = ""
-
-        def _flush_assistant() -> None:
-            _flush_buffers()
-            if current_content:
-                new_messages.append(AssistantMessage(
-                    index=len(chat.messages) + len(new_messages),
-                    content=list(current_content),
-                    model=current_model,
-                ))
-                current_content.clear()
-
-        for ev in events:
-            etype = ev.get("type")
-            if etype == "model_info":
-                current_model = ev.get("model")
-            elif etype == "thinking":
-                if buf_text:
-                    current_content.append(TextContent(text=buf_text))
-                    buf_text = ""
-                buf_thinking += ev.get("content", "")
-            elif etype == "delta":
-                if buf_thinking.strip():
-                    current_content.append(ThinkingContent(thinking=buf_thinking))
-                buf_thinking = ""
-                buf_text += ev.get("content", "")
-            elif etype == "tool_call":
-                _flush_buffers()
-                name = ev.get("name", "")
-                try:
-                    args = json.loads(ev.get("arguments", "{}"))
-                except (ValueError, TypeError):
-                    args = {}
-                call_id = ev.get("_id", "")
-                current_content.append(FunctionCallContent(
-                    function_call=FunctionCall(id=call_id, name=name, arguments=args),
-                ))
-            elif etype == "tool_result":
-                _flush_assistant()
-                new_messages.append(FunctionMessage(
-                    index=len(chat.messages) + len(new_messages),
-                    content=[FunctionContent(function=ev.get("result", ""))],
-                    name=ev.get("name"),
-                    function_call_id=ev.get("_id", ""),
-                ))
-            elif etype == "done":
-                if not current_model:
-                    current_model = ev.get("model")
-
-        _flush_assistant()
-
-        meta = dict(chat.meta or {})
-        if current_model:
-            meta["last_model"] = current_model
-        if agent is not None:
-            # Remember where this chat works so the next turn (or a server
-            # restart) resumes in the same workspace and directory.
-            meta["workspace"] = str(agent.workspace.root)
-            meta["cwd"] = str(agent.workspace.cwd)
-
-        if new_messages:
-            saved = Chat(
-                id=chat.id,
-                messages=[*chat.messages, *new_messages],
-                meta=meta,
-                functions=chat.functions,
-            )
-            self.chat_store.save(saved)
-            self._index_new_messages_async(saved, new_messages)
-
-    def _index_new_messages_async(self, chat: Chat, new_messages: list[Any]) -> None:
-        """Embed user/assistant text from ``new_messages`` into the chat RAG store.
-
-        Fire-and-forget: a worker thread does the actual embed call so the
-        HTTP stream response isn't blocked. Failures are silent — recall
-        will simply return fewer hits.
-        """
-
-        if not chat.id:
-            return
-
-        def _run() -> None:
-            try:
-                from codeagents.rag.chat_embeddings import index_pending_chat_messages
-                from codeagents.stores.chat import default_chats_dir
-                from codeagents.core.config import load_app_config
-                from codeagents.core.runtime.openai_client import OpenAICompatibleRuntime
-                from codeagents.core.schemas import (
-                    AssistantMessage,
-                    TextContent,
-                    UserMessage,
-                )
-
-                pending: list[tuple[int, str, str]] = []
-                for msg in new_messages:
-                    if not isinstance(msg, (UserMessage, AssistantMessage)):
-                        continue
-                    body_parts: list[str] = []
-                    for block in msg.content:
-                        if isinstance(block, TextContent):
-                            body_parts.append(block.text)
-                    text = "\n".join(p for p in body_parts if p).strip()
-                    if not text:
-                        continue
-                    role = "user" if isinstance(msg, UserMessage) else "assistant"
-                    pending.append((msg.index, role, text))
-                if not pending:
-                    return
-                cfg = load_app_config()
-                embedder = OpenAICompatibleRuntime(cfg.runtime)
-                chat_dir = default_chats_dir() / chat.id
-                index_pending_chat_messages(
-                    chat_dir=chat_dir,
-                    messages=pending,
-                    embedding_client=embedder,
-                    embedding_model=cfg.runtime.embedding_model,
-                )
-            except Exception:
-                # Embedding the chat is best-effort. Swallow any failure
-                # (network, missing model, OOM) so the user-facing reply is
-                # never delayed by a recall-only optimisation.
-                return
-
-        threading.Thread(target=_run, daemon=True).start()
-
     def _send_json(self, payload: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
         body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
         self.send_response(status)
@@ -1105,15 +1276,20 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         )
 
 
-# ── HTTP route table ───────────────────────────────────────────────────
-# Single source of truth for "where does GET <path> dispatch?". The
-# router walks this list in order; the first matching route wins. POST,
-# PATCH and DELETE still use an inline if/elif chain in their respective
-# ``do_*`` methods (slated for the same treatment in a follow-up pass).
+# ── HTTP route tables ──────────────────────────────────────────────────
+# Single source of truth for "where does <METHOD> <path> dispatch?". The
+# router walks each list in order; the first matching route wins, and
+# ``{param}`` segments are passed to the handler as keyword arguments.
+# POST, PATCH and DELETE fall back to the inline if/elif chains in their
+# ``do_*`` methods for the older endpoints.
 
 from codeagents.surfaces.http.router import Route as _Route  # noqa: E402
 
 AgentRequestHandler._GET_ROUTES = (  # type: ignore[attr-defined]
+    _Route("GET", "_get_projects", path="/projects"),
+    _Route("GET", "_get_project_chats", pattern="/projects/{project_id}/chats"),
+    _Route("GET", "_get_sessions_stream", path="/sessions/stream"),
+    _Route("GET", "_get_chat_events", pattern="/chats/{chat_id}/events"),
     _Route("GET", "_get_health", path="/health"),
     _Route("GET", "_get_version", path="/version"),
     _Route("GET", "_get_models", path="/models"),
@@ -1128,9 +1304,24 @@ AgentRequestHandler._GET_ROUTES = (  # type: ignore[attr-defined]
     _Route("GET", "_get_budget_preview", prefix="/budget/preview"),
     _Route("GET", "_get_research", prefix="/research/"),
     _Route("GET", "_get_chats_list", path="/chats"),
-    _Route("GET", "_get_chat_one", prefix="/chats/"),
+    _Route("GET", "_get_chat_one", pattern="/chats/{chat_id}"),
     _Route("GET", "_get_plans_list", path="/plans"),
     _Route("GET", "_get_plan_one", prefix="/plans/"),
+)
+
+AgentRequestHandler._POST_ROUTES = (  # type: ignore[attr-defined]
+    _Route("POST", "_post_projects", path="/projects"),
+    _Route("POST", "_post_project_chats", pattern="/projects/{project_id}/chats"),
+    _Route("POST", "_post_chat_messages", pattern="/chats/{chat_id}/messages"),
+    _Route("POST", "_post_chat_cancel", pattern="/chats/{chat_id}/cancel"),
+)
+
+AgentRequestHandler._PATCH_ROUTES = (  # type: ignore[attr-defined]
+    _Route("PATCH", "_patch_project", pattern="/projects/{project_id}"),
+)
+
+AgentRequestHandler._DELETE_ROUTES = (  # type: ignore[attr-defined]
+    _Route("DELETE", "_delete_project", pattern="/projects/{project_id}"),
 )
 
 
@@ -1159,6 +1350,16 @@ def serve(
     Handler.plan_store = PlanStore.global_default()
     Handler.request_logger = ServiceRequestLogger()
     Handler.allowed_cors_origins = cors_origins_from_env()
+    # Sessions API v2: projects.json sits next to the chat library; the run
+    # manager owns background agent runs and is exposed to the agents'
+    # inter-session tools through the process-global session host hook.
+    Handler.project_store = ProjectStore.global_default()
+    Handler.run_manager = RunManager(
+        chat_store=Handler.chat_store,
+        default_workspace=agent.workspace.root,
+        projects=Handler.project_store,
+    )
+    set_session_host(Handler.run_manager)
     gui_path: Path | None = gui_dir
     if gui_path is None and os.environ.get("CODEAGENTS_GUI_DIR"):
         gui_path = Path(os.environ["CODEAGENTS_GUI_DIR"])
@@ -1216,6 +1417,9 @@ def serve(
     try:
         server.serve_forever()
     finally:
+        # Cancel in-flight runs so their final flush lands on disk.
+        Handler.run_manager.shutdown(timeout=3.0)
+        set_session_host(None)
         server.server_close()
         signal.signal(signal.SIGINT, previous_sigint)
         signal.signal(signal.SIGTERM, previous_sigterm)

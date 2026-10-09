@@ -3,6 +3,7 @@
 Each module owns one storage surface:
 
 * :mod:`codeagents.stores.chat` — chat sessions on disk.
+* :mod:`codeagents.stores.projects` — projects (named working dirs grouping chats).
 * :mod:`codeagents.stores.plan` — task plans.
 * :mod:`codeagents.stores.research` — deep-research reports.
 * :mod:`codeagents.stores.kg` — knowledge graph + Leiden communities.
@@ -19,6 +20,7 @@ from codeagents.stores.plan import (
     PlanSummary,
     default_plans_dir,
 )
+from codeagents.stores.projects import Project, ProjectNotFoundError, ProjectStore
 from codeagents.stores.research import ResearchReport, ResearchSection, ResearchStore
 
 __all__ = [
@@ -33,6 +35,9 @@ __all__ = [
     "PlanStep",
     "PlanStore",
     "PlanSummary",
+    "Project",
+    "ProjectNotFoundError",
+    "ProjectStore",
     "Relation",
     "ResearchReport",
     "ResearchSection",
