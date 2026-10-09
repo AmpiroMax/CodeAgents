@@ -117,7 +117,9 @@ A `ping` is sent every 15 s.
 ## Inter-session tools (agent-facing)
 
 Native tools available to the model in all modes. They only see sessions of
-the **same project**.
+the **same project**. (Exception: `send_to_session` is a `propose`-level
+tool and ask mode only allows `read_only` tools, so in ask mode the model
+gets `list_sessions` / `read_session` only — see the backend notes below.)
 
 - `list_sessions()` → `[{chat_id, title, status, mode, last_message_preview}]`
 - `read_session(chat_id, last_n = 6)` → the last messages of another session
@@ -136,3 +138,87 @@ sidebar, the given chat open. Inside an iframe the GUI talks to its host with
 
 - GUI → host: `{type: "openFile", path, line?}`, `{type: "ready"}`.
 - Host → GUI: `{type: "insertText", text}` (append to the composer).
+
+## Backend implementation notes
+
+How the backend (`surfaces/http/runs.py`, `stores/projects.py`,
+`tools/sessions.py`) fills in details the contract above leaves open. All
+of it is additive; nothing above changed shape.
+
+### Deviations
+
+- **`send_to_session` is not offered in ask mode.** It is a `propose` tool
+  (it can start runs elsewhere) and ask mode's permission filter is
+  `read_only` only. `list_sessions` / `read_session` are in all four modes;
+  `send_to_session` in agent, plan and research.
+- **`POST /projects` requires an absolute `root`** (after `~` expansion);
+  a relative path is a `400`.
+
+### Errors
+
+| Status | Body | When |
+|---|---|---|
+| 400 | `{error: "<message>"}` | bad body/query; chat id not matching `^[A-Za-z0-9_-]{1,64}$` (percent-decoded first — this also closes path traversal) |
+| 404 | `{error: "chat_not_found"}` / `{error: "project_not_found"}` | unknown id |
+| 409 | `{error: "busy"}` | run already active (also returned by the legacy `POST /chat/stream` for a chat with an active v2 run) |
+
+### Runs and the event stream
+
+- `seq` is per chat and restarts at 0 when the server restarts. A cursor
+  greater than the server's latest `seq` is treated as stale: a running
+  chat replays its current run from `run_start`, an idle one answers
+  `idle`.
+- If `after` points inside the *previous* run (the client missed its end),
+  the stream replays that run's tail and closes after its `run_end`;
+  reconnect with the new cursor to get the next run. `after=0` (or a cursor
+  before the buffer) always means "the current or most recent run".
+- Buffer: the current and the previous run, at most 20 000 events per chat
+  (oldest dropped first; `run_start` is always kept, so a replay may have a
+  gap after it — the persisted chat is complete). Only the 32 most recently
+  finished idle chats keep a buffer; older ones answer `idle`.
+- `run_start` may carry `inbox: [{from_chat_id, from_title, text}]` when
+  unread inbox messages were delivered at the start of this run. They are
+  stored as user messages *before* the new user message, each with
+  `content[0].meta.inbox = {from_chat_id, from_title, ts}` so a UI can style
+  them. A run started by `send_to_session(start=true)` has no user message
+  of its own; its `user_text` is the formatted inbox message.
+- `run_end.status` is `error` when the agent loop raised or ended with
+  `done.stop_reason == "error"`; the session stays `error` until its next
+  run starts. `awaiting_approval` lasts from a `tool_pending` event to the
+  next event.
+- Cancel is honoured at the run's next event (the agent generator is then
+  closed). A pending tool approval is rejected immediately; a long tool
+  call (e.g. `bash`) finishes first. `{cancelled: true}` means an active run
+  was asked to stop; its `run_end` follows.
+- The chat is persisted during the run (after tool calls/results, notices,
+  errors and at least every 1.5 s while tokens stream) and once more just
+  before `run_end`, so reloading `GET /chats/{id}` after `run_end` is
+  always complete. Meta edits made mid-run (rename, inbox) are kept.
+- NDJSON streams are delimited by connection close (`Connection: close`).
+
+### Status stream
+
+- On connect, `/sessions/stream` first sends one `session_status` per
+  session that is not `idle`.
+- `chat_updated` is sent on chat creation, rename / meta patch, title
+  generation, run start (user message appended) and run end. `inbox`
+  previews are at most 160 characters.
+
+### Inter-session tools
+
+- Scope: the caller's `meta.project_id`; a chat without a project sees the
+  other project-less chats whose `meta.workspace` is the same directory.
+  The caller itself is not listed; chats of other projects look missing.
+- Results (tools return objects; errors are `{error, message_to_model}`):
+  - `list_sessions` → `{current_chat_id, project_id, sessions: [{chat_id, title, status, mode, last_message_preview}]}`
+    (newest first, at most 50).
+  - `read_session` → `{chat_id, title, status, total_messages, messages: [{role, text}]}`;
+    `last_n` is clamped to 1…30, each text to 1 500 characters; assistant
+    turns that only called tools read `"[called tools: a, b]"`.
+  - `send_to_session` → `{chat_id, status: "queued" | "started", started, run_id?, note?}`.
+    A busy target keeps the message queued (`note` says so). Without a
+    running server, `start: true` returns `{error: "no_server"}` and queues
+    nothing. Messages are capped at 8 000 characters.
+- The inbox lives in the target chat's `meta.inbox` as
+  `[{from_chat_id, from_title, text, ts, read}]`; read items are pruned to
+  the last 20. `ChatSummary.inbox_unread` counts the unread ones.
