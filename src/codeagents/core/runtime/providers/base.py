@@ -10,16 +10,24 @@ normalized event stream the agent loop consumes::
     {"type": "tool_call", "name": str, "arguments": str}   # JSON string
     {"type": "context_usage", "prompt_tokens": int, "completion_tokens": int,
      "total_tokens": int, "context_window": int}
+    {"type": "notice", "level": "info" | "warn", "message": str}
     {"type": "error", "message": str}
     {"type": "done"}
 
 Errors inside a stream are yielded, never raised; non-streaming calls raise
 :class:`RuntimeErrorWithHint`.
+
+Audio: messages may carry ``input_audio`` *reference* parts (see
+:mod:`codeagents.core.audio`). Every adapter passes its messages through
+:meth:`BaseProvider._prepare_audio`, which turns them into base64 WAV parts
+for models that can listen (:meth:`BaseProvider.audio_caps`) and into text
+placeholders for the rest.
 """
 
 from __future__ import annotations
 
 import json
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -27,6 +35,14 @@ from collections.abc import Generator
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
+from codeagents.core.audio import (
+    AudioCaps,
+    AudioReport,
+    has_audio_refs,
+    materialize_audio,
+    redact_audio_payload,
+    resolve_audio_caps,
+)
 from codeagents.core.config import ModelProfile, ProviderConfig
 from codeagents.core.schemas import (
     AssistantMessage,
@@ -91,6 +107,8 @@ class Provider(Protocol):
     def context_window_hint(self, model: ModelProfile) -> int | None: ...
 
     def health(self) -> dict[str, Any]: ...
+
+    def audio_caps(self, model: ModelProfile) -> AudioCaps: ...
 
 
 # ── shared helpers ──────────────────────────────────────────────────────
@@ -273,10 +291,16 @@ class BaseProvider:
 
     kind = "base"
 
+    # How long an audio capability answer is trusted (seconds).
+    AUDIO_CAPS_TTL = 300.0
+    AUDIO_CAPS_RETRY_TTL = 30.0  # runtime could not tell (unreachable, …)
+
     def __init__(self, config: ProviderConfig) -> None:
         self.config = config
         self.opener = make_opener(config)
         self.logger = RuntimeRequestLogger()
+        self._audio_cache: dict[tuple[str, tuple[str, ...]], tuple[float, AudioCaps]] = {}
+        self._audio_lock = threading.Lock()
 
     @property
     def id(self) -> str:
@@ -323,7 +347,7 @@ class BaseProvider:
                 RuntimeRequestLogEntry(
                     runtime_url=self.config.base_url,
                     model=model,
-                    payload=payload,
+                    payload=redact_audio_payload(payload),
                     response=response,
                     error=error,
                     elapsed_ms=(time.perf_counter() - started) * 1000,
@@ -453,6 +477,87 @@ class BaseProvider:
             "models": models,
             "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
         }
+
+    # Audio ─────────────────────────────────────────────────────────────
+
+    def reported_audio(self, model_name: str) -> bool | None:
+        """Whether the runtime says ``model_name`` accepts audio; None = can't tell.
+
+        ``quirks.audio_in = true|false`` answers for every model of the
+        provider; adapters add runtime probes (Ollama ``/api/show``,
+        llama-server ``/props``).
+        """
+        flag = self.quirks.get("audio_in")
+        return flag if isinstance(flag, bool) else None
+
+    def audio_caps(self, model: ModelProfile) -> AudioCaps:
+        """Can ``model`` listen, and its per-clip limit (cached).
+
+        Precedence: ``[models.x] caps = ["audio_in"]`` → what the runtime
+        reports → the family table in :mod:`codeagents.core.audio` → no.
+        """
+        declared = tuple(getattr(model, "caps", ()) or ())
+        key = (model.name, declared)
+        now = time.monotonic()
+        with self._audio_lock:
+            hit = self._audio_cache.get(key)
+            if hit is not None and hit[0] > now:
+                return hit[1]
+        reported: bool | None = None
+        if "audio_in" not in declared:
+            try:
+                reported = self.reported_audio(model.name)
+            except Exception:
+                reported = None
+        caps = resolve_audio_caps(model.name, declared=declared, reported=reported)
+        settled = reported is not None or caps.source == "config"
+        ttl = self.AUDIO_CAPS_TTL if settled else self.AUDIO_CAPS_RETRY_TTL
+        with self._audio_lock:
+            self._audio_cache[key] = (now + ttl, caps)
+        return caps
+
+    def supports_audio(self, model: ModelProfile) -> bool:
+        return self.audio_caps(model).can_listen
+
+    def _prepare_audio(
+        self, model: ModelProfile, messages: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], AudioReport]:
+        """Materialize audio reference parts for ``model`` (no-op without them)."""
+        if not has_audio_refs(messages):
+            return messages, AudioReport()
+        return materialize_audio(messages, self.audio_caps(model))
+
+    def _audio_notice(self, model: ModelProfile, report: AudioReport) -> list[dict[str, Any]]:
+        message = report.notice(model.name)
+        return [{"type": "notice", "level": "warn", "message": message}] if message else []
+
+    def _ollama_reports_audio(self, root: str, model_name: str) -> bool | None:
+        """Ollama ``POST /api/show`` → ``"audio" in capabilities`` (reads the
+        manifest only; never loads the model)."""
+        try:
+            request = self._request(f"{root}/api/show", {"model": model_name})
+            with self.opener.open(request, timeout=5) as response:
+                raw = json.loads(response.read().decode("utf-8"))
+        except Exception:
+            return None
+        if not isinstance(raw, dict) or raw.get("error"):
+            return None
+        capabilities = raw.get("capabilities")
+        if isinstance(capabilities, list):
+            return "audio" in capabilities
+        # Builds that predate capability reporting predate audio input too.
+        return False
+
+    def _llama_server_reports_audio(self, root: str) -> bool | None:
+        """llama-server ``GET /props`` → ``modalities.audio``."""
+        try:
+            raw = self._get_json(f"{root}/props", timeout=3)
+        except Exception:
+            return None
+        modalities = raw.get("modalities") if isinstance(raw, dict) else None
+        if isinstance(modalities, dict) and "audio" in modalities:
+            return bool(modalities["audio"])
+        return None
 
     def _http_error_message(self, exc: urllib.error.HTTPError) -> str:
         try:

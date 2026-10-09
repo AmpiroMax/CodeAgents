@@ -35,6 +35,7 @@ class ModelRouter:
                 temperature=base.temperature,
                 notes=f"Direct model via provider '{provider}': {name}",
                 provider=provider,
+                caps=self._declared_caps(name),
             )
         # A profile's runtime name pinned to a non-default provider (the GUI
         # may send the name instead of the profile key).
@@ -50,4 +51,13 @@ class ModelRouter:
             context_tokens=base.context_tokens,
             temperature=base.temperature,
             notes=f"Direct Ollama model: {task}",
+            caps=self._declared_caps(task),
         )
+
+    def _declared_caps(self, name: str) -> tuple[str, ...]:
+        """``caps`` of a configured profile with this runtime name (the GUI
+        may send the name instead of the profile key)."""
+        for profile in self.config.models.values():
+            if profile.name == name and profile.caps:
+                return profile.caps
+        return ()

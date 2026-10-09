@@ -1,6 +1,7 @@
 # Inference Gateway presets — copy the tables you need into config/models.toml.
 #
 # Every model profile may name a provider:   [models.x] provider = "<id>"
+# …and declare capabilities the runtime can't report: [models.x] caps = ["audio_in"]
 # Raw model names may carry one as a prefix:  "openrouter/meta/muse-spark-1.3"
 #   (split on the FIRST slash, only when the prefix is a configured id).
 # Models without a provider use [runtime] — exposed as provider id "default" —
@@ -28,6 +29,8 @@
 #     stream_usage         false = don't send stream_options.include_usage
 #     context_window       window to budget for (cloud default: the profile's context_tokens)
 #     extra_body           table merged into every request body
+#     audio_in             true | false: every model of the provider does / doesn't take audio
+#                          (default: detected — Ollama /api/show, llama-server /props; docs/audio.md)
 #     ollama:    think, think_levels, max_num_ctx, options = { num_gpu = .. }
 #     anthropic: anthropic_version, max_tokens, prompt_cache, thinking ("off"|"adaptive"|"enabled"),
 #                thinking_budget

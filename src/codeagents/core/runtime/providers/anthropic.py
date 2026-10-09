@@ -16,6 +16,9 @@ Provider quirks:
   ``thinking_budget`` sets ``budget_tokens`` for ``"enabled"``. Signed thinking
   blocks are replayed before the matching ``tool_use`` so tool loops work.
 * ``context_window`` — window to report (else the profile's context_tokens).
+
+The Messages API has no audio input: recordings are sent as text
+placeholders (``[audio attachment: … — this model cannot listen to audio]``).
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ from collections.abc import Generator
 from typing import Any
 from urllib.parse import urlparse
 
+from codeagents.core.audio import AudioCaps
 from codeagents.core.budget.params import load_params
 from codeagents.core.config import ModelProfile
 from codeagents.core.runtime.providers.base import (
@@ -109,6 +113,7 @@ class AnthropicProvider(BaseProvider):
         tool_schemas: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         params = load_params(model.name, default_temperature=model.temperature)
+        messages, _ = self._prepare_audio(model, messages)
         system_text, converted = convert_messages(messages, thinking_lookup=self._lookup_thinking)
         tools = convert_tools(tool_schemas)
         limit = max_tokens
@@ -154,6 +159,10 @@ class AnthropicProvider(BaseProvider):
             payload.update(extra)
         return payload
 
+    def audio_caps(self, model: ModelProfile) -> AudioCaps:
+        # No audio input in the Messages API, whatever the model profile says.
+        return AudioCaps(False, None, "provider")
+
     # Thinking replay ───────────────────────────────────────────────────
 
     def _remember_thinking(self, tool_calls: list[dict[str, Any]], blocks: list[dict[str, Any]]) -> None:
@@ -186,14 +195,16 @@ class AnthropicProvider(BaseProvider):
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
     ) -> Generator[dict[str, Any], None, None]:
+        messages, audio = self._prepare_audio(model, resolve_messages(chat, messages))
         payload = self.build_payload(
             model=model,
-            messages=resolve_messages(chat, messages),
+            messages=messages,
             temperature=temperature,
             max_tokens=max_tokens,
             reasoning_effort=reasoning_effort,
             tool_schemas=resolve_tool_schemas(tools, tool_schemas),
         )
+        yield from self._audio_notice(model, audio)
         request = self._request(f"{self._api_root}/messages", payload)
         started = time.perf_counter()
         try:
@@ -546,6 +557,10 @@ def _content_blocks(content: Any) -> list[dict[str, Any]]:
                 )
             else:
                 blocks.append({"type": "image", "source": {"type": "url", "url": url}})
+        elif part.get("type") == "input_audio":
+            blocks.append(
+                {"type": "text", "text": "[audio attachment — this model cannot listen to audio]"}
+            )
     return blocks
 
 
