@@ -184,6 +184,41 @@ def _elide_old_context(
     return saved
 
 
+def _parse_text_tool_calls(text: str, allowed: set[str]) -> list[dict[str, str]]:
+    """Recover tool calls a model wrote as plain text.
+
+    Smaller local models (and some chat templates) emit
+    ``{"name": "write_file", "arguments": {...}}`` — bare, in ```json fences
+    or inside ``<tool_call>`` tags — instead of structured ``tool_calls``.
+    Only objects naming an allowed tool are accepted.
+    """
+    decoder = json.JSONDecoder()
+    calls: list[dict[str, str]] = []
+    pos = 0
+    while True:
+        start = text.find("{", pos)
+        if start == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except ValueError:
+            pos = start + 1
+            continue
+        pos = end
+        if not isinstance(obj, dict):
+            continue
+        name = obj.get("name")
+        args = obj.get("arguments", obj.get("parameters", {}))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                continue
+        if isinstance(name, str) and name in allowed and isinstance(args, dict):
+            calls.append({"name": name, "arguments": json.dumps(args, ensure_ascii=False)})
+    return calls
+
+
 @functools.lru_cache(maxsize=1)
 def _toolchain_summary() -> str:
     """Versions of common dev tools, probed once per process."""
@@ -469,6 +504,27 @@ class AgentCore:
                     msg = str(event.get("message", ""))
                     stream_error_msg = msg
                     yield StreamErrorEvent(message=msg)
+
+            if not collected_tool_calls and full_content and '"name"' in full_content:
+                recovered = _parse_text_tool_calls(full_content, allowed_tool_names)
+                if recovered:
+                    yield StreamNoticeEvent(
+                        level="info",
+                        message=(
+                            f"model wrote {len(recovered)} tool call(s) as text — "
+                            "executing them as structured calls."
+                        ),
+                    )
+                    for call in recovered:
+                        call["_id"] = f"call_{uuid.uuid4().hex[:16]}"
+                        collected_tool_calls.append(call)
+                        yield StreamToolCallEvent(
+                            name=call["name"],
+                            arguments=call["arguments"],
+                            tool_call_id=call["_id"],
+                        )
+                    # The JSON was the call, not prose for the transcript.
+                    full_content = ""
 
             # Recover from runtime-level errors (most importantly HTTP 500
             # "model produced invalid JSON in a tool call") by feeding the

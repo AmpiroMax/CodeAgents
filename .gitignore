@@ -12,3 +12,5 @@ target/
 .codeagents/
 config/local*.toml
 thirdparty/
+# Agent benchmark outputs (scripts/agent_bench.py)
+bench_runs/

@@ -174,3 +174,17 @@ def test_unknown_tool_is_rejected_at_dispatch(tmp_path: Path, monkeypatch) -> No
     ]
     assert len(results) == 1
     assert "unknown_tool" in results[0].result
+
+
+def test_text_tool_calls_are_recovered() -> None:
+    from codeagents.core.orchestrator import _parse_text_tool_calls
+
+    text = (
+        'Sure.\n```json\n{"name": "write_file", "arguments": {"path": "a.js", "content": "x"}}\n```\n'
+        '<tool_call>{"name": "bash", "arguments": "{\\"command\\": \\"ls\\"}"}</tool_call>\n'
+        '{"name": "not_a_tool", "arguments": {}}'
+    )
+    calls = _parse_text_tool_calls(text, {"write_file", "bash"})
+    assert [c["name"] for c in calls] == ["write_file", "bash"]
+    assert json.loads(calls[0]["arguments"]) == {"path": "a.js", "content": "x"}
+    assert json.loads(calls[1]["arguments"]) == {"command": "ls"}
