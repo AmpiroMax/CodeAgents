@@ -1,5 +1,8 @@
-use crate::api::{ApiClient, ChatMessage, ContentBlock, StreamEvent, ToolInfo};
-use anyhow::{Context, Result};
+use crate::api::{
+    ApiClient, ChatMessage, ContentBlock, HttpError, StreamEvent, ToolInfo, is_busy,
+    is_missing_route,
+};
+use anyhow::{Context, Result, bail};
 use crossterm::{
     event::{
         self, Event, KeyCode, KeyEvent, KeyModifiers, KeyboardEnhancementFlags,
@@ -22,7 +25,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver},
+        mpsc::{self, Receiver, Sender},
     },
     thread,
     time::Duration,
@@ -200,8 +203,56 @@ struct ChatLine {
     collapsed: bool,
 }
 
+/// Messages from the background thread that sends a prompt and follows the run.
+enum WorkerMsg {
+    /// A chat was created on the server for this (new) conversation.
+    ChatCreated {
+        chat_id: String,
+        title: String,
+        v2: bool,
+    },
+    /// Which API the server speaks, learned from the first request.
+    Flavor {
+        v2: bool,
+    },
+    Event(StreamEvent),
+    /// The event stream dropped mid-run; reconnecting with `after=<seq>`.
+    Reconnecting {
+        attempt: u32,
+    },
+    /// The worker is done; `error` is set if it failed.
+    Finished {
+        error: Option<String>,
+    },
+}
+
+/// Everything the worker thread needs to send one prompt.
+struct SendJob {
+    api: ApiClient,
+    chat_id: Option<String>,
+    title: String,
+    cwd: String,
+    model: String,
+    text: String,
+    /// `Some(false)`: the server is known to lack the Sessions API v2.
+    api_v2: Option<bool>,
+    /// History for the legacy `/chat/stream` endpoint only.
+    legacy_history: Vec<ChatMessage>,
+    detach: Arc<AtomicBool>,
+}
+
+const MAX_STREAM_RECONNECTS: u32 = 5;
+
 struct PendingResponse {
-    receiver: Receiver<StreamEvent>,
+    receiver: Receiver<WorkerMsg>,
+    /// Server-owned run (Sessions API v2) rather than the legacy stream.
+    v2: bool,
+    /// Stop was requested via `POST /chats/{id}/cancel`; waiting for `run_end`.
+    stop_requested: bool,
+    /// Status line to show once the run ends (from the `done` event).
+    done_status: Option<String>,
+    /// Stream events received for this prompt.
+    events_seen: usize,
     /// Currently open assistant-text block (for appending Delta chunks).
     /// Reset to None whenever the role flips to thinking / tool / notice so
     /// the next Delta starts a fresh block right after.
@@ -214,7 +265,8 @@ struct PendingResponse {
     tool_args: std::collections::HashMap<u32, String>,
     /// Tool name per tool index.
     tool_names: std::collections::HashMap<u32, String>,
-    cancelled: Arc<AtomicBool>,
+    /// Tells the worker to stop reading and forward nothing more.
+    detach: Arc<AtomicBool>,
     /// When the stream started (for elapsed-time heartbeat in status bar).
     started_at: std::time::Instant,
     /// Last time we observed any event (for "still working" indicator).
@@ -246,6 +298,10 @@ pub struct TuiApp {
     show_overview: bool,
     thinking_collapsed_global: bool,
     cached_tools: Vec<ToolInfo>,
+    /// Whether the server has the Sessions API v2 (`None` until known).
+    api_v2: Option<bool>,
+    /// Last `context_usage`: (prompt tokens, context window).
+    context_usage: Option<(u64, u64)>,
 }
 
 impl TuiApp {
@@ -278,8 +334,15 @@ impl TuiApp {
             show_overview: false,
             thinking_collapsed_global: false,
             cached_tools,
+            api_v2: None,
+            context_usage: None,
         };
         Ok(app)
+    }
+
+    /// Record whether the server speaks the Sessions API v2.
+    pub fn set_api_v2(&mut self, v2: bool) {
+        self.api_v2 = Some(v2);
     }
 
     pub fn set_chat(&mut self, chat_id: String, title: String) {
@@ -364,7 +427,7 @@ impl TuiApp {
             }
             match event::read()? {
                 Event::Key(key) => {
-                    if self.handle_key(key)? {
+                    if self.on_key(key) {
                         break;
                     }
                 }
@@ -676,6 +739,13 @@ impl TuiApp {
         if let Some(hb) = heartbeat {
             spans.push(Span::styled(hb, Style::default().fg(Color::Yellow)));
         }
+        if let Some((used, window)) = self.context_usage {
+            spans.push(Span::styled(" │ ", Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(
+                format_context_usage(used, window),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
         spans.extend([
             Span::styled(scroll_hint, Style::default().fg(Color::Yellow)),
             Span::styled(" │ ", Style::default().fg(Color::DarkGray)),
@@ -835,31 +905,84 @@ impl TuiApp {
 
     // ─── Keyboard ───────────────────────────────────────────────────
 
+    /// Stop the current response. On the v2 API the first press asks the
+    /// server to cancel the run and keeps following it until `run_end`; a
+    /// second press (or the legacy API) detaches immediately.
     fn stop_generation(&mut self) {
-        if let Some(pending) = self.pending_response.take() {
-            pending.cancelled.store(true, Ordering::Relaxed);
-            while pending.receiver.try_recv().is_ok() {}
-            // Append [stopped] to whichever block is currently open. If none
-            // is open (e.g. stream cut between blocks), push a fresh marker.
-            if let Some(idx) = pending.assistant_index {
-                if let Some(line) = self.transcript.get_mut(idx) {
-                    if line.text.is_empty() {
-                        line.text = "[stopped]".into();
-                    } else {
-                        line.text.push_str("\n\n[stopped]");
+        let Some(pending) = self.pending_response.as_mut() else {
+            return;
+        };
+        // Before the first answer we don't know the flavour yet: try v2.
+        let maybe_v2 = pending.v2 || self.api_v2.is_none();
+        if maybe_v2 && !pending.stop_requested {
+            pending.stop_requested = true;
+            if let Some(chat_id) = self.chat_id.clone() {
+                match self.api.cancel_chat(&chat_id) {
+                    Ok(true) => {
+                        self.status = "stopping…".into();
+                        self.push_system(
+                            "Stop requested — the run ends after its current step \
+                             (press s / Ctrl+S again to detach now).",
+                        );
+                        return;
                     }
+                    // Nothing active on the server (or an old server): detach.
+                    Ok(false) => {}
+                    Err(err) if is_missing_route(&err) => {}
+                    Err(err) => self.push_error(&format!("Cancel failed: {err:#}")),
                 }
-            } else {
-                self.transcript.push(ChatLine {
-                    role: Role::Assistant,
-                    text: "[stopped]".into(),
-                    chat_visible: true,
-                    collapsed: false,
-                });
             }
-            self.status = "ready".into();
-            self.scroll_offset = u16::MAX;
-            self.push_system("Generation stopped.");
+        }
+        self.detach_response();
+    }
+
+    /// Stop listening to the current response right away.
+    fn detach_response(&mut self) {
+        let Some(pending) = self.pending_response.take() else {
+            return;
+        };
+        pending.detach.store(true, Ordering::Relaxed);
+        while pending.receiver.try_recv().is_ok() {}
+        self.mark_stopped(pending.assistant_index);
+        self.pending_confirm = None;
+        self.status = "ready".into();
+        self.scroll_offset = u16::MAX;
+        self.push_system("Generation stopped.");
+    }
+
+    /// Append `[stopped]` to the open assistant block, or push a marker.
+    fn mark_stopped(&mut self, assistant_index: Option<usize>) {
+        if let Some(line) = assistant_index.and_then(|idx| self.transcript.get_mut(idx)) {
+            if line.text.is_empty() {
+                line.text = "[stopped]".into();
+            } else {
+                line.text.push_str("\n\n[stopped]");
+            }
+            return;
+        }
+        self.transcript.push(ChatLine {
+            role: Role::Assistant,
+            text: "[stopped]".into(),
+            chat_visible: true,
+            collapsed: false,
+        });
+    }
+
+    fn report_error(&mut self, err: &anyhow::Error) {
+        self.push_error(&format!("{err:#}"));
+        self.status = "error".into();
+        self.scroll_offset = u16::MAX;
+    }
+
+    /// Handle a key press; true means quit. A failing command or API call
+    /// becomes an error line in the transcript — only the user quits the TUI.
+    fn on_key(&mut self, key: KeyEvent) -> bool {
+        match self.handle_key(key) {
+            Ok(quit) => quit,
+            Err(err) => {
+                self.report_error(&err);
+                false
+            }
         }
     }
 
@@ -1227,11 +1350,18 @@ impl TuiApp {
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => (false, false),
             _ => return Ok(false),
         };
-        if let Some((decision_id, name, _, remember_supported, warning)) =
+        if let Some((decision_id, name, arguments, remember_supported, warning)) =
             self.pending_confirm.take()
         {
             let remember = remember && remember_supported;
-            self.api.confirm_tool(&decision_id, approved, remember)?;
+            if let Err(err) = self.api.confirm_tool(&decision_id, approved, remember) {
+                // Keep the prompt so the user can simply press the key again.
+                self.pending_confirm =
+                    Some((decision_id, name, arguments, remember_supported, warning));
+                return Err(
+                    err.context("failed to send the approval — press the key again to retry")
+                );
+            }
             let label = if approved {
                 if remember {
                     "approved forever in this workspace"
@@ -1357,12 +1487,26 @@ impl TuiApp {
                 Ok(false)
             }
             "/new" => {
-                let title = parts.next().unwrap_or("New chat").trim();
-                let chat = self.api.create_chat(title, &self.cwd)?.chat;
-                self.chat_id = chat.id.clone();
-                self.chat_title = title.to_string();
+                if self.pending_response.is_some() {
+                    self.push_error("Wait for the current response to finish (or stop it).");
+                    return Ok(false);
+                }
+                let rest = [parts.next(), parts.next()]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let title = match rest.trim() {
+                    "" => "New chat",
+                    title => title,
+                };
+                let chat = self.api.new_chat(title, &self.cwd)?;
+                self.api_v2 = Some(chat.v2);
+                self.chat_id = Some(chat.id);
+                self.chat_title = chat.title;
+                self.context_usage = None;
                 self.transcript.clear();
-                self.push_system(&format!("Created chat \"{}\"", title));
+                self.push_system(&format!("Created chat \"{}\"", self.chat_title));
                 Ok(false)
             }
             "/open" => {
@@ -1370,6 +1514,10 @@ impl TuiApp {
                     self.push_system("Usage: /open <chat_id>");
                     return Ok(false);
                 };
+                if self.pending_response.is_some() {
+                    self.push_error("Wait for the current response to finish (or stop it).");
+                    return Ok(false);
+                }
                 self.open_chat(chat_id.trim())?;
                 Ok(false)
             }
@@ -1455,50 +1603,45 @@ impl TuiApp {
             return Ok(());
         }
         self.push_chat(Role::User, prompt);
-        let messages = self.to_chat_messages();
 
         // Blocks are created lazily as deltas arrive — that way the order
         // (thinking → text → thinking → tool) matches what the model emits.
         self.status = "streaming".into();
 
-        let api = self.api.clone();
-        let task = self.current_task().to_string();
-        let cwd = self.cwd.clone();
-        let chat_id = self.chat_id.clone();
-        let meta = json!({ "title": self.chat_title, "workspace": self.cwd, "client": "ca-tui" });
         let (tx, rx) = mpsc::channel();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let cancel_flag = cancelled.clone();
-
-        thread::spawn(
-            move || match api.chat_stream(chat_id, messages, meta, &task, &cwd) {
-                Ok(stream) => {
-                    for event in stream {
-                        if cancel_flag.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        if tx.send(event).is_err() {
-                            break;
-                        }
-                    }
-                }
-                Err(e) => {
-                    let _ = tx.send(StreamEvent::Error {
-                        message: e.to_string(),
-                    });
-                }
+        let detach = Arc::new(AtomicBool::new(false));
+        let job = SendJob {
+            api: self.api.clone(),
+            chat_id: self.chat_id.clone(),
+            title: self.chat_title.clone(),
+            cwd: self.cwd.clone(),
+            model: self.current_task().to_string(),
+            text: prompt.to_string(),
+            api_v2: self.api_v2,
+            // The server owns the history on v2; this is only sent to old
+            // servers (legacy `/chat/stream`).
+            legacy_history: if self.api_v2 == Some(true) {
+                Vec::new()
+            } else {
+                legacy_history(&self.transcript)
             },
-        );
+            detach: detach.clone(),
+        };
+        thread::spawn(move || run_send_job(job, tx));
 
         let now = std::time::Instant::now();
         self.pending_response = Some(PendingResponse {
             receiver: rx,
+            v2: self.api_v2 == Some(true),
+            stop_requested: false,
+            done_status: None,
+            events_seen: 0,
             assistant_index: None,
             thinking_index: None,
             tool_lines: std::collections::HashMap::new(),
             tool_args: std::collections::HashMap::new(),
             tool_names: std::collections::HashMap::new(),
-            cancelled,
+            detach,
             started_at: now,
             last_event_at: now,
             total_chars: 0,
@@ -1507,314 +1650,431 @@ impl TuiApp {
     }
 
     fn poll_pending_response(&mut self) {
-        let Some(pending) = &mut self.pending_response else {
-            return;
-        };
-        let mut got_any = false;
-
-        // Cap events per tick so streaming becomes visible animation instead of
-        // a single big jump. Combined with the 30ms tick rate this gives ~200
-        // events/sec, which is plenty for token-by-token text but still slow
-        // enough that the user sees tool-call args appear progressively.
-        let mut events_this_tick = 0usize;
+        // Cap messages per tick so streaming becomes visible animation instead
+        // of a single big jump. Combined with the 30ms tick rate this gives
+        // ~200 events/sec, which is plenty for token-by-token text but still
+        // slow enough that the user sees tool-call args appear progressively.
         const MAX_EVENTS_PER_TICK: usize = 6;
-        loop {
-            if events_this_tick >= MAX_EVENTS_PER_TICK {
-                break;
-            }
-            match pending.receiver.try_recv() {
-                Ok(event) => {
-                    got_any = true;
-                    events_this_tick += 1;
-                    pending.last_event_at = std::time::Instant::now();
-                    match &event {
-                        StreamEvent::Delta { content } | StreamEvent::Thinking { content } => {
-                            pending.total_chars += content.chars().count();
-                        }
-                        StreamEvent::ToolCallDelta { delta, .. } => {
-                            pending.total_chars += delta.chars().count();
-                        }
-                        _ => {}
-                    }
-                    match event {
-                        StreamEvent::Delta { content } => {
-                            // Switch role: a delta after thinking starts a new
-                            // assistant block, never extends the thinking block.
-                            pending.thinking_index = None;
-                            let idx = match pending.assistant_index {
-                                Some(i) if self.transcript.get(i).is_some() => i,
-                                _ => {
-                                    let i = self.transcript.len();
-                                    self.transcript.push(ChatLine {
-                                        role: Role::Assistant,
-                                        text: String::new(),
-                                        chat_visible: true,
-                                        collapsed: false,
-                                    });
-                                    pending.assistant_index = Some(i);
-                                    i
-                                }
-                            };
-                            if let Some(line) = self.transcript.get_mut(idx) {
-                                line.text.push_str(&content);
-                            }
-                        }
-                        StreamEvent::Thinking { content } => {
-                            // Switch role: thinking after assistant text starts
-                            // a new thinking block below the prior reply.
-                            pending.assistant_index = None;
-                            let idx = match pending.thinking_index {
-                                Some(i) if self.transcript.get(i).is_some() => i,
-                                _ => {
-                                    let i = self.transcript.len();
-                                    self.transcript.push(ChatLine {
-                                        role: Role::Thinking,
-                                        text: String::new(),
-                                        chat_visible: false,
-                                        collapsed: false,
-                                    });
-                                    pending.thinking_index = Some(i);
-                                    i
-                                }
-                            };
-                            if let Some(line) = self.transcript.get_mut(idx) {
-                                line.text.push_str(&content);
-                            }
-                        }
-                        StreamEvent::ToolCallStart { index, name } => {
-                            // Tool call ends the current text/thinking block —
-                            // do NOT reclassify previous assistant text as
-                            // reasoning. The model genuinely answered first.
-                            pending.assistant_index = None;
-                            pending.thinking_index = None;
-                            let line_idx = self.transcript.len();
-                            self.transcript.push(ChatLine {
-                                role: Role::Tool,
-                                text: format!("→ {name} …"),
-                                chat_visible: true,
-                                collapsed: false,
-                            });
-                            pending.tool_lines.insert(index, line_idx);
-                            pending.tool_args.insert(index, String::new());
-                            pending.tool_names.insert(index, name.clone());
-                            self.status = format!("calling {name}…");
-                        }
-                        StreamEvent::ToolCallDelta { index, name, delta } => {
-                            // Lazy start (some streams skip start)
-                            let line_idx = match pending.tool_lines.get(&index).copied() {
-                                Some(i) => i,
-                                None => {
-                                    let i = self.transcript.len();
-                                    self.transcript.push(ChatLine {
-                                        role: Role::Tool,
-                                        text: format!("→ {name} …"),
-                                        chat_visible: true,
-                                        collapsed: false,
-                                    });
-                                    pending.tool_lines.insert(index, i);
-                                    pending.tool_args.insert(index, String::new());
-                                    pending.tool_names.insert(index, name.clone());
-                                    i
-                                }
-                            };
-                            let acc = pending.tool_args.entry(index).or_default();
-                            acc.push_str(&delta);
-                            let nm = pending.tool_names.get(&index).cloned().unwrap_or(name);
-                            let rendered = format_tool_call(&nm, acc);
-                            if let Some(line) = self.transcript.get_mut(line_idx) {
-                                line.text = rendered;
-                            }
-                        }
-                        StreamEvent::ToolCall { name, arguments } => {
-                            // Final tool call: re-render the matching live line if we have one,
-                            // otherwise create a new line.
-                            let mut placed = false;
-                            for (idx, line_idx) in pending.tool_lines.clone().iter() {
-                                let nm = pending.tool_names.get(idx).cloned().unwrap_or_default();
-                                if nm == name {
-                                    if let Some(line) = self.transcript.get_mut(*line_idx) {
-                                        line.text = format_tool_call(&name, &arguments);
-                                    }
-                                    placed = true;
-                                    pending.tool_lines.remove(idx);
-                                    pending.tool_args.remove(idx);
-                                    pending.tool_names.remove(idx);
-                                    break;
-                                }
-                            }
-                            if !placed {
-                                self.transcript.push(ChatLine {
-                                    role: Role::Tool,
-                                    text: format_tool_call(&name, &arguments),
-                                    chat_visible: true,
-                                    collapsed: false,
-                                });
-                            }
-                            pending.assistant_index = None;
-                            pending.thinking_index = None;
-                            self.status = format!("running {name}…");
-                        }
-                        StreamEvent::ToolResult { name, result } => {
-                            let summary = format_tool_result(&name, &result);
-                            self.transcript.push(ChatLine {
-                                role: Role::FunctionResult,
-                                text: summary,
-                                chat_visible: true,
-                                collapsed: false,
-                            });
-                            self.status = format!("{name} done");
-                            // Next text/thinking starts a new block — created lazily.
-                            pending.assistant_index = None;
-                            pending.thinking_index = None;
-                        }
-                        StreamEvent::ToolPending {
-                            decision_id,
-                            name,
-                            arguments,
-                            remember_supported,
-                            warning,
-                        } => {
-                            self.pending_confirm = Some((
-                                decision_id,
-                                name.clone(),
-                                arguments.clone(),
-                                remember_supported,
-                                warning.clone(),
-                            ));
-                            let preview = truncate_str(&arguments, 80);
-                            let controls = if remember_supported {
-                                "Enter/y=once  a=always here  Esc/n=no"
-                            } else {
-                                "Enter/y=once  Esc/n=no"
-                            };
-                            let mut text = format!("⚠ approve {name}({preview})? {controls}");
-                            if !warning.is_empty() {
-                                text.push_str(&format!("\n\nBIG WARNING: {warning}"));
-                            }
-                            self.transcript.push(ChatLine {
-                                role: Role::Tool,
-                                text,
-                                chat_visible: true,
-                                collapsed: false,
-                            });
-                            self.status = format!("waiting approval: {name}");
-                        }
-                        StreamEvent::Notice { level, message } => {
-                            let prefix = match level.as_str() {
-                                "warn" | "warning" => "⚠ ",
-                                "error" => "✗ ",
-                                _ => "ℹ ",
-                            };
-                            self.transcript.push(ChatLine {
-                                role: Role::Tool,
-                                text: format!("{prefix}{message}"),
-                                chat_visible: true,
-                                collapsed: false,
-                            });
-                            self.status = message.clone();
-                            pending.assistant_index = None;
-                            pending.thinking_index = None;
-                        }
-                        StreamEvent::ModelInfo { model } => {
-                            if let Some(idx) =
-                                self.models.iter().position(|m| m.display.contains(&model))
-                            {
-                                self.model_idx = idx;
-                            }
-                        }
-                        StreamEvent::Done {
-                            model,
-                            stop_reason,
-                        } => {
-                            // Remove empty trailing assistant bubble (lazy
-                            // creation may leave one if the stream ended right
-                            // after a tool call without follow-up text).
-                            if let Some(idx) = pending.assistant_index {
-                                if let Some(line) = self.transcript.get(idx) {
-                                    if line.text.is_empty() && line.role == Role::Assistant {
-                                        self.transcript.remove(idx);
-                                    }
-                                }
-                            }
-                            // Same for an empty thinking placeholder.
-                            if let Some(idx) = pending.thinking_index {
-                                if let Some(line) = self.transcript.get(idx) {
-                                    if line.text.is_empty() && line.role == Role::Thinking {
-                                        self.transcript.remove(idx);
-                                    }
-                                }
-                            }
-                            self.status = if !stop_reason.is_empty() && stop_reason != "completed" {
-                                format!("ready · {stop_reason}")
-                            } else if !model.is_empty() {
-                                format!("ready · {model}")
-                            } else {
-                                "ready".into()
-                            };
-                            self.pending_response = None;
-                            self.scroll_offset = u16::MAX;
-                            return;
-                        }
-                        StreamEvent::TerminalOutput { session_id, chunk } => {
-                            let prefix = if session_id.is_empty() {
-                                "[term] ".to_string()
-                            } else {
-                                format!("[term {session_id}] ")
-                            };
-                            self.transcript.push(ChatLine {
-                                role: Role::System,
-                                text: format!("{prefix}{chunk}"),
-                                chat_visible: true,
-                                collapsed: false,
-                            });
-                        }
-                        StreamEvent::Error { message } => {
-                            self.push_error(&message);
-                            self.status = "error".into();
-                            self.pending_response = None;
-                            return;
-                        }
-                    }
-                }
+        let mut handled = 0usize;
+        while handled < MAX_EVENTS_PER_TICK {
+            let Some(pending) = self.pending_response.as_ref() else {
+                return;
+            };
+            let msg = match pending.receiver.try_recv() {
+                Ok(msg) => msg,
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    let nothing_received = pending.assistant_index.is_none()
-                        && pending.thinking_index.is_none()
-                        && pending.tool_lines.is_empty();
-                    if nothing_received {
-                        self.push_error("Stream ended unexpectedly.");
-                    }
-                    self.status = "ready".into();
-                    self.pending_response = None;
+                    // The worker always sends `Finished`; getting here means
+                    // it died (panic).
+                    self.push_error("Stream ended unexpectedly.");
+                    self.finish_response("ready".into());
                     return;
                 }
-            }
+            };
+            handled += 1;
+            self.handle_worker_msg(msg);
         }
-
-        if got_any {
+        if handled > 0 {
             self.scroll_offset = u16::MAX;
         }
     }
 
-    fn to_chat_messages(&self) -> Vec<ChatMessage> {
-        self.transcript
-            .iter()
-            .filter(|l| l.chat_visible)
-            .filter(|l| !is_placeholder(&l.text))
-            .enumerate()
-            .map(|(i, l)| ChatMessage {
-                role: match l.role {
-                    Role::User => "user".into(),
-                    Role::Assistant => "assistant".into(),
-                    _ => "system".into(),
-                },
-                index: i,
-                content: vec![ContentBlock {
-                    content_type: "text".into(),
-                    text: l.text.clone(),
-                }],
-            })
-            .collect()
+    fn handle_worker_msg(&mut self, msg: WorkerMsg) {
+        match msg {
+            WorkerMsg::ChatCreated { chat_id, title, v2 } => {
+                self.chat_id = Some(chat_id);
+                if self.chat_title == "unsaved" {
+                    self.chat_title = title;
+                }
+                self.api_v2 = Some(v2);
+            }
+            WorkerMsg::Flavor { v2 } => {
+                self.api_v2 = Some(v2);
+                if let Some(pending) = self.pending_response.as_mut() {
+                    pending.v2 = v2;
+                }
+            }
+            WorkerMsg::Reconnecting { attempt } => {
+                self.status =
+                    format!("connection lost — reconnecting ({attempt}/{MAX_STREAM_RECONNECTS})…");
+            }
+            WorkerMsg::Finished { error } => {
+                let failed = error.is_some();
+                if let Some(error) = error {
+                    self.push_error(&error);
+                } else if self
+                    .pending_response
+                    .as_ref()
+                    .is_some_and(|p| p.events_seen == 0)
+                {
+                    self.push_error("The server closed the stream without a response.");
+                }
+                if self.pending_response.is_some() {
+                    let status = if failed {
+                        "error".to_string()
+                    } else {
+                        self.pending_response
+                            .as_ref()
+                            .and_then(|p| p.done_status.clone())
+                            .unwrap_or_else(|| "ready".into())
+                    };
+                    self.finish_response(status);
+                }
+            }
+            WorkerMsg::Event(event) => self.handle_stream_event(event),
+        }
+    }
+
+    /// Close the current text/thinking blocks: the next delta starts fresh.
+    fn close_blocks(&mut self) {
+        if let Some(pending) = self.pending_response.as_mut() {
+            pending.assistant_index = None;
+            pending.thinking_index = None;
+        }
+    }
+
+    /// Index of the open assistant (or thinking) block, creating it lazily.
+    /// A delta after thinking starts a new assistant block and vice versa.
+    fn open_block(&mut self, role: Role) -> usize {
+        let len = self.transcript.len();
+        let Some(pending) = self.pending_response.as_mut() else {
+            return len;
+        };
+        let (current, other) = if role == Role::Thinking {
+            (&mut pending.thinking_index, &mut pending.assistant_index)
+        } else {
+            (&mut pending.assistant_index, &mut pending.thinking_index)
+        };
+        *other = None;
+        if let Some(idx) = current.filter(|idx| *idx < len) {
+            return idx;
+        }
+        *current = Some(len);
+        self.transcript.push(ChatLine {
+            role,
+            text: String::new(),
+            chat_visible: role != Role::Thinking,
+            collapsed: false,
+        });
+        len
+    }
+
+    fn push_live(&mut self, role: Role, text: String) {
+        self.transcript.push(ChatLine {
+            role,
+            text,
+            chat_visible: true,
+            collapsed: false,
+        });
+    }
+
+    /// Drop the empty bubble lazy creation may leave when the stream ends
+    /// right after a tool call.
+    fn drop_empty_open_blocks(&mut self) {
+        let Some(pending) = self.pending_response.as_mut() else {
+            return;
+        };
+        let mut indices: Vec<(usize, Role)> = Vec::new();
+        if let Some(idx) = pending.assistant_index.take() {
+            indices.push((idx, Role::Assistant));
+        }
+        if let Some(idx) = pending.thinking_index.take() {
+            indices.push((idx, Role::Thinking));
+        }
+        // Highest index first so removals don't shift the others.
+        indices.sort_by_key(|&(idx, _)| std::cmp::Reverse(idx));
+        for (idx, role) in indices {
+            if self
+                .transcript
+                .get(idx)
+                .is_some_and(|line| line.text.is_empty() && line.role == role)
+            {
+                self.transcript.remove(idx);
+            }
+        }
+    }
+
+    fn finish_response(&mut self, status: String) {
+        self.drop_empty_open_blocks();
+        if let Some(pending) = self.pending_response.take() {
+            pending.detach.store(true, Ordering::Relaxed);
+        }
+        self.pending_confirm = None;
+        self.status = status;
+        self.scroll_offset = u16::MAX;
+    }
+
+    fn handle_stream_event(&mut self, event: StreamEvent) {
+        let Some(pending) = self.pending_response.as_mut() else {
+            return;
+        };
+        pending.events_seen += 1;
+        pending.last_event_at = std::time::Instant::now();
+        match &event {
+            StreamEvent::Delta { content } | StreamEvent::Thinking { content } => {
+                pending.total_chars += content.chars().count();
+            }
+            StreamEvent::ToolCallDelta { delta, .. } => {
+                pending.total_chars += delta.chars().count();
+            }
+            _ => {}
+        }
+        let v2 = pending.v2;
+        // An approval prompt lasts until the next event; if the run moved on
+        // (answered in another window, or cancelled), drop ours.
+        if self.pending_confirm.is_some()
+            && !matches!(
+                event,
+                StreamEvent::ToolPending { .. }
+                    | StreamEvent::ContextUsage { .. }
+                    | StreamEvent::Unknown { .. }
+            )
+        {
+            self.pending_confirm = None;
+            self.push_system("Approval was answered elsewhere.");
+        }
+
+        match event {
+            StreamEvent::Delta { content } => {
+                let idx = self.open_block(Role::Assistant);
+                if let Some(line) = self.transcript.get_mut(idx) {
+                    line.text.push_str(&content);
+                }
+            }
+            StreamEvent::Thinking { content } => {
+                let idx = self.open_block(Role::Thinking);
+                if let Some(line) = self.transcript.get_mut(idx) {
+                    line.text.push_str(&content);
+                }
+            }
+            StreamEvent::ToolCallStart { index, name } => {
+                // Tool call ends the current text/thinking block — do NOT
+                // reclassify previous assistant text as reasoning. The model
+                // genuinely answered first.
+                self.close_blocks();
+                let line_idx = self.transcript.len();
+                self.push_live(Role::Tool, format!("→ {name} …"));
+                if let Some(pending) = self.pending_response.as_mut() {
+                    pending.tool_lines.insert(index, line_idx);
+                    pending.tool_args.insert(index, String::new());
+                    pending.tool_names.insert(index, name.clone());
+                }
+                self.status = format!("calling {name}…");
+            }
+            StreamEvent::ToolCallDelta { index, name, delta } => {
+                let known = self
+                    .pending_response
+                    .as_ref()
+                    .and_then(|p| p.tool_lines.get(&index).copied());
+                // Lazy start (some streams skip tool_call_start).
+                let line_idx = match known {
+                    Some(i) => i,
+                    None => {
+                        let i = self.transcript.len();
+                        self.push_live(Role::Tool, format!("→ {name} …"));
+                        if let Some(pending) = self.pending_response.as_mut() {
+                            pending.tool_lines.insert(index, i);
+                            pending.tool_args.insert(index, String::new());
+                            pending.tool_names.insert(index, name.clone());
+                        }
+                        i
+                    }
+                };
+                let rendered = self.pending_response.as_mut().map(|pending| {
+                    let acc = pending.tool_args.entry(index).or_default();
+                    acc.push_str(&delta);
+                    let nm = pending.tool_names.get(&index).cloned().unwrap_or(name);
+                    format_tool_call(&nm, acc)
+                });
+                if let (Some(rendered), Some(line)) = (rendered, self.transcript.get_mut(line_idx))
+                {
+                    line.text = rendered;
+                }
+            }
+            StreamEvent::ToolCall { name, arguments } => {
+                // Final tool call: re-render the matching live line if we have
+                // one, otherwise create a new line.
+                let live_line = self.pending_response.as_mut().and_then(|pending| {
+                    let idx = pending
+                        .tool_names
+                        .iter()
+                        .find(|(_, nm)| **nm == name)
+                        .map(|(idx, _)| *idx)?;
+                    pending.tool_args.remove(&idx);
+                    pending.tool_names.remove(&idx);
+                    pending.tool_lines.remove(&idx)
+                });
+                let rendered = format_tool_call(&name, &arguments);
+                match live_line.and_then(|i| self.transcript.get_mut(i)) {
+                    Some(line) => line.text = rendered,
+                    None => self.push_live(Role::Tool, rendered),
+                }
+                self.close_blocks();
+                self.status = format!("running {name}…");
+            }
+            StreamEvent::ToolResult { name, result } => {
+                self.push_live(Role::FunctionResult, format_tool_result(&name, &result));
+                self.status = format!("{name} done");
+                // Next text/thinking starts a new block — created lazily.
+                self.close_blocks();
+            }
+            StreamEvent::ToolPending {
+                decision_id,
+                name,
+                arguments,
+                remember_supported,
+                warning,
+            } => {
+                let preview = truncate_str(&arguments, 80);
+                let controls = if remember_supported {
+                    "Enter/y=once  a=always here  Esc/n=no"
+                } else {
+                    "Enter/y=once  Esc/n=no"
+                };
+                let mut text = format!("⚠ approve {name}({preview})? {controls}");
+                if !warning.is_empty() {
+                    text.push_str(&format!("\n\nBIG WARNING: {warning}"));
+                }
+                self.push_live(Role::Tool, text);
+                self.status = format!("waiting approval: {name}");
+                self.pending_confirm =
+                    Some((decision_id, name, arguments, remember_supported, warning));
+            }
+            StreamEvent::Notice { level, message } => {
+                let prefix = match level.as_str() {
+                    "warn" | "warning" => "⚠ ",
+                    "error" => "✗ ",
+                    _ => "ℹ ",
+                };
+                self.push_live(Role::Tool, format!("{prefix}{message}"));
+                self.status = message;
+                self.close_blocks();
+            }
+            StreamEvent::ModelInfo { model } => {
+                if let Some(idx) = self.models.iter().position(|m| m.display.contains(&model)) {
+                    self.model_idx = idx;
+                }
+            }
+            StreamEvent::Done { model, stop_reason } => {
+                let status = if !stop_reason.is_empty() && stop_reason != "completed" {
+                    format!("ready · {stop_reason}")
+                } else if !model.is_empty() {
+                    format!("ready · {model}")
+                } else {
+                    "ready".into()
+                };
+                if v2 {
+                    // A v2 run may still persist / emit notices; it ends at
+                    // `run_end`.
+                    self.drop_empty_open_blocks();
+                    if let Some(pending) = self.pending_response.as_mut() {
+                        pending.done_status = Some(status.clone());
+                    }
+                    self.status = status;
+                } else {
+                    self.finish_response(status);
+                }
+            }
+            StreamEvent::TerminalOutput { session_id, chunk } => {
+                let prefix = if session_id.is_empty() {
+                    "[term] ".to_string()
+                } else {
+                    format!("[term {session_id}] ")
+                };
+                self.push_live(Role::System, format!("{prefix}{chunk}"));
+            }
+            StreamEvent::Error { message } => {
+                self.push_error(&message);
+                if v2 {
+                    // `run_end` (status "error") follows.
+                    self.status = "error".into();
+                    self.close_blocks();
+                } else {
+                    self.finish_response("error".into());
+                }
+            }
+            StreamEvent::ContextUsage {
+                prompt_tokens,
+                total_tokens,
+                context_window,
+            } => {
+                let used = if prompt_tokens > 0 {
+                    prompt_tokens
+                } else {
+                    total_tokens
+                };
+                self.context_usage = Some((used, context_window));
+            }
+            StreamEvent::ResearchProgress { stage } => {
+                if !stage.is_empty() {
+                    self.status = format!("research: {}", stage.replace('_', " "));
+                }
+            }
+            StreamEvent::RunStart { model, inbox } => {
+                for item in inbox {
+                    let from = item
+                        .from_title
+                        .or(item.from_chat_id)
+                        .unwrap_or_else(|| "another session".into());
+                    self.push_live(
+                        Role::System,
+                        format!("✉ message from «{from}»: {}", item.text.unwrap_or_default()),
+                    );
+                }
+                self.status = if model.is_empty() {
+                    "streaming".into()
+                } else {
+                    format!("streaming · {model}")
+                };
+            }
+            StreamEvent::RunEnd { status } => {
+                let stop_requested = self
+                    .pending_response
+                    .as_ref()
+                    .is_some_and(|p| p.stop_requested);
+                let done_status = self
+                    .pending_response
+                    .as_ref()
+                    .and_then(|p| p.done_status.clone());
+                match status.as_str() {
+                    "cancelled" => {
+                        let open = self
+                            .pending_response
+                            .as_ref()
+                            .and_then(|p| p.assistant_index);
+                        self.mark_stopped(open);
+                        self.push_system(if stop_requested {
+                            "Generation stopped."
+                        } else {
+                            "The run was cancelled (from another window?)."
+                        });
+                        self.finish_response("ready · stopped".into());
+                    }
+                    "error" => {
+                        if !self.status.starts_with("error") {
+                            self.push_error("The run ended with an error (see the server log).");
+                        }
+                        self.finish_response("error".into());
+                    }
+                    _ => self.finish_response(done_status.unwrap_or_else(|| "ready".into())),
+                }
+            }
+            StreamEvent::Idle => {
+                // We only get here without having seen `run_end`: the run
+                // finished while we were disconnected (or the server
+                // restarted). The persisted chat is the truth — reload it.
+                self.finish_response("ready".into());
+                if let Some(chat_id) = self.chat_id.clone() {
+                    match self.open_chat(&chat_id) {
+                        Ok(()) => self.push_system(
+                            "The run finished while disconnected; reloaded the saved chat.",
+                        ),
+                        Err(err) => self.report_error(&err),
+                    }
+                }
+            }
+            StreamEvent::Unknown { .. } => {}
+        }
     }
 
     fn push_chat(&mut self, role: Role, text: &str) {
@@ -1956,9 +2216,20 @@ impl TuiApp {
             .to_string();
 
         if let Some(last_model) = chat.meta.get("last_model").and_then(|v| v.as_str()) {
+            if self.find_model_index(last_model).is_none() && !last_model.trim().is_empty() {
+                // A model picked elsewhere (GUI): keep using it rather than
+                // silently switching the chat to our default profile.
+                self.models.push(ModelProfile {
+                    task: last_model.to_string(),
+                    runtime: last_model.to_string(),
+                    display: last_model.to_string(),
+                    note: "from this chat".into(),
+                });
+            }
             self.switch_to_model_by_runtime(last_model);
         }
 
+        self.context_usage = None;
         self.transcript.clear();
         for msg in chat.messages {
             let base_role = Role::from_str(&msg.role);
@@ -2014,6 +2285,198 @@ impl TuiApp {
         self.push_system(&format!("Opened chat \"{}\"", self.chat_title));
         Ok(())
     }
+}
+
+// ─── Sending a prompt (worker thread) ───────────────────────────────
+
+fn run_send_job(job: SendJob, tx: Sender<WorkerMsg>) {
+    let result = send_job(&job, &tx);
+    let _ = tx.send(WorkerMsg::Finished {
+        error: result.err().map(|err| format!("{err:#}")),
+    });
+}
+
+/// Sessions API v2: `POST /chats/{id}/messages` (the server appends the
+/// message to the stored chat) and follow `GET /chats/{id}/events`. Falls
+/// back to the legacy `POST /chat/stream` only when the server has no v2
+/// endpoints (404).
+fn send_job(job: &SendJob, tx: &Sender<WorkerMsg>) -> Result<()> {
+    let mut v2 = job.api_v2;
+    let chat_id = match &job.chat_id {
+        Some(id) => Some(id.clone()),
+        // Old server: /chat/stream creates the chat itself.
+        None if v2 == Some(false) => None,
+        None => {
+            let chat = job.api.new_chat(&job.title, &job.cwd)?;
+            v2 = Some(chat.v2);
+            let _ = tx.send(WorkerMsg::ChatCreated {
+                chat_id: chat.id.clone(),
+                title: chat.title,
+                v2: chat.v2,
+            });
+            Some(chat.id)
+        }
+    };
+    if v2 != Some(false)
+        && let Some(chat_id) = chat_id.as_deref()
+    {
+        match job
+            .api
+            .post_message(chat_id, &job.text, None, Some(&job.model))
+        {
+            Ok(_) => {
+                if job.detach.load(Ordering::Relaxed) {
+                    // Stopped before we could follow it: don't leave an
+                    // unwatched run going on the server.
+                    let _ = job.api.cancel_chat(chat_id);
+                    return Ok(());
+                }
+                let _ = tx.send(WorkerMsg::Flavor { v2: true });
+                return follow_run(&job.api, chat_id, tx, &job.detach);
+            }
+            Err(err) if is_missing_route(&err) => {}
+            Err(err) if is_busy(&err) => bail!(
+                "this chat already has a run in progress (another window, or a stopped \
+                 run finishing its current step) — wait a moment and send again"
+            ),
+            Err(err) => return Err(err),
+        }
+    }
+    let _ = tx.send(WorkerMsg::Flavor { v2: false });
+    legacy_stream(job, chat_id, tx)
+}
+
+/// Forward a v2 run's events until `run_end` (or `idle`), reconnecting with
+/// `after=<last seq>` when the connection drops mid-run.
+fn follow_run(
+    api: &ApiClient,
+    chat_id: &str,
+    tx: &Sender<WorkerMsg>,
+    detach: &AtomicBool,
+) -> Result<()> {
+    // `after=0` means "the current run" — the one our POST just started.
+    let mut after = 0u64;
+    let mut attempt = 0u32;
+    loop {
+        if detach.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match api.chat_events(chat_id, after) {
+            Ok(stream) => {
+                for item in stream {
+                    if detach.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    attempt = 0;
+                    if let Some(seq) = item.seq {
+                        after = seq;
+                    }
+                    let last = matches!(item.event, StreamEvent::RunEnd { .. } | StreamEvent::Idle);
+                    if tx.send(WorkerMsg::Event(item.event)).is_err() || last {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(err) => {
+                let client_error = err
+                    .downcast_ref::<HttpError>()
+                    .is_some_and(|e| (400..500).contains(&e.status));
+                if client_error || attempt >= MAX_STREAM_RECONNECTS {
+                    return Err(err);
+                }
+            }
+        }
+        attempt += 1;
+        if attempt > MAX_STREAM_RECONNECTS {
+            bail!(
+                "lost the event stream; the run continues on the server — \
+                 /open {chat_id} to see the result"
+            );
+        }
+        let _ = tx.send(WorkerMsg::Reconnecting { attempt });
+        thread::sleep(Duration::from_millis(500 * u64::from(attempt)));
+    }
+}
+
+/// Old servers: `POST /chat/stream` with the client-side history.
+fn legacy_stream(job: &SendJob, chat_id: Option<String>, tx: &Sender<WorkerMsg>) -> Result<()> {
+    // Keep what the server stored in meta (project, mode, model, …) instead
+    // of replacing it with ours.
+    let stored = chat_id
+        .as_deref()
+        .and_then(|id| job.api.load_chat(id).ok())
+        .map(|envelope| envelope.chat.meta);
+    let meta = legacy_meta(stored, &job.title, &job.cwd);
+    let stream = job.api.chat_stream(
+        chat_id,
+        job.legacy_history.clone(),
+        meta,
+        &job.model,
+        &job.cwd,
+    )?;
+    for item in stream {
+        if job.detach.load(Ordering::Relaxed) || tx.send(WorkerMsg::Event(item.event)).is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Stored chat meta with only the TUI's own keys filled in.
+fn legacy_meta(stored: Option<Value>, title: &str, cwd: &str) -> Value {
+    let mut meta = match stored {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    meta.entry("title").or_insert_with(|| json!(title));
+    meta.entry("workspace").or_insert_with(|| json!(cwd));
+    meta.insert("client".into(), json!("ca-tui"));
+    Value::Object(meta)
+}
+
+/// History for the legacy endpoint: only what the user and the model said.
+/// Tool calls/results and local notices are not re-sent as fake "system"
+/// messages.
+fn legacy_history(transcript: &[ChatLine]) -> Vec<ChatMessage> {
+    transcript
+        .iter()
+        .filter(|line| line.chat_visible && matches!(line.role, Role::User | Role::Assistant))
+        .filter(|line| !line.text.trim().is_empty() && !is_placeholder(&line.text))
+        .enumerate()
+        .map(|(index, line)| ChatMessage {
+            role: if line.role == Role::User {
+                "user"
+            } else {
+                "assistant"
+            }
+            .into(),
+            index,
+            content: vec![ContentBlock {
+                content_type: "text".into(),
+                text: line.text.clone(),
+            }],
+        })
+        .collect()
+}
+
+/// `ctx 12.3k/32.8k (38%)`
+fn format_context_usage(used: u64, window: u64) -> String {
+    fn short(n: u64) -> String {
+        if n >= 1000 {
+            format!("{:.1}k", n as f64 / 1000.0)
+        } else {
+            n.to_string()
+        }
+    }
+    if window == 0 {
+        return format!("ctx {}", short(used));
+    }
+    format!(
+        "ctx {}/{} ({}%)",
+        short(used),
+        short(window),
+        used.saturating_mul(100) / window
+    )
 }
 
 // ─── Utilities ──────────────────────────────────────────────────────
@@ -2775,5 +3238,563 @@ mod tests {
     #[test]
     fn truncate_str_handles_utf8_boundaries() {
         assert_eq!(truncate_str("модель qwen — тест", 8), "модель q…");
+    }
+
+    // ── v2 send path ─────────────────────────────────────────────────
+
+    use crate::api::BACKEND_HINT;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Mutex;
+
+    type Requests = Arc<Mutex<Vec<(String, String, String)>>>;
+
+    /// Minimal HTTP/1.1 server on a random port: `handler(method, path,
+    /// body) -> (status, body)`; every response closes the connection.
+    fn fake_server(
+        handler: impl Fn(&str, &str, &str) -> (u16, String) + Send + Sync + 'static,
+    ) -> (String, Requests) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let requests: Requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let Some((method, path, body)) = read_request(&mut stream) else {
+                    continue;
+                };
+                log.lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone(), body.clone()));
+                let (status, payload) = handler(&method, &path, &body);
+                let content_type = if payload.trim_end().contains('\n') {
+                    "application/x-ndjson"
+                } else {
+                    "application/json"
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+            }
+        });
+        (base, requests)
+    }
+
+    fn read_request(stream: &mut TcpStream) -> Option<(String, String, String)> {
+        let mut reader = BufReader::new(stream.try_clone().ok()?);
+        let mut line = String::new();
+        reader.read_line(&mut line).ok()?;
+        let mut parts = line.split_whitespace();
+        let method = parts.next()?.to_string();
+        let path = parts.next()?.to_string();
+        let mut len = 0usize;
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).ok()?;
+            let header = header.trim_end();
+            if header.is_empty() {
+                break;
+            }
+            if let Some((key, value)) = header.split_once(':')
+                && key.eq_ignore_ascii_case("content-length")
+            {
+                len = value.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0; len];
+        reader.read_exact(&mut body).ok()?;
+        Some((method, path, String::from_utf8_lossy(&body).into_owned()))
+    }
+
+    fn job(base: &str, chat_id: Option<&str>, history: Vec<ChatMessage>) -> SendJob {
+        SendJob {
+            api: ApiClient::new(base).unwrap(),
+            chat_id: chat_id.map(str::to_string),
+            title: "T".into(),
+            cwd: "/tmp/project".into(),
+            model: "code".into(),
+            text: "hi".into(),
+            api_v2: None,
+            legacy_history: history,
+            detach: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Run the worker to completion and collect what it reported.
+    fn run_job(job: SendJob) -> Vec<WorkerMsg> {
+        let (tx, rx) = mpsc::channel();
+        run_send_job(job, tx);
+        rx.try_iter().collect()
+    }
+
+    fn events(msgs: &[WorkerMsg]) -> Vec<StreamEvent> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                WorkerMsg::Event(e) => Some(e.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn finished_error(msgs: &[WorkerMsg]) -> Option<String> {
+        match msgs.last() {
+            Some(WorkerMsg::Finished { error }) => error.clone(),
+            _ => panic!("worker must end with Finished"),
+        }
+    }
+
+    #[test]
+    fn v2_send_posts_text_only_and_follows_events_with_reconnect() {
+        let (base, requests) = fake_server(|method, path, _| match (method, path) {
+            ("POST", "/chats/c1/messages") => (202, r#"{"run_id":"r1","chat_id":"c1"}"#.into()),
+            // First connection drops mid-run (no run_end)…
+            ("GET", "/chats/c1/events?after=0") => (
+                200,
+                concat!(
+                    "{\"seq\":1,\"run_id\":\"r1\",\"type\":\"run_start\",\"model\":\"code\"}\n",
+                    "{\"seq\":2,\"run_id\":\"r1\",\"type\":\"delta\",\"content\":\"Hel\"}\n",
+                )
+                .into(),
+            ),
+            // …the reconnect resumes after the last seen seq.
+            ("GET", "/chats/c1/events?after=2") => (
+                200,
+                concat!(
+                    "{\"seq\":3,\"run_id\":\"r1\",\"type\":\"delta\",\"content\":\"lo\"}\n",
+                    "{\"seq\":4,\"run_id\":\"r1\",\"type\":\"future_thing\"}\n",
+                    "{\"seq\":5,\"run_id\":\"r1\",\"type\":\"run_end\",\"status\":\"completed\"}\n",
+                )
+                .into(),
+            ),
+            _ => (404, r#"{"error":"not_found"}"#.into()),
+        });
+        let msgs = run_job(job(&base, Some("c1"), Vec::new()));
+        assert_eq!(finished_error(&msgs), None);
+        assert!(matches!(msgs[0], WorkerMsg::Flavor { v2: true }));
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, WorkerMsg::Reconnecting { attempt: 1 }))
+        );
+        assert_eq!(
+            events(&msgs),
+            vec![
+                StreamEvent::RunStart {
+                    model: "code".into(),
+                    inbox: vec![]
+                },
+                StreamEvent::Delta {
+                    content: "Hel".into()
+                },
+                StreamEvent::Delta {
+                    content: "lo".into()
+                },
+                StreamEvent::Unknown {
+                    kind: "future_thing".into()
+                },
+                StreamEvent::RunEnd {
+                    status: "completed".into()
+                },
+            ]
+        );
+        let requests = requests.lock().unwrap();
+        let (_, _, body) = &requests[0];
+        // The client never sends history: just the new text (+ model).
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body, json!({"text": "hi", "model": "code"}));
+        let paths: Vec<&str> = requests.iter().map(|(_, p, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "/chats/c1/messages",
+                "/chats/c1/events?after=0",
+                "/chats/c1/events?after=2"
+            ]
+        );
+    }
+
+    #[test]
+    fn new_conversation_creates_project_chat_first() {
+        let (base, requests) = fake_server(|method, path, _| {
+            match (method, path) {
+            ("POST", "/projects") => (200, r#"{"id":"p1","root":"/tmp/project"}"#.into()),
+            ("POST", "/projects/p1/chats") => (200, r#"{"id":"c9","title":"T"}"#.into()),
+            ("POST", "/chats/c9/messages") => (202, r#"{"run_id":"r1","chat_id":"c9"}"#.into()),
+            ("GET", "/chats/c9/events?after=0") => (
+                200,
+                "{\"seq\":1,\"type\":\"run_start\"}\n{\"seq\":2,\"type\":\"run_end\",\"status\":\"completed\"}\n"
+                    .into(),
+            ),
+            _ => (404, r#"{"error":"not_found"}"#.into()),
+        }
+        });
+        let msgs = run_job(job(&base, None, Vec::new()));
+        assert_eq!(finished_error(&msgs), None);
+        match &msgs[0] {
+            WorkerMsg::ChatCreated { chat_id, v2, .. } => {
+                assert_eq!(chat_id, "c9");
+                assert!(*v2);
+            }
+            _ => panic!("expected ChatCreated first"),
+        }
+        let requests = requests.lock().unwrap();
+        let project: Value = serde_json::from_str(&requests[0].2).unwrap();
+        assert_eq!(project, json!({"root": "/tmp/project"}));
+    }
+
+    #[test]
+    fn old_server_falls_back_to_legacy_stream_keeping_stored_meta() {
+        let (base, requests) = fake_server(|method, path, _| {
+            match (method, path) {
+            ("GET", "/chats/c1") => (
+                200,
+                r#"{"chat":{"id":"c1","messages":[],"meta":{"project_id":"p1","title":"Stored","mode":"plan"}}}"#
+                    .into(),
+            ),
+            ("POST", "/chat/stream") => (
+                200,
+                "{\"type\":\"delta\",\"content\":\"ok\"}\n{\"type\":\"done\",\"model\":\"m\"}\n".into(),
+            ),
+            _ => (404, r#"{"error":"not_found"}"#.into()),
+        }
+        });
+        let history = legacy_history(&[
+            line(Role::User, "hi", true),
+            line(Role::Tool, "→ bash  ls", true),
+            line(Role::FunctionResult, "✓ bash exit=0", true),
+            line(Role::System, "Chat created", false),
+            line(Role::Assistant, "hello", true),
+        ]);
+        let msgs = run_job(job(&base, Some("c1"), history));
+        assert_eq!(finished_error(&msgs), None);
+        assert!(
+            msgs.iter()
+                .any(|m| matches!(m, WorkerMsg::Flavor { v2: false }))
+        );
+        assert_eq!(events(&msgs).len(), 2);
+
+        let requests = requests.lock().unwrap();
+        let (_, _, body) = requests
+            .iter()
+            .find(|(_, path, _)| path == "/chat/stream")
+            .expect("legacy request");
+        let body: Value = serde_json::from_str(body).unwrap();
+        let meta = &body["chat"]["meta"];
+        assert_eq!(meta["project_id"], "p1");
+        assert_eq!(meta["title"], "Stored");
+        assert_eq!(meta["mode"], "plan");
+        assert_eq!(meta["client"], "ca-tui");
+        let roles: Vec<&str> = body["chat"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            vec!["user", "assistant"],
+            "no tool lines as system text"
+        );
+    }
+
+    #[test]
+    fn busy_chat_is_reported_not_retried() {
+        let (base, _) = fake_server(|_, _, _| (409, r#"{"error":"busy"}"#.into()));
+        let msgs = run_job(job(&base, Some("c1"), Vec::new()));
+        let error = finished_error(&msgs).expect("error");
+        assert!(error.contains("already has a run in progress"), "{error}");
+    }
+
+    // ── TUI state machine ────────────────────────────────────────────
+
+    fn line(role: Role, text: &str, chat_visible: bool) -> ChatLine {
+        ChatLine {
+            role,
+            text: text.into(),
+            chat_visible,
+            collapsed: false,
+        }
+    }
+
+    /// A TUI pointed at a closed port (every API call fails fast).
+    fn test_app() -> TuiApp {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        TuiApp::new(
+            ApiClient::new(format!("http://127.0.0.1:{port}")).unwrap(),
+            "code".into(),
+        )
+        .unwrap()
+    }
+
+    fn start_pending(app: &mut TuiApp, v2: bool) -> Sender<WorkerMsg> {
+        let (tx, rx) = mpsc::channel();
+        let now = std::time::Instant::now();
+        app.pending_response = Some(PendingResponse {
+            receiver: rx,
+            v2,
+            stop_requested: false,
+            done_status: None,
+            events_seen: 0,
+            assistant_index: None,
+            thinking_index: None,
+            tool_lines: Default::default(),
+            tool_args: Default::default(),
+            tool_names: Default::default(),
+            detach: Arc::new(AtomicBool::new(false)),
+            started_at: now,
+            last_event_at: now,
+            total_chars: 0,
+        });
+        tx
+    }
+
+    fn roles_and_texts(app: &TuiApp) -> Vec<(Role, String)> {
+        app.transcript
+            .iter()
+            .map(|l| (l.role, l.text.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn v2_run_renders_blocks_and_ends_at_run_end() {
+        let mut app = test_app();
+        app.transcript.clear();
+        let _tx = start_pending(&mut app, true);
+        for event in [
+            StreamEvent::RunStart {
+                model: "m".into(),
+                inbox: vec![crate::api::InboxItem {
+                    from_chat_id: Some("c2".into()),
+                    from_title: Some("Planner".into()),
+                    text: Some("ping".into()),
+                }],
+            },
+            StreamEvent::Thinking {
+                content: "hmm".into(),
+            },
+            StreamEvent::Delta {
+                content: "Hel".into(),
+            },
+            StreamEvent::Delta {
+                content: "lo".into(),
+            },
+            StreamEvent::ToolCallStart {
+                index: 0,
+                name: "read_file".into(),
+            },
+            StreamEvent::ToolCallDelta {
+                index: 0,
+                name: "read_file".into(),
+                delta: "{\"path\":".into(),
+            },
+            StreamEvent::ToolCallDelta {
+                index: 0,
+                name: "read_file".into(),
+                delta: "\"a.txt\"}".into(),
+            },
+            StreamEvent::ToolCall {
+                name: "read_file".into(),
+                arguments: "{\"path\":\"a.txt\"}".into(),
+            },
+            StreamEvent::ToolResult {
+                name: "read_file".into(),
+                result: "{\"path\":\"a.txt\"}".into(),
+            },
+            StreamEvent::Delta {
+                content: "Done.".into(),
+            },
+            StreamEvent::ContextUsage {
+                prompt_tokens: 1000,
+                total_tokens: 1100,
+                context_window: 4000,
+            },
+            StreamEvent::ResearchProgress {
+                stage: "plan_ready".into(),
+            },
+            StreamEvent::Unknown {
+                kind: "future".into(),
+            },
+            StreamEvent::Done {
+                model: "m".into(),
+                stop_reason: "completed".into(),
+            },
+        ] {
+            app.handle_stream_event(event);
+        }
+        assert!(
+            app.pending_response.is_some(),
+            "v2 keeps following until run_end"
+        );
+        app.handle_stream_event(StreamEvent::RunEnd {
+            status: "completed".into(),
+        });
+        assert!(app.pending_response.is_none());
+        assert_eq!(app.status, "ready · m");
+        assert_eq!(app.context_usage, Some((1000, 4000)));
+        assert_eq!(
+            roles_and_texts(&app),
+            vec![
+                (Role::System, "✉ message from «Planner»: ping".to_string()),
+                (Role::Thinking, "hmm".to_string()),
+                (Role::Assistant, "Hello".to_string()),
+                (
+                    Role::Tool,
+                    format_tool_call("read_file", "{\"path\":\"a.txt\"}")
+                ),
+                (Role::FunctionResult, "✓ read_file → a.txt".to_string()),
+                (Role::Assistant, "Done.".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn cancelled_run_marks_stopped() {
+        let mut app = test_app();
+        app.transcript.clear();
+        let _tx = start_pending(&mut app, true);
+        app.pending_response.as_mut().unwrap().stop_requested = true;
+        app.handle_stream_event(StreamEvent::Delta {
+            content: "partial".into(),
+        });
+        app.handle_stream_event(StreamEvent::RunEnd {
+            status: "cancelled".into(),
+        });
+        assert!(app.pending_response.is_none());
+        assert_eq!(app.status, "ready · stopped");
+        assert_eq!(app.transcript[0].text, "partial\n\n[stopped]");
+        assert_eq!(app.transcript[1].text, "Generation stopped.");
+    }
+
+    #[test]
+    fn legacy_done_finishes_immediately_and_errors_end_run() {
+        let mut app = test_app();
+        let _tx = start_pending(&mut app, false);
+        app.handle_stream_event(StreamEvent::Done {
+            model: String::new(),
+            stop_reason: "max_turns".into(),
+        });
+        assert!(app.pending_response.is_none());
+        assert_eq!(app.status, "ready · max_turns");
+
+        // v2: an error is shown, the run still ends at run_end.
+        let _tx = start_pending(&mut app, true);
+        app.handle_stream_event(StreamEvent::Error {
+            message: "boom".into(),
+        });
+        assert!(app.pending_response.is_some());
+        app.handle_stream_event(StreamEvent::RunEnd {
+            status: "error".into(),
+        });
+        assert!(app.pending_response.is_none());
+        assert_eq!(app.status, "error");
+        let errors = app
+            .transcript
+            .iter()
+            .filter(|l| l.role == Role::Error)
+            .count();
+        assert_eq!(errors, 1, "no duplicate error line");
+    }
+
+    #[test]
+    fn approval_answered_elsewhere_is_dropped() {
+        let mut app = test_app();
+        let _tx = start_pending(&mut app, true);
+        app.handle_stream_event(StreamEvent::ToolPending {
+            decision_id: "d1".into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+            remember_supported: false,
+            warning: String::new(),
+        });
+        assert!(app.pending_confirm.is_some());
+        app.handle_stream_event(StreamEvent::ToolResult {
+            name: "bash".into(),
+            result: "{}".into(),
+        });
+        assert!(app.pending_confirm.is_none());
+    }
+
+    #[test]
+    fn worker_messages_update_chat_and_finish() {
+        let mut app = test_app();
+        let tx = start_pending(&mut app, false);
+        tx.send(WorkerMsg::ChatCreated {
+            chat_id: "c9".into(),
+            title: "From server".into(),
+            v2: true,
+        })
+        .unwrap();
+        tx.send(WorkerMsg::Flavor { v2: true }).unwrap();
+        tx.send(WorkerMsg::Finished {
+            error: Some("network down".into()),
+        })
+        .unwrap();
+        app.poll_pending_response();
+        assert_eq!(app.chat_id.as_deref(), Some("c9"));
+        assert_eq!(app.chat_title, "From server");
+        assert_eq!(app.api_v2, Some(true));
+        assert!(app.pending_response.is_none());
+        assert_eq!(app.status, "error");
+        assert_eq!(app.transcript.last().unwrap().text, "network down");
+    }
+
+    #[test]
+    fn failing_command_is_an_error_line_not_an_exit() {
+        let mut app = test_app();
+        for ch in "/health".chars() {
+            assert!(!app.on_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)));
+        }
+        let quit = app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!quit, "an API error must not close the TUI");
+        let last = app.transcript.last().unwrap();
+        assert_eq!(last.role, Role::Error);
+        assert!(last.text.contains(BACKEND_HINT), "{}", last.text);
+        assert_eq!(app.status, "error");
+        // /quit still quits.
+        for ch in "/quit".chars() {
+            app.on_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+        assert!(app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn legacy_helpers() {
+        let history = legacy_history(&[
+            line(Role::User, "q", true),
+            line(Role::Assistant, "", true),
+            line(Role::Assistant, "generating…", true),
+            line(Role::Thinking, "secret", false),
+            line(Role::Assistant, "a", true),
+        ]);
+        let flat: Vec<(String, usize, String)> = history
+            .iter()
+            .map(|m| (m.role.clone(), m.index, m.content[0].text.clone()))
+            .collect();
+        assert_eq!(
+            flat,
+            vec![
+                ("user".to_string(), 0, "q".to_string()),
+                ("assistant".to_string(), 1, "a".to_string())
+            ]
+        );
+        assert_eq!(
+            legacy_meta(None, "T", "/w"),
+            json!({"title": "T", "workspace": "/w", "client": "ca-tui"})
+        );
+        assert_eq!(
+            legacy_meta(Some(json!({"title": "Kept", "last_model": "x"})), "T", "/w"),
+            json!({"title": "Kept", "last_model": "x", "workspace": "/w", "client": "ca-tui"})
+        );
+        assert_eq!(
+            format_context_usage(12_300, 32_768),
+            "ctx 12.3k/32.8k (37%)"
+        );
+        assert_eq!(format_context_usage(900, 0), "ctx 900");
     }
 }

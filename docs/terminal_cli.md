@@ -24,29 +24,22 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ## Start Backend
 
-`ca` talks to the Python CodeAgents API. Start it with:
+`ca` talks to the Python CodeAgents API on `http://127.0.0.1:8765` (`--api`
+to change). If the macOS app is open, the backend is already running.
+Otherwise start it with:
 
 ```bash
-ca serve
+codeagents serve --port 8765
+# or: .venv/bin/python -m codeagents.cli serve --port 8765
+# or, together with Ollama: ca-services start   (restart / stop / status)
 ```
 
-If the port is already busy, `ca serve` asks whether to stop the existing process and restart the backend. To skip the prompt:
-
-```bash
-ca serve --yes
-```
-
-Explicit restart:
-
-```bash
-ca restart
-```
-
-Equivalent direct command:
-
-```bash
-.venv/bin/python -m codeagents.cli serve --port 8765
-```
+The TUI uses the Sessions API v2 (`docs/api-sessions-v2.md`): a message is
+sent with `POST /chats/{id}/messages` and the run is followed through
+`GET /chats/{id}/events`, so the server owns the chat history — the TUI never
+re-sends or rewrites it. Stop (`s` / `Ctrl+S`) asks the server to cancel the
+run; press it again to detach immediately. Against an older server without
+those endpoints `ca` falls back to `POST /chat/stream`.
 
 ## Commands
 

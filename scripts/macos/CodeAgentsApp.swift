@@ -457,11 +457,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKScript
     }
 
     private func exec(_ args: [String], done: @escaping (String) -> Void) {
+        // `restart` waits (up to 10 s) for the old processes to exit and
+        // free their ports before starting again; don't cut it off early.
+        let timeout: TimeInterval = args.contains("restart") ? 30.0 : 12.0
         serviceQueue.async { [weak self] in
             guard let self else { return }
-            let out = self.runProcess(args)
+            let out = self.runProcess(args, timeout: timeout)
             DispatchQueue.main.async { done(out) }
         }
+    }
+
+    /// Environment for ca-services (and through it Ollama and the backend):
+    /// the app's own environment — OLLAMA_MODELS, OLLAMA_HOST,
+    /// CODEAGENTS_CHATS_DIR, proxies, LANG, … — with Homebrew's bin dirs
+    /// added to PATH (apps started from Finder get a minimal PATH) and HOME set.
+    static func childEnvironment() -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        let preferred = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        let current = (env["PATH"] ?? "").split(separator: ":").map(String.init).filter { !$0.isEmpty }
+        var seen = Set<String>()
+        env["PATH"] = (preferred + current).filter { seen.insert($0).inserted }.joined(separator: ":")
+        if (env["HOME"] ?? "").isEmpty {
+            env["HOME"] = NSHomeDirectory()
+        }
+        return env
     }
 
     private func runProcess(_ args: [String], timeout: TimeInterval = 12.0) -> String {
@@ -478,10 +497,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKScript
         }
         full.append(contentsOf: args)
         p.arguments = full
-        p.environment = [
-            "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
-            "HOME": NSHomeDirectory(),
-        ]
+        p.environment = Self.childEnvironment()
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
