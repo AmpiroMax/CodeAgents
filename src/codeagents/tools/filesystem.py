@@ -125,7 +125,9 @@ def grep(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         argv = ["rg", "--line-number", "--max-count", str(max_count)]
         if ignore_case:
             argv.append("--ignore-case")
-        argv.extend([query, str(target)])
+        # `-e` + `--` keep a query like "--pre=sh" from being parsed as an
+        # rg flag (which would execute a program on every file).
+        argv.extend(["-e", query, "--", str(target)])
         return _run(argv, cwd=workspace.cwd)
     return _python_search(workspace, query=query, max_count=max_count, root=target, ignore_case=ignore_case)
 
@@ -584,7 +586,7 @@ def search(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     if shutil.which("rg") is None:
         return _python_search(workspace, query=query, max_count=max_count)
     return _run(
-        ["rg", "--line-number", "--max-count", str(max_count), query, str(workspace.root)],
+        ["rg", "--line-number", "--max-count", str(max_count), "-e", query, "--", str(workspace.root)],
         cwd=workspace.root,
     )
 

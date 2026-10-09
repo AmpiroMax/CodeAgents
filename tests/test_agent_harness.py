@@ -188,3 +188,18 @@ def test_text_tool_calls_are_recovered() -> None:
     assert [c["name"] for c in calls] == ["write_file", "bash"]
     assert json.loads(calls[0]["arguments"]) == {"path": "a.js", "content": "x"}
     assert json.loads(calls[1]["arguments"]) == {"command": "ls"}
+
+
+def test_grep_query_cannot_inject_rg_flags(tmp_path: Path) -> None:
+    import shutil as _shutil
+
+    import pytest
+
+    from codeagents.tools.filesystem import grep
+
+    if _shutil.which("rg") is None:
+        pytest.skip("ripgrep not installed")
+    marker = tmp_path / "pwned"
+    (tmp_path / "a.txt").write_text(f"touch {marker}\n", encoding="utf-8")
+    grep(Workspace.from_path(tmp_path), {"query": "--pre=sh", "path": "."})
+    assert not marker.exists()

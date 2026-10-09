@@ -335,11 +335,17 @@ def write_summary(out_dir: Path, results: list[RunResult]) -> None:
     for r in results:
         c = r.checks
         if TASKS[r.task]["kind"] == "game":
+            browser = c.get("browser") or {}
             check = (
                 f"html={'✓' if c.get('index_html') else '✗'} "
                 f"syntax={'✓' if c.get('js_syntax_ok') else '✗'} "
-                f"js_lines={c.get('js_lines', 0)} console_errs={len(c.get('console_errors', []))}"
+                f"js_lines={c.get('js_lines', 0)}"
             )
+            if browser:
+                check += (
+                    f" js_exceptions={len(browser.get('exceptions', []))}"
+                    f" reacts_to_keys={'✓' if browser.get('changed') else '✗'}"
+                )
         else:
             check = f"words={c.get('report_words', 0)} links={c.get('report_links', 0)} arxiv={c.get('arxiv_refs', 0)}"
         lines.append(
