@@ -379,6 +379,8 @@ def main() -> int:
     ap.add_argument("--wait-for-models-hours", type=float, default=6,
                     help="Wait this long for models that are still downloading.")
     ap.add_argument("--sandbox", action="store_true", help="Re-exec under sandbox-exec.")
+    ap.add_argument("--skip-existing", action="store_true",
+                    help="Skip (task, model) pairs that already have a result.json.")
     args = ap.parse_args()
 
     out_dir = Path(args.out).expanduser().resolve()
@@ -396,6 +398,8 @@ def main() -> int:
     tasks = [t for t in args.tasks.split(",") if t]
     models = [m for m in args.models.split(",") if m]
     jobs = [(t, m) for t in tasks for m in models]  # task-major: every model gets task 1 first
+    if args.skip_existing:
+        jobs = [(t, m) for t, m in jobs if not (out_dir / t / slug(m) / "result.json").exists()]
     results: list[RunResult] = []
     wait_deadline = time.monotonic() + args.wait_for_models_hours * 3600
     while jobs:
