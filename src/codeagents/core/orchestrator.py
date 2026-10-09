@@ -101,6 +101,10 @@ _ELIDE_ARG_MIN_CHARS = 400
 
 _SHELL_TOOL_NAMES = frozenset({"shell", "bash"})
 
+# Marker in the notice emitted when tool calls are recovered from plain text;
+# persistence uses it to drop that JSON from the saved assistant reply.
+TEXT_TOOL_CALL_NOTICE = "tool call(s) as text"
+
 _LSP_TOOL_NAMES = frozenset(
     {
         "lsp_definition",
@@ -523,7 +527,7 @@ class AgentCore:
                     yield StreamNoticeEvent(
                         level="info",
                         message=(
-                            f"model wrote {len(recovered)} tool call(s) as text — "
+                            f"model wrote {len(recovered)} {TEXT_TOOL_CALL_NOTICE} — "
                             "executing them as structured calls."
                         ),
                     )

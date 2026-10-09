@@ -13,6 +13,7 @@ import threading
 from collections.abc import Iterable
 from typing import Any
 
+from codeagents.core.orchestrator import TEXT_TOOL_CALL_NOTICE
 from codeagents.core.schemas import (
     AssistantMessage,
     Chat,
@@ -98,6 +99,10 @@ def messages_from_events(
                     ),
                 )
             )
+        elif etype == "notice" and TEXT_TOOL_CALL_NOTICE in str(ev.get("message", "")):
+            # The text streamed so far was tool calls written as prose; the
+            # structured calls follow, so don't keep the raw JSON as a reply.
+            buf_text = ""
         elif etype == "tool_result":
             _flush_assistant()
             new_messages.append(

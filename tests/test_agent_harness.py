@@ -203,3 +203,24 @@ def test_grep_query_cannot_inject_rg_flags(tmp_path: Path) -> None:
     (tmp_path / "a.txt").write_text(f"touch {marker}\n", encoding="utf-8")
     grep(Workspace.from_path(tmp_path), {"query": "--pre=sh", "path": "."})
     assert not marker.exists()
+
+
+def test_persistence_drops_text_that_was_a_recovered_tool_call() -> None:
+    from codeagents.surfaces.http.persistence import messages_from_events
+
+    events = [
+        {"type": "delta", "content": '{"name": "bash", "arguments": {"command": "ls"}}'},
+        {"type": "notice", "level": "info", "message": "model wrote 1 tool call(s) as text — executing them as structured calls."},
+        {"type": "tool_call", "name": "bash", "arguments": '{"command": "ls"}', "_id": "call_x"},
+        {"type": "tool_result", "name": "bash", "result": "{}", "_id": "call_x"},
+        {"type": "delta", "content": "Done."},
+    ]
+    new_messages, _model = messages_from_events(events, start_index=1)
+    texts = [
+        c.text
+        for m in new_messages
+        if m.role == "assistant"
+        for c in m.content
+        if isinstance(c, TextContent)
+    ]
+    assert texts == ["Done."]

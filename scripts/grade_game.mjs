@@ -3,7 +3,7 @@
 // Chrome via the DevTools protocol, press keys, collect uncaught exceptions
 // and console errors, and save before/after screenshots.
 //
-//   node scripts/grade_game.mjs <index.html> <out-dir>
+//   node scripts/grade_game.mjs <index.html | http(s) url> <out-dir>
 //
 // Prints one JSON object: {exceptions, console_errors, changed, screenshots}.
 
@@ -78,7 +78,8 @@ try {
   await send("Runtime.enable");
   await send("Log.enable");
   await send("Page.enable");
-  await send("Page.navigate", { url: pathToFileURL(resolve(indexArg)).href });
+  const target = /^https?:/.test(indexArg) ? indexArg : pathToFileURL(resolve(indexArg)).href;
+  await send("Page.navigate", { url: target });
   await sleep(1500);
 
   const shot = async (name) => {
