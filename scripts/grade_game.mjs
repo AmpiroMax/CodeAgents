@@ -43,6 +43,16 @@ const chrome = spawn(
 
 const result = { exceptions: [], console_errors: [], changed: false, screenshots: [] };
 let ws;
+// A game stuck in a synchronous infinite loop never answers DevTools calls;
+// report that as a hang instead of waiting forever.
+const watchdog = setTimeout(() => {
+  result.error = "timeout: page did not respond (infinite loop / hang?)";
+  result.hung = true;
+  try { chrome.kill("SIGKILL"); } catch {}
+  try { rmSync(profile, { recursive: true, force: true }); } catch {}
+  console.log(JSON.stringify(result));
+  process.exit(0);
+}, 45000);
 try {
   let pageWs;
   for (let i = 0; i < 40 && !pageWs; i++) {
@@ -121,4 +131,5 @@ try {
   await sleep(200);
   rmSync(profile, { recursive: true, force: true });
 }
+clearTimeout(watchdog);
 console.log(JSON.stringify(result));
