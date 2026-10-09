@@ -6,7 +6,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from codeagents.core.config import AppConfig
-from codeagents.core.runtime.openai_client import OpenAICompatibleRuntime, RuntimeErrorWithHint
+from codeagents.core.runtime.openai_client import RuntimeErrorWithHint
+from codeagents.core.runtime.providers import RoutedRuntime
 from codeagents.core.schemas import Chat
 
 
@@ -55,7 +56,7 @@ def run_benchmark(
     eval_cases: list[EvalCase],
     model_keys: list[str],
 ) -> list[BenchmarkResult]:
-    runtime = OpenAICompatibleRuntime(config.runtime)
+    runtime = RoutedRuntime(config)
     results: list[BenchmarkResult] = []
 
     for model_key in model_keys:

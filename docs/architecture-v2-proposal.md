@@ -84,31 +84,72 @@ Sessions API v2 — `docs/api-sessions-v2.md` (в работе в этой же 
 
 ## 4. Inference Gateway: смена провайдеров
 
-Сейчас один глобальный `base_url` + ключ на все модели. Предлагается:
+Было: один глобальный `base_url` + ключ на все модели.
+
+**Сделано (ветка `inference-gateway-v2`):** `src/codeagents/core/runtime/providers/`.
+
+- `[providers.<id>]` в `config/models.toml`: `kind` (`openai_compat` | `ollama` |
+  `anthropic`), `base_url`, `api_key_env` или `api_key_keychain` (macOS Keychain,
+  `security find-generic-password -s … -a … -w`, кешируется, в логи не попадает),
+  `locality` (`local` | `cloud`; облако ходит через `HTTP(S)_PROXY`, локальные — нет),
+  `headers`, `auth_scheme` (`bearer` | `api-key` у Яндекса | `x-api-key` у Anthropic),
+  `quirks` (`server`, `reasoning_field`, `send_back_reasoning`, `tool_choice`,
+  `context_window`, `extra_body`, …).
+- `[runtime]` остался и виден как провайдер `default` — конфиги без `[providers]`
+  работают как раньше. `[runtime].default_provider` / `embedding_provider` —
+  куда идут модели без `provider` и эмбеддинги (по умолчанию `default`).
+- `[models.x] provider = "<id>"`; сырое имя `"<provider>/<model>"`
+  (`openrouter/meta/muse-spark-1.3`) режется по первому `/`, только если префикс —
+  настроенный id.
+- Адаптеры: `openai_compat` (бывший `OpenAICompatibleRuntime`, имя сохранено;
+  Ollama-`options` и `/api/ps` — только для Ollama, у llama-server окно берётся из
+  `/props`), `ollama` (нативный `/api/chat`: `num_ctx` из `registry/model_params`,
+  `keep_alive`, `think`; включается только через `kind = "ollama"`), `anthropic`
+  (Messages + SSE, tool_use/tool_result, подписанные thinking-блоки переигрываются в
+  цикле инструментов). Все отдают прежние нормализованные события.
+- `AgentCore.runtime` — `RoutedRuntime`: выбирает провайдера по модели, поэтому
+  разные чаты/модели одновременно ходят к разным провайдерам. Для облачных моделей
+  окно контекста берётся из `context_tokens` профиля с первого хода.
+- HTTP: `GET /providers` (`?health=1` — проверка), `POST /providers/{id}/test`,
+  у `GET /models` добавлены `provider` и `locality`. Ключи наружу не отдаются (`has_key`).
+- Пресеты: `config/providers.example.toml` (ollama-native, llama.cpp, LM Studio,
+  mlx_lm, vllm-mlx, OpenRouter, Meta, Groq, DeepSeek, Gemini, Yandex, Anthropic,
+  `muse-glimmer:30b-mlx`, `muse-spark-1.3`).
+
+Как переключить модель на другого провайдера:
 
 ```toml
-[providers.ollama]     kind = "ollama"        base_url = "http://127.0.0.1:11434"
-[providers.llamacpp]   kind = "openai_compat" base_url = "http://127.0.0.1:8080/v1" managed = true
-[providers.meta]       kind = "openai_compat" base_url = "https://api.meta.ai/v1" secret = "keychain:meta" locality = "cloud"
-[providers.openrouter] kind = "openai_compat" base_url = "https://openrouter.ai/api/v1" secret = "keychain:openrouter" locality = "cloud"
+[providers.meta]
+kind = "openai_compat"
+base_url = "https://api.meta.ai/v1"
+api_key_keychain = { service = "codeagents", account = "meta" }   # или api_key_env = "META_API_KEY"
 
-[models.coder]   provider = "ollama"   id = "qwen3.6:35b-a3b-coding-nvfp4"
-[models.glimmer] provider = "ollama"   id = "muse-glimmer:30b-mlx"
-[models.spark]   provider = "meta"     id = "muse-spark-1.3"
-[models.omni]    provider = "llamacpp" id = "qwen3-omni-30b-a3b" caps = ["audio_in"]
+[providers.ollama]                 # нативный API: num_ctx/keep_alive реально применяются
+kind = "ollama"
+base_url = "http://127.0.0.1:11434"
+keep_alive = "30m"
+
+[models.spark]
+name = "muse-spark-1.3"
+provider = "meta"
+context_tokens = 1048576
+
+[models.glimmer]
+name = "muse-glimmer:30b-mlx"
+provider = "ollama"
+context_tokens = 131072
 ```
 
-- Адаптеры: `ollama` (нативный `/api/chat` — только там работают `num_ctx`,
-  `keep_alive`, `think`), `openai_compat` (покрывает почти всё), `anthropic`.
-- Quirks-профиль на провайдера: поле reasoning, нужно ли возвращать reasoning
-  (DeepSeek, OpenRouter), `tool_choice`, cache hints, авторизация (Bearer /
-  `Api-Key` у Яндекса / OAuth у GigaChat), формат аудио.
-- Свой тонкий адаптер на `openai` SDK + httpx. **LiteLLM в ядро не брать:**
-  тяжёлый, и 24 марта 2026 версии 1.82.7–1.82.8 на PyPI были скомпрометированы
-  (кража ключей; Snyk, Trend Micro, StepSecurity).
-- Ключи — в macOS Keychain. Флаг `locality = local|cloud` и индикатор в GUI.
-- ca-services учится поднимать `llama-server` (router mode, `--cache-reuse`) и
-  `mlx_lm.server` как альтернативы Ollama.
+Ключ в Keychain: `security add-generic-password -s codeagents -a meta -w`.
+Проверка: `codeagents runtime` (все провайдеры) или `POST /providers/meta/test`.
+Всё сразу на нативный Ollama: `[runtime] default_provider = "ollama"`.
+
+Не сделано: GigaChat (OAuth-токен + российский корневой сертификат + формат
+`functions`; обходной путь — локальный прокси gpt2giga как `openai_compat`),
+LiteLLM не используется (24.03.2026 версии 1.82.7–1.82.8 на PyPI были
+скомпрометированы), runtime manager в ca-services (подъём `llama-server`/`mlx_lm.server`),
+каталог моделей облачных провайдеров в `/inference/models`, адаптивный thinking
+Anthropic только через `quirks.thinking`.
 
 Сравнение runtime на M3 Max (один источник, май 2026, Qwen3.6-35B-A3B 4-bit):
 mlx-lm 163 ток/с, vllm-mlx 155, Ollama MLX preview 55 (до июньского ускорения

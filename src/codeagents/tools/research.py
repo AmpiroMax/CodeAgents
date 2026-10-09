@@ -15,7 +15,7 @@ These are exposed to the model only when ``mode=research`` (see
                                                  draft_section -> assemble_report
 
 All persistence goes through :mod:`codeagents.stores.research`. LLM calls
-go through ``OpenAICompatibleRuntime`` (constructed from ``AppConfig``
+go through ``RoutedRuntime`` (constructed from ``AppConfig``
 just like ``recall_chat`` does), so the tools are stateless and easy to
 unit-test by patching ``_runtime_factory``.
 """
@@ -38,10 +38,10 @@ from codeagents.core.workspace import Workspace
 
 def _default_runtime():
     from codeagents.core.config import load_app_config
-    from codeagents.core.runtime.openai_client import OpenAICompatibleRuntime
+    from codeagents.core.runtime.providers import RoutedRuntime
 
     cfg = load_app_config()
-    return OpenAICompatibleRuntime(cfg.runtime), cfg
+    return RoutedRuntime(cfg), cfg
 
 
 # Tests can monkeypatch this to inject a fake runtime + config.

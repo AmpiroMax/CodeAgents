@@ -1,0 +1,167 @@
+# Inference Gateway presets — copy the tables you need into config/models.toml.
+#
+# Every model profile may name a provider:   [models.x] provider = "<id>"
+# Raw model names may carry one as a prefix:  "openrouter/meta/muse-spark-1.3"
+#   (split on the FIRST slash, only when the prefix is a configured id).
+# Models without a provider use [runtime] — exposed as provider id "default" —
+# or [runtime].default_provider when set. Embeddings stay on "default" unless
+# [runtime].embedding_provider says otherwise.
+#
+# Provider keys:
+#   kind          "openai_compat" (default) | "ollama" (native /api/chat) | "anthropic"
+#   base_url      endpoint root (OpenAI-compatible ones include /v1)
+#   locality      "local" | "cloud" (guessed from the host; cloud honours HTTP(S)_PROXY)
+#   api_key_env   env var holding the key
+#   api_key_keychain  macOS Keychain item: "service" or { service = "...", account = "..." }
+#                 (read with `security find-generic-password -s .. -a .. -w`; add one with
+#                 `security add-generic-password -s codeagents -a openrouter -w`)
+#   auth_scheme   "bearer" (default) | "api-key" (Yandex) | "x-api-key" (Anthropic default) | "none"
+#   headers       extra request headers
+#   keep_alive    (ollama) how long to keep the model loaded, e.g. "30m" or -1
+#   timeout       stream read timeout, seconds (default 1800)
+#   quirks        per-provider behaviour switches:
+#     server               openai_compat: "ollama" | "llama.cpp" | "generic" (auto: :11434 = ollama)
+#     reasoning_field      delta field with reasoning text ("reasoning_content" / "reasoning")
+#     send_back_reasoning  replay captured reasoning on assistant turns (DeepSeek + tools)
+#     supports_tool_choice / tool_choice   send `tool_choice` (e.g. "auto") when tools are present
+#     supports_reasoning_effort            false = never send `reasoning_effort`
+#     stream_usage         false = don't send stream_options.include_usage
+#     context_window       window to budget for (cloud default: the profile's context_tokens)
+#     extra_body           table merged into every request body
+#     ollama:    think, think_levels, max_num_ctx, options = { num_gpu = .. }
+#     anthropic: anthropic_version, max_tokens, prompt_cache, thinking ("off"|"adaptive"|"enabled"),
+#                thinking_budget
+#
+# Never put real keys in this file — use api_key_env or api_key_keychain.
+
+[runtime]
+base_url = "http://localhost:11434/v1"
+default_model = "general"
+embedding_model = "embeddinggemma:300m"
+# default_provider = "ollama"        # route profiles without `provider` to native Ollama
+# embedding_provider = "default"
+
+# ── Local runtimes ──────────────────────────────────────────────────────
+
+# Ollama native API: the only way to really set num_ctx / keep_alive / think
+# (the /v1 endpoint ignores them). num_ctx comes from registry/model_params/<model>.toml.
+[providers.ollama]
+kind = "ollama"
+base_url = "http://127.0.0.1:11434"
+keep_alive = "30m"
+quirks = { max_num_ctx = 65536 }
+
+# llama.cpp: llama-server -m model.gguf -c 65536 --jinja --cache-reuse 256 --port 8080
+[providers.llamacpp]
+kind = "openai_compat"
+base_url = "http://127.0.0.1:8080/v1"
+quirks = { server = "llama.cpp" }
+
+# LM Studio: Developer → Start server (port 1234).
+[providers.lmstudio]
+kind = "openai_compat"
+base_url = "http://127.0.0.1:1234/v1"
+
+# mlx_lm.server --model mlx-community/<model> --port 8081
+[providers.mlx]
+kind = "openai_compat"
+base_url = "http://127.0.0.1:8081/v1"
+
+# vllm-mlx serve <model> --port 8000
+[providers.vllm_mlx]
+kind = "openai_compat"
+base_url = "http://127.0.0.1:8000/v1"
+
+# ── Cloud, OpenAI-compatible ────────────────────────────────────────────
+
+[providers.openrouter]
+kind = "openai_compat"
+base_url = "https://openrouter.ai/api/v1"
+api_key_keychain = { service = "codeagents", account = "openrouter" }
+locality = "cloud"
+headers = { "HTTP-Referer" = "https://github.com/AmpiroMax/CodeAgents", "X-Title" = "CodeAgents" }
+quirks = { reasoning_field = "reasoning" }
+
+# Meta Model API (Muse Spark). NOTE: the cheap "Contributor" tier lets Meta
+# train on your prompts and code — use the paid tier for private work.
+[providers.meta]
+kind = "openai_compat"
+base_url = "https://api.meta.ai/v1"
+api_key_env = "META_API_KEY"
+locality = "cloud"
+
+[providers.groq]
+kind = "openai_compat"
+base_url = "https://api.groq.com/openai/v1"
+api_key_env = "GROQ_API_KEY"
+
+# DeepSeek thinking mode with tools needs reasoning_content sent back.
+[providers.deepseek]
+kind = "openai_compat"
+base_url = "https://api.deepseek.com"
+api_key_env = "DEEPSEEK_API_KEY"
+quirks = { reasoning_field = "reasoning_content", send_back_reasoning = true }
+
+[providers.gemini]
+kind = "openai_compat"
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+api_key_env = "GEMINI_API_KEY"
+
+# Yandex AI Studio: `Authorization: Api-Key <key>`, models are
+# "gpt://<folder_id>/<model>/latest" (older docs: llm.api.cloud.yandex.net/v1).
+[providers.yandex]
+kind = "openai_compat"
+base_url = "https://ai.api.cloud.yandex.net/v1"
+api_key_env = "YANDEX_API_KEY"
+auth_scheme = "api-key"
+# headers = { "OpenAI-Project" = "<folder_id>" }
+
+# GigaChat: NOT supported natively yet — it needs an OAuth token exchange
+# (Basic auth key → 30-min access token), the Russian Trusted Root CA and the
+# legacy `functions` tool format. Workaround: run an OpenAI-compatible proxy
+# such as gpt2giga locally and point an openai_compat provider at it:
+# [providers.gigachat]
+# base_url = "http://127.0.0.1:8090/v1"
+
+# ── Anthropic Messages API ──────────────────────────────────────────────
+
+[providers.anthropic]
+kind = "anthropic"
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+# quirks = { thinking = "adaptive" }
+
+# ── Model profiles ──────────────────────────────────────────────────────
+
+[models.general]
+name = "gemma4:31b"
+role = "general"
+context_tokens = 32768
+temperature = 0.4
+
+# Meta Muse Glimmer 30B (open weights, Apache 2.0): `ollama pull muse-glimmer:30b-mlx`.
+[models.glimmer]
+name = "muse-glimmer:30b-mlx"
+provider = "ollama"
+role = "coding"
+context_tokens = 131072
+temperature = 0.2
+notes = "Meta Muse Glimmer 30B, local via Ollama (128K context, text + images)."
+
+# Meta Muse Spark 1.3 (closed weights, API only, 1M context).
+[models.spark]
+name = "muse-spark-1.3"
+provider = "meta"
+role = "general"
+context_tokens = 1048576
+temperature = 0.3
+notes = "Meta Muse Spark 1.3 via api.meta.ai (cloud)."
+
+# The same model through OpenRouter; equivalent ad-hoc name:
+# "openrouter/meta/muse-spark-1.3".
+[models.spark_openrouter]
+name = "meta/muse-spark-1.3"
+provider = "openrouter"
+role = "general"
+context_tokens = 1048576
+temperature = 0.3

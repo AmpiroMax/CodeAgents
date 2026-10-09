@@ -187,6 +187,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
 
     def _get_models(self) -> None:
         config = load_app_config()
+        default_provider = config.runtime.default_provider
         self._send_json(
             {
                 "models": [
@@ -195,11 +196,25 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                         "name": model.name,
                         "role": model.role,
                         "context_tokens": model.context_tokens,
+                        "provider": model.provider or default_provider,
+                        "locality": config.provider_for(model).locality,
                     }
                     for model in config.models.values()
                 ]
             }
         )
+        self._log_request("GET", {}, 200, self._req_started)
+
+    def _get_providers(self) -> None:
+        # Inference Gateway: configured providers (never their keys).
+        # ``?health=1`` also probes each one (lists models, short timeout).
+        from urllib.parse import parse_qs, urlparse
+
+        from codeagents.core.runtime.providers import describe_providers
+
+        query = parse_qs(urlparse(self.path).query)
+        health = (query.get("health") or ["0"])[0].lower() in {"1", "true", "yes"}
+        self._send_json({"providers": describe_providers(load_app_config(), health=health)})
         self._log_request("GET", {}, 200, self._req_started)
 
     def _get_tools(self) -> None:
@@ -483,6 +498,19 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                     agent = AgentCore.from_workspace(Path(str(workspace)))
                 answer = agent.chat(prompt, task=str(task))
                 self._send_json({"answer": answer})
+                self._log_request("POST", payload, 200, started)
+                return
+            if self.path.startswith("/providers/") and self.path.endswith("/test"):
+                from codeagents.core.runtime.providers import probe_provider
+
+                provider_id = self.path[len("/providers/"):-len("/test")].strip("/")
+                try:
+                    result = probe_provider(load_app_config(), provider_id)
+                except KeyError:
+                    self._send_json({"error": "unknown_provider"}, status=HTTPStatus.NOT_FOUND)
+                    self._log_request("POST", payload, 404, started, error="unknown_provider")
+                    return
+                self._send_json(result)
                 self._log_request("POST", payload, 200, started)
                 return
             if self.path == "/chats":
@@ -1036,7 +1064,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 from codeagents.rag.chat_embeddings import index_pending_chat_messages
                 from codeagents.stores.chat import default_chats_dir
                 from codeagents.core.config import load_app_config
-                from codeagents.core.runtime.openai_client import OpenAICompatibleRuntime
+                from codeagents.core.runtime.providers import embedding_runtime
                 from codeagents.core.schemas import (
                     AssistantMessage,
                     TextContent,
@@ -1059,7 +1087,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 if not pending:
                     return
                 cfg = load_app_config()
-                embedder = OpenAICompatibleRuntime(cfg.runtime)
+                embedder = embedding_runtime(cfg)
                 chat_dir = default_chats_dir() / chat.id
                 index_pending_chat_messages(
                     chat_dir=chat_dir,
@@ -1117,6 +1145,7 @@ AgentRequestHandler._GET_ROUTES = (  # type: ignore[attr-defined]
     _Route("GET", "_get_health", path="/health"),
     _Route("GET", "_get_version", path="/version"),
     _Route("GET", "_get_models", path="/models"),
+    _Route("GET", "_get_providers", path="/providers"),
     _Route("GET", "_get_tools", path="/tools"),
     _Route("GET", "_get_modes", path="/modes"),
     _Route("GET", "_get_inference_models", path="/inference/models"),

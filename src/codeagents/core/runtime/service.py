@@ -8,9 +8,16 @@ from typing import Any
 from urllib.parse import urlparse
 from urllib.request import urlretrieve
 
-from codeagents.core.config import PROJECT_ROOT, ModelProfile, RuntimeConfig, load_app_config
+from codeagents.core.config import (
+    PROJECT_ROOT,
+    ModelProfile,
+    RuntimeConfig,
+    load_app_config,
+    split_provider_prefix,
+)
 from codeagents.observability.inference_log import InferenceLogger
 from codeagents.core.runtime.openai_client import OpenAICompatibleRuntime
+from codeagents.core.runtime.providers import RoutedRuntime
 from codeagents.core.schemas import (
     BatchInferenceRequest,
     BatchInferenceResponse,
@@ -93,7 +100,13 @@ class LocalModelService:
         self.registry = registry or ModelRegistry()
         app_config = load_app_config()
         self.runtime_config = runtime_config or app_config.runtime
-        self.runtime = OpenAICompatibleRuntime(self.runtime_config)
+        # An explicit RuntimeConfig pins one endpoint (old behaviour);
+        # otherwise every model goes to its configured provider.
+        self.runtime: OpenAICompatibleRuntime | RoutedRuntime = (
+            OpenAICompatibleRuntime(runtime_config)
+            if runtime_config is not None
+            else RoutedRuntime(app_config)
+        )
         self.logger = InferenceLogger()
 
     def list_models(self) -> list[RegisteredModel]:
@@ -156,6 +169,10 @@ class LocalModelService:
             return app_config.model(None)
         if requested in app_config.models:
             return app_config.model(requested)
+        if split_provider_prefix(requested, app_config.provider_ids())[0] is not None:
+            from codeagents.core.runtime.router import ModelRouter
+
+            return ModelRouter(app_config).for_task(requested)
         registered = self.registry.get(requested)
         base = app_config.model(registered.profile if registered.profile in app_config.models else None)
         return ModelProfile(

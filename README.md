@@ -61,7 +61,8 @@ You can also run the backend directly from the repo:
 ```
 
 By default the runtime expects an OpenAI-compatible server at
-`http://localhost:11434/v1`. Edit `config/models.toml` to change it.
+`http://localhost:11434/v1`. Edit `config/models.toml` to change it, or add
+more inference providers (see "Using another provider" below).
 
 ## Modes
 
@@ -192,6 +193,31 @@ tool names appear in specific modes.
    runtime knobs (rope, batch size, system tokens, etc.). See the
    examples already there.
 4. Restart the backend; the model appears in the GUI model picker.
+
+### Using another provider
+
+Models without `provider` go to `[runtime]` (provider id `default`). To serve
+a model elsewhere — native Ollama API, llama.cpp `llama-server`, LM Studio,
+`mlx_lm.server`, OpenRouter, Meta Model API (Muse Spark), Groq, DeepSeek,
+Gemini, Yandex AI Studio or Anthropic — add a provider and point the model at it:
+
+```toml
+[providers.openrouter]
+kind = "openai_compat"            # or "ollama" (native /api/chat) / "anthropic"
+base_url = "https://openrouter.ai/api/v1"
+api_key_keychain = { service = "codeagents", account = "openrouter" }  # or api_key_env = "OPENROUTER_API_KEY"
+
+[models.spark]
+name = "meta/muse-spark-1.3"
+provider = "openrouter"
+context_tokens = 1048576
+```
+
+Store the key with `security add-generic-password -s codeagents -a openrouter -w`.
+Any raw model name can also be prefixed with a provider id, e.g.
+`openrouter/meta/muse-spark-1.3`. `codeagents runtime` lists every provider's
+models; `GET /providers` shows them to the GUI (without keys). Ready-made presets:
+`config/providers.example.toml`.
 
 ### Writing a system prompt for a model
 

@@ -11,7 +11,13 @@ from codeagents.core.config import PROJECT_ROOT, load_app_config
 from codeagents.rag.workspace_index import build_index, index_summary, search_index
 from codeagents.observability.inference_log import InferenceLogger
 from codeagents.core.runtime.service import LocalModelService, RegisteredModel
-from codeagents.core.runtime.openai_client import OpenAICompatibleRuntime, RuntimeErrorWithHint
+from codeagents.core.runtime.openai_client import RuntimeErrorWithHint
+from codeagents.core.runtime.providers import (
+    ProviderRegistry,
+    RoutedRuntime,
+    embedding_runtime,
+)
+from codeagents.core.runtime.router import ModelRouter
 from codeagents.core.schemas import BatchInferenceRequest, Chat, InferenceRequest
 from codeagents.surfaces.http.server import serve
 from codeagents.tools import NATIVE_TOOL_SPECS, ToolRegistry, register_native_specs
@@ -22,7 +28,7 @@ def main() -> None:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("models", help="List configured model profiles.")
-    subparsers.add_parser("runtime", help="Check the configured OpenAI-compatible runtime.")
+    subparsers.add_parser("runtime", help="List models of every configured inference provider.")
     subparsers.add_parser("tools", help="List configured tools and MCP providers.")
 
     ask_parser = subparsers.add_parser("ask", help="Ask the local general agent.")
@@ -194,19 +200,21 @@ def list_models() -> None:
 
 def check_runtime() -> None:
     config = load_app_config()
-    runtime = OpenAICompatibleRuntime(config.runtime)
-    print(f"Runtime URL: {config.runtime.base_url}")
-    try:
-        models = runtime.list_models()
-    except RuntimeErrorWithHint as exc:
-        print(str(exc))
-        return
-    if not models:
-        print("Runtime is reachable, but it did not report any models.")
-        return
-    print("Runtime models:")
-    for model in models:
-        print(f"  {model}")
+    registry = ProviderRegistry(config)
+    for provider_id in config.provider_ids():
+        provider = registry.get(provider_id)
+        pc = provider.config
+        print(f"[{provider_id}] {pc.kind} {pc.base_url} ({pc.locality})")
+        try:
+            models = provider.list_models()
+        except RuntimeErrorWithHint as exc:
+            print(f"  {exc}")
+            continue
+        if not models:
+            print("  Reachable, but it did not report any models.")
+            continue
+        for model in models:
+            print(f"  {model}")
 
 
 def list_tools() -> None:
@@ -221,8 +229,8 @@ def list_tools() -> None:
 
 def ask(prompt: str, *, model_key: str | None) -> None:
     config = load_app_config()
-    model = config.model(model_key)
-    runtime = OpenAICompatibleRuntime(config.runtime)
+    model = ModelRouter(config).for_task(model_key) if model_key else config.model(None)
+    runtime = RoutedRuntime(config)
     from codeagents.core.modes.prompts import resolve_prompt
     chat = Chat.from_prompt(prompt, system=resolve_prompt("agent", model.name))
     try:
@@ -255,7 +263,7 @@ def call_tool(name: str, arguments_json: str, *, workspace: Path) -> None:
 
 def index_workspace(path: Path, *, print_json: bool, embeddings: bool = False) -> None:
     config = load_app_config()
-    runtime = OpenAICompatibleRuntime(config.runtime) if embeddings else None
+    runtime = embedding_runtime(config) if embeddings else None
     try:
         index = build_index(
             path,
@@ -297,7 +305,7 @@ def search_workspace(
     print_json: bool,
 ) -> None:
     config = load_app_config()
-    runtime = OpenAICompatibleRuntime(config.runtime) if semantic else None
+    runtime = embedding_runtime(config) if semantic else None
     try:
         results = search_index(
             workspace,

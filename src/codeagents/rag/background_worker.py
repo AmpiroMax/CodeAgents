@@ -19,6 +19,7 @@ from pathlib import Path
 from codeagents.core.config import load_app_config
 from codeagents.rag.workspace_index import build_index
 from codeagents.core.runtime.openai_client import OpenAICompatibleRuntime, RuntimeErrorWithHint
+from codeagents.core.runtime.providers import embedding_runtime
 
 
 INTERVAL_S = 30.0
@@ -78,7 +79,7 @@ class WorkspaceIndexWorker:
             cfg = load_app_config()
             embedder: OpenAICompatibleRuntime | None
             try:
-                embedder = OpenAICompatibleRuntime(cfg.runtime)
+                embedder = embedding_runtime(cfg)
             except Exception:
                 embedder = None
             try:
