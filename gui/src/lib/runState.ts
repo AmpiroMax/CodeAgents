@@ -1,0 +1,248 @@
+/**
+ * Pure bookkeeping for one chat's server-owned run, fed by
+ * ``GET /chats/{id}/events?after=<seq>`` (docs/api-sessions-v2.md).
+ *
+ * - Events are applied in ``seq`` order; anything with ``seq <= lastSeq`` is
+ *   a duplicate from a reconnect replay and is dropped.
+ * - ``run_start`` (or any event carrying an unseen ``run_id``) starts a fresh
+ *   live timeline; ``run_end`` freezes it until the persisted history is
+ *   reloaded (``settleRun``), after which only the persisted chat is shown.
+ * - A ``tool_pending`` card is considered answered as soon as the run emits
+ *   anything else: the agent blocks while waiting for the decision, so any
+ *   further progress means some window approved or rejected it.
+ */
+import type { WireMessage } from "./api";
+import type { RunEvent } from "./sessionsApi";
+import {
+  appendStreamRow,
+  blockPreview,
+  contextUsageFromRow,
+  pendingToolFromItem,
+  type ContextUsageRow,
+  type PendingTool,
+  type TimelineItem,
+} from "./timeline";
+
+export type RunPhase = "idle" | "running" | "ended";
+export type RunEndStatus = "completed" | "cancelled" | "error";
+
+export type ChatRunState = {
+  chatId: string;
+  /** Highest ``seq`` applied so far — the ``after`` for the next connect. */
+  lastSeq: number;
+  runId: string | null;
+  phase: RunPhase;
+  endStatus: RunEndStatus | null;
+  userText: string | null;
+  mode: string | null;
+  model: string | null;
+  items: TimelineItem[];
+  usage: ContextUsageRow | null;
+  /** True once the persisted history was reloaded after ``run_end``. */
+  settled: boolean;
+};
+
+export function initialRunState(chatId: string): ChatRunState {
+  return {
+    chatId,
+    lastSeq: 0,
+    runId: null,
+    phase: "idle",
+    endStatus: null,
+    userText: null,
+    mode: null,
+    model: null,
+    items: [],
+    usage: null,
+    settled: true,
+  };
+}
+
+function seqOf(ev: RunEvent): number | null {
+  const n = typeof ev.seq === "number" ? ev.seq : Number(ev.seq);
+  return Number.isFinite(n) ? n : null;
+}
+
+function str(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function freshRun(state: ChatRunState, runId: string | null): ChatRunState {
+  return {
+    ...state,
+    runId,
+    phase: "running",
+    endStatus: null,
+    userText: null,
+    mode: null,
+    model: null,
+    items: [],
+    usage: null,
+    settled: false,
+  };
+}
+
+/** Pending cards → running (the run moved on, so the decision was made). */
+export function resolvePendingItems(
+  items: TimelineItem[],
+  decisionId?: string,
+  approved = true,
+): TimelineItem[] {
+  let changed = false;
+  const next = items.map((item) => {
+    if (
+      item.kind === "tool" &&
+      item.status === "pending" &&
+      (decisionId === undefined || item.decisionId === decisionId)
+    ) {
+      changed = true;
+      return { ...item, status: approved ? ("running" as const) : ("error" as const) };
+    }
+    return item;
+  });
+  return changed ? next : items;
+}
+
+/** Apply one event. Returns the same object when the event was ignored. */
+export function applyRunEvent(
+  state: ChatRunState,
+  ev: RunEvent,
+  now = Date.now(),
+): ChatRunState {
+  const seq = seqOf(ev);
+  if (seq !== null && seq <= state.lastSeq) {
+    return state; // duplicate (replayed after a reconnect)
+  }
+  let next: ChatRunState = seq !== null ? { ...state, lastSeq: seq } : { ...state };
+
+  if (ev.type === "idle") {
+    return next;
+  }
+  if (ev.type === "ping") {
+    return next;
+  }
+
+  const runId = str(ev.run_id) || null;
+  if (ev.type === "run_start") {
+    if (runId === null || runId !== state.runId || state.phase !== "running") {
+      next = freshRun(next, runId);
+    }
+    next.userText = str(ev.user_text) || null;
+    next.mode = str(ev.mode) || null;
+    next.model = str(ev.model) || null;
+    return next;
+  }
+  // An event of a run we never saw start (e.g. we connected mid-run with a
+  // stale cursor): treat it as the beginning of that run.
+  if (runId !== null && runId !== state.runId) {
+    next = freshRun(next, runId);
+  } else if (next.phase !== "running" && ev.type !== "run_end") {
+    next = { ...next, phase: "running", settled: false };
+  }
+
+  if (ev.type === "run_end") {
+    const status = str(ev.status);
+    const endStatus: RunEndStatus =
+      status === "cancelled" || status === "error" ? status : "completed";
+    let items = next.items.map((item) =>
+      item.kind === "tool" && (item.status === "pending" || item.status === "running")
+        ? {
+            ...item,
+            status: endStatus === "completed" ? ("done" as const) : ("error" as const),
+            completedAt: item.completedAt ?? now,
+          }
+        : item,
+    );
+    if (endStatus === "cancelled") {
+      items = [
+        ...items,
+        { id: `run-end-${seq ?? items.length}`, kind: "notice", level: "warn", message: "Run cancelled" },
+      ];
+    } else if (endStatus === "error" && !items.some((i) => i.kind === "error")) {
+      items = [
+        ...items,
+        { id: `run-end-${seq ?? items.length}`, kind: "error", message: "Run failed" },
+      ];
+    }
+    return { ...next, phase: "ended", endStatus, items };
+  }
+
+  const usage = contextUsageFromRow(ev);
+  if (usage) {
+    return { ...next, usage };
+  }
+  const items = ev.type === "tool_pending" ? next.items : resolvePendingItems(next.items);
+  return { ...next, items: appendStreamRow(items, ev, now) };
+}
+
+/** Mark the run as reconciled with the persisted history. */
+export function settleRun(state: ChatRunState): ChatRunState {
+  if (state.phase === "running") {
+    // Stream said ``idle`` while we believed a run was live: the run ended
+    // while we were away and its buffer is gone.
+    return { ...state, phase: "ended", settled: true };
+  }
+  return { ...state, settled: true };
+}
+
+/** Live items should be rendered (run in progress, or ended but the
+ *  persisted history has not been reloaded yet). */
+export function isLiveVisible(state: ChatRunState | null | undefined): boolean {
+  return !!state && !state.settled;
+}
+
+export function isRunActive(state: ChatRunState | null | undefined): boolean {
+  return !!state && state.phase === "running" && !state.settled;
+}
+
+export function pendingToolOf(state: ChatRunState | null | undefined): PendingTool | null {
+  if (!isLiveVisible(state) || !state) return null;
+  for (let i = state.items.length - 1; i >= 0; i -= 1) {
+    const pending = pendingToolFromItem(state.items[i]!);
+    if (pending) return pending;
+  }
+  return null;
+}
+
+function messageText(message: WireMessage): string {
+  return message.content
+    .map((block) => blockPreview(block).text)
+    .filter(Boolean)
+    .join("\n\n")
+    .trim();
+}
+
+/**
+ * Combine the persisted chat with the live run without duplicating anything.
+ *
+ * The server appends the user message to the stored chat before the run
+ * starts (and may persist partial progress), so when the persisted history
+ * already contains the run's user message we cut it right after that message
+ * and let the live items render the rest. Otherwise the user's text is echoed
+ * as a live item.
+ */
+export function mergePersistedWithRun(
+  messages: WireMessage[],
+  run: ChatRunState | null | undefined,
+): { messages: WireMessage[]; echoUserText: string | null; liveItems: TimelineItem[] } {
+  if (!run || !isLiveVisible(run)) {
+    return { messages, echoUserText: null, liveItems: [] };
+  }
+  const userText = (run.userText ?? "").trim();
+  if (!userText) {
+    return { messages, echoUserText: null, liveItems: run.items };
+  }
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i]!;
+    if (m.role === "user" && messageText(m) === userText) {
+      return { messages: messages.slice(0, i + 1), echoUserText: null, liveItems: run.items };
+    }
+  }
+  return { messages, echoUserText: userText, liveItems: run.items };
+}
+
+/** Exponential reconnect backoff: 250ms, 500ms, 1s, 2s, 4s, 5s, 5s… */
+export function reconnectDelay(attempt: number): number {
+  const n = Math.max(0, Math.floor(attempt));
+  return Math.min(5000, 250 * 2 ** Math.min(n, 10));
+}

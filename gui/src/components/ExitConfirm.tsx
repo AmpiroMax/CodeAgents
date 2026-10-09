@@ -12,17 +12,27 @@ export function ExitConfirm({
   open,
   onCancel,
   onExit,
+  runningCount = 0,
 }: {
   open: boolean;
   onCancel: () => void;
   onExit: () => void;
+  /** Chats with a live server-side run; quitting stops the services. */
+  runningCount?: number;
 }) {
   // Order matters: Enter on the default highlight (index 0 = "No") cancels.
   // Arrow Down moves the highlight to "Yes" so the user has to deliberately
   // pick destructive option.
   const options: { id: "no" | "yes"; label: string; hint?: string }[] = [
     { id: "no", label: "No", hint: "Enter" },
-    { id: "yes", label: "Yes — quit CodeAgents", hint: "↓ then Enter" },
+    {
+      id: "yes",
+      label:
+        runningCount > 0
+          ? `Yes — quit and stop ${runningCount} running chat${runningCount === 1 ? "" : "s"}`
+          : "Yes — quit CodeAgents",
+      hint: "↓ then Enter",
+    },
   ];
   const [active, setActive] = useState(0);
 

@@ -1,0 +1,319 @@
+/**
+ * Typed client for the Sessions API v2 (see ``docs/api-sessions-v2.md``):
+ * projects, server-owned runs, per-chat event replay and the global
+ * session-status stream.
+ *
+ * The app talks to the backend exclusively through the ``SessionsApi``
+ * interface so the in-memory mock (``sessionsMock.ts``) can stand in for
+ * tests and for ``npm run dev`` without a backend.
+ */
+import { confirmTool as confirmToolHttp, type WireChat } from "./api";
+import { readNdjsonStream, type StreamRow } from "./ndjson";
+
+export type Project = {
+  id: string;
+  name: string;
+  root: string;
+  created_at: string;
+  updated_at: string;
+};
+
+export type SessionStatus = "idle" | "running" | "awaiting_approval" | "error";
+
+export const SESSION_MODES = ["agent", "plan", "ask", "research"] as const;
+export type SessionMode = (typeof SESSION_MODES)[number];
+
+export type SessionSummary = {
+  id: string;
+  project_id: string | null;
+  title: string;
+  updated_at: string;
+  status: SessionStatus;
+  mode: SessionMode;
+  last_model: string | null;
+  inbox_unread: number;
+};
+
+/** One line of ``GET /chats/{id}/events``. Every row carries ``seq`` and
+ *  (except ``idle``) ``run_id`` on top of the regular stream-event fields. */
+export type RunEvent = StreamRow & { seq?: number; run_id?: string };
+
+export type SessionsEvent =
+  | { type: "session_status"; chat_id: string; project_id: string | null; status: SessionStatus }
+  | { type: "inbox"; chat_id: string; from_chat_id: string; preview: string }
+  | { type: "chat_updated"; chat_id: string; project_id: string | null; title: string }
+  | { type: "ping" };
+
+export type SendMessageBody = { text: string; mode?: string; model?: string };
+export type SendMessageResult = { run_id: string; chat_id: string };
+
+/** ``409 {error: "busy"}`` from ``POST /chats/{id}/messages``. */
+export class BusyError extends Error {
+  constructor(message = "This chat is already running.") {
+    super(message);
+    this.name = "BusyError";
+  }
+}
+
+export interface SessionsApi {
+  /** True for the in-memory mock (lets the UI skip backend-only extras). */
+  readonly isMock: boolean;
+  listProjects(): Promise<Project[]>;
+  createProject(root: string, name?: string): Promise<Project>;
+  renameProject(id: string, name: string): Promise<Project>;
+  deleteProject(id: string): Promise<void>;
+  listProjectChats(projectId: string): Promise<SessionSummary[]>;
+  listUnassignedChats(): Promise<SessionSummary[]>;
+  createChat(
+    projectId: string,
+    opts?: { title?: string; mode?: string; model?: string },
+  ): Promise<SessionSummary>;
+  loadChat(chatId: string): Promise<WireChat>;
+  renameChat(chatId: string, title: string): Promise<void>;
+  deleteChat(chatId: string): Promise<void>;
+  /** Server-side auto-title (old endpoint ``POST /chats/{id}/title``). */
+  autoTitle(chatId: string, prompt: string, model?: string): Promise<string>;
+  sendMessage(chatId: string, body: SendMessageBody): Promise<SendMessageResult>;
+  cancelRun(chatId: string): Promise<boolean>;
+  confirmTool(decisionId: string, approved: boolean, remember?: boolean): Promise<void>;
+  events(chatId: string, after: number, signal: AbortSignal): AsyncIterable<RunEvent>;
+  /** Yields one ``ping`` as soon as the stream is open, then server events. */
+  sessionsStream(signal: AbortSignal): AsyncIterable<SessionsEvent>;
+}
+
+// ── Normalisation ────────────────────────────────────────────────────
+
+function str(value: unknown, fallback = ""): string {
+  return typeof value === "string" ? value : fallback;
+}
+
+const STATUSES: readonly SessionStatus[] = ["idle", "running", "awaiting_approval", "error"];
+
+export function normalizeStatus(value: unknown): SessionStatus {
+  return STATUSES.includes(value as SessionStatus) ? (value as SessionStatus) : "idle";
+}
+
+export function normalizeMode(value: unknown): SessionMode {
+  return SESSION_MODES.includes(value as SessionMode) ? (value as SessionMode) : "agent";
+}
+
+/** Accepts both the v2 ``ChatSummary`` and the legacy ``GET /chats`` item
+ *  (``{id, title, message_count, workspace}``) and fills safe defaults. */
+export function normalizeSummary(raw: unknown): SessionSummary | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const id = str(r.id);
+  if (!id) return null;
+  const unread = Number(r.inbox_unread ?? 0);
+  return {
+    id,
+    project_id: typeof r.project_id === "string" && r.project_id ? r.project_id : null,
+    title: str(r.title),
+    updated_at: str(r.updated_at),
+    status: normalizeStatus(r.status),
+    mode: normalizeMode(r.mode),
+    last_model: typeof r.last_model === "string" && r.last_model ? r.last_model : null,
+    inbox_unread: Number.isFinite(unread) && unread > 0 ? Math.floor(unread) : 0,
+  };
+}
+
+export function normalizeProject(raw: unknown): Project | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  const id = str(r.id);
+  if (!id) return null;
+  const root = str(r.root);
+  return {
+    id,
+    root,
+    name: str(r.name) || basename(root) || id,
+    created_at: str(r.created_at),
+    updated_at: str(r.updated_at),
+  };
+}
+
+export function basename(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/, "");
+  const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+}
+
+/** Parse one ``/sessions/stream`` row; unknown or malformed rows → null. */
+export function parseSessionsEvent(row: StreamRow): SessionsEvent | null {
+  const chatId = str(row.chat_id);
+  switch (row.type) {
+    case "session_status":
+      if (!chatId) return null;
+      return {
+        type: "session_status",
+        chat_id: chatId,
+        project_id: str(row.project_id) || null,
+        status: normalizeStatus(row.status),
+      };
+    case "inbox":
+      if (!chatId) return null;
+      return {
+        type: "inbox",
+        chat_id: chatId,
+        from_chat_id: str(row.from_chat_id),
+        preview: str(row.preview),
+      };
+    case "chat_updated":
+      if (!chatId) return null;
+      return {
+        type: "chat_updated",
+        chat_id: chatId,
+        project_id: str(row.project_id) || null,
+        title: str(row.title),
+      };
+    case "ping":
+      return { type: "ping" };
+    default:
+      return null;
+  }
+}
+
+// ── HTTP implementation ──────────────────────────────────────────────
+
+async function errorText(r: Response): Promise<string> {
+  const text = await r.text().catch(() => "");
+  if (!text) return `HTTP ${r.status}`;
+  try {
+    const j = JSON.parse(text) as { error?: unknown };
+    if (typeof j.error === "string" && j.error) return j.error;
+  } catch {
+    // not JSON
+  }
+  return text;
+}
+
+async function json<T>(r: Response): Promise<T> {
+  if (!r.ok) throw new Error(await errorText(r));
+  return (await r.json()) as T;
+}
+
+const JSON_HEADERS = { "Content-Type": "application/json" };
+
+export function createHttpSessionsApi(base: string): SessionsApi {
+  const b = base.trim().replace(/\/$/, "");
+  const enc = encodeURIComponent;
+
+  const summaries = (raw: unknown): SessionSummary[] => {
+    const list = (raw as { chats?: unknown[] } | null)?.chats ?? [];
+    return list.map(normalizeSummary).filter((s): s is SessionSummary => s !== null);
+  };
+
+  return {
+    isMock: false,
+    async listProjects() {
+      const j = await json<{ projects?: unknown[] }>(await fetch(`${b}/projects`));
+      return (j.projects ?? [])
+        .map(normalizeProject)
+        .filter((p): p is Project => p !== null);
+    },
+    async createProject(root, name) {
+      const body: Record<string, string> = { root };
+      if (name && name.trim()) body.name = name.trim();
+      const r = await fetch(`${b}/projects`, {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify(body),
+      });
+      const p = normalizeProject(await json<unknown>(r));
+      if (!p) throw new Error("Malformed project response");
+      return p;
+    },
+    async renameProject(id, name) {
+      const r = await fetch(`${b}/projects/${enc(id)}`, {
+        method: "PATCH",
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ name }),
+      });
+      const p = normalizeProject(await json<unknown>(r));
+      if (!p) throw new Error("Malformed project response");
+      return p;
+    },
+    async deleteProject(id) {
+      const r = await fetch(`${b}/projects/${enc(id)}`, { method: "DELETE" });
+      if (!r.ok && r.status !== 404) throw new Error(await errorText(r));
+    },
+    async listProjectChats(projectId) {
+      return summaries(await json<unknown>(await fetch(`${b}/projects/${enc(projectId)}/chats`)));
+    },
+    async listUnassignedChats() {
+      return summaries(await json<unknown>(await fetch(`${b}/chats?project_id=none`)));
+    },
+    async createChat(projectId, opts = {}) {
+      const r = await fetch(`${b}/projects/${enc(projectId)}/chats`, {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify(opts),
+      });
+      const s = normalizeSummary(await json<unknown>(r));
+      if (!s) throw new Error("Malformed chat response");
+      return s;
+    },
+    async loadChat(chatId) {
+      const j = await json<{ chat: WireChat }>(await fetch(`${b}/chats/${enc(chatId)}`));
+      return j.chat;
+    },
+    async renameChat(chatId, title) {
+      const r = await fetch(`${b}/chats/${enc(chatId)}`, {
+        method: "PATCH",
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ title }),
+      });
+      if (!r.ok) throw new Error(await errorText(r));
+    },
+    async deleteChat(chatId) {
+      const r = await fetch(`${b}/chats/${enc(chatId)}`, { method: "DELETE" });
+      if (!r.ok && r.status !== 404) throw new Error(await errorText(r));
+    },
+    async autoTitle(chatId, prompt, model) {
+      const body: Record<string, string> = { prompt };
+      if (model) body.model = model;
+      const r = await fetch(`${b}/chats/${enc(chatId)}/title`, {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify(body),
+      });
+      return (await json<{ title?: string }>(r)).title ?? "";
+    },
+    async sendMessage(chatId, body) {
+      const r = await fetch(`${b}/chats/${enc(chatId)}/messages`, {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify(body),
+      });
+      if (r.status === 409) throw new BusyError();
+      return json<SendMessageResult>(r);
+    },
+    async cancelRun(chatId) {
+      const r = await fetch(`${b}/chats/${enc(chatId)}/cancel`, { method: "POST" });
+      return (await json<{ cancelled?: boolean }>(r)).cancelled === true;
+    },
+    confirmTool(decisionId, approved, remember = false) {
+      return confirmToolHttp(b, decisionId, approved, remember);
+    },
+    async *events(chatId, after, signal) {
+      const r = await fetch(`${b}/chats/${enc(chatId)}/events?after=${Math.max(0, after)}`, {
+        signal,
+      });
+      if (!r.ok) throw new Error(await errorText(r));
+      for await (const row of readNdjsonStream(r.body)) {
+        yield row as RunEvent;
+      }
+    },
+    async *sessionsStream(signal) {
+      const r = await fetch(`${b}/sessions/stream`, { signal });
+      if (!r.ok) throw new Error(await errorText(r));
+      // Synthetic ping as soon as the stream is open (the server's first
+      // real ping can be up to 15 s away) so callers know they're live.
+      yield { type: "ping" };
+      for await (const row of readNdjsonStream(r.body)) {
+        const ev = parseSessionsEvent(row);
+        if (ev) yield ev;
+      }
+    },
+  };
+}

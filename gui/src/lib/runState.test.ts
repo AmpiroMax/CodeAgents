@@ -1,0 +1,238 @@
+import { describe, expect, it } from "vitest";
+import type { WireMessage } from "./api";
+import {
+  applyRunEvent,
+  initialRunState,
+  isLiveVisible,
+  isRunActive,
+  mergePersistedWithRun,
+  pendingToolOf,
+  reconnectDelay,
+  settleRun,
+  type ChatRunState,
+} from "./runState";
+import type { RunEvent } from "./sessionsApi";
+
+function feed(state: ChatRunState, events: RunEvent[]): ChatRunState {
+  return events.reduce((s, ev) => applyRunEvent(s, ev, 1000), state);
+}
+
+const start = (seq: number, run = "r1", text = "hi"): RunEvent => ({
+  type: "run_start",
+  seq,
+  run_id: run,
+  user_text: text,
+  mode: "agent",
+  model: "m",
+});
+
+const user = (index: number, text: string): WireMessage => ({
+  role: "user",
+  index,
+  content: [{ type: "text", text }],
+});
+const assistant = (index: number, text: string): WireMessage => ({
+  role: "assistant",
+  index,
+  content: [{ type: "text", text }],
+});
+
+describe("applyRunEvent — seq bookkeeping", () => {
+  it("advances lastSeq and ignores replayed duplicates", () => {
+    let s = feed(initialRunState("c1"), [
+      start(1),
+      { type: "delta", seq: 2, run_id: "r1", content: "Hel" },
+      { type: "delta", seq: 3, run_id: "r1", content: "lo" },
+    ]);
+    expect(s.lastSeq).toBe(3);
+    // Reconnect replay re-sends 2 and 3, then a new 4.
+    const before = s;
+    s = applyRunEvent(s, { type: "delta", seq: 2, run_id: "r1", content: "Hel" });
+    expect(s).toBe(before); // same object → ignored
+    s = feed(s, [
+      { type: "delta", seq: 3, run_id: "r1", content: "lo" },
+      { type: "delta", seq: 4, run_id: "r1", content: "!" },
+    ]);
+    expect(s.lastSeq).toBe(4);
+    const live = s.items.find((i) => i.kind === "assistant-live");
+    expect(live && live.kind === "assistant-live" ? live.content : "").toBe("Hello!");
+  });
+
+  it("tracks the user text, mode and model of run_start", () => {
+    const s = feed(initialRunState("c1"), [start(1, "r1", "build snake")]);
+    expect(s.phase).toBe("running");
+    expect(s.userText).toBe("build snake");
+    expect(s.mode).toBe("agent");
+    expect(isRunActive(s)).toBe(true);
+    expect(isLiveVisible(s)).toBe(true);
+  });
+
+  it("starts a fresh timeline for a new run", () => {
+    let s = feed(initialRunState("c1"), [
+      start(1, "r1"),
+      { type: "delta", seq: 2, run_id: "r1", content: "first" },
+      { type: "run_end", seq: 3, run_id: "r1", status: "completed" },
+    ]);
+    s = settleRun(s);
+    s = feed(s, [start(4, "r2", "again"), { type: "delta", seq: 5, run_id: "r2", content: "second" }]);
+    expect(s.runId).toBe("r2");
+    expect(s.items).toHaveLength(1);
+    expect(s.items[0]).toMatchObject({ kind: "assistant-live", content: "second" });
+    expect(s.settled).toBe(false);
+  });
+
+  it("treats an event with an unseen run_id as the start of that run", () => {
+    const s = feed(initialRunState("c1"), [{ type: "delta", seq: 9, run_id: "rX", content: "mid" }]);
+    expect(s.runId).toBe("rX");
+    expect(s.phase).toBe("running");
+    expect(s.lastSeq).toBe(9);
+  });
+
+  it("idle only moves the cursor", () => {
+    const s = applyRunEvent(initialRunState("c1"), { type: "idle", seq: 12 });
+    expect(s.lastSeq).toBe(12);
+    expect(s.phase).toBe("idle");
+    expect(isLiveVisible(s)).toBe(false);
+  });
+
+  it("keeps context_usage out of the timeline", () => {
+    const s = feed(initialRunState("c1"), [
+      start(1),
+      {
+        type: "context_usage",
+        seq: 2,
+        run_id: "r1",
+        prompt_tokens: 10,
+        completion_tokens: 2,
+        total_tokens: 12,
+        context_window: 100,
+      },
+    ]);
+    expect(s.items).toHaveLength(0);
+    expect(s.usage?.total_tokens).toBe(12);
+  });
+});
+
+describe("applyRunEvent — run_end", () => {
+  it("settles running/pending tools and freezes the run", () => {
+    const s = feed(initialRunState("c1"), [
+      start(1),
+      { type: "tool_call_start", seq: 2, run_id: "r1", name: "shell", index: 0 },
+      { type: "run_end", seq: 3, run_id: "r1", status: "completed" },
+    ]);
+    expect(s.phase).toBe("ended");
+    expect(s.endStatus).toBe("completed");
+    expect(s.items[0]).toMatchObject({ kind: "tool", status: "done" });
+    expect(isRunActive(s)).toBe(false);
+    // Live items stay visible until the persisted chat is reloaded.
+    expect(isLiveVisible(s)).toBe(true);
+    expect(isLiveVisible(settleRun(s))).toBe(false);
+  });
+
+  it("adds a notice for cancelled runs", () => {
+    const s = feed(initialRunState("c1"), [
+      start(1),
+      { type: "run_end", seq: 2, run_id: "r1", status: "cancelled" },
+    ]);
+    expect(s.endStatus).toBe("cancelled");
+    expect(s.items.at(-1)).toMatchObject({ kind: "notice", message: "Run cancelled" });
+  });
+
+  it("settleRun after idle ends a stale running state", () => {
+    const s = settleRun(feed(initialRunState("c1"), [start(1)]));
+    expect(s.phase).toBe("ended");
+    expect(s.settled).toBe(true);
+  });
+});
+
+describe("applyRunEvent — permission prompts", () => {
+  const pendingRun = () =>
+    feed(initialRunState("c1"), [
+      start(1),
+      { type: "tool_call_start", seq: 2, run_id: "r1", name: "write_file", index: 0 },
+      { type: "tool_call", seq: 3, run_id: "r1", name: "write_file", arguments: '{"path":"a"}' },
+      {
+        type: "tool_pending",
+        seq: 4,
+        run_id: "r1",
+        name: "write_file",
+        arguments: '{"path":"a"}',
+        decision_id: "d1",
+        warning: "writes",
+      },
+    ]);
+
+  it("turns the announced call into the pending card (no duplicate)", () => {
+    const s = pendingRun();
+    const tools = s.items.filter((i) => i.kind === "tool");
+    expect(tools).toHaveLength(1);
+    expect(tools[0]).toMatchObject({ status: "pending", decisionId: "d1", warning: "writes" });
+    expect(pendingToolOf(s)?.decision_id).toBe("d1");
+  });
+
+  it("any further progress means the decision was made elsewhere", () => {
+    const s = feed(pendingRun(), [
+      { type: "tool_result", seq: 5, run_id: "r1", name: "write_file", result: '{"status":"ok"}' },
+    ]);
+    expect(pendingToolOf(s)).toBeNull();
+    expect(s.items.find((i) => i.kind === "tool")).toMatchObject({ status: "done" });
+  });
+
+  it("a rejection result paints the card as an error", () => {
+    const s = feed(pendingRun(), [
+      {
+        type: "tool_result",
+        seq: 5,
+        run_id: "r1",
+        name: "write_file",
+        result: '{"status":"rejected_by_user","tool":"write_file"}',
+      },
+    ]);
+    expect(s.items.find((i) => i.kind === "tool")).toMatchObject({ status: "error" });
+  });
+
+  it("is not shown for a settled run", () => {
+    expect(pendingToolOf(settleRun(pendingRun()))).toBeNull();
+  });
+});
+
+describe("mergePersistedWithRun", () => {
+  const live = (text: string) =>
+    feed(initialRunState("c1"), [
+      start(1, "r1", text),
+      { type: "delta", seq: 2, run_id: "r1", content: "answer" },
+    ]);
+
+  it("returns the persisted chat untouched when nothing is live", () => {
+    const messages = [user(0, "a"), assistant(1, "b")];
+    const out = mergePersistedWithRun(messages, initialRunState("c1"));
+    expect(out.messages).toBe(messages);
+    expect(out.liveItems).toEqual([]);
+    expect(out.echoUserText).toBeNull();
+  });
+
+  it("echoes the user text when the server copy isn't loaded yet", () => {
+    const out = mergePersistedWithRun([user(0, "old"), assistant(1, "x")], live("new question"));
+    expect(out.echoUserText).toBe("new question");
+    expect(out.messages).toHaveLength(2);
+    expect(out.liveItems).toHaveLength(1);
+  });
+
+  it("cuts persisted history after the run's user message (no duplicates)", () => {
+    const persisted = [
+      user(0, "old"),
+      assistant(1, "x"),
+      user(2, "new question"),
+      assistant(3, "partial answer persisted mid-run"),
+    ];
+    const out = mergePersistedWithRun(persisted, live("new question"));
+    expect(out.echoUserText).toBeNull();
+    expect(out.messages.map((m) => m.index)).toEqual([0, 1, 2]);
+  });
+});
+
+describe("reconnectDelay", () => {
+  it("backs off exponentially with a cap", () => {
+    expect([0, 1, 2, 3, 4, 5, 9].map(reconnectDelay)).toEqual([250, 500, 1000, 2000, 4000, 5000, 5000]);
+  });
+});

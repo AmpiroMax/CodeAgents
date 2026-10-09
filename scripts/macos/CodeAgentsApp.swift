@@ -121,6 +121,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKScript
         // The Esc → Exit dialog in the GUI sends {action: "quit"} here;
         // we close the window which then triggers graceful shutdown.
         webView.configuration.userContentController.add(self, name: "codeagents")
+        // Advertise what this launcher can do *before* the page scripts run,
+        // so the GUI only shows e.g. "Browse…" when the native folder picker
+        // is actually available (see gui/src/lib/bridge.ts).
+        let features = WKUserScript(
+            source: "window.__codeagentsNative = {features: [\"pickFolder\", \"quit\", \"dialogs\", \"openExternal\"]};",
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true)
+        webView.configuration.userContentController.addUserScript(features)
 
         let content = NSView()
         // Titlebar strip lives in its own row above the WebView — NOT on top
@@ -214,15 +222,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKScript
         }
     }
 
-    // JS bridge entrypoint. Currently handles a single "quit" action; new
-    // commands can be added by branching on the message body.
+    // JS bridge entrypoint: window.webkit.messageHandlers.codeagents.postMessage(…)
+    //   {action: "quit"}                      → stop services and exit
+    //   {type: "pickFolder", requestId: "…"}  → NSOpenPanel (directories only);
+    //       answered via window.__codeagentsBridge.resolve(requestId, path|null)
     func userContentController(
         _ userContentController: WKUserContentController,
         didReceive message: WKScriptMessage
     ) {
         guard message.name == "codeagents" else { return }
+        let dict = message.body as? [String: Any]
+        if let type = dict?["type"] as? String {
+            switch type {
+            case "pickFolder":
+                let requestId: String
+                if let s = dict?["requestId"] as? String {
+                    requestId = s
+                } else if let n = dict?["requestId"] as? NSNumber {
+                    requestId = n.stringValue
+                } else {
+                    return
+                }
+                pickFolder(requestId: requestId)
+            case "quit":
+                quitNow()
+            default:
+                break
+            }
+            return
+        }
         let action: String
-        if let dict = message.body as? [String: Any], let a = dict["action"] as? String {
+        if let a = dict?["action"] as? String {
             action = a
         } else if let raw = message.body as? String {
             action = raw
@@ -231,28 +261,145 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKScript
         }
         switch action {
         case "quit":
-            // We deliberately bypass NSApp.terminate(_:) here. Going through
-            // AppKit's terminate path was unreliable: WKWebView would tear
-            // down the JS context (the GUI shows "Load failed"), the window
-            // would be re-created by the run loop, and the app stayed alive
-            // until force-quit. Instead we shut services down on a worker
-            // thread and call exit() — that always kills our process.
-            stopping = true
-            serviceQueue.async { [weak self] in
-                _ = self?.runProcess(["stop"], timeout: 2.5)
-                DispatchQueue.main.async { exit(0) }
-            }
-            // Hard-cap: even if `ca-services stop` hangs, never leave the
-            // launcher alive longer than ~3s after the user said yes.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { exit(0) }
+            quitNow()
         default:
             break
         }
     }
 
+    private func quitNow() {
+        // We deliberately bypass NSApp.terminate(_:) here. Going through
+        // AppKit's terminate path was unreliable: WKWebView would tear
+        // down the JS context (the GUI shows "Load failed"), the window
+        // would be re-created by the run loop, and the app stayed alive
+        // until force-quit. Instead we shut services down on a worker
+        // thread and call exit() — that always kills our process.
+        stopping = true
+        serviceQueue.async { [weak self] in
+            _ = self?.runProcess(["stop"], timeout: 2.5)
+            DispatchQueue.main.async { exit(0) }
+        }
+        // Hard-cap: even if `ca-services stop` hangs, never leave the
+        // launcher alive longer than ~3s after the user said yes.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { exit(0) }
+    }
+
+    /// "Browse…" in the GUI's New-project dialog.
+    private func pickFolder(requestId: String) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose"
+        panel.message = "Choose the project's working folder"
+        panel.directoryURL = URL(fileURLWithPath: workspacePath)
+        let finish: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            let path: String? = response == .OK ? panel.url?.path : nil
+            self?.resolveBridgeRequest(requestId, value: path)
+        }
+        if let window = window, window.attachedSheet == nil {
+            panel.beginSheetModal(for: window, completionHandler: finish)
+        } else {
+            panel.begin(completionHandler: finish)
+        }
+    }
+
+    /// Answer a pending JS bridge request. Arguments are JSON-encoded, so
+    /// any path (quotes, backslashes, unicode) arrives intact.
+    private func resolveBridgeRequest(_ requestId: String, value: String?) {
+        let args: [Any] = [requestId, value ?? NSNull()]
+        guard let data = try? JSONSerialization.data(withJSONObject: args),
+              let json = String(data: data, encoding: .utf8) else { return }
+        let js = "(function(a){var b=window.__codeagentsBridge;"
+            + "if(b&&typeof b.resolve==='function'){b.resolve(a[0],a[1]);}})(\(json));"
+        DispatchQueue.main.async { [weak self] in
+            self?.webView.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    // MARK: WKUIDelegate — native JS dialogs.
+    // Without these, window.alert/confirm/prompt silently do nothing inside
+    // WKWebView. The GUI uses in-app dialogs, but anything else that still
+    // calls them (or a future page) now gets a real sheet.
+
+    private func presentAlert(
+        _ alert: NSAlert,
+        completion: @escaping (NSApplication.ModalResponse) -> Void
+    ) {
+        if let window = window, window.attachedSheet == nil {
+            alert.beginSheetModal(for: window, completionHandler: completion)
+        } else {
+            completion(alert.runModal())
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping () -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.addButton(withTitle: "OK")
+        presentAlert(alert) { _ in completionHandler() }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        presentAlert(alert) { response in
+            completionHandler(response == .alertFirstButtonReturn)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (String?) -> Void
+    ) {
+        let alert = NSAlert()
+        alert.messageText = prompt
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        field.stringValue = defaultText ?? ""
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        presentAlert(alert) { response in
+            completionHandler(response == .alertFirstButtonReturn ? field.stringValue : nil)
+        }
+    }
+
+    // Links with target="_blank" (e.g. paper URLs in research answers) open
+    // in the default browser instead of being silently dropped.
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url,
+           let scheme = url.scheme?.lowercased(),
+           ["http", "https", "mailto"].contains(scheme) {
+            NSWorkspace.shared.open(url)
+        }
+        return nil
+    }
+
     // WKWebView swallows <input type="file"> by default. Implementing this
-    // delegate method shows a real NSOpenPanel so the GUI's "Image" button
-    // actually works inside the bundled app.
+    // delegate method shows a real NSOpenPanel so the composer's attach
+    // button works inside the bundled app.
     func webView(
         _ webView: WKWebView,
         runOpenPanelWith parameters: WKOpenPanelParameters,
@@ -263,7 +410,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKScript
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = parameters.allowsMultipleSelection
-        panel.allowedFileTypes = ["png", "jpg", "jpeg", "gif", "webp", "heic", "bmp"]
+        panel.allowedFileTypes = [
+            "png", "jpg", "jpeg", "gif", "webp", "heic", "bmp",
+            "pdf", "txt", "md", "csv", "json",
+        ]
         panel.begin { result in
             completionHandler(result == .OK ? panel.urls : nil)
         }

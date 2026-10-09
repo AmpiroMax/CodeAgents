@@ -352,7 +352,24 @@ export function appendStreamRow(
           completedAt: now,
         };
       });
-    case "tool_pending":
+    case "tool_pending": {
+      // The runtime announces the call (tool_call_start / tool_call) before
+      // asking for permission, so turn that running card into the pending
+      // one instead of rendering the same call twice.
+      const index = findToolIndex(items, String(row.name ?? ""));
+      if (index >= 0) {
+        const tool = items[index];
+        if (tool && tool.kind === "tool") {
+          const merged: TimelineItem = {
+            ...tool,
+            status: "pending",
+            args: String(row.arguments ?? "") || tool.args,
+            decisionId: String(row.decision_id ?? ""),
+            warning: String(row.warning ?? ""),
+          };
+          return [...items.slice(0, index), merged, ...items.slice(index + 1)];
+        }
+      }
       return [
         ...items,
         {
@@ -368,6 +385,7 @@ export function appendStreamRow(
           warning: String(row.warning ?? ""),
         },
       ];
+    }
     case "notice":
       return [
         ...items,
