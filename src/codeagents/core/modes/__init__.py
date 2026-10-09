@@ -20,6 +20,12 @@ from typing import Any, Iterable
 
 from codeagents.core.permissions import Permission
 
+# Inter-session tools (Sessions API v2) are listed in every mode so any
+# agent can coordinate with the other sessions of its project. The
+# permission filter still applies: send_to_session (PROPOSE) stays hidden
+# in read-only ask mode.
+_SESSION_TOOLS: tuple[str, ...] = ("list_sessions", "read_session", "send_to_session")
+
 # Tool whitelists used to live in ``codeagents.mode_tools``. The data is
 # now owned here; that module re-exports for back-compat.
 _MODE_TOOLS: dict[str, tuple[str, ...]] = {
@@ -40,6 +46,7 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "lsp_workspace_symbol",
         "lsp_diagnostics",
         "code_context",
+        *_SESSION_TOOLS,
     ),
     "plan": (
         "read_file",
@@ -62,6 +69,7 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "lsp_workspace_symbol",
         "lsp_diagnostics",
         "code_context",
+        *_SESSION_TOOLS,
     ),
     "research": (
         "read_file",
@@ -83,6 +91,7 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "assemble_report",
         "kg_query",
         "kg_resolve_conflicts",
+        *_SESSION_TOOLS,
     ),
     # ``agent`` is the coding mode. Keep the toolbox small: every schema
     # costs prompt tokens on every request and small local models pick the
@@ -108,6 +117,7 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "lsp_references",
         "lsp_diagnostics",
         "code_context",
+        *_SESSION_TOOLS,
     ),
 }
 

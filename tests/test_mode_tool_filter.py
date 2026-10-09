@@ -95,6 +95,7 @@ def test_visible_token_budget_dropped_significantly(tmp_path: Path) -> None:
     agent = AgentCore.from_workspace(tmp_path)
     everything = agent._agent_tools_as_specs()
     coding = agent._agent_tools_as_specs(mode="agent")
-    # The coding toolbox is a compact subset of everything registered.
-    assert len(coding) <= 20
+    # The coding toolbox is a compact subset of everything registered:
+    # 20 coding tools + the 3 inter-session tools every mode carries.
+    assert len(coding) <= 23
     assert len(coding) <= len(everything) * 0.7
