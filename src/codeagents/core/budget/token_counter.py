@@ -174,8 +174,14 @@ class TokenBudget:
     _calibrations: dict[str, _ModelCalibration] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _encoder: Any | None = None
+    _observed_ctx: dict[str, int] = field(default_factory=dict)
 
     # ── Public API ────────────────────────────────────────────────────
+
+    def observe_context_window(self, model: str, n_ctx: int | None) -> None:
+        """Record the context window the runtime actually allocated."""
+        if model and n_ctx and n_ctx > 0:
+            self._observed_ctx[model] = int(n_ctx)
 
     @classmethod
     def for_workspace(cls, workspace_root: Path | str) -> "TokenBudget":
@@ -198,6 +204,12 @@ class TokenBudget:
         """
         if not model:
             return DEFAULT_CONTEXT_WINDOWS["default"]
+        # 0) What the runtime actually allocated wins over any config: Ollama's
+        #    OpenAI-compatible endpoint ignores ``num_ctx``, so the configured
+        #    value can be far from reality.
+        observed = self._observed_ctx.get(model)
+        if observed:
+            return observed
         # 1) per-model TOML (single source of truth for num_ctx).
         try:
             from codeagents.core.budget.params import params_path
@@ -239,6 +251,18 @@ class TokenBudget:
         ``messages`` and ``tools`` accept the same shape as OpenAI's chat
         completions API (``[{role,content}]`` and ``[{type,function:{...}}]``).
         """
+        raw = self.estimate_raw(messages=messages, tools=tools, extra_text=extra_text)
+        factor = self._factor(model)
+        return max(0, int(raw * factor))
+
+    def estimate_raw(
+        self,
+        *,
+        messages: list[dict[str, Any]] | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        extra_text: str = "",
+    ) -> int:
+        """Uncalibrated tiktoken estimate — what ``record`` compares against."""
         raw = 0
         for msg in messages or []:
             raw += PER_MESSAGE_OVERHEAD
@@ -248,13 +272,14 @@ class TokenBudget:
             raw += self._count_tokens(self._stringify_tool(tool))
         if extra_text:
             raw += self._count_tokens(extra_text)
-        factor = self._factor(model)
-        return max(0, int(raw * factor))
+        return raw
 
     def record(self, *, model: str, predicted: int, actual: int) -> None:
         """Update the EMA factor for ``model`` from one observed turn.
 
-        ``predicted`` is what ``estimate(...)`` returned; ``actual`` is the
+        ``predicted`` must be the *uncalibrated* ``estimate_raw(...)`` — passing
+        the calibrated ``estimate(...)`` makes the EMA settle at the square
+        root of the true ratio. ``actual`` is the
         ``prompt_eval_count`` reported by the runtime. We compute the
         correction factor ``actual/predicted`` and exponentially merge it
         into the stored factor.

@@ -254,15 +254,15 @@ class OpenAICompatibleRuntime:
                                 "name": nm,
                             }
 
-                if finish == "tool_calls":
-                    for _, tc_data in sorted(accumulated_tool_calls.items()):
-                        yield {
-                            "type": "tool_call",
-                            "name": tc_data["name"],
-                            "arguments": tc_data["arguments"],
-                        }
-                    accumulated_tool_calls.clear()
-
+                # Some runtimes finish a tool-calling turn with "stop" instead
+                # of "tool_calls"; flush on any finish reason.
+                if finish and accumulated_tool_calls:
+                    yield from _emit_tool_calls(accumulated_tool_calls)
+            # ...and on streams that end without any finish_reason at all.
+            if accumulated_tool_calls:
+                yield from _emit_tool_calls(accumulated_tool_calls)
+        except (TimeoutError, OSError) as exc:
+            yield {"type": "error", "message": f"Runtime stream interrupted: {exc}"}
         finally:
             response.close()
             elapsed = time.perf_counter() - started
@@ -282,7 +282,8 @@ class OpenAICompatibleRuntime:
                 "prompt_tokens": int(usage_block.get("prompt_tokens", 0) or 0),
                 "completion_tokens": int(usage_block.get("completion_tokens", 0) or 0),
                 "total_tokens": int(usage_block.get("total_tokens", 0) or 0),
-                "context_window": int(getattr(params, "num_ctx", 0) or 0),
+                "context_window": self.loaded_context_length(model.name)
+                or int(getattr(params, "num_ctx", 0) or 0),
             }
 
         yield {"type": "done"}
@@ -406,11 +407,45 @@ class OpenAICompatibleRuntime:
         names = [item.get("id") for item in models if isinstance(item, dict) and item.get("id")]
         return sorted(names)
 
+    def loaded_context_length(self, model_name: str) -> int | None:
+        """Context window the runtime really allocated for ``model_name``.
+
+        Ollama's OpenAI-compatible endpoint ignores ``options.num_ctx``; the
+        effective window is the server default (or ``OLLAMA_CONTEXT_LENGTH``)
+        and is only visible through the native ``/api/ps``. Returns None for
+        other runtimes or when the model is not loaded yet.
+        """
+        base = self.config.base_url.rstrip("/")
+        if base.endswith("/v1"):
+            base = base[: -len("/v1")]
+        try:
+            with urllib.request.urlopen(f"{base}/api/ps", timeout=2) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+        except Exception:
+            return None
+        for item in raw.get("models", []) if isinstance(raw, dict) else []:
+            if item.get("name") == model_name or item.get("model") == model_name:
+                n = item.get("context_length")
+                return int(n) if isinstance(n, int) and n > 0 else None
+        return None
+
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
         if self.config.api_key:
             headers["Authorization"] = f"Bearer {self.config.api_key}"
         return headers
+
+
+def _emit_tool_calls(
+    accumulated: dict[int, dict[str, Any]],
+) -> Generator[dict[str, Any], None, None]:
+    for _, tc_data in sorted(accumulated.items()):
+        yield {
+            "type": "tool_call",
+            "name": tc_data["name"],
+            "arguments": tc_data["arguments"],
+        }
+    accumulated.clear()
 
 
 def _rechunk_for_animation(text: str, target: int = 16) -> list[str]:

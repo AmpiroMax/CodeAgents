@@ -18,8 +18,12 @@ def test_whitelist_for_known_modes() -> None:
     assert whitelist_for("research") == set(MODE_TOOLS["research"])
 
 
-def test_whitelist_returns_none_for_agent_and_unknown() -> None:
-    assert whitelist_for("agent") is None
+def test_whitelist_is_explicit_for_agent_and_none_for_unknown() -> None:
+    agent = whitelist_for("agent")
+    assert agent is not None
+    assert {"read_file", "write_file", "edit_file", "bash", "cd"} <= agent
+    # Research / knowledge-graph tools belong to research mode only.
+    assert not agent & {"plan_research", "extract_facts", "kg_add", "kg_query"}
     assert whitelist_for("general") is None
     assert whitelist_for("") is None
     assert whitelist_for("totally-unknown") is None
@@ -89,9 +93,8 @@ def test_research_mode_excludes_destructive_tools(tmp_path: Path) -> None:
 
 def test_visible_token_budget_dropped_significantly(tmp_path: Path) -> None:
     agent = AgentCore.from_workspace(tmp_path)
-    full = agent._agent_tools_as_specs(mode="agent")
-    ask = agent._agent_tools_as_specs(
-        allowed_permissions={agent.tools.get("read_file").permission}, mode="ask"
-    )
-    # Ask exposes a small subset; we want at least a 30% reduction.
-    assert len(ask) <= len(full) * 0.7
+    everything = agent._agent_tools_as_specs()
+    coding = agent._agent_tools_as_specs(mode="agent")
+    # The coding toolbox is a compact subset of everything registered.
+    assert len(coding) <= 20
+    assert len(coding) <= len(everything) * 0.7

@@ -116,8 +116,16 @@ def collapse_messages(
     head_idx = 0
     if messages and messages[0].get("role") == "system":
         head_idx = 1
+    # Keep the user's original request verbatim: long autonomous turns lose
+    # track of the task when it only survives inside a lossy summary.
+    if len(messages) > head_idx and messages[head_idx].get("role") == "user":
+        head_idx += 1
 
     tail_start = len(messages) - keep_tail
+    # Never start the kept tail with tool results whose assistant
+    # tool_calls message would be summarised away (orphaned tool messages).
+    while tail_start > head_idx and messages[tail_start].get("role") == "tool":
+        tail_start -= 1
     if tail_start <= head_idx:
         return SummariseResult(applied=False, new_messages=messages, dropped=0, summary_chars=0)
 

@@ -154,22 +154,27 @@ def test_tool_schema_disallows_additional_properties(tmp_path: Path) -> None:
 
 def test_shell_approval_is_scoped_to_executable(tmp_path: Path) -> None:
     agent = AgentCore.from_workspace(tmp_path)
-    command_name = Path(sys.executable).name
-    command = f"{sys.executable} -c 'print(123)'"
+    permission = agent.tools.get("bash").permission
 
-    first = agent.call_tool("shell", {"command": command})
+    first = agent.call_tool("bash", {"command": "echo 123"})
     assert first.confirmation_required is True
     assert first.result["status"] == "confirmation_required"
 
-    agent.approvals.approve_shell_command(command_name, agent.tools.get("shell").permission)
-    remembered = agent.call_tool("shell", {"command": command})
+    agent.approvals.approve_shell_command("echo", permission)
+    remembered = agent.call_tool("bash", {"command": "echo 123"})
     assert remembered.confirmation_required is False
     assert remembered.result["exit_code"] == 0
     assert remembered.result["stdout"].strip() == "123"
 
-    compound = agent.call_tool("shell", {"command": f"{command} && echo unsafe"})
+    compound = agent.call_tool("bash", {"command": "echo 123 && echo unsafe"})
     assert compound.confirmation_required is True
     assert compound.result["status"] == "confirmation_required"
+
+    # Approving `python3` must not cover an arbitrary binary that happens to
+    # share the basename.
+    agent.approvals.approve_shell_command(Path(sys.executable).name, permission)
+    pathed = agent.call_tool("bash", {"command": f"{sys.executable} -c 'print(1)'"})
+    assert pathed.confirmation_required is True
 
 
 def test_safe_shell_supports_cwd_and_allowlisted_shell_syntax(tmp_path: Path) -> None:

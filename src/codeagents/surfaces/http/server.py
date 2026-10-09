@@ -30,6 +30,33 @@ from codeagents.core.stream_events import StreamErrorEvent, stream_event_to_json
 from codeagents.core.schemas import BatchInferenceRequest, Chat, InferenceRequest
 
 
+# One long-lived AgentCore per (workspace, chat): the agent's cwd, LSP
+# servers and tool state survive between messages of the same chat instead
+# of being rebuilt (and leaked) on every request.
+_AGENT_CACHE_MAX = 8
+_agent_cache: "dict[tuple[str, str], AgentCore]" = {}
+_agent_cache_lock = threading.Lock()
+
+
+def _agent_for(workspace: Path, chat_id: str) -> AgentCore:
+    root = workspace.expanduser().resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    key = (str(root), chat_id or "")
+    with _agent_cache_lock:
+        agent = _agent_cache.pop(key, None)
+        if agent is None:
+            agent = AgentCore.from_workspace(root)
+        _agent_cache[key] = agent  # re-insert as most recently used
+        while len(_agent_cache) > _AGENT_CACHE_MAX:
+            oldest = next(iter(_agent_cache))
+            evicted = _agent_cache.pop(oldest)
+            try:
+                evicted.shutdown()
+            except Exception:
+                pass
+    return agent
+
+
 def cors_origins_from_env() -> frozenset[str]:
     """Origins allowed for browser clients (Vite dev server, etc.).
 
@@ -558,16 +585,15 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                         update={"meta": {**chat.meta, "mode": payload["mode"]}}
                     )
                 task = payload.get("task", "general")
-                workspace = payload.get("workspace")
-                # Empty/missing workspace: use ~/CodeAgents (created on demand).
-                # We avoid $HOME because the agent would then wander into
-                # ~/Documents / ~/Desktop / ~/Downloads, which are TCC-protected
-                # on macOS and trigger a wall of permission prompts.
-                if not workspace:
-                    default_ws = Path.home() / "CodeAgents"
-                    default_ws.mkdir(parents=True, exist_ok=True)
-                    workspace = str(default_ws)
-                agent = AgentCore.from_workspace(Path(str(workspace)))
+                # Workspace precedence: explicit request → the chat's own
+                # workspace → the folder the server was started with (the one
+                # pinned in the app via `serve --workspace`).
+                workspace = (
+                    payload.get("workspace")
+                    or (chat.meta or {}).get("workspace")
+                    or str(self.agent.workspace.root)
+                )
+                agent = _agent_for(Path(str(workspace)), chat.id)
                 self._stream_ndjson(agent, chat, str(task))
                 self._log_request("POST", payload, 200, started)
                 return
@@ -826,7 +852,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
 
         def _try_persist() -> None:
             try:
-                self._persist_chat_from_events(chat, events)
+                self._persist_chat_from_events(chat, events, agent=agent)
             except Exception:
                 # Persistence must never break the live stream.
                 pass
@@ -894,7 +920,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         self._log_request("GET", {}, 200, started)
 
     def _persist_chat_from_events(
-        self, chat: Chat, events: list[dict[str, Any]]
+        self, chat: Chat, events: list[dict[str, Any]], *, agent: AgentCore | None = None
     ) -> None:
         """Build Pydantic messages from stream events and save the full chat.
 
@@ -978,6 +1004,11 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         meta = dict(chat.meta or {})
         if current_model:
             meta["last_model"] = current_model
+        if agent is not None:
+            # Remember where this chat works so the next turn (or a server
+            # restart) resumes in the same workspace and directory.
+            meta["workspace"] = str(agent.workspace.root)
+            meta["cwd"] = str(agent.workspace.cwd)
 
         if new_messages:
             saved = Chat(

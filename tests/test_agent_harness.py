@@ -1,0 +1,176 @@
+"""Regression tests for the agent harness: prompt, history replay, context hygiene."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from codeagents.core.orchestrator import (
+    TOOL_RESULT_MAX_CHARS,
+    AgentCore,
+    _cap_tool_text,
+    _elide_old_context,
+)
+from codeagents.core.schemas import (
+    AssistantMessage,
+    Chat,
+    FunctionCall,
+    FunctionCallContent,
+    FunctionContent,
+    FunctionMessage,
+    TextContent,
+    ThinkingContent,
+    UserMessage,
+)
+from codeagents.core.workspace import Workspace
+from codeagents.tools.shell import dangerous_shell
+
+
+def test_replay_uses_structured_tool_calls_and_drops_thinking() -> None:
+    chat = Chat(
+        messages=[
+            UserMessage(index=0, content=[TextContent(text="make a file")]),
+            AssistantMessage(
+                index=1,
+                content=[
+                    ThinkingContent(thinking="let me think"),
+                    TextContent(text="Creating it."),
+                    FunctionCallContent(
+                        function_call=FunctionCall(
+                            id="call_a", name="write_file", arguments={"path": "a.txt"}
+                        )
+                    ),
+                ],
+            ),
+            FunctionMessage(
+                index=2,
+                content=[FunctionContent(function='{"ok": true}')],
+                name="write_file",
+                function_call_id="call_a",
+            ),
+        ]
+    )
+    msgs = chat.to_openai_messages()
+    assistant = msgs[1]
+    assert assistant["content"] == "Creating it."
+    assert "let me think" not in json.dumps(msgs)
+    assert assistant["tool_calls"][0]["id"] == "call_a"
+    assert json.loads(assistant["tool_calls"][0]["function"]["arguments"]) == {"path": "a.txt"}
+    assert msgs[2] == {"role": "tool", "tool_call_id": "call_a", "content": '{"ok": true}'}
+
+
+def test_replay_relinks_legacy_mismatched_tool_ids() -> None:
+    chat = Chat(
+        messages=[
+            UserMessage(index=0, content=[TextContent(text="hi")]),
+            AssistantMessage(
+                index=1,
+                content=[FunctionCallContent(function_call=FunctionCall(name="ls", arguments={}))],
+            ),
+            FunctionMessage(
+                index=2,
+                content=[FunctionContent(function="[]")],
+                name="ls",
+                function_call_id="call_0_0",
+            ),
+        ]
+    )
+    msgs = chat.to_openai_messages()
+    assert msgs[2]["tool_call_id"] == msgs[1]["tool_calls"][0]["id"]
+
+
+def test_cap_tool_text_keeps_head_and_tail() -> None:
+    text = "A" * 10_000 + "B" * 10_000
+    capped = _cap_tool_text(text)
+    assert len(capped) < TOOL_RESULT_MAX_CHARS + 300
+    assert capped.startswith("A") and capped.endswith("B")
+    assert "chars omitted" in capped
+
+
+def test_elide_old_context_stubs_stale_results_and_big_args() -> None:
+    big = "x" * 5000
+    messages: list[dict[str, Any]] = [{"role": "system", "content": "sys"}]
+    for i in range(6):
+        call_id = f"c{i}"
+        messages.append(
+            {
+                "role": "assistant",
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps({"path": f"f{i}", "content": big}),
+                        },
+                    }
+                ],
+            }
+        )
+        messages.append({"role": "tool", "tool_call_id": call_id, "content": big})
+    saved = _elide_old_context(messages, keep_last=2)
+    assert saved > 0
+    tool_msgs = [m for m in messages if m["role"] == "tool"]
+    assert all(len(m["content"]) < 1000 for m in tool_msgs[:-2])
+    assert all(m["content"] == big for m in tool_msgs[-2:])
+    first_args = json.loads(messages[1]["tool_calls"][0]["function"]["arguments"])
+    assert first_args["path"] == "f0" and len(first_args["content"]) < 400
+
+
+def test_bash_cd_persists_across_calls(tmp_path: Path) -> None:
+    (tmp_path / "sub").mkdir()
+    ws = Workspace.from_path(tmp_path)
+    first = dangerous_shell(ws, {"command": "cd sub && pwd"})
+    assert first["exit_code"] == 0
+    assert Path(first["cwd"]) == (tmp_path / "sub").resolve()
+    second = dangerous_shell(ws, {"command": "pwd"})
+    assert second["stdout"].strip() == str((tmp_path / "sub").resolve())
+
+
+def test_bash_timeout_returns_text_output(tmp_path: Path) -> None:
+    ws = Workspace.from_path(tmp_path)
+    result = dangerous_shell(ws, {"command": "echo started; sleep 5", "timeout": 1})
+    assert result["exit_code"] == 124
+    assert isinstance(result["stdout"], str)
+    assert "timed out" in result["stderr"]
+
+
+def test_system_prompt_has_mode_prompt_and_environment(tmp_path: Path) -> None:
+    (tmp_path / "game").mkdir()
+    agent = AgentCore.from_workspace(tmp_path)
+    chat = Chat(messages=[UserMessage(index=0, content=[TextContent(text="hi")])])
+    out = agent._ensure_system_prompt(chat, mode="agent", model_name="qwen3.6:27b")
+    system = out.messages[0].text()
+    assert "autonomous coding agent" in system
+    assert f"Workspace root: {tmp_path.resolve()}" in system
+    assert "game/" in system
+    # Nonexistent legacy tools must not be advertised in the prompt.
+    assert "list_directory" not in system
+
+
+def test_unknown_tool_is_rejected_at_dispatch(tmp_path: Path, monkeypatch) -> None:
+    agent = AgentCore.from_workspace(tmp_path)
+
+    calls = iter(
+        [
+            [{"type": "tool_call", "name": "safe_shell", "arguments": '{"command": "id"}'}],
+            [{"type": "delta", "content": "done"}],
+        ]
+    )
+
+    def fake_stream(**_: Any):
+        yield from next(calls)
+        yield {"type": "done"}
+
+    monkeypatch.setattr(agent.runtime, "chat_stream", fake_stream)
+    monkeypatch.setattr(agent.runtime, "loaded_context_length", lambda _m: None)
+    chat = Chat(
+        messages=[UserMessage(index=0, content=[TextContent(text="run id")])],
+        meta={"mode": "ask"},
+    )
+    results = [
+        e for e in agent.complete_chat_stream(chat, task="general") if e.type == "tool_result"
+    ]
+    assert len(results) == 1
+    assert "unknown_tool" in results[0].result

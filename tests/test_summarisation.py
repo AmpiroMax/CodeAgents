@@ -36,16 +36,17 @@ def test_collapse_keeps_tail_and_first_system() -> None:
     msgs = _msgs(20)  # 1 system + 40 chat msgs
     res = collapse_messages(msgs, summarise=_summarise)
     assert res.applied
-    # head system + summary + KEEP_TAIL recent.
-    assert len(res.new_messages) == 1 + 1 + KEEP_TAIL
+    # head system + the user's original request + summary + KEEP_TAIL recent.
+    assert len(res.new_messages) == 1 + 1 + 1 + KEEP_TAIL
     assert res.new_messages[0]["role"] == "system"
     assert "You are an assistant" in res.new_messages[0]["content"]
-    assert is_summary_block(res.new_messages[1])
-    assert "DENSE-SUMMARY" in res.new_messages[1]["content"]
+    assert res.new_messages[1] == msgs[1]
+    assert is_summary_block(res.new_messages[2])
+    assert "DENSE-SUMMARY" in res.new_messages[2]["content"]
     # Last message in result == last message of input.
     assert res.new_messages[-1] == msgs[-1]
-    # Dropped count = total middle (everything except head system + tail).
-    assert res.dropped == len(msgs) - 1 - KEEP_TAIL
+    # Dropped count = middle (everything except head system, first user, tail).
+    assert res.dropped == len(msgs) - 2 - KEEP_TAIL
 
 
 def test_collapse_skips_when_chat_short() -> None:

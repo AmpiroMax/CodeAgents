@@ -84,9 +84,31 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "kg_query",
         "kg_resolve_conflicts",
     ),
-    # ``agent`` is open-ended: filter_for_mode returns the input unchanged
-    # so newly added tools are exposed without touching this file.
-    "agent": (),
+    # ``agent`` is the coding mode. Keep the toolbox small: every schema
+    # costs prompt tokens on every request and small local models pick the
+    # wrong tool more often as the list grows. bash covers mkdir/mv/git/tests.
+    # LSP tools are dropped by the agent loop when no LSP server is enabled.
+    "agent": (
+        "read_file",
+        "write_file",
+        "edit_file",
+        "ls",
+        "pwd",
+        "cd",
+        "grep",
+        "glob_files",
+        "rm",
+        "bash",
+        "web_search",
+        "web_fetch",
+        "read_pdf",
+        "list_plans",
+        "mark_step",
+        "lsp_definition",
+        "lsp_references",
+        "lsp_diagnostics",
+        "code_context",
+    ),
 }
 
 
@@ -100,10 +122,10 @@ _MODE_PERMISSIONS: dict[str, frozenset[Permission] | None] = {
             Permission.WORKSPACE_WRITE,
             Permission.NETWORK,
             Permission.SHELL_SAFE,
+            Permission.SHELL_DANGEROUS,
             Permission.PROPOSE,
         }
     ),
-    # "agent": None,  # all enabled tools
 }
 
 

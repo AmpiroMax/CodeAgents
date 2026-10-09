@@ -7,9 +7,11 @@ file actually reads like a subsystem instead of a 3k-line monolith.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -38,15 +40,41 @@ SAFE_COMMANDS = {
 }
 
 
+_CWD_MARKER = "__CODEAGENTS_CWD__="
 _RM_PATTERN = re.compile(r"(?:^|[\s;&|`(])(?:sudo\s+)?rm(?:\s|$)")
 
 
 # ── Subprocess core ───────────────────────────────────────────────────
 
 
+MAX_TIMEOUT_SECONDS = 1800
+# Hard cap on captured output per stream; the agent loop trims further
+# before anything reaches the model.
+MAX_CAPTURE_CHARS = 200_000
+
+
+def _clip(text: str | None) -> str:
+    text = text or ""
+    if len(text) <= MAX_CAPTURE_CHARS:
+        return text
+    return text[:MAX_CAPTURE_CHARS] + f"\n…[{len(text) - MAX_CAPTURE_CHARS} chars truncated]"
+
+
 def _run(argv: list[str], *, cwd: Path, timeout: int = 60) -> dict[str, Any]:
+    timeout = max(1, min(int(timeout), MAX_TIMEOUT_SECONDS))
     try:
-        completed = subprocess.run(argv, cwd=cwd, text=True, capture_output=True, timeout=timeout)
+        # Own process group so a timeout kills grandchildren too (servers,
+        # watchers) instead of leaving them orphaned.
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            start_new_session=True,
+        )
     except FileNotFoundError:
         return {
             "argv": argv,
@@ -54,18 +82,25 @@ def _run(argv: list[str], *, cwd: Path, timeout: int = 60) -> dict[str, Any]:
             "stdout": "",
             "stderr": f"Executable not found: {argv[0]}",
         }
-    except subprocess.TimeoutExpired as exc:
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+        stdout, stderr = proc.communicate()
         return {
             "argv": argv,
             "exit_code": 124,
-            "stdout": exc.stdout or "",
-            "stderr": exc.stderr or f"Command timed out after {timeout}s",
+            "stdout": _clip(stdout),
+            "stderr": _clip(stderr) + f"\nCommand timed out after {timeout}s and was killed.",
         }
     return {
         "argv": argv,
-        "exit_code": completed.returncode,
-        "stdout": completed.stdout,
-        "stderr": completed.stderr,
+        "exit_code": proc.returncode,
+        "stdout": _clip(stdout),
+        "stderr": _clip(stderr),
     }
 
 
@@ -342,11 +377,32 @@ def dangerous_shell(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any
             ),
             "command": command,
         }
-    return _run(
-        ["/bin/sh", "-c", command],
-        cwd=_command_cwd(workspace, args.get("cwd")),
-        timeout=int(args.get("timeout", 60)),
+    # Report the shell's final directory so `cd` inside a command persists
+    # across calls, like an interactive terminal.
+    wrapped = (
+        f"{command}\n"
+        "__ca_status=$?\n"
+        f"printf '\\n{_CWD_MARKER}%s\\n' \"$PWD\"\n"
+        "exit $__ca_status\n"
     )
+    result = _run(
+        ["/bin/bash", "-c", wrapped],
+        cwd=_command_cwd(workspace, args.get("cwd")),
+        timeout=int(args.get("timeout", 120)),
+    )
+    stdout = result.get("stdout", "")
+    marker_at = stdout.rfind(_CWD_MARKER)
+    if marker_at != -1:
+        new_cwd = stdout[marker_at + len(_CWD_MARKER) :].strip()
+        stdout = stdout[:marker_at].rstrip("\n")
+        if new_cwd and Path(new_cwd).is_dir():
+            workspace.cwd = Path(new_cwd).resolve()
+    return {
+        "exit_code": result["exit_code"],
+        "stdout": stdout,
+        "stderr": result.get("stderr", ""),
+        "cwd": str(workspace.cwd),
+    }
 
 
 def conda_env_list(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:

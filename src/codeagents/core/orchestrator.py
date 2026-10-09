@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import functools
+import json
+import platform
 import queue
 import shlex
+import shutil
+import subprocess
 import uuid
 from collections.abc import Generator
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +86,138 @@ from codeagents.rag.workspace_index import build_index, index_summary, search_in
 
 from codeagents.core.conversation.policies import EXECUTE_PLAN_SYSTEM_ADDENDUM
 
+# ─── Context hygiene ─────────────────────────────────────────────────
+# Every tool result is appended to the prompt of every later request, so
+# one unbounded result (a 2k-line file, a raw web page) can eat the whole
+# 32k window of a local model.
+TOOL_RESULT_MAX_CHARS = 12_000
+# Start eliding old tool output / big tool-call arguments above this share
+# of the context window; the LLM summary (needs_summary, 0.85) is the
+# second, more expensive line of defence.
+ELIDE_FRACTION = 0.65
+ELIDE_KEEP_LAST_TOOL_RESULTS = 4
+_ELIDE_MIN_CHARS = 600
+_ELIDE_ARG_MIN_CHARS = 400
+
+_SHELL_TOOL_NAMES = frozenset({"shell", "bash"})
+
+_LSP_TOOL_NAMES = frozenset(
+    {
+        "lsp_definition",
+        "lsp_references",
+        "lsp_hover",
+        "lsp_workspace_symbol",
+        "lsp_diagnostics",
+        "code_context",
+    }
+)
+
+
+def _cap_tool_text(text: str, limit: int = TOOL_RESULT_MAX_CHARS) -> str:
+    """Head+tail truncation of a tool result with an actionable marker."""
+    if len(text) <= limit:
+        return text
+    head = int(limit * 0.7)
+    tail = limit - head
+    omitted = len(text) - head - tail
+    return (
+        f"{text[:head]}\n…[{omitted} chars omitted from this tool result. Re-run with a "
+        "narrower scope (offset/limit, a more specific pattern or path) to see the rest.]…\n"
+        f"{text[-tail:]}"
+    )
+
+
+def _elide_old_context(
+    messages: list[dict[str, Any]], *, keep_last: int = ELIDE_KEEP_LAST_TOOL_RESULTS
+) -> int:
+    """Shrink stale bulk in place without an LLM call; returns chars saved.
+
+    Old tool results become a short stub, and long string arguments of old
+    tool calls (e.g. the full body passed to write_file) are cut — the
+    model can always re-read a file it needs again.
+    """
+    tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    stale = set(tool_idx[:-keep_last] if keep_last else tool_idx)
+    saved = 0
+    for i in stale:
+        content = messages[i].get("content")
+        if isinstance(content, str) and len(content) > _ELIDE_MIN_CHARS:
+            stub = (
+                f"{content[:300]}\n…[older tool output elided ({len(content)} chars) to "
+                "free context; re-run the tool if you need it again]"
+            )
+            saved += len(content) - len(stub)
+            messages[i] = {**messages[i], "content": stub}
+    if not stale:
+        return saved
+    last_stale = max(stale)
+    for i, m in enumerate(messages[:last_stale]):
+        calls = m.get("tool_calls") if m.get("role") == "assistant" else None
+        if not calls:
+            continue
+        new_calls = []
+        for call in calls:
+            fn = call.get("function", {})
+            raw = fn.get("arguments", "")
+            if not isinstance(raw, str) or len(raw) <= _ELIDE_ARG_MIN_CHARS:
+                new_calls.append(call)
+                continue
+            try:
+                args = json.loads(raw)
+            except (ValueError, TypeError):
+                args = None
+            if isinstance(args, dict):
+                short = {
+                    k: (
+                        v[:200] + f"…[{len(v) - 200} chars elided]"
+                        if isinstance(v, str) and len(v) > _ELIDE_ARG_MIN_CHARS
+                        else v
+                    )
+                    for k, v in args.items()
+                }
+                new_raw = json.dumps(short, ensure_ascii=False)
+            else:
+                new_raw = "{}"
+            saved += len(raw) - len(new_raw)
+            new_calls.append({**call, "function": {**fn, "arguments": new_raw}})
+        messages[i] = {**m, "tool_calls": new_calls}
+    return saved
+
+
+@functools.lru_cache(maxsize=1)
+def _toolchain_summary() -> str:
+    """Versions of common dev tools, probed once per process."""
+    probes = (
+        ("python3", ["python3", "--version"]),
+        ("node", ["node", "--version"]),
+        ("npm", ["npm", "--version"]),
+        ("git", ["git", "--version"]),
+        ("cargo", ["cargo", "--version"]),
+    )
+    found: list[str] = []
+    for name, argv in probes:
+        if shutil.which(argv[0]) is None:
+            continue
+        try:
+            out = subprocess.run(argv, capture_output=True, text=True, timeout=5)
+            version = (out.stdout or out.stderr).strip().splitlines()[0]
+        except Exception:
+            version = name
+        found.append(version if name in version.lower() else f"{name} {version}")
+    return ", ".join(found)
+
+
+def _directory_listing(path: Path, limit: int = 40) -> str:
+    try:
+        entries = sorted(path.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+    except OSError:
+        return "(unreadable)"
+    names = [f"{p.name}/" if p.is_dir() else p.name for p in entries if p.name != ".DS_Store"]
+    if not names:
+        return "(empty)"
+    shown = ", ".join(names[:limit])
+    return shown + (f", … (+{len(names) - limit} more)" if len(names) > limit else "")
+
 # TODO(stage-5 follow-up): the body of :meth:`AgentCore.complete_chat_stream`
 # is still ~700 LOC. The natural next move is to extract it into
 # ``core/conversation/loop.py`` with a small ``ConversationContext``
@@ -117,6 +255,7 @@ class AgentCore:
         self._last_prompt_tokens: int = 0
         self._last_context_window: int = 0
         self._last_estimate: int = 0
+        self._last_raw_estimate: int = 0
         self._last_model: str = ""
         # React to change_workspace tool calls: refresh per-workspace state.
         workspace.on_root_change.append(self._on_workspace_root_change)
@@ -212,22 +351,20 @@ class AgentCore:
 
         model = self.router.for_task(task)
         model_name = model.name
-        if task in CODING_TASKS:
-            chat = self._chat_with_workspace_context(chat)
         # Pin the active chat id onto the workspace so plan tools (and any
         # future per-chat side-effects) write into <chats_dir>/<chat_id>/plans/
         # without forcing the model to thread chat_id through every call.
         self.workspace.chat_id = chat.id or ""
+        self._restore_cwd(chat)
         meta = merge_chat_meta(chat.meta)
         mode = meta.mode
         if mode == "general":
             mode = "agent"
         allowed = _allowed_permissions_for_mode(mode)
-        tools = (
-            list(chat.functions)
-            if chat.functions
-            else self._agent_tools_as_specs(allowed_permissions=allowed, mode=mode)
-        )
+        # The mode decides what the model may call; a client-supplied
+        # ``chat.functions`` list must not widen it.
+        tools = self._agent_tools_as_specs(allowed_permissions=allowed, mode=mode)
+        allowed_tool_names = {t.name for t in tools}
         chat = self._ensure_system_prompt(chat, mode=mode, model_name=model_name)
 
         messages = chat.to_openai_messages()
@@ -242,39 +379,12 @@ class AgentCore:
         except Exception:
             pass
 
-        # ── Summarisation cap (Phase 2.A.4) ──
-        # If our pre-call estimate exceeds 0.85 * ctx_window we collapse
-        # everything between the head system block and the recent tail
-        # into a single "[summary vN]" system message.
-        try:
-            ctx_window = self.token_budget.context_window(model_name)
-            estimate = self.token_budget.estimate(
-                model=model_name, messages=messages, tools=tool_schemas
-            )
-            self._last_estimate = estimate
-            self._last_context_window = ctx_window
-            self._last_model = model_name
-            if needs_summary(estimated_tokens=estimate, ctx_window=ctx_window):
-                result = collapse_messages(
-                    messages,
-                    summarise=lambda corpus: self._summarise_corpus(corpus, model=model),
-                )
-                if result.applied:
-                    messages = result.new_messages
-                    yield StreamNoticeEvent(
-                        level="info",
-                        message=(
-                            f"context cap hit ({estimate}/{ctx_window} tokens) — "
-                            f"collapsed {result.dropped} older messages into a summary."
-                        ),
-                    )
-        except Exception:
-            pass
-
         yield StreamModelInfoEvent(model=model_name)
 
         max_turns = 1000
-        max_auto_continues = 100
+        # Consecutive empty/errored turns tolerated before giving up; reset
+        # whenever the model makes progress.
+        max_auto_continues = 3
         auto_continues_used = 0
         for turn in range(max_turns):
             full_content = ""
@@ -285,42 +395,17 @@ class AgentCore:
             # corrective nudge instead of stalling the chat.
             stream_error_msg: str | None = None
 
-            # ── Per-turn summarisation cap ──
-            # The initial cap-check at the top of complete_chat_stream
-            # only runs once. Inside this loop the agent can fire dozens
-            # of tool calls, each appending tool_result rows to
-            # ``messages`` — without this gate the prompt would balloon
-            # past num_ctx and ollama would silently truncate from the
-            # head (losing the system prompt + earliest user turn).
+            # Keep the prompt inside the window the runtime really has —
+            # otherwise Ollama silently drops the head (system prompt and
+            # the user's request) once it overflows.
             try:
-                ctx_window_now = self.token_budget.context_window(model_name)
-                estimate_now = self.token_budget.estimate(
-                    model=model_name, messages=messages, tools=tool_schemas
+                messages, notices = self._fit_context(
+                    messages, tool_schemas=tool_schemas, model=model, model_name=model_name
                 )
-                self._last_estimate = estimate_now
-                if ctx_window_now:
-                    self._last_context_window = ctx_window_now
-                if needs_summary(
-                    estimated_tokens=estimate_now, ctx_window=ctx_window_now
-                ):
-                    result = collapse_messages(
-                        messages,
-                        summarise=lambda corpus: self._summarise_corpus(
-                            corpus, model=model
-                        ),
-                    )
-                    if result.applied:
-                        messages = result.new_messages
-                        yield StreamNoticeEvent(
-                            level="info",
-                            message=(
-                                f"context cap hit mid-turn "
-                                f"({estimate_now}/{ctx_window_now} tokens) — "
-                                f"collapsed {result.dropped} older messages."
-                            ),
-                        )
-            except Exception:
-                pass
+                for notice in notices:
+                    yield StreamNoticeEvent(level="info", message=notice)
+            except Exception as exc:
+                yield StreamNoticeEvent(level="warn", message=f"context check failed: {exc}")
 
             for event in self.runtime.chat_stream(
                 model=model,
@@ -335,6 +420,9 @@ class AgentCore:
                     had_thinking = True
                     yield StreamThinkingEvent(content=event.get("content", ""))
                 elif etype == "tool_call":
+                    # Assign the id before announcing the call so clients,
+                    # the persisted chat and the tool result all agree.
+                    event["_id"] = f"call_{uuid.uuid4().hex[:16]}"
                     collected_tool_calls.append(event)
                     yield StreamToolCallEvent(
                         name=str(event.get("name", "")),
@@ -355,16 +443,20 @@ class AgentCore:
                 elif etype == "context_usage":
                     real_pt = int(event.get("prompt_tokens", 0) or 0)
                     cw = int(event.get("context_window", 0) or 0)
+                    observed_ctx = self.runtime.loaded_context_length(model_name)
+                    if observed_ctx:
+                        self.token_budget.observe_context_window(model_name, observed_ctx)
+                        cw = observed_ctx
                     if real_pt > 0:
                         self._last_prompt_tokens = real_pt
                         if cw > 0:
                             self._last_context_window = cw
                         # Calibrate the local TokenBudget against the real
                         # prompt_eval_count reported by the runtime.
-                        if self._last_estimate > 0:
+                        if self._last_raw_estimate > 0:
                             self.token_budget.record(
                                 model=self._last_model or model_name,
-                                predicted=self._last_estimate,
+                                predicted=self._last_raw_estimate,
                                 actual=real_pt,
                             )
                     yield StreamContextUsageEvent(
@@ -450,18 +542,17 @@ class AgentCore:
             if not collected_tool_calls:
                 yield StreamDoneEvent(model=model_name, stop_reason="completed")
                 return
+            auto_continues_used = 0
 
             # Intermediate turn with tool calls — execute every one of them.
             # Each call produces its own tool_result (success or error JSON),
             # so the model can see exactly which ones worked and which failed
             # before deciding the next turn.
             tc_openai = []
-            for i, tc in enumerate(collected_tool_calls):
-                call_id = f"call_{turn}_{i}"
-                tc["_id"] = call_id
+            for tc in collected_tool_calls:
                 tc_openai.append(
                     {
-                        "id": call_id,
+                        "id": tc["_id"],
                         "type": "function",
                         "function": {
                             "name": tc["name"],
@@ -479,10 +570,34 @@ class AgentCore:
 
             for tc in collected_tool_calls:
                 name = tc["name"]
+                result_value: Any = None
                 try:
                     args = _json.loads(tc["arguments"])
                 except (ValueError, TypeError):
                     args = {}
+
+                # Authorise at execution time, not only when listing tools:
+                # hidden or other-mode tools must not run just because the
+                # model guessed their name.
+                if name not in allowed_tool_names:
+                    result_text = _json.dumps(
+                        {
+                            "error": "unknown_tool",
+                            "message_to_model": (
+                                f"Tool '{name}' does not exist or is not available in "
+                                f"{mode} mode. Use only these tools: "
+                                f"{', '.join(sorted(allowed_tool_names))}."
+                            ),
+                        },
+                        ensure_ascii=False,
+                    )
+                    yield StreamToolResultEvent(
+                        name=name, result=result_text, tool_call_id=tc["_id"]
+                    )
+                    messages.append(
+                        {"role": "tool", "tool_call_id": tc["_id"], "content": result_text}
+                    )
+                    continue
 
                 needs_confirm = False
                 confirm_warning = ""
@@ -596,9 +711,12 @@ class AgentCore:
                     else:
                         call_result = self.call_tool(name, args)
                         result_value = call_result.result
-                    result_text = _json.dumps(result_value, ensure_ascii=False)
+                    result_text = _json.dumps(result_value, ensure_ascii=False, default=str)
                 except Exception as exc:
-                    result_text = _json.dumps({"error": str(exc)})
+                    result_text = _json.dumps({"error": str(exc)}, ensure_ascii=False)
+                # The client sees exactly what the model sees, so a replayed
+                # history is byte-identical to the in-flight one.
+                result_text = _cap_tool_text(result_text)
 
                 yield StreamToolResultEvent(
                     name=name,
@@ -608,7 +726,7 @@ class AgentCore:
                 # Phase 2.B.3: surface research progress to the GUI without
                 # making it parse tool result JSON.
                 stage = _RESEARCH_STAGE_BY_TOOL.get(name)
-                if stage and isinstance(result_value := locals().get("result_value"), dict):
+                if stage and isinstance(result_value, dict):
                     if "error" not in result_value:
                         try:
                             yield StreamResearchProgressEvent(
@@ -698,32 +816,108 @@ class AgentCore:
         situational = ""
         if mode != "plan" and self._has_active_plan_for_chat(chat):
             situational += EXECUTE_PLAN_SYSTEM_ADDENDUM
-        if chat.messages and chat.messages[0].role == "system":
-            if not situational:
-                return chat
-            first = chat.messages[0]
-            if isinstance(first, SystemMessage) and first.content:
-                c0 = first.content[0]
-                if isinstance(c0, TextContent):
-                    new_first = SystemMessage(
-                        index=first.index,
-                        content=[TextContent(text=c0.text + situational)],
-                    )
-                    return Chat(
-                        messages=[new_first, *chat.messages[1:]],
-                        meta=chat.meta,
-                        functions=chat.functions,
-                    )
-            return chat
+        # The mode prompt is always first; a client-supplied system message
+        # (if any) stays right after it instead of replacing it.
         sys_msg = SystemMessage(
             index=0,
-            content=[TextContent(text=base_prompt + situational)],
+            content=[
+                TextContent(
+                    text=f"{base_prompt.rstrip()}\n\n{self._environment_block()}{situational}"
+                )
+            ],
         )
         return Chat(
+            id=chat.id,
             messages=[sys_msg, *chat.messages],
             meta=chat.meta,
             functions=chat.functions,
         )
+
+    def _environment_block(self) -> str:
+        """Where the agent is and what it has — stable within a session so
+        the prompt prefix stays cacheable."""
+        ws = self.workspace
+        cwd_note = " (outside the workspace: read-only)" if ws.read_only else ""
+        lines = [
+            "## Environment",
+            f"- Workspace root: {ws.root} — files you create or edit must stay inside it.",
+            f"- Current directory: {ws.cwd}{cwd_note}. Relative paths in every tool "
+            "resolve against it; change it with the cd tool or `cd` in bash.",
+            f"- Contents of the current directory: {_directory_listing(ws.cwd)}",
+            f"- OS: {platform.system()} {platform.release()} ({platform.machine()}); "
+            "the bash tool runs /bin/bash.",
+            f"- Date: {date.today().isoformat()}",
+        ]
+        toolchain = _toolchain_summary()
+        if toolchain:
+            lines.append(f"- Installed: {toolchain}")
+        head = ws.root / ".git" / "HEAD"
+        if head.is_file():
+            try:
+                ref = head.read_text(encoding="utf-8").strip()
+                lines.append(f"- Git branch: {ref.rsplit('/', 1)[-1]}")
+            except OSError:
+                pass
+        return "\n".join(lines)
+
+    def _restore_cwd(self, chat: Chat) -> None:
+        """Resume the directory this chat was in at the end of its last turn."""
+        raw = (chat.meta or {}).get("cwd")
+        target = Path(raw) if isinstance(raw, str) and raw else self.workspace.root
+        try:
+            self.workspace.change_cwd(target)
+        except Exception:
+            self.workspace.cwd = self.workspace.root
+
+    def _fit_context(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tool_schemas: list[dict[str, Any]] | None,
+        model: Any,
+        model_name: str,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Keep the next request inside the real context window.
+
+        Cheap first: stub out stale tool output and big tool-call arguments.
+        Only if that is not enough, fall back to an LLM summary.
+        """
+        notices: list[str] = []
+        ctx_window = self.token_budget.context_window(model_name)
+        estimate = self.token_budget.estimate(
+            model=model_name, messages=messages, tools=tool_schemas
+        )
+        if ctx_window and estimate > int(ctx_window * ELIDE_FRACTION):
+            saved = _elide_old_context(messages)
+            if saved:
+                notices.append(
+                    f"context {estimate}/{ctx_window} tokens — elided ~{saved} chars of "
+                    "stale tool output."
+                )
+                estimate = self.token_budget.estimate(
+                    model=model_name, messages=messages, tools=tool_schemas
+                )
+        if needs_summary(estimated_tokens=estimate, ctx_window=ctx_window):
+            result = collapse_messages(
+                messages,
+                summarise=lambda corpus: self._summarise_corpus(corpus, model=model),
+            )
+            if result.applied:
+                messages = result.new_messages
+                notices.append(
+                    f"context cap hit ({estimate}/{ctx_window} tokens) — collapsed "
+                    f"{result.dropped} older messages into a summary."
+                )
+                estimate = self.token_budget.estimate(
+                    model=model_name, messages=messages, tools=tool_schemas
+                )
+        self._last_estimate = estimate
+        self._last_raw_estimate = self.token_budget.estimate_raw(
+            messages=messages, tools=tool_schemas
+        )
+        self._last_context_window = ctx_window
+        self._last_model = model_name
+        return messages, notices
 
     def _has_active_plan_for_chat(self, chat: Chat) -> bool:
         """Whether the chat has any plan that's still draft/building."""
@@ -852,6 +1046,10 @@ class AgentCore:
         for ts in self.tools.list():
             if allowed_permissions is not None and ts.permission not in allowed_permissions:
                 continue
+            # Without a running language server these tools can only fail;
+            # don't spend prompt tokens advertising them.
+            if self.lsp is None and ts.name in _LSP_TOOL_NAMES:
+                continue
             if ts.mcp_input_schema:
                 params = function_parameters_from_json_schema(ts.mcp_input_schema)
             else:
@@ -968,14 +1166,14 @@ class AgentCore:
             and self.approvals.is_shell_command_approved(shell_command, spec.permission)
         ):
             return False, ""
-        if tool_name == "shell":
+        if tool_name in _SHELL_TOOL_NAMES:
             return True, warning
         if not warning and self.approvals.is_tool_approved(tool_name, spec.permission):
             return False, ""
         return True, warning
 
     def _remember_supported(self, tool_name: str, arguments: dict[str, Any]) -> bool:
-        if tool_name == "shell":
+        if tool_name in _SHELL_TOOL_NAMES:
             return self._shell_command_name(tool_name, arguments) is not None
         return not self._confirmation_warning(tool_name, arguments)
 
@@ -990,7 +1188,7 @@ class AgentCore:
         return tool_name
 
     def _confirmation_warning(self, tool_name: str, arguments: dict[str, Any]) -> str:
-        if tool_name == "shell":
+        if tool_name in _SHELL_TOOL_NAMES:
             command = arguments.get("command")
             if not isinstance(command, str) or not command.strip():
                 return ""
@@ -1036,7 +1234,7 @@ class AgentCore:
     def _shell_command_name(
         self, tool_name: str, arguments: dict[str, Any]
     ) -> str | None:
-        if tool_name != "shell":
+        if tool_name not in _SHELL_TOOL_NAMES:
             return None
         command = arguments.get("command")
         if not isinstance(command, str) or not command.strip():
@@ -1047,9 +1245,10 @@ class AgentCore:
             argv = shlex.split(command)
         except ValueError:
             return None
-        if not argv:
+        # A remembered approval for `git` must not also cover `./evil/git`.
+        if not argv or "/" in argv[0]:
             return None
-        return Path(argv[0]).name or None
+        return argv[0]
 
     def _with_workspace_context(self, prompt: str, *, task: str | None) -> str:
         if task not in CODING_TASKS:

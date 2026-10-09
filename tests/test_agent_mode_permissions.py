@@ -14,6 +14,11 @@ def test_allowed_permissions_plan_includes_propose() -> None:
     assert perms == {Permission.READ_ONLY, Permission.PROPOSE}
 
 
-def test_allowed_permissions_agent_is_unrestricted() -> None:
-    assert _allowed_permissions_for_mode("agent") is None
+def test_allowed_permissions_agent_includes_confirmed_shell() -> None:
+    # bash (SHELL_DANGEROUS) is part of the coding mode; it still goes
+    # through the confirmation prompt at execution time.
+    perms = _allowed_permissions_for_mode("agent")
+    assert perms is not None
+    assert Permission.SHELL_DANGEROUS in perms
+    assert Permission.WORKSPACE_WRITE in perms
     assert _allowed_permissions_for_mode("general") is None

@@ -255,6 +255,31 @@ class AssistantMessage(BaseMessage):
     ]
     model: str | None = None
 
+    def to_openai(self) -> dict[str, Any]:
+        # Mirror exactly what the agent loop appends in-flight
+        # (``{"role": "assistant", "content"?, "tool_calls"?}``) so a replayed
+        # history keeps the runtime's KV/prefix cache warm. Thinking is never
+        # replayed and tool calls travel as structured ``tool_calls``.
+        text = "".join(c.text for c in self.content if isinstance(c, TextContent))
+        calls = [
+            {
+                "id": c.function_call.id,
+                "type": "function",
+                "function": {
+                    "name": c.function_call.name,
+                    "arguments": json.dumps(c.function_call.arguments, ensure_ascii=False),
+                },
+            }
+            for c in self.content
+            if isinstance(c, (FunctionCallContent, ThinkingFunctionCallContent))
+        ]
+        payload: dict[str, Any] = {"role": "assistant"}
+        if text or not calls:
+            payload["content"] = text
+        if calls:
+            payload["tool_calls"] = calls
+        return payload
+
 
 class FunctionMessage(BaseMessage):
     role: Literal["function"] = "function"
@@ -312,7 +337,29 @@ class Chat(BaseModel):
         return cls(messages=messages, meta=meta or {})
 
     def to_openai_messages(self) -> list[dict[str, Any]]:
-        return [message.to_openai() for message in self.messages]
+        """Serialize for an OpenAI-compatible chat endpoint.
+
+        Tool results are re-linked to the preceding assistant's
+        ``tool_calls`` by position when their stored ids disagree (older
+        chats persisted hashed call ids), so every ``tool`` message points
+        at a call the model actually made.
+        """
+        out: list[dict[str, Any]] = []
+        pending_ids: list[str] = []
+        for message in self.messages:
+            payload = message.to_openai()
+            if payload.get("role") == "assistant":
+                pending_ids = [tc["id"] for tc in payload.get("tool_calls", [])]
+            elif isinstance(message, FunctionMessage):
+                call_id = message.function_call_id or ""
+                if call_id in pending_ids:
+                    pending_ids.remove(call_id)
+                elif pending_ids:
+                    call_id = pending_ids.pop(0)
+                if call_id:
+                    payload = {"role": "tool", "tool_call_id": call_id, "content": message.text()}
+            out.append(payload)
+        return out
 
 
 class InferenceRequest(BaseModel):

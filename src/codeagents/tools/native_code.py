@@ -22,7 +22,7 @@ from typing import Any
 
 from codeagents.core.permissions import Permission
 from codeagents.core.workspace import Workspace
-from codeagents.tools import ToolRegistry, ToolSpec
+from codeagents.tools import ParamSpec, ToolRegistry, ToolSpec
 from codeagents.tools.filesystem import (
     cat,
     create_file,
@@ -695,9 +695,27 @@ def register_code_tools(
             kind="native",
             permission=Permission.SHELL_DANGEROUS,
             description=(
-                "Run a shell command (bash). Requires user confirmation the first time per "
-                "workspace. Anything that contains `rm` is rejected — use the rm tool for "
-                "deletions. Params: command (required), cwd (optional), timeout=60."
+                "Run a bash command in the current directory and return exit_code, stdout, "
+                "stderr and the resulting cwd. `cd` inside the command persists for later "
+                "calls, like a terminal. Use it to build, run tests, run scripts, check "
+                "syntax (node --check, python -m py_compile), git, etc. Long-running "
+                "servers are killed at the timeout, so don't start them in the foreground. "
+                "Commands containing `rm` are refused — use the rm tool. "
+                'Example: bash {"command": "node --check game.js && ls -la"}'
+            ),
+            params=(
+                ParamSpec(name="command", description="Bash command line to execute."),
+                ParamSpec(
+                    name="timeout",
+                    type="integer",
+                    description="Seconds before the command is killed (default 120, max 1800).",
+                    required=False,
+                ),
+                ParamSpec(
+                    name="cwd",
+                    description="Directory to run in (default: current directory).",
+                    required=False,
+                ),
             ),
         ),
         handler=lambda args: dangerous_shell(workspace, args),
