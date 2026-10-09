@@ -25,6 +25,8 @@ from codeagents.core.permissions import Permission
 # permission filter still applies: send_to_session (PROPOSE) stays hidden
 # in read-only ask mode.
 _SESSION_TOOLS: tuple[str, ...] = ("list_sessions", "read_session", "send_to_session")
+# Skills are listed in every mode's prompt; use_skill loads one on demand.
+_SKILL_TOOLS: tuple[str, ...] = ("use_skill",)
 
 # Tool whitelists used to live in ``codeagents.mode_tools``. The data is
 # now owned here; that module re-exports for back-compat.
@@ -47,6 +49,7 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "lsp_workspace_symbol",
         "lsp_diagnostics",
         "code_context",
+        *_SKILL_TOOLS,
         *_SESSION_TOOLS,
     ),
     "plan": (
@@ -71,6 +74,7 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "lsp_workspace_symbol",
         "lsp_diagnostics",
         "code_context",
+        *_SKILL_TOOLS,
         *_SESSION_TOOLS,
     ),
     "research": (
@@ -95,6 +99,7 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "save_report",
         "kg_query",
         "kg_resolve_conflicts",
+        *_SKILL_TOOLS,
         *_SESSION_TOOLS,
     ),
     # ``agent`` is the coding mode. Keep the toolbox small: every schema
@@ -122,6 +127,9 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "lsp_references",
         "lsp_diagnostics",
         "code_context",
+        # Sub-agent for read-only exploration in an isolated context.
+        "task",
+        *_SKILL_TOOLS,
         *_SESSION_TOOLS,
     ),
 }
