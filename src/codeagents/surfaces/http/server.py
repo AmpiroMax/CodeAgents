@@ -42,6 +42,7 @@ from codeagents.surfaces.http.persistence import (
     index_new_messages_async,
     persist_client_chat,
 )
+from codeagents.surfaces.http.models_api import ModelsApiMixin
 from codeagents.surfaces.http.runs import VALID_MODES, RunManager, default_agent_pool
 from codeagents.stores.plan import (
     PlanLimitError,
@@ -135,7 +136,7 @@ def cors_origins_from_env() -> frozenset[str]:
     return frozenset(part.strip() for part in raw.split(",") if part.strip())
 
 
-class AgentRequestHandler(BaseHTTPRequestHandler):
+class AgentRequestHandler(ModelsApiMixin, BaseHTTPRequestHandler):
     # Disable output buffering so NDJSON events flush immediately.
     wbufsize = 0
 
@@ -1591,6 +1592,7 @@ AgentRequestHandler._GET_ROUTES = (  # type: ignore[attr-defined]
     _Route("GET", "_get_audio_models", path="/audio/models"),
     _Route("GET", "_get_plans_list", path="/plans"),
     _Route("GET", "_get_plan_one", prefix="/plans/"),
+    _Route("GET", "_get_models_local", path="/models/local"),
 )
 
 AgentRequestHandler._POST_ROUTES = (  # type: ignore[attr-defined]
@@ -1600,6 +1602,9 @@ AgentRequestHandler._POST_ROUTES = (  # type: ignore[attr-defined]
     _Route("POST", "_post_chat_cancel", pattern="/chats/{chat_id}/cancel"),
     _Route("POST", "_post_chat_attachments", pattern="/chats/{chat_id}/attachments"),
     _Route("POST", "_post_audio_transcribe", path="/audio/transcribe"),
+    _Route("POST", "_post_models_pull", path="/models/pull"),
+    _Route("POST", "_post_models_delete", path="/models/delete"),
+    _Route("POST", "_post_models_unload", path="/models/unload"),
 )
 
 AgentRequestHandler._PATCH_ROUTES = (  # type: ignore[attr-defined]
