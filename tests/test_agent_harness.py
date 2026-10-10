@@ -318,9 +318,101 @@ def test_system_prompt_has_mode_prompt_and_environment(tmp_path: Path) -> None:
     system = out.messages[0].text()
     assert "autonomous coding agent" in system
     assert f"Workspace root: {tmp_path.resolve()}" in system
-    assert "game/" in system
+    assert "<environment> note at the end of the latest user message" in system
     # Nonexistent legacy tools must not be advertised in the prompt.
     assert "list_directory" not in system
+    # Volatile facts are not in the cached system prompt…
+    assert "game/" not in system and "Current directory:" not in system
+    assert "Date:" not in system
+    # …the model gets them in the note on the latest user message.
+    note = agent._environment_note()
+    assert note.startswith("<environment>\n") and note.endswith("\n</environment>")
+    assert f"Current directory: {tmp_path.resolve()}\n" in note
+    assert "Contents of the current directory: " in note and "game/" in note
+    assert "Date: " in note
+
+
+def _scripted_agent(tmp_path: Path, monkeypatch, turns: list[list[dict[str, Any]]]):
+    agent = AgentCore.from_workspace(tmp_path)
+    agent.policy.allow_workspace_write = True  # no approval prompt
+    requests: list[list[dict[str, Any]]] = []
+    script = iter(turns)
+
+    def fake_stream(*, model, messages, tool_schemas=None, **_: Any):
+        requests.append(json.loads(json.dumps(messages)))
+        yield from next(script)
+        yield {"type": "done"}
+
+    monkeypatch.setattr(agent.runtime, "chat_stream", fake_stream)
+    monkeypatch.setattr(agent.runtime, "loaded_context_length", lambda _m: None)
+    monkeypatch.setattr(agent.runtime, "context_window_hint", lambda _m: None)
+    return agent, requests
+
+
+def test_prompt_prefix_is_stable_across_turns(tmp_path: Path, monkeypatch) -> None:
+    # Prefix caches (llama.cpp, Ollama, cloud prompt caching) only help if
+    # turn N+1's prompt extends what turn N sent. System message 0 must not
+    # change when the agent creates files, and replayed tool calls must be
+    # byte-identical to the in-flight ones (models emit compact JSON).
+    from codeagents.core.stream_events import stream_event_to_json
+    from codeagents.surfaces.http.persistence import messages_from_events
+
+    (tmp_path / "game").mkdir()
+    agent, requests = _scripted_agent(
+        tmp_path,
+        monkeypatch,
+        [
+            [{"type": "tool_call", "name": "write_file",
+              "arguments": '{"path":"hello.py","content":"print(\\"é\\")\\n"}'}],
+            [{"type": "delta", "content": "Created hello.py."}],
+            [{"type": "delta", "content": "Sure."}],
+        ],
+    )
+    first_user = UserMessage(index=0, content=[TextContent(text="make hello.py")])
+    chat = Chat(id="c1", messages=[first_user], meta={"mode": "agent"})
+    rows = [stream_event_to_json(e) for e in agent.complete_chat_stream(chat, task="general")]
+    assert (tmp_path / "hello.py").is_file()
+    new, _ = messages_from_events(rows, start_index=1)
+    saved = [first_user, *new]
+    assert "<environment>" not in json.dumps([m.model_dump() for m in saved])  # not persisted
+
+    chat2 = Chat(
+        id="c1",
+        messages=[*saved, UserMessage(index=len(saved), content=[TextContent(text="thanks")])],
+        meta={"mode": "agent"},
+    )
+    list(agent.complete_chat_stream(chat2, task="general"))
+
+    last_inflight, next_request = requests[1], requests[2]
+    assert last_inflight[0] == next_request[0]  # system prompt: byte-identical
+    # Only turn N's user message differs (it loses its environment note)…
+    assert last_inflight[1]["content"].startswith("make hello.py\n\n<environment>\n")
+    assert next_request[1] == {"role": "user", "content": "make hello.py"}
+    # …everything after it is replayed exactly as it was sent in flight.
+    assert next_request[2 : len(last_inflight)] == last_inflight[2:]
+    assert next_request[2]["tool_calls"][0]["function"]["arguments"] == (
+        '{"path": "hello.py", "content": "print(\\"é\\")\\n"}'
+    )
+    # The latest user message carries the current environment.
+    latest = next_request[-1]["content"]
+    assert latest.startswith("thanks\n\n<environment>\n")
+    assert "hello.py" in latest and "game/" in latest
+
+
+def test_environment_note_goes_on_the_latest_user_message_only(tmp_path: Path) -> None:
+    agent = AgentCore.from_workspace(tmp_path)
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "ok"},
+        {"role": "user", "content": [{"type": "text", "text": "listen"}, {"type": "input_audio"}]},
+    ]
+    original = json.loads(json.dumps(messages))
+    agent._append_environment_note(messages)
+    assert messages[:3] == original[:3]
+    assert messages[3]["content"][:2] == original[3]["content"]
+    assert messages[3]["content"][2]["type"] == "text"
+    assert messages[3]["content"][2]["text"].startswith("<environment>")
 
 
 def test_unknown_tool_is_rejected_at_dispatch(tmp_path: Path, monkeypatch) -> None:
