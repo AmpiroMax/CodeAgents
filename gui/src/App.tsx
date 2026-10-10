@@ -7,7 +7,9 @@ import { Composer } from "./components/Composer";
 import { ConfirmDialog, PromptDialog } from "./components/ConfirmDialog";
 import { ContextMenu, type MenuRequest } from "./components/ContextMenu";
 import { ExitConfirm } from "./components/ExitConfirm";
+import { LowDiskNotice } from "./components/LowDiskNotice";
 import { MetricsPanel } from "./components/MetricsPanel";
+import { ModelsDialog } from "./components/ModelsDialog";
 import { ModeStyles } from "./components/ModeStyles";
 import { EmptyState } from "./components/EmptyState";
 import { buildPaletteCommands } from "./components/paletteMenus";
@@ -15,6 +17,7 @@ import { PermissionDialog } from "./components/PermissionDialog";
 import { PlanBanner } from "./components/PlanBanner";
 import { PlanDismissConfirm } from "./components/PlanDismissConfirm";
 import { PlanViewer } from "./components/PlanViewer";
+import { PreviewPanel } from "./components/PreviewPanel";
 import { ProjectDialog } from "./components/ProjectDialog";
 import { ProvidersDialog } from "./components/ProvidersDialog";
 import { ResearchViewer } from "./components/ResearchViewer";
@@ -24,6 +27,7 @@ import type { VoiceControls } from "./components/VoiceInput";
 import { useTheme } from "./design-system/ThemeProvider";
 import { useBackendInfo, useBudgetPreview } from "./hooks/useBackendInfo";
 import { useChatMenus, type ChatDialog } from "./hooks/useChatMenus";
+import { EditReviewContext, useEditReview } from "./hooks/useEditReview";
 import { useEmbedHost } from "./hooks/useEmbedHost";
 import { useModelCatalog } from "./hooks/useModelCatalog";
 import { usePersistentState } from "./hooks/usePersistentState";
@@ -42,6 +46,7 @@ import {
   type VoiceMode,
 } from "./lib/audio";
 import { findPickerModel } from "./lib/models";
+import { lastWrittenHtml } from "./lib/preview";
 import {
   defaultApiBase,
   listResearchReports,
@@ -192,8 +197,15 @@ function AppInner() {
   }, [draftKey]);
 
   // ── backend extras (old endpoints) ─────────────────────────────────
-  const { healthOk, serverVersion, models, modesVersion, loadedOllamaModels, toolsByMode } =
-    useBackendInfo(base, mock);
+  const {
+    healthOk,
+    serverVersion,
+    models,
+    modesVersion,
+    loadedOllamaModels,
+    toolsByMode,
+    refreshModels,
+  } = useBackendInfo(base, mock);
 
   // ── projects + live statuses ───────────────────────────────────────
   const projects = useProjects(api);
@@ -423,6 +435,9 @@ function AppInner() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [metricsOpen, setMetricsOpen] = useState(false);
   const [providersOpen, setProvidersOpen] = useState(false);
+  const [modelsOpen, setModelsOpen] = useState(false);
+  const [modelsVersion, setModelsVersion] = useState(0);
+  const [previewOpen, setPreviewOpen] = usePersistentState<boolean>("codeagents.previewOpen", false);
   const [exitOpen, setExitOpen] = useState(false);
   const [shuttingDown, setShuttingDown] = useState(false);
   const [dialog, setDialog] = useState<DialogState>(null);
@@ -432,6 +447,7 @@ function AppInner() {
     paletteOpen ||
     metricsOpen ||
     providersOpen ||
+    modelsOpen ||
     exitOpen ||
     !!dialog ||
     !!menu ||
@@ -453,6 +469,16 @@ function AppInner() {
   }, [activeChatId, base, mock, paletteOpen]);
 
   const budget = useBudgetPreview(base, mock, input, running);
+
+  // Accept / reject on diff cards; the newest page the agent wrote → preview.
+  const editReview = useEditReview(base, activeChatId, timelineItems, {
+    disabled: mock,
+    refreshKey: running,
+  });
+  const previewSuggested = useMemo(
+    () => (previewOpen ? lastWrittenHtml(timelineItems) : null),
+    [previewOpen, timelineItems],
+  );
 
   // ── actions ────────────────────────────────────────────────────────
   const focusComposer = useCallback(() => {
@@ -942,6 +968,7 @@ function AppInner() {
         reports,
         embedded,
         sidebarCollapsed,
+        previewOpen,
         actions: {
           newChat: () => startDraft(viewProjectId),
           newProject: () => setDialog({ kind: "project" }),
@@ -956,6 +983,8 @@ function AppInner() {
           viewPlan: setPlanViewer,
           openMetrics: () => setMetricsOpen(true),
           openProviders: () => setProvidersOpen(true),
+          openModels: () => setModelsOpen(true),
+          togglePreview: () => setPreviewOpen((v) => !v),
           reindex: () => void refreshIndex(base),
           toggleSidebar: () => setSidebarCollapsed((v) => !v),
           openReport: setActiveResearchId,
@@ -980,10 +1009,12 @@ function AppInner() {
       mode,
       model,
       openChat,
+      previewOpen,
       refreshPlans,
       renameChatDialog,
       reports,
       setDefaultModel,
+      setPreviewOpen,
       setSidebarCollapsed,
       sidebarCollapsed,
       startDraft,
@@ -1052,6 +1083,8 @@ function AppInner() {
           onRename={activeChatId ? () => renameChatDialog(activeChatId, title) : null}
           onStop={() => void cancelRun()}
           onToggleSidebar={() => setSidebarCollapsed(false)}
+          onTogglePreview={() => setPreviewOpen((v) => !v)}
+          previewOpen={previewOpen}
           projectName={viewProject?.name ?? null}
           cwd={metaString(chat, "cwd") || null}
           projectPath={viewProject?.root || metaString(chat, "workspace") || null}
@@ -1060,6 +1093,12 @@ function AppInner() {
           title={title}
         />
         <div className="chat-body">
+          <LowDiskNotice
+            base={base}
+            disabled={mock}
+            onManage={() => setModelsOpen(true)}
+            refreshKey={modelsVersion}
+          />
           <PlanBanner
             building={buildingPlanId}
             onBuild={(plan) => void handleBuildPlan(plan)}
@@ -1067,15 +1106,17 @@ function AppInner() {
             onView={(plan) => setPlanViewer(plan)}
             plans={plans}
           />
-          <ChatTimeline
-            audioSrc={audioSrc}
-            emptyState={emptyState}
-            items={timelineItems}
-            key={activeChatId ?? `draft-${draftProjectId ?? ""}`}
-            onApproveTool={approveTool}
-            onOpenFile={embedded ? onOpenFile : undefined}
-            onRejectTool={rejectTool}
-          />
+          <EditReviewContext.Provider value={editReview}>
+            <ChatTimeline
+              audioSrc={audioSrc}
+              emptyState={emptyState}
+              items={timelineItems}
+              key={activeChatId ?? `draft-${draftProjectId ?? ""}`}
+              onApproveTool={approveTool}
+              onOpenFile={embedded ? onOpenFile : undefined}
+              onRejectTool={rejectTool}
+            />
+          </EditReviewContext.Provider>
         </div>
         <Composer
           audioClips={audioClips}
@@ -1122,6 +1163,14 @@ function AppInner() {
           usage={run?.usage ?? null}
         />
       </main>
+      {previewOpen ? (
+        <PreviewPanel
+          base={base}
+          chatId={mock ? null : activeChatId}
+          onClose={() => setPreviewOpen(false)}
+          suggested={previewSuggested}
+        />
+      ) : null}
 
       {permissionVisible && pendingTool ? (
         <PermissionDialog
@@ -1139,6 +1188,19 @@ function AppInner() {
       />
       {metricsOpen ? <MetricsPanel base={base} onClose={() => setMetricsOpen(false)} /> : null}
       {providersOpen ? <ProvidersDialog api={api} onClose={() => setProvidersOpen(false)} /> : null}
+      {modelsOpen ? (
+        <ModelsDialog
+          base={base}
+          onChanged={() => {
+            refreshModels();
+            refreshCatalog();
+          }}
+          onClose={() => {
+            setModelsOpen(false);
+            setModelsVersion((v) => v + 1);
+          }}
+        />
+      ) : null}
       <ExitConfirm
         onCancel={() => setExitOpen(false)}
         onExit={handleExit}

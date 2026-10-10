@@ -184,6 +184,7 @@ export type PaletteContext = {
   reports: ResearchReport[];
   embedded: boolean;
   sidebarCollapsed: boolean;
+  previewOpen?: boolean;
   actions: {
     newChat: () => void;
     newProject: () => void;
@@ -195,6 +196,8 @@ export type PaletteContext = {
     viewPlan: (plan: Plan) => void;
     openMetrics: () => void;
     openProviders: () => void;
+    openModels?: () => void;
+    togglePreview?: () => void;
     reindex: () => void;
     toggleSidebar: () => void;
     openReport: (reportId: string) => void;
@@ -273,6 +276,19 @@ export function buildPaletteCommands(ctx: PaletteContext): PaletteCommand[] {
       hint: ctx.modelGroups.some((g) => g.locality === "cloud") ? "local + cloud" : "where models run",
       action: a.openProviders,
     },
+    ...(a.openModels
+      ? [{ id: "models", label: "Models…", hint: "download / delete local models", action: a.openModels }]
+      : []),
+    ...(a.togglePreview
+      ? [
+          {
+            id: "toggle-preview",
+            label: ctx.previewOpen ? "Hide page preview" : "Preview page",
+            hint: "workspace HTML in a side panel",
+            action: a.togglePreview,
+          },
+        ]
+      : []),
     {
       id: "switch-theme",
       label: "Theme",

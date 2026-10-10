@@ -24,6 +24,8 @@ export function ChatHeader({
   onStop,
   onRename,
   onNewChat,
+  previewOpen = false,
+  onTogglePreview = null,
 }: {
   title: string;
   projectName: string | null;
@@ -45,6 +47,9 @@ export function ChatHeader({
   onRename: (() => void) | null;
   /** Shown when there is no sidebar (embedded in an editor). */
   onNewChat: (() => void) | null;
+  /** Page preview side panel (see PreviewPanel). */
+  previewOpen?: boolean;
+  onTogglePreview?: (() => void) | null;
 }) {
   return (
     <header className="chat-header">
@@ -93,6 +98,21 @@ export function ChatHeader({
             type="button"
           >
             <IconPlus />
+          </button>
+        ) : null}
+        {onTogglePreview ? (
+          <button
+            aria-label={previewOpen ? "Hide page preview" : "Preview page"}
+            aria-pressed={previewOpen}
+            className={`icon-button${previewOpen ? " active" : ""}`}
+            onClick={onTogglePreview}
+            title={previewOpen ? "Hide page preview" : "Preview the project's HTML page"}
+            type="button"
+          >
+            <svg aria-hidden fill="none" height="15" stroke="currentColor" strokeWidth="1.4" viewBox="0 0 16 16" width="15">
+              <rect height="11" rx="1.5" width="13" x="1.5" y="2.5" />
+              <path d="M1.5 5.5h13M9.5 5.5v8" />
+            </svg>
           </button>
         ) : null}
         {connection === "reconnecting" ? (
