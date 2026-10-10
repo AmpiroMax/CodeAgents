@@ -8,6 +8,7 @@ import { ConfirmDialog, PromptDialog } from "./components/ConfirmDialog";
 import { ContextMenu, type MenuRequest } from "./components/ContextMenu";
 import { ExitConfirm } from "./components/ExitConfirm";
 import { MetricsPanel } from "./components/MetricsPanel";
+import { NewsFeed } from "./components/NewsFeed";
 import { ModeStyles } from "./components/ModeStyles";
 import { EmptyState } from "./components/EmptyState";
 import { buildPaletteCommands } from "./components/paletteMenus";
@@ -422,6 +423,7 @@ function AppInner() {
   // ── overlays ───────────────────────────────────────────────────────
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [metricsOpen, setMetricsOpen] = useState(false);
+  const [newsOpen, setNewsOpen] = useState(false);
   const [providersOpen, setProvidersOpen] = useState(false);
   const [exitOpen, setExitOpen] = useState(false);
   const [shuttingDown, setShuttingDown] = useState(false);
@@ -431,6 +433,7 @@ function AppInner() {
   const modalOpen =
     paletteOpen ||
     metricsOpen ||
+    newsOpen ||
     providersOpen ||
     exitOpen ||
     !!dialog ||
@@ -955,6 +958,7 @@ function AppInner() {
           refreshPlans: () => void refreshPlans(),
           viewPlan: setPlanViewer,
           openMetrics: () => setMetricsOpen(true),
+          openNews: () => setNewsOpen(true),
           openProviders: () => setProvidersOpen(true),
           reindex: () => void refreshIndex(base),
           toggleSidebar: () => setSidebarCollapsed((v) => !v),
@@ -1138,6 +1142,7 @@ function AppInner() {
         open={paletteOpen}
       />
       {metricsOpen ? <MetricsPanel base={base} onClose={() => setMetricsOpen(false)} /> : null}
+      {newsOpen ? <NewsFeed base={base} onClose={() => setNewsOpen(false)} /> : null}
       {providersOpen ? <ProvidersDialog api={api} onClose={() => setProvidersOpen(false)} /> : null}
       <ExitConfirm
         onCancel={() => setExitOpen(false)}

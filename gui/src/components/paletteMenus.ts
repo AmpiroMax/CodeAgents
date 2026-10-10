@@ -194,6 +194,7 @@ export type PaletteContext = {
     refreshPlans: () => void;
     viewPlan: (plan: Plan) => void;
     openMetrics: () => void;
+    openNews: () => void;
     openProviders: () => void;
     reindex: () => void;
     toggleSidebar: () => void;
@@ -292,6 +293,7 @@ export function buildPaletteCommands(ctx: PaletteContext): PaletteCommand[] {
       children: () => buildPlanCommands(ctx.allPlans, a.refreshPlans, a.viewPlan),
     },
     { id: "metrics", label: "Metrics", hint: "CPU / RAM / GPU / Ollama", action: a.openMetrics },
+    { id: "news", label: "Лента новостей", hint: "сюжеты · дайджест · темы", action: a.openNews },
     {
       id: "available-tools",
       label: "Available tools",
