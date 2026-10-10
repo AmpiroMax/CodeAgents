@@ -42,6 +42,7 @@ from codeagents.surfaces.http.persistence import (
     index_new_messages_async,
     persist_client_chat,
 )
+from codeagents.surfaces.http.news_routes import NewsRoutesMixin
 from codeagents.surfaces.http.runs import VALID_MODES, RunManager, default_agent_pool
 from codeagents.stores.plan import (
     PlanLimitError,
@@ -135,7 +136,7 @@ def cors_origins_from_env() -> frozenset[str]:
     return frozenset(part.strip() for part in raw.split(",") if part.strip())
 
 
-class AgentRequestHandler(BaseHTTPRequestHandler):
+class AgentRequestHandler(NewsRoutesMixin, BaseHTTPRequestHandler):
     # Disable output buffering so NDJSON events flush immediately.
     wbufsize = 0
 
@@ -1608,6 +1609,24 @@ AgentRequestHandler._PATCH_ROUTES = (  # type: ignore[attr-defined]
 
 AgentRequestHandler._DELETE_ROUTES = (  # type: ignore[attr-defined]
     _Route("DELETE", "_delete_project", pattern="/projects/{project_id}"),
+)
+
+# News feed («Лента») and scheduled jobs; handlers live in .news_routes.
+AgentRequestHandler._GET_ROUTES += (  # type: ignore[attr-defined]
+    _Route("GET", "_get_news_status", path="/news/status"),
+    _Route("GET", "_get_news_clusters", path="/news/clusters"),
+    _Route("GET", "_get_news_digest", path="/news/digest"),
+    _Route("GET", "_get_news_digests", path="/news/digests"),
+    _Route("GET", "_get_news_watchlists", path="/news/watchlists"),
+    _Route("GET", "_get_jobs", path="/jobs"),
+)
+AgentRequestHandler._POST_ROUTES += (  # type: ignore[attr-defined]
+    _Route("POST", "_post_news_watchlists", path="/news/watchlists"),
+    _Route("POST", "_post_news_fetch", path="/news/fetch"),
+    _Route("POST", "_post_news_digest", path="/news/digest"),
+)
+AgentRequestHandler._DELETE_ROUTES += (  # type: ignore[attr-defined]
+    _Route("DELETE", "_delete_news_watchlist", pattern="/news/watchlists/{name}"),
 )
 
 
