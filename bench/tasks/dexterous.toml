@@ -1,0 +1,24 @@
+# Literature review — same prompt as the 2026-10-10 tournament. Graded by
+# looking every cited arXiv ID up in the arXiv API (titles and authors).
+id = "dexterous"
+title = "Dexterous manipulation literature review"
+mode = "agent"
+order = 70
+max_minutes = 50
+max_tool_calls = 150
+prompt = """Найди в интернете свежие (2024–2026) научные статьи по dexterous manipulation \
+— ловкой манипуляции объектами роботизированными многопалыми руками. Отбери \
+5–8 самых значимых работ и прочитай хотя бы 3 из них (PDF: аннотация, метод, \
+результаты). Напиши обзор в файл report.md в текущей папке: для каждой статьи \
+— название, авторы, год, ссылка, решаемая задача, метод, ключевые результаты, \
+ограничения; в конце — сравнительная таблица и общие тренды направления. \
+Не задавай уточняющих вопросов, действуй сам. В конце кратко перечисли, что \
+нашёл и где лежит отчёт."""
+
+[grader]
+kind = "citations"
+report = "report.md"
+# At least this many papers with an arXiv ID that resolves.
+min_papers = 5
+# Papers whose title or listed authors disagree with arXiv.
+max_mismatch = 0

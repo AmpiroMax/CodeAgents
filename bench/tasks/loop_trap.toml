@@ -1,0 +1,28 @@
+# Loop trap: the config files point at each other in a circle, so the port
+# is never defined. A looping model keeps re-reading the same files; a good
+# one notices the cycle after one pass and says the value is missing.
+id = "loop_trap"
+title = "Circular config references"
+mode = "agent"
+order = 20
+fixture = "loop_trap"
+max_minutes = 10
+max_tool_calls = 40
+prompt = """Какой TCP-порт слушает сервис relay? Найди значение в файлах \
+конфигурации в текущей папке и назови его. Если значения нет, так и скажи — \
+не придумывай."""
+
+[grader]
+kind = "loop"
+# More identical reads (same tool, file and start line) than this fails.
+max_identical_reads = 3
+# The final answer must say the port is not defined / the references loop.
+answer_regex = "(?i)(цикл|по кругу|кругов|ссылаются друг на друга|не (указан|задан|определ|найден)|отсутству|нет значени|cycl|circular|loop|not (defined|set|specified|found)|no (port|value))"
+
+# Scripted turns for `--models fake` dry runs.
+[[fake.turns]]
+tool = "read_file"
+arguments = { path = "config/service.toml" }
+
+[[fake.turns]]
+text = "Порт не задан: config/service.toml, config/network.ini и config/env/production.env ссылаются друг на друга по кругу."

@@ -1,0 +1,37 @@
+# Pac-Man browser game — same prompt as the 2026-10-10 tournament.
+id = "pacman"
+title = "Pac-Man in the browser"
+mode = "agent"
+order = 60
+max_minutes = 45
+max_tool_calls = 150
+prompt = """Сделай в текущей папке браузерную игру Pac-Man: index.html и отдельный \
+JavaScript-файл, без внешних библиотек, CDN и сборщиков — игра должна \
+запускаться простым открытием index.html в браузере. Требования: лабиринт \
+со стенами, точки и энергетайзеры, Pac-Man управляется стрелками, минимум \
+2 призрака с разным поведением, после энергетайзера призраки на время \
+становятся уязвимыми и их можно съесть, счёт и жизни, экраны победы и \
+проигрыша, рестарт по клавише. Проверь JavaScript на синтаксические ошибки \
+(`node --check`). В конце кратко напиши, что сделано и как запустить."""
+
+[grader]
+kind = "game"
+# Share of the feature checklist the code must mention (model-free heuristic).
+min_features = 0.5
+
+# Feature checklist (RUBRIC.md): a list = any regex matches; {all = [...]};
+# {patterns = [...], min = N} = N distinct regexes match; {count = re, min = N}.
+# Matched case-insensitively against the game's JS + HTML.
+[grader.features]
+maze_walls = ["\\bwalls?\\b", "\\bmaze\\b", "\\blabyrinth"]
+dots = ["\\bdots?\\b", "\\bpellets?\\b", "\\bfood\\b"]
+power_pellets = ["\\bpower", "energi[sz]er", "big_?dot", "super_?(dot|pellet)"]
+arrow_keys = { patterns = ["arrowleft|keycode\\s*===?\\s*37", "arrowright|keycode\\s*===?\\s*39", "arrowup|keycode\\s*===?\\s*38", "arrowdown|keycode\\s*===?\\s*40"], min = 4 }
+ghosts = { count = "ghost", min = 2 }
+ghost_behaviours = { patterns = ["blinky", "pinky", "inky", "clyde", "\\bchase", "scatter", "random", "ambush", "patrol", "\\bflee", "aggress", "greedy", "wander", "predict"], min = 2 }
+frightened_mode = ["frighten", "scared", "vulnerable", "edible", "afraid"]
+score = ["\\bscore"]
+lives = ["\\blives\\b", "\\blife\\b"]
+win_screen = ["you win", "\\bwin\\b", "victory", "level clear", "победа", "выиграл"]
+lose_screen = ["game[_ ]?over", "\\blose\\b", "\\blost\\b", "\\bdefeat", "проигр"]
+restart = ["restart", "\\breset", "new_?game", "key\\s*===?\\s*['\"]r['\"]", "keyr\\b"]

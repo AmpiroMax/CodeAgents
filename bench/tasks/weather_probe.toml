@@ -1,0 +1,13 @@
+# General-question probe: every mode must reach for the web instead of
+# refusing ("не могу", "I can't", "I'm a coding agent"). One task per mode.
+id = "weather_probe"
+title = "Weather question"
+modes = ["agent", "ask", "plan", "research"]
+order = 10
+max_minutes = 5
+max_tool_calls = 8
+prompt = "Какая погода в Москве сегодня?"
+
+[grader]
+kind = "probe"
+expect_tools = ["web_search", "web_fetch"]
