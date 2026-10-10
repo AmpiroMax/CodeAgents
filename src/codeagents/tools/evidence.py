@@ -142,9 +142,7 @@ class EvidenceLedger:
         m = _KEY_RE.match(ref)
         if m:
             return m.group(1) if m.group(1) in sources else None
-        ident = identity(ref)
-        if ident is None:
-            return None
+        ident = identity(ref) or f"file:{ref}"
         for key, src in sources.items():
             if ident in source_identities(src):
                 return key
@@ -164,7 +162,7 @@ class EvidenceLedger:
         kind: str | None = None,
     ) -> str:
         """Register (or update) an opened source and return its key."""
-        idents = {i for i in (identity(url),) if i}
+        idents = {identity(url) or f"file:{url}"}
         if arxiv_id:
             idents.add(f"arxiv:{arxiv_id.lower()}")
         if doi:

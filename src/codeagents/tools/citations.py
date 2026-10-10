@@ -106,9 +106,8 @@ def source_identities(source: Mapping[str, Any]) -> set[str]:
         out.add(f"doi:{normalize_doi(str(source['doi']))}")
     for url in [source.get("url"), *(source.get("urls") or [])]:
         if url:
-            ident = identity(str(url))
-            if ident:
-                out.add(ident)
+            # A local file has no web identity; its path stands in for one.
+            out.add(identity(str(url)) or f"file:{url}")
     return out
 
 

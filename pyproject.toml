@@ -25,6 +25,13 @@ kg = [
   "python-igraph>=0.11",
   "leidenalg>=0.10",
 ]
+# Structured paper reading (Markdown PDFs, arXiv HTML) and citation checks;
+# each falls back gracefully when missing (pypdf text, regex HTML, difflib).
+research = [
+  "pymupdf4llm>=0.0.17",
+  "rapidfuzz>=3.0",
+  "trafilatura>=1.6",
+]
 
 [project.scripts]
 codeagents = "codeagents.cli:main"
