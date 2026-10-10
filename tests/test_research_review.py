@@ -67,3 +67,23 @@ def test_numbers_from_unverified_quotes_do_not_count(ws: Workspace) -> None:
     mixed = E.verify_citations(ws, {"content": f"It reaches 72% success and 55% accuracy [{key}]."})
     assert [m["detail"].split('"')[1] for m in mixed["mismatches"]] == ["55%"]
     assert "not found in the text" in mixed["mismatches"][0]["detail"]
+
+
+# ── 3. a near-verbatim quote must keep the source's numbers ──────────
+
+
+def test_fuzzy_quote_match_rejects_changed_numbers(ws: Workspace) -> None:
+    led = E.EvidenceLedger.for_workspace(ws)
+    key = led.record_open(
+        url="https://example.com/a", via="web_fetch", title="A page",
+        text="Intro text. The method reaches 72% success on the benchmark with 12 objects. "
+             "More text follows here.",
+    )
+    assert led.quote_found(key, "The method reaches 99% success on the benchmark.") is False
+    assert led.quote_found(
+        key, "The method reaches 72.0% success on the benchmark with 120 objects."
+    ) is False
+    assert led.quote_found(key, "Our approach reaches 95% success on the benchmark.") is False
+    # OCR-style noise with the same numbers still matches.
+    assert led.quote_found(key, "The rnethod reaches 72% success on the benchmark with 12 objects.")
+    assert led.quote_found(key, "The method reaches 72.0% success on the benchmark with 12 objects.")

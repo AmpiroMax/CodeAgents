@@ -248,7 +248,14 @@ class EvidenceLedger:
             return True
         if len(q) < 30:
             return False
-        return _fuzzy_contains(q, s)
+        found = _fuzzy_contains(q, s)
+        if found:
+            # A near match tolerates OCR noise and a changed word, never a
+            # changed number ("72%" quoted as "99%").
+            source_values = {n.value for n in extract_numbers(s)}
+            if any(n.value not in source_values for n in extract_numbers(q)):
+                return False
+        return found
 
     # ── notes ─────────────────────────────────────────────────────────
 
