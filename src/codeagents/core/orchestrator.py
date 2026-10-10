@@ -68,6 +68,7 @@ from codeagents.capabilities.subagents import run_task
 from codeagents.core.conversation.auto_recall import maybe_recall
 from codeagents.surfaces.mcp.bridge import register_mcp_tools
 from codeagents.core.modes import filter_for_mode
+from codeagents.core.conversation.loop_guard import LoopGuard
 from codeagents.core.conversation.summarisation import collapse_messages, needs_summary
 from codeagents.core.budget.params import configured_output_cap, output_room, prompt_budget
 from codeagents.core.budget.token_counter import TokenBudget
@@ -266,6 +267,17 @@ def _elide_old_context(
             new_calls.append({**call, "function": {**fn, "arguments": new_raw}})
         messages[i] = {**m, "tool_calls": new_calls}
     return saved
+
+
+def _tool_message_content(messages: list[dict[str, Any]], tool_call_id: str) -> str | None:
+    """Current prompt content of the result of ``tool_call_id`` (None if gone)."""
+    if not tool_call_id:
+        return None
+    for message in reversed(messages):
+        if message.get("role") == "tool" and message.get("tool_call_id") == tool_call_id:
+            content = message.get("content")
+            return content if isinstance(content, str) else None
+    return None
 
 
 def _replay_arguments(raw: Any) -> str:
@@ -547,6 +559,8 @@ class AgentCore:
         # Requests in a row the stall watchdog cancelled (see base.py).
         stalls_in_row = 0
         speed_warned = False
+        # Repeated identical tool calls since the user's message (stuck loops).
+        guard = LoopGuard()
         for turn in range(max_turns):
             full_content = ""
             had_thinking = False
@@ -816,12 +830,12 @@ class AgentCore:
                         },
                         ensure_ascii=False,
                     )
-                    yield StreamToolResultEvent(
-                        name=name, result=result_text, tool_call_id=tc["_id"]
+                    stuck = yield from self._emit_tool_result(
+                        guard, messages, name=name, args=args, result_text=result_text, tc=tc
                     )
-                    messages.append(
-                        {"role": "tool", "tool_call_id": tc["_id"], "content": result_text}
-                    )
+                    if stuck:
+                        yield from self._stop_stuck(stuck, model_name)
+                        return
                     continue
 
                 needs_confirm = False
@@ -831,18 +845,12 @@ class AgentCore:
                     invalid_args = self._invalid_tool_arguments(name, args, spec)
                     if invalid_args is not None:
                         result_text = _json.dumps(invalid_args, ensure_ascii=False)
-                        yield StreamToolResultEvent(
-                            name=name,
-                            result=result_text,
-                            tool_call_id=tc["_id"],
+                        stuck = yield from self._emit_tool_result(
+                            guard, messages, name=name, args=args, result_text=result_text, tc=tc
                         )
-                        messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": tc["_id"],
-                                "content": result_text,
-                            }
-                        )
+                        if stuck:
+                            yield from self._stop_stuck(stuck, model_name)
+                            return
                         continue
                     needs_confirm, confirm_warning = self._confirmation_requirements(
                         name, args, spec
@@ -950,11 +958,12 @@ class AgentCore:
                     result_text, tool_result_max_chars(self.token_budget.context_window(model_name))
                 )
 
-                yield StreamToolResultEvent(
-                    name=name,
-                    result=result_text,
-                    tool_call_id=tc["_id"],
+                stuck = yield from self._emit_tool_result(
+                    guard, messages, name=name, args=args, result_text=result_text, tc=tc
                 )
+                if stuck:
+                    yield from self._stop_stuck(stuck, model_name)
+                    return
                 # Phase 2.B.3: surface research progress to the GUI without
                 # making it parse tool result JSON.
                 stage = _RESEARCH_STAGE_BY_TOOL.get(name)
@@ -978,13 +987,6 @@ class AgentCore:
                             )
                         except Exception:
                             pass
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc["_id"],
-                        "content": result_text,
-                    }
-                )
 
         # Reached max_turns without a clean text answer. Tell the user why so
         # they don't see a silent stop, and ask the model for a final summary.
@@ -1207,6 +1209,47 @@ class AgentCore:
             if room < output_cap:
                 self._turn_max_tokens = room
         return messages, notices
+
+    def _emit_tool_result(
+        self,
+        guard: LoopGuard,
+        messages: list[dict[str, Any]],
+        *,
+        name: str,
+        args: Any,
+        result_text: str,
+        tc: dict[str, Any],
+    ) -> Generator[AgentStreamEvent, None, str]:
+        """Yield a tool result as the loop guard lets the model see it.
+
+        Appends the ``tool`` message; returns a non-empty explanation when
+        the turn must stop (the model is going in circles).
+        """
+        call_id = str(tc["_id"])
+        verdict = guard.observe(
+            name=name,
+            args=args,
+            result_text=result_text,
+            read_only=self._is_read_only_tool(name),
+            tool_call_id=call_id,
+            visible=lambda ref: _tool_message_content(messages, ref),
+        )
+        yield StreamToolResultEvent(name=name, result=verdict.result_text, tool_call_id=call_id)
+        messages.append({"role": "tool", "tool_call_id": call_id, "content": verdict.result_text})
+        if verdict.notice:
+            yield StreamNoticeEvent(level="warn", message=verdict.notice)
+        return verdict.stop
+
+    @staticmethod
+    def _stop_stuck(reason: str, model_name: str) -> Generator[AgentStreamEvent, None, None]:
+        yield StreamNoticeEvent(level="warn", message=reason)
+        yield StreamDoneEvent(model=model_name, stop_reason="stuck")
+
+    def _is_read_only_tool(self, name: str) -> bool:
+        try:
+            return self.tools.get(name).permission == Permission.READ_ONLY
+        except Exception:
+            return False
 
     def _speed_drop_notice(self, model_name: str, tps: float | None, tokens: int) -> str:
         """Track the model's usual decode speed; describe a sharp drop.
