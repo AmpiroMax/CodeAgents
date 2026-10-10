@@ -102,6 +102,17 @@ from codeagents.core.conversation.summarisation import (
     summary_target_tokens,
 )
 from codeagents.core.budget.params import configured_output_cap, output_room, prompt_budget
+from codeagents.core.loop.model_call import (
+    MAX_STALL_RETRIES,
+    _TOKEN_EVENT_TYPES,
+    _rate_since,
+    _stall_stop_notice,
+)
+from codeagents.core.loop.tool_calls import (
+    TEXT_TOOL_CALL_NOTICE,
+    parse_text_tool_calls as _parse_text_tool_calls,
+    replay_arguments as _replay_arguments,
+)
 from codeagents.core.budget.token_counter import TokenBudget
 from codeagents.tools import (
     NATIVE_TOOL_SPECS,
@@ -141,40 +152,13 @@ _ELIDE_ARG_MIN_CHARS = 400
 
 _SHELL_TOOL_NAMES = frozenset({"bash"})
 
-# ─── Stall watchdog / speed ──────────────────────────────────────────
-# A request the provider cancelled for silence is re-sent this many times
-# before the run ends with stop_reason "stalled".
-MAX_STALL_RETRIES = 1
-# Runtime events that mean the model produced a token.
-_TOKEN_EVENT_TYPES = frozenset(
-    {"delta", "thinking", "tool_call_start", "tool_call_delta", "tool_call"}
-)
+# ─── Speed ───────────────────────────────────────────────────────────
+# (The stall watchdog lives in codeagents.core.loop.model_call.)
 # Decode speed below this share of the model's usual speed is reported.
 SPEED_DROP_FRACTION = 0.5
 _SPEED_MIN_TOKENS = 32  # shorter replies time too noisily
 _SPEED_MIN_SAMPLES = 3
 _SPEED_EMA_ALPHA = 0.3
-
-
-def _rate_since(tokens: int, since: float | None) -> float | None:
-    """Tokens per second from ``since`` (monotonic) until now."""
-    if since is None or tokens <= 0:
-        return None
-    elapsed = time.monotonic() - since
-    return round(tokens / elapsed, 2) if elapsed > 0 else None
-
-
-def _stall_stop_notice(last: str) -> str:
-    return (
-        f"{last} The model stalled twice in a row, so the run was stopped. The model "
-        "server may be overloaded, swapping or hung: check `ollama ps`, memory pressure "
-        "and the Mac's thermal state, then send the message again. (The silence limit is "
-        "`stall_timeout` in config/models.toml, or CODEAGENTS_STALL_TIMEOUT.)"
-    )
-
-# Marker in the notice emitted when tool calls are recovered from plain text;
-# persistence uses it to drop that JSON from the saved assistant reply.
-TEXT_TOOL_CALL_NOTICE = "tool call(s) as text"
 
 _LSP_TOOL_NAMES = frozenset(
     {
@@ -339,56 +323,6 @@ def _tool_message_content(messages: list[dict[str, Any]], tool_call_id: str) -> 
             content = message.get("content")
             return content if isinstance(content, str) else None
     return None
-
-
-def _replay_arguments(raw: Any) -> str:
-    """Tool-call arguments serialized the way a replay of the saved chat
-    renders them (``AssistantMessage.to_openai``), so the next request's
-    history is a byte-for-byte prefix extension of this one."""
-    if isinstance(raw, dict):
-        return json.dumps(raw, ensure_ascii=False)
-    if not isinstance(raw, str):
-        return str(raw)
-    try:
-        value = json.loads(raw)
-    except (ValueError, TypeError):
-        return raw
-    return json.dumps(value, ensure_ascii=False) if isinstance(value, dict) else raw
-
-
-def _parse_text_tool_calls(text: str, allowed: set[str]) -> list[dict[str, str]]:
-    """Recover tool calls a model wrote as plain text.
-
-    Smaller local models (and some chat templates) emit
-    ``{"name": "write_file", "arguments": {...}}`` — bare, in ```json fences
-    or inside ``<tool_call>`` tags — instead of structured ``tool_calls``.
-    Only objects naming an allowed tool are accepted.
-    """
-    decoder = json.JSONDecoder()
-    calls: list[dict[str, str]] = []
-    pos = 0
-    while True:
-        start = text.find("{", pos)
-        if start == -1:
-            break
-        try:
-            obj, end = decoder.raw_decode(text, start)
-        except ValueError:
-            pos = start + 1
-            continue
-        pos = end
-        if not isinstance(obj, dict):
-            continue
-        name = obj.get("name")
-        args = obj.get("arguments", obj.get("parameters", {}))
-        if isinstance(args, str):
-            try:
-                args = json.loads(args)
-            except ValueError:
-                continue
-        if isinstance(name, str) and name in allowed and isinstance(args, dict):
-            calls.append({"name": name, "arguments": json.dumps(args, ensure_ascii=False)})
-    return calls
 
 
 @functools.lru_cache(maxsize=1)
