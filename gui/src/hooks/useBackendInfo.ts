@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   fetchBudgetPreview,
   fetchHealth,
@@ -21,6 +21,8 @@ export type BackendInfo = {
   /** Models currently loaded into Ollama (from ``/metrics/stream``). */
   loadedOllamaModels: string[];
   toolsByMode: ToolsByMode | null;
+  /** Re-read the installed models (after a download or delete). */
+  refreshModels: () => void;
 };
 
 /**
@@ -35,6 +37,8 @@ export function useBackendInfo(base: string, mock: boolean): BackendInfo {
   const [modesVersion, setModesVersion] = useState(0);
   const [loadedOllamaModels, setLoadedOllamaModels] = useState<string[]>([]);
   const [toolsByMode, setToolsByMode] = useState<ToolsByMode | null>(null);
+  const [modelsTick, setModelsTick] = useState(0);
+  const refreshModels = useCallback(() => setModelsTick((n) => n + 1), []);
 
   useEffect(() => {
     if (mock) return;
@@ -70,7 +74,7 @@ export function useBackendInfo(base: string, mock: boolean): BackendInfo {
     return () => {
       cancelled = true;
     };
-  }, [base, healthOk, mock]);
+  }, [base, healthOk, mock, modelsTick]);
 
   useEffect(() => {
     if (mock) return;
@@ -100,7 +104,15 @@ export function useBackendInfo(base: string, mock: boolean): BackendInfo {
     };
   }, [base, mock, toolsByMode]);
 
-  return { healthOk, serverVersion, models, modesVersion, loadedOllamaModels, toolsByMode };
+  return {
+    healthOk,
+    serverVersion,
+    models,
+    modesVersion,
+    loadedOllamaModels,
+    toolsByMode,
+    refreshModels,
+  };
 }
 
 /** Token estimate for the status bar, debounced while typing. */
