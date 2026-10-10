@@ -4,6 +4,7 @@ import functools
 import json
 import platform
 import queue
+import re
 import shlex
 import shutil
 import subprocess
@@ -80,7 +81,23 @@ from codeagents.core.conversation.tool_repair import (
     tool_json_schema,
     tool_parameters,
 )
-from codeagents.core.conversation.summarisation import collapse_messages, needs_summary
+from codeagents.core.conversation.compaction import (
+    apply_saved_summary,
+    goal_note,
+    spill,
+    spill_dir,
+    spill_pointer,
+    summary_record,
+    user_requests,
+    with_goal_note,
+)
+from codeagents.core.conversation.summarisation import (
+    collapse_messages,
+    needs_summary,
+    summary_kind,
+    summary_prompt,
+    summary_target_tokens,
+)
 from codeagents.core.budget.params import configured_output_cap, output_room, prompt_budget
 from codeagents.core.budget.token_counter import TokenBudget
 from codeagents.tools import (
@@ -173,16 +190,23 @@ def tool_result_max_chars(ctx_window: int) -> int:
     return max(TOOL_RESULT_MAX_CHARS, min(_TOOL_RESULT_MAX_CHARS_CEILING, scaled))
 
 
-def _cap_tool_text(text: str, limit: int = TOOL_RESULT_MAX_CHARS) -> str:
-    """Head+tail truncation of a tool result with an actionable marker."""
+def _cap_tool_text(text: str, limit: int = TOOL_RESULT_MAX_CHARS, *, spill_note: str = "") -> str:
+    """Head+tail truncation of a tool result with an actionable marker.
+
+    ``spill_note`` points at a file holding the full text (see
+    :mod:`codeagents.core.conversation.compaction`).
+    """
     if len(text) <= limit:
         return text
     head = int(limit * 0.7)
     tail = limit - head
     omitted = len(text) - head - tail
+    how = spill_note or (
+        "Re-run with a narrower scope (offset/limit, a more specific pattern or path) "
+        "to see the rest."
+    )
     return (
-        f"{text[:head]}\n…[{omitted} chars omitted from this tool result. Re-run with a "
-        "narrower scope (offset/limit, a more specific pattern or path) to see the rest.]…\n"
+        f"{text[:head]}\n…[{omitted} chars omitted from this tool result. {how}]…\n"
         f"{text[-tail:]}"
     )
 
@@ -191,6 +215,11 @@ def _cap_tool_text(text: str, limit: int = TOOL_RESULT_MAX_CHARS) -> str:
 # paper's title/authors/id is what makes models invent them later.
 _STUB_KEYS = ("status", "error", "source", "url", "path", "title", "authors", "year",
               "arxiv_id", "doi", "header", "exit_code")
+# The bulk of a result; its first lines stay in the stub as a preview.
+_STUB_BODY_KEYS = ("text", "content", "markdown", "stdout", "output", "body", "result")
+_ELIDED_MARK = "…[older tool output elided"
+# A pointer a capped result already carries (no need to spill it twice).
+_SPILL_POINTER_RE = re.compile(r"Full text saved: read_file \{[^}]*\} \(use offset/limit[^)]*\)\.")
 
 
 def _stub_head(content: str) -> str:
@@ -206,6 +235,11 @@ def _stub_head(content: str) -> str:
         v = value.get(key)
         if isinstance(v, (str, int, float)) and v != "":
             kept[key] = v[:300] if isinstance(v, str) else v
+    for key in _STUB_BODY_KEYS:
+        v = value.get(key)
+        if isinstance(v, str) and v.strip():
+            kept["preview"] = v[:300]
+            break
     results = value.get("results")
     if isinstance(results, list):
         kept["results"] = [
@@ -217,15 +251,20 @@ def _stub_head(content: str) -> str:
 
 
 def _elide_old_context(
-    messages: list[dict[str, Any]], *, keep_last: int = ELIDE_KEEP_LAST_TOOL_RESULTS
+    messages: list[dict[str, Any]],
+    *,
+    keep_last: int = ELIDE_KEEP_LAST_TOOL_RESULTS,
+    spill: Callable[[dict[str, Any]], str] | None = None,
 ) -> int:
     """Shrink stale bulk in place without an LLM call; returns chars saved.
 
     Old tool results become a short stub, and long string arguments of old
     tool calls (e.g. the full body passed to write_file) are cut — the
-    model can always re-read a file it needs again. Results after the last
-    assistant message are never stubbed: the model has not seen them yet
-    (one turn may make more than ``keep_last`` parallel calls).
+    model can always re-read a file it needs again. ``spill(message)``
+    saves a result's full text first and returns a pointer for the stub.
+    Results after the last assistant message are never stubbed: the model
+    has not seen them yet (one turn may make more than ``keep_last``
+    parallel calls).
     """
     last_assistant = max(
         (i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=-1
@@ -237,10 +276,16 @@ def _elide_old_context(
     saved = 0
     for i in stale:
         content = messages[i].get("content")
-        if isinstance(content, str) and len(content) > _ELIDE_MIN_CHARS:
+        if (
+            isinstance(content, str)
+            and len(content) > _ELIDE_MIN_CHARS
+            and _ELIDED_MARK not in content
+        ):
+            already = _SPILL_POINTER_RE.search(content)
+            pointer = already.group(0) if already else (spill(messages[i]) if spill else "")
             stub = (
-                f"{_stub_head(content)}\n…[older tool output elided ({len(content)} chars) to "
-                "free context; re-run the tool if you need it again]"
+                f"{_stub_head(content)}\n{_ELIDED_MARK} ({len(content)} chars) to "
+                f"free context. {pointer or 'Re-run the tool if you need it again.'}]"
             )
             saved += len(content) - len(stub)
             messages[i] = {**messages[i], "content": stub}
@@ -420,6 +465,13 @@ class AgentCore:
         self._turn_max_tokens: int | None = None
         # Usual decode speed per model: (EMA tokens/s, samples).
         self._speed_baseline: dict[str, tuple[float, int]] = {}
+        # Compaction state of the current request (_start_compaction_state).
+        self._saved_summary: dict[str, Any] | None = None
+        self._active_summary: dict[str, Any] | None = None
+        self.context_summary_meta: dict[str, Any] | None = None
+        self._compacted = False
+        self._turn_mode = "agent"
+        self._goal_users: list[str] = []
         # Set by whoever drives a turn (the server's run: its Stop button) so
         # work that streams nothing to the caller for a long time — a ``task``
         # sub-agent generating — can still stop early. None = never asked.
@@ -547,6 +599,7 @@ class AgentCore:
             pass
         # After recall, which searches with the user's own words.
         self._append_environment_note(messages)
+        self._start_compaction_state(chat, messages, mode)
 
         yield StreamModelInfoEvent(model=model_name)
 
@@ -598,7 +651,7 @@ class AgentCore:
 
             for event in self.runtime.chat_stream(
                 model=model,
-                messages=messages,
+                messages=self._request_messages(messages),
                 tool_schemas=tool_schemas,
                 **self._turn_limits(),
             ):
@@ -986,9 +1039,7 @@ class AgentCore:
                     result_text = _json.dumps({"error": str(exc)}, ensure_ascii=False)
                 # The client sees exactly what the model sees, so a replayed
                 # history is byte-identical to the in-flight one.
-                result_text = _cap_tool_text(
-                    result_text, tool_result_max_chars(self.token_budget.context_window(model_name))
-                )
+                result_text = self._cap_result(result_text, str(tc["_id"]), model_name)
 
                 stuck = yield from self._emit_tool_result(
                     guard, messages, name=name, args=args, result_text=result_text, tc=tc
@@ -1204,26 +1255,57 @@ class AgentCore:
         estimate = self.token_budget.estimate(
             model=model_name, messages=messages, tools=tool_schemas
         )
+        over_elide = bool(ctx_window) and estimate > int(budget * ELIDE_FRACTION)
+        if over_elide and self._saved_summary is not None:
+            # The summary an earlier request made of these same messages.
+            reused = apply_saved_summary(messages, self._saved_summary)
+            if reused is not None:
+                messages = reused
+                self._active_summary = self._saved_summary
+                self._compacted = True
+                notices.append("context: reused the saved summary of older messages.")
+                estimate = self.token_budget.estimate(
+                    model=model_name, messages=messages, tools=tool_schemas
+                )
+            self._saved_summary = None
         if ctx_window and estimate > int(budget * ELIDE_FRACTION):
-            saved = _elide_old_context(messages)
+            saved = _elide_old_context(messages, spill=self._spill_tool_message)
             if saved:
+                self._compacted = True
                 notices.append(
                     f"context {estimate}/{ctx_window} tokens — elided ~{saved} chars of "
-                    "stale tool output."
+                    "stale tool output (full text saved to files)."
                 )
                 estimate = self.token_budget.estimate(
                     model=model_name, messages=messages, tools=tool_schemas
                 )
         if needs_summary(estimated_tokens=estimate, ctx_window=budget):
-            result = collapse_messages(
-                messages,
-                summarise=lambda corpus: self._summarise_corpus(corpus, model=model),
-            )
+            kind = summary_kind(self._turn_mode, messages)
+            produced: list[bool] = []
+
+            def summarise(corpus: str) -> str:
+                text = self._summarise_corpus(
+                    corpus, model=model, kind=kind, target=summary_target_tokens(ctx_window)
+                )
+                produced.append(bool(text.strip()))
+                return text
+
+            result = collapse_messages(messages, summarise=summarise)
             if result.applied:
+                if produced and produced[-1]:  # never persist the lossy fallback
+                    record = summary_record(
+                        messages[result.head_idx : result.tail_start],
+                        str(result.new_messages[result.head_idx].get("content", "")),
+                        previous=self._active_summary,
+                        kind=kind,
+                    )
+                    if record is not None:
+                        self._active_summary = self.context_summary_meta = record
                 messages = result.new_messages
+                self._compacted = True
                 notices.append(
                     f"context cap hit ({estimate}/{ctx_window} tokens) — collapsed "
-                    f"{result.dropped} older messages into a summary."
+                    f"{result.dropped} older messages into a {kind} summary."
                 )
                 estimate = self.token_budget.estimate(
                     model=model_name, messages=messages, tools=tool_schemas
@@ -1241,6 +1323,61 @@ class AgentCore:
             if room < output_cap:
                 self._turn_max_tokens = room
         return messages, notices
+
+    def _cap_result(self, result_text: str, call_id: str, model_name: str) -> str:
+        """Cap a tool result to the model's share; the full text is spilled
+        to a file the model can page through with read_file."""
+        limit = tool_result_max_chars(self.token_budget.context_window(model_name))
+        if len(result_text) <= limit:
+            return result_text
+        path = spill(spill_dir(self.workspace.root, self.workspace.chat_id), call_id, result_text)
+        return _cap_tool_text(result_text, limit, spill_note=spill_pointer(path) if path else "")
+
+    def _spill_tool_message(self, message: dict[str, Any]) -> str:
+        """Save an old tool result before it is stubbed; returns the pointer."""
+        content = message.get("content")
+        if not isinstance(content, str):
+            return ""
+        key = str(message.get("tool_call_id") or "")
+        path = spill(spill_dir(self.workspace.root, self.workspace.chat_id), key, content)
+        return spill_pointer(path) if path else ""
+
+    def _start_compaction_state(self, chat: Chat, messages: list[dict[str, Any]], mode: str) -> None:
+        """Per-request state of _fit_context (saved summary, pinned goal)."""
+        saved = (chat.meta or {}).get("context_summary")
+        self._saved_summary = saved if isinstance(saved, dict) else None
+        self._active_summary = None
+        # Persisted into chat meta by the run (surfaces/http/persistence.run_meta).
+        self.context_summary_meta = None
+        self._compacted = False
+        self._turn_mode = mode
+        self._goal_users = user_requests(messages)
+
+    def _request_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """What to send: after compaction, the task is repeated at the end."""
+        if not self._compacted:
+            return messages
+        first, latest = (self._goal_users + ["", ""])[:2]
+        return with_goal_note(messages, goal_note(first, latest, self._active_plan_digest()))
+
+    def _active_plan_digest(self) -> str:
+        """Title and step checklist of this chat's active plan ("" if none)."""
+        chat_id = self.workspace.chat_id
+        if not chat_id:
+            return ""
+        try:
+            from codeagents.stores.plan import ACTIVE_STATUSES, PlanStore
+
+            for plan in PlanStore.global_default().list():
+                if plan.status in ACTIVE_STATUSES and plan.chat_id == chat_id:
+                    marks = {"done": "x", "skipped": "~", "in_progress": ">"}
+                    steps = "\n".join(
+                        f"{s.n}. [{marks.get(s.status, ' ')}] {s.title}" for s in plan.steps
+                    )
+                    return f"{plan.title} ({plan.done_steps}/{plan.total_steps} done)\n{steps}"
+        except Exception:
+            return ""
+        return ""
 
     def _emit_tool_result(
         self,
@@ -1326,12 +1463,12 @@ class AgentCore:
             return False
         return False
 
-    def _summarise_corpus(self, corpus: str, *, model: Any) -> str:
+    def _summarise_corpus(
+        self, corpus: str, *, model: Any, kind: str = "code", target: int = 400
+    ) -> str:
         """Run a short non-streaming summary call. Used by collapse_messages."""
-        from codeagents.core.conversation.summarisation import SUMMARY_PROMPT
-
         msgs = [
-            {"role": "system", "content": SUMMARY_PROMPT},
+            {"role": "system", "content": summary_prompt(kind, target)},
             {"role": "user", "content": corpus},
         ]
         try:

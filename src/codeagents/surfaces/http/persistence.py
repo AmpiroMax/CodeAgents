@@ -145,6 +145,11 @@ def run_meta(agent: Any | None, model: str | None) -> dict[str, Any]:
         # restart) resumes in the same workspace and directory.
         meta["workspace"] = str(agent.workspace.root)
         meta["cwd"] = str(agent.workspace.cwd)
+        # The summary of older messages this turn made: later turns reuse it
+        # instead of summarising the same history again.
+        summary = getattr(agent, "context_summary_meta", None)
+        if isinstance(summary, dict):
+            meta["context_summary"] = summary
     return meta
 
 
