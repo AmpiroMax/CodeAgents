@@ -966,7 +966,9 @@ class AgentCore:
 
         base_prompt = resolve_prompt(mode, model_name)
         situational = ""
-        if mode != "plan" and self._has_active_plan_for_chat(chat):
+        # Only agent mode has the tools the addendum asks for (mark_step,
+        # bash, edit_file); plans are built there.
+        if mode == "agent" and self._has_active_plan_for_chat(chat):
             situational += EXECUTE_PLAN_SYSTEM_ADDENDUM
         # Everything here must stay byte-identical between the turns of a
         # session (it is the cached prompt prefix): skills and AGENTS.md

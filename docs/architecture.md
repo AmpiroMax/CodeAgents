@@ -104,8 +104,9 @@ Single sources of truth:
   One entry per mode covers tool whitelist, permission filter and UI colour.
 * **System prompts** —
   [`registry/prompts/modes/<mode>.json`](../registry/prompts/modes/).
-  Each file ships a ``default`` plus a ``models`` map of full per-model
-  prompts. Loader: `core/modes/prompts.py::resolve_prompt(mode, model)`.
+  Each file ships a ``default`` plus a ``models`` map of short per-model
+  appendices, added under a ``## Model profile`` heading. Loader:
+  `core/modes/prompts.py::resolve_prompt(mode, model)`.
 * **MCP server registry** —
   [`registry/mcp.toml`](../registry/mcp.toml) (was inside ``config/tools.toml``).
 * **Default permission policy** —

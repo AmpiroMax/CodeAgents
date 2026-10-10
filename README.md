@@ -228,22 +228,25 @@ System prompts live as JSON under `registry/prompts/modes/<mode>.json`:
 {
   "default": "<full system prompt for this mode>",
   "models": {
-    "qwen3-coder":          "<full prompt with model-specific tweaks>",
-    "qwen3-coder:480b":     "<even more specific override>"
+    "qwen3.6":      "<a few model-specific lines>",
+    "qwen3.6:27b":  "<lines for one exact tag>"
   }
 }
 ```
 
-The resolver (`src/codeagents/core/modes/prompts.py::resolve_prompt`)
-picks the first non-empty match in this order:
+Per-model entries are short *appendices*, not copies of the prompt. The
+resolver (`src/codeagents/core/modes/prompts.py::resolve_prompt`) returns
+the mode's `default`, plus a `## Model profile` section with the first
+non-empty match of:
 
 1. exact `<name:tag>`,
-2. `<family>` (everything before `:`),
-3. the mode's `default`.
+2. `<family>` (everything before `:`).
 
-Per-model entries are *full replacements*, not appendices — keep that in
-mind when overriding. Edit the JSON, save, the next chat sees the new
-prompt (`reload_prompts()` is called per request).
+So a fix to the shared text goes into `default` once. Shipped profiles:
+`qwen3.6`, `qwen3.8`, `qwen2.5-coder`, `gpt-oss`, `gemma4`. Only name
+tools the mode can call: `tests/test_prompt_tool_names.py` fails on any
+tool a prompt mentions that is missing from the mode's whitelist.
+Prompts are cached per process; restart the server after editing.
 
 ## Development
 
