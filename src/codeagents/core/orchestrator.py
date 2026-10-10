@@ -67,6 +67,7 @@ from codeagents.capabilities.subagents import run_task
 from codeagents.core.conversation.auto_recall import maybe_recall
 from codeagents.surfaces.mcp.bridge import register_mcp_tools
 from codeagents.core.modes import filter_for_mode
+from codeagents.core.pending_edits import decisions_note
 from codeagents.core.conversation.summarisation import collapse_messages, needs_summary
 from codeagents.core.budget.token_counter import TokenBudget
 from codeagents.tools import (
@@ -1025,12 +1026,15 @@ class AgentCore:
         """Where the agent is right now (changes between turns)."""
         ws = self.workspace
         cwd_note = " (outside the workspace: read-only)" if ws.read_only else ""
+        # Accepted / rejected edits from the GUI or the diff extension (once).
+        edits_note = decisions_note(ws.root)
         return "\n".join(
             [
                 "<environment>",
                 f"Current directory: {ws.cwd}{cwd_note}",
                 f"Contents of the current directory: {_directory_listing(ws.cwd)}",
                 f"Date: {date.today().isoformat()}",
+                *([edits_note] if edits_note else []),
                 "</environment>",
             ]
         )

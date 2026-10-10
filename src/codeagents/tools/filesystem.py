@@ -369,6 +369,7 @@ def edit_file(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     pending_meta = _publish_pending_edit(
         workspace=workspace,
         relative=relative,
+        path=path,
         original_text=original_text,
         new_text=new_text_full,
         diff=diff,
@@ -387,14 +388,13 @@ def edit_file(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
                 pass
         raise
 
-    result: dict[str, Any] = {
-        "status": "edited",
-        "path": relative,
-        "edits_applied": applied,
-        "diff": diff,
-    }
+    result: dict[str, Any] = {"status": "edited", "path": relative}
     if pending_meta is not None:
+        # Ahead of the diff: a long result is truncated in the middle, and
+        # the GUI needs the id for the card's Accept/Reject buttons.
         result["pending_edit_id"] = pending_meta
+    result["edits_applied"] = applied
+    result["diff"] = diff
     return result
 
 
@@ -467,12 +467,14 @@ def _publish_pending_edit(
     *,
     workspace: Workspace,
     relative: str,
+    path: Path | None = None,
     original_text: str,
     new_text: str,
     diff: str,
     edits_applied: int,
 ) -> str | None:
-    """Write proposed edit snapshots so a Cursor extension can show the diff.
+    """Write proposed edit snapshots so the GUI / a Cursor extension can show
+    the diff and accept or reject it (see :mod:`codeagents.core.pending_edits`).
 
     Best-effort: any failure here is swallowed — we never block the actual
     file write. Returns the edit id on success, otherwise None.
@@ -486,10 +488,16 @@ def _publish_pending_edit(
         meta_path = pending_dir / f"{edit_id}.json"
         proposed_path.write_text(new_text, encoding="utf-8")
         original_snapshot.write_text(original_text, encoding="utf-8")
+        # Relative paths resolve against the agent's cwd, not the root.
+        target = path.resolve() if path is not None else (workspace.root / relative).resolve()
+        try:
+            rel = target.relative_to(workspace.root).as_posix()
+        except ValueError:
+            rel = relative
         meta = {
             "id": edit_id,
-            "path": relative,
-            "absolute_path": str((workspace.root / relative).resolve()),
+            "path": rel,
+            "absolute_path": str(target),
             "original": str(original_snapshot),
             "proposed": str(proposed_path),
             "diff": diff,
@@ -498,9 +506,15 @@ def _publish_pending_edit(
             "tool": "edit_file",
         }
         meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-        return edit_id
     except Exception:
         return None
+    try:
+        from codeagents.core.pending_edits import prune
+
+        prune(workspace.root)
+    except Exception:
+        pass
+    return edit_id
 
 
 # ── Directory walking / search ────────────────────────────────────────
