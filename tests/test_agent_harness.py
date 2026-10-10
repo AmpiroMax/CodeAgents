@@ -316,7 +316,9 @@ def test_system_prompt_has_mode_prompt_and_environment(tmp_path: Path) -> None:
     chat = Chat(messages=[UserMessage(index=0, content=[TextContent(text="hi")])])
     out = agent._ensure_system_prompt(chat, mode="agent", model_name="qwen3.6:27b")
     system = out.messages[0].text()
-    assert "autonomous coding agent" in system
+    assert "You are CodeAgents" in system
+    # General questions (weather, news) must be routed to the web tools.
+    assert "web_search" in system and "Never reply that you cannot look" in system
     assert f"Workspace root: {tmp_path.resolve()}" in system
     assert "<environment> note at the end of the latest user message" in system
     # Nonexistent legacy tools must not be advertised in the prompt.
