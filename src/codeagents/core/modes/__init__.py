@@ -43,6 +43,9 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "web_search",
         "web_fetch",
         "paper_search",
+        "news_search",
+        "news_digest",
+        "news_watch",
         "lsp_definition",
         "lsp_references",
         "lsp_hover",
@@ -88,6 +91,8 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "web_search",
         "web_fetch",
         "paper_search",
+        "news_search",
+        "news_digest",
         # Clarify questions are now asked in plain chat, so the
         # clarify_research / submit_clarify_answers tools are intentionally
         # NOT exposed in this whitelist.
@@ -120,6 +125,9 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "web_search",
         "web_fetch",
         "paper_search",
+        "news_search",
+        "news_digest",
+        "news_watch",
         "read_pdf",
         "list_plans",
         "mark_step",
