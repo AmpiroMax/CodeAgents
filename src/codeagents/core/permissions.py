@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import re
 import time
 import tomllib
 from dataclasses import dataclass, field, replace
@@ -179,7 +178,6 @@ def load_default_policy() -> PermissionPolicy:
     return _DEFAULT_POLICY_CACHE["policy"]
 
 
-_ARXIV_ID_RE = re.compile(r"^(?:arxiv:)?\d{4}\.\d{4,5}(?:v\d+)?$|^[a-z\-]+(?:\.[A-Z]{2})?/\d{7}(?:v\d+)?$", re.I)
 _URL_TOOLS = frozenset({"web_fetch", "curl"})
 
 
@@ -198,14 +196,12 @@ def network_target(tool_name: str, arguments: dict[str, Any]) -> tuple[bool, str
         src = arguments.get("url") or arguments.get("path")
         if not isinstance(src, str) or not src.strip():
             return False, None
-        src = src.strip()
-        parsed = urlparse(src)
+        # Exactly read_pdf's own rule: arXiv ids/links become URLs.
+        from codeagents.tools.pdf import normalize_pdf_source
+
+        parsed = urlparse(normalize_pdf_source(src))
         if parsed.scheme in {"http", "https"}:
             return True, parsed.hostname
-        if arguments.get("url") and (
-            _ARXIV_ID_RE.match(src) or src.lower().startswith(("arxiv.org/", "www.arxiv.org/"))
-        ):
-            return True, "arxiv.org"
         return False, None
     return True, None
 

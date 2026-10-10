@@ -83,6 +83,11 @@ def test_network_target() -> None:
     assert network_target("web_search", {"query": "weather"}) == (True, None)
     assert network_target("paper_search", {"query": "x"}) == (True, None)
     assert network_target("read_pdf", {"url": "2401.12345"}) == (True, "arxiv.org")
+    assert network_target("read_pdf", {"url": "export.arxiv.org/abs/2401.12345"}) == (
+        True,
+        "arxiv.org",
+    )
+    assert network_target("read_pdf", {"path": "2401.12345"}) == (True, "arxiv.org")
     assert network_target("read_pdf", {"url": "https://example.org/a.pdf"}) == (
         True,
         "example.org",
