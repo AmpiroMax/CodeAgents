@@ -40,10 +40,13 @@ from codeagents.core.runtime.providers.base import (
     humanize_runtime_error,
     iter_lines,
     parse_embedding_response,
+    per_second,
     pop_reasoning,
     rechunk_for_animation,
     resolve_messages,
     resolve_tool_schemas,
+    stall_event,
+    stream_timeouts,
 )
 from codeagents.core.schemas import Chat, FunctionSpec
 
@@ -232,18 +235,25 @@ class OpenAICompatProvider(BaseProvider):
         )
         yield from self._audio_notice(model, audio)
         request = self._request(f"{self._base}/chat/completions", payload)
+        # Reads keep ticking as long as the runtime emits any byte; silence
+        # longer than the stall timeout closes the request (stream_timeouts).
+        timeouts = stream_timeouts(self.config, request.data)
 
         started = time.perf_counter()
         try:
-            # 30 min total by default. We never close the request mid-stream;
-            # reads keep ticking as long as the runtime emits any byte.
-            response = self.opener.open(request, timeout=self.config.timeout)
+            response = self.opener.open(request, timeout=timeouts.first_byte)
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
             yield {"type": "error", "message": humanize_runtime_error(exc.code, detail)}
             return
         except urllib.error.URLError as exc:
-            yield {"type": "error", "message": f"Runtime unavailable ({self.id}): {exc}"}
+            if isinstance(exc.reason, TimeoutError) and timeouts.idle is not None:
+                yield stall_event(timeouts.first_byte, before_first_token=True)
+            else:
+                yield {"type": "error", "message": f"Runtime unavailable ({self.id}): {exc}"}
+            return
+        except TimeoutError:
+            yield stall_event(timeouts.first_byte, before_first_token=True)
             return
 
         reasoning_field = self.quirks.get("reasoning_field")
@@ -251,9 +261,12 @@ class OpenAICompatProvider(BaseProvider):
         last_finish: str | None = None
         full_content = ""
         usage_block: dict[str, Any] | None = None
+        timings: dict[str, Any] = {}  # llama-server reports generation speed
+        received = False
 
         try:
-            for line in iter_lines(response):
+            for line in iter_lines(response, idle_timeout=timeouts.idle):
+                received = True
                 if not line or line == "data: [DONE]":
                     continue
                 if line.startswith("data:"):
@@ -273,6 +286,8 @@ class OpenAICompatProvider(BaseProvider):
                 # Final chunk in streaming mode carries usage but no choices.
                 if isinstance(chunk.get("usage"), dict):
                     usage_block = chunk["usage"]
+                if isinstance(chunk.get("timings"), dict):
+                    timings = chunk["timings"]
 
                 choice = (chunk.get("choices") or [{}])[0]
                 delta = choice.get("delta") or {}
@@ -338,7 +353,10 @@ class OpenAICompatProvider(BaseProvider):
                 yield from emit_tool_calls(accumulated_tool_calls)
             if last_finish == "length":
                 yield {"type": "error", "message": OUTPUT_LIMIT_MESSAGE}
-        except (TimeoutError, OSError) as exc:
+        except TimeoutError:
+            silent_for = timeouts.idle if received and timeouts.idle else timeouts.first_byte
+            yield stall_event(silent_for, before_first_token=not received)
+        except OSError as exc:
             yield {"type": "error", "message": f"Runtime stream interrupted: {exc}"}
         finally:
             response.close()
@@ -350,7 +368,7 @@ class OpenAICompatProvider(BaseProvider):
             )
 
         if usage_block is not None:
-            yield {
+            usage_event: dict[str, Any] = {
                 "type": "context_usage",
                 "prompt_tokens": int(usage_block.get("prompt_tokens", 0) or 0),
                 "completion_tokens": int(usage_block.get("completion_tokens", 0) or 0),
@@ -359,8 +377,54 @@ class OpenAICompatProvider(BaseProvider):
                 or self.context_window_hint(model)
                 or int(getattr(params, "num_ctx", 0) or 0),
             }
+            for key, timing in (
+                ("tokens_per_second", "predicted_per_second"),
+                ("prompt_tokens_per_second", "prompt_per_second"),
+            ):
+                rate = per_second(timings.get(timing), 1)
+                if rate is not None:
+                    usage_event[key] = rate
+            yield usage_event
 
         yield {"type": "done"}
+
+    def complete_json(
+        self,
+        *,
+        model: ModelProfile,
+        messages: list[dict[str, Any]],
+        schema: dict[str, Any],
+        max_tokens: int = 2048,
+    ) -> str | None:
+        """``response_format`` json_schema (Ollama /v1, llama-server, OpenAI);
+        ``quirks.supports_json_schema = false`` turns it off."""
+        if not self.quirks.get("supports_json_schema", True):
+            return None
+        payload, _ = self._build_payload(
+            model=model,
+            messages=messages,
+            stream=False,
+            temperature=0.0,
+            max_tokens=max_tokens,
+            reasoning_effort=None,
+            tool_schemas=None,
+        )
+        payload["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "tool_arguments", "schema": schema, "strict": False},
+        }
+        started = time.perf_counter()
+        try:
+            request = self._request(f"{self._base}/chat/completions", payload)
+            timeout = float(self.quirks.get("request_timeout", 120))
+            with self.opener.open(request, timeout=timeout) as response:
+                raw = json.loads(response.read().decode("utf-8"))
+            content = raw["choices"][0]["message"]["content"]
+        except Exception as exc:
+            self._log(model=model.name, payload=payload, started=started, error=str(exc))
+            return None
+        self._log(model=model.name, payload=payload, started=started, response=raw)
+        return content if isinstance(content, str) and content.strip() else None
 
     # Embeddings / discovery ────────────────────────────────────────────
 

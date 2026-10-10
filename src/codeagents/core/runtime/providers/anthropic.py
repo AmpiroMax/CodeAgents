@@ -47,6 +47,8 @@ from codeagents.core.runtime.providers.base import (
     rechunk_for_animation,
     resolve_messages,
     resolve_tool_schemas,
+    stall_event,
+    stream_timeouts,
     tool_arguments_to_object,
 )
 from codeagents.core.schemas import Chat, FunctionSpec
@@ -206,21 +208,31 @@ class AnthropicProvider(BaseProvider):
         )
         yield from self._audio_notice(model, audio)
         request = self._request(f"{self._api_root}/messages", payload)
+        timeouts = stream_timeouts(self.config, request.data)
         started = time.perf_counter()
         try:
-            response = self.opener.open(request, timeout=self.config.timeout)
+            response = self.opener.open(request, timeout=timeouts.first_byte)
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
             yield {"type": "error", "message": humanize_runtime_error(exc.code, detail)}
             return
         except urllib.error.URLError as exc:
-            yield {"type": "error", "message": f"Provider '{self.id}' unavailable: {exc}"}
+            if isinstance(exc.reason, TimeoutError) and timeouts.idle is not None:
+                yield stall_event(timeouts.first_byte, before_first_token=True)
+            else:
+                yield {"type": "error", "message": f"Provider '{self.id}' unavailable: {exc}"}
+            return
+        except TimeoutError:
+            yield stall_event(timeouts.first_byte, before_first_token=True)
             return
 
         state = AnthropicStreamState()
         content_len = 0
+        received = False
         try:
-            for event in parse_anthropic_stream(iter_lines(response), state):
+            lines = iter_lines(response, idle_timeout=timeouts.idle)
+            for event in parse_anthropic_stream(lines, state):
+                received = True
                 if event.get("type") == "delta":
                     content_len += len(event.get("content", ""))
                 yield event
@@ -228,7 +240,10 @@ class AnthropicProvider(BaseProvider):
             self._remember_thinking(tool_calls, state.thinking_blocks())
             if state.tools:
                 yield from emit_tool_calls(state.tools)
-        except (TimeoutError, OSError) as exc:
+        except TimeoutError:
+            silent_for = timeouts.idle if received and timeouts.idle else timeouts.first_byte
+            yield stall_event(silent_for, before_first_token=not received)
+        except OSError as exc:
             yield {"type": "error", "message": f"Provider stream interrupted: {exc}"}
         finally:
             response.close()

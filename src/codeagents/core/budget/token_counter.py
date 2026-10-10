@@ -38,9 +38,10 @@ except Exception:  # pragma: no cover - environment-specific
 
 # ── Configuration constants ───────────────────────────────────────────
 
-# Per-model context windows (in tokens). Source: model cards / ollama docs.
-# Used as a fallback when the runtime does not report ``context_window``.
-# Fallback table — used only when no per-model TOML is present.
+# Per-model *native* context windows (in tokens). Source: model cards /
+# ollama docs. Used only when no per-model TOML is present, and then capped
+# at ``params.DEFAULT_LOCAL_NUM_CTX`` — the window a local runtime is asked
+# to allocate, not what the architecture could do.
 # Keys are matched case-insensitively, exactly first then by prefix
 # (e.g. "qwen3:30b-instruct" → "qwen3:30b" → "qwen3"). All values are
 # pulled from official model cards / Ollama library Parameters tab.
@@ -112,7 +113,8 @@ DEFAULT_CONTEXT_WINDOWS: dict[str, int] = {
     "codellama": 16384,
     "starcoder2": 16384,
     "starcoder": 8192,
-    "default": 8192,
+    # Unknown model: the agent's own prompt + tools need ~7k tokens.
+    "default": 32768,
 }
 
 EMA_ALPHA = 0.3  # weight of the new sample in EMA (0.7 history + 0.3 new).
@@ -191,52 +193,29 @@ class TokenBudget:
         return budget
 
     def context_window(self, model: str) -> int:
-        """Return the configured context window for a model name.
+        """Return the context window for a model name.
 
         Resolution order:
-          1. Per-model TOML at ``registry/model_params/<model>.toml``
-             (``[generation].num_ctx``). This is authoritative because
-             it is exactly the value the runtime sends to ollama.
-          2. The ``DEFAULT_CONTEXT_WINDOWS`` table (exact / prefix
-             match) — kept as a fallback for ad-hoc usage where no
-             TOML has been generated yet.
-          3. ``DEFAULT_CONTEXT_WINDOWS["default"]`` (8k).
+          1. What the runtime reported or the provider hinted
+             (:meth:`observe_context_window`: Ollama ``/api/ps``, a cloud
+             profile's ``context_tokens``).
+          2. :func:`codeagents.core.budget.params.context_window_for` —
+             ``num_ctx`` of ``registry/model_params/<model>.toml`` (exactly
+             what the native adapter sends), else the family default from
+             ``DEFAULT_CONTEXT_WINDOWS`` capped at ``DEFAULT_LOCAL_NUM_CTX``,
+             which is what that file would be created with.
         """
+        from codeagents.core.budget.params import context_window_for
+
         if not model:
             return DEFAULT_CONTEXT_WINDOWS["default"]
-        # 0) What the runtime actually allocated wins over any config: Ollama's
-        #    OpenAI-compatible endpoint ignores ``num_ctx``, so the configured
-        #    value can be far from reality.
+        # What the runtime actually allocated wins over any config: Ollama's
+        # OpenAI-compatible endpoint ignores ``num_ctx``, so the configured
+        # value can be far from reality there.
         observed = self._observed_ctx.get(model)
         if observed:
             return observed
-        # 1) per-model TOML (single source of truth for num_ctx).
-        try:
-            from codeagents.core.budget.params import params_path
-
-            path = params_path(model)
-            if path.exists():
-                import tomllib
-
-                with path.open("rb") as fh:
-                    raw = tomllib.load(fh)
-                gen = raw.get("generation", raw) if isinstance(raw, dict) else {}
-                if isinstance(gen, dict):
-                    n = gen.get("num_ctx")
-                    if isinstance(n, int) and n > 0:
-                        return n
-        except Exception:
-            # Fall through to the static table on any malformed TOML.
-            pass
-
-        m = model.lower()
-        if m in DEFAULT_CONTEXT_WINDOWS:
-            return DEFAULT_CONTEXT_WINDOWS[m]
-        # Prefix match (e.g. "qwen3:30b-instruct" → "qwen3:30b").
-        for key, ctx in DEFAULT_CONTEXT_WINDOWS.items():
-            if key != "default" and m.startswith(key):
-                return ctx
-        return DEFAULT_CONTEXT_WINDOWS["default"]
+        return context_window_for(model)
 
     def estimate(
         self,

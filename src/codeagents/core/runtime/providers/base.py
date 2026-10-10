@@ -9,13 +9,20 @@ normalized event stream the agent loop consumes::
     {"type": "tool_call_delta", "index": int, "delta": str, "name": str}
     {"type": "tool_call", "name": str, "arguments": str}   # JSON string
     {"type": "context_usage", "prompt_tokens": int, "completion_tokens": int,
-     "total_tokens": int, "context_window": int}
+     "total_tokens": int, "context_window": int,
+     "tokens_per_second"?: float, "prompt_tokens_per_second"?: float}
     {"type": "notice", "level": "info" | "warn", "message": str}
-    {"type": "error", "message": str}
+    {"type": "error", "message": str, "stalled"?: True}
     {"type": "done"}
 
 Errors inside a stream are yielded, never raised; non-streaming calls raise
 :class:`RuntimeErrorWithHint`.
+
+Stall watchdog: a streaming request that stays silent — no byte from the
+runtime for ``stall_timeout`` seconds once tokens flow, or for that plus a
+prompt-size allowance before the first one — is closed (which makes Ollama
+cancel the generation) and reported as an ``error`` event with
+``"stalled": True``; the agent loop retries once (:func:`stream_timeouts`).
 
 Audio: messages may carry ``input_audio`` *reference* parts (see
 :mod:`codeagents.core.audio`). Every adapter passes its messages through
@@ -27,6 +34,7 @@ placeholders for the rest.
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 import urllib.error
@@ -282,14 +290,105 @@ def pop_reasoning(message: dict[str, Any]) -> tuple[dict[str, Any], str]:
     return out, text
 
 
-def iter_lines(response: Any) -> Generator[str, None, None]:
-    """Decoded, stripped lines of a streaming HTTP response."""
+def iter_lines(
+    response: Any, *, idle_timeout: float | None = None
+) -> Generator[str, None, None]:
+    """Decoded, stripped lines of a streaming HTTP response.
+
+    With ``idle_timeout`` the socket's read timeout switches to it once the
+    first line has arrived (until then the longer first-byte timeout the
+    request was opened with applies: prompt prefill is silent).
+    """
+    switched = idle_timeout is None
     for raw_line in response:
+        if not switched:
+            set_read_timeout(response, idle_timeout)
+            switched = True
         if isinstance(raw_line, bytes):
             line = raw_line.decode("utf-8", errors="replace")
         else:
             line = str(raw_line)
         yield line.strip()
+
+
+# ── stall watchdog ──────────────────────────────────────────────────────
+
+STALL_TIMEOUT_ENV = "CODEAGENTS_STALL_TIMEOUT"
+# Prefill speed assumed (tokens/s, a throttled worst case) while waiting for
+# the first byte: the runtime sends nothing until the prompt is processed.
+PREFILL_FLOOR_TOKENS_PER_SECOND = 100.0
+# Request-body bytes per prompt token, roughly (JSON-escaped text).
+_BODY_BYTES_PER_TOKEN = 4.0
+
+
+@dataclass(frozen=True)
+class StreamTimeouts:
+    """Socket read timeouts of one streaming request, in seconds."""
+
+    first_byte: float
+    idle: float | None  # None: watchdog off, ``first_byte`` applies throughout
+
+
+def stall_timeout_seconds(config: ProviderConfig) -> float:
+    """``stall_timeout`` of the provider; ``CODEAGENTS_STALL_TIMEOUT`` wins."""
+    raw = os.environ.get(STALL_TIMEOUT_ENV, "").strip()
+    if raw:
+        try:
+            return float(raw)
+        except ValueError:
+            pass
+    return float(config.stall_timeout or 0)
+
+
+def stream_timeouts(config: ProviderConfig, body: bytes | None = None) -> StreamTimeouts:
+    """Timeouts for a streaming request whose JSON body is ``body``.
+
+    ``idle`` is the stall timeout; before the first byte it is extended by
+    the time a slow machine needs to prefill the prompt. ``config.timeout``
+    stays the upper bound for both.
+    """
+    total = float(config.timeout or 0)
+    idle = stall_timeout_seconds(config)
+    if idle <= 0:
+        return StreamTimeouts(first_byte=total, idle=None)
+    prompt_tokens = len(body or b"") / _BODY_BYTES_PER_TOKEN
+    first = idle + prompt_tokens / PREFILL_FLOOR_TOKENS_PER_SECOND
+    if total > 0:
+        first, idle = min(first, total), min(idle, total)
+    return StreamTimeouts(first_byte=first, idle=idle)
+
+
+def set_read_timeout(response: Any, seconds: float | None) -> None:
+    """Best effort: change the read timeout of an open urllib response."""
+    try:
+        sock = response.fp.raw._sock
+    except AttributeError:
+        return
+    try:
+        sock.settimeout(seconds)
+    except OSError:
+        pass
+
+
+def stall_event(seconds: float, *, before_first_token: bool) -> dict[str, Any]:
+    """The ``error`` event a provider yields when its stream went silent."""
+    where = "before the first token" if before_first_token else "mid-reply"
+    return {
+        "type": "error",
+        "stalled": True,
+        "message": f"Model stalled: no output for {seconds:.0f}s ({where}); request cancelled.",
+    }
+
+
+def per_second(count: Any, seconds: Any) -> float | None:
+    """``count / seconds`` rounded for events; None when either is unusable."""
+    try:
+        count, seconds = float(count), float(seconds)
+    except (TypeError, ValueError):
+        return None
+    if count <= 0 or seconds <= 0:
+        return None
+    return round(count / seconds, 2)
 
 
 # ── base class ──────────────────────────────────────────────────────────
@@ -445,6 +544,22 @@ class BaseProvider:
             raw=result.raw,
         )
 
+    def complete_json(
+        self,
+        *,
+        model: ModelProfile,
+        messages: list[dict[str, Any]],
+        schema: dict[str, Any],
+        max_tokens: int = 2048,
+    ) -> str | None:
+        """One non-streaming reply constrained to the JSON ``schema``.
+
+        Used only to repair a broken tool call (never on normal turns, where
+        constrained decoding suppresses tool calls). None when the provider
+        cannot constrain output or the request fails.
+        """
+        return None
+
     def embed(self, texts: list[str], *, model: str | None = None) -> list[list[float]]:
         raise RuntimeErrorWithHint(
             f"Provider '{self.id}' ({self.kind}) does not serve embeddings; "
@@ -582,16 +697,22 @@ __all__ = [
     "Provider",
     "REASONING_KEYS",
     "RuntimeErrorWithHint",
+    "StreamTimeouts",
     "auth_headers",
     "emit_tool_calls",
     "humanize_runtime_error",
     "iter_lines",
     "make_opener",
     "parse_embedding_response",
+    "per_second",
     "pop_reasoning",
     "rechunk_for_animation",
     "resolve_messages",
     "resolve_tool_schemas",
+    "set_read_timeout",
+    "stall_event",
+    "stall_timeout_seconds",
+    "stream_timeouts",
     "tool_arguments_to_json",
     "tool_arguments_to_object",
 ]

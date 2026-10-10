@@ -20,6 +20,9 @@
 #   headers       extra request headers
 #   keep_alive    (ollama) how long to keep the model loaded, e.g. "30m" or -1
 #   timeout       stream read timeout, seconds (default 1800)
+#   stall_timeout seconds a streaming reply may stay silent before it is cancelled
+#                 and re-sent once (default 300, plus prefill time before the first
+#                 token; 0 = off; CODEAGENTS_STALL_TIMEOUT overrides). Also in [runtime].
 #   quirks        per-provider behaviour switches:
 #     server               openai_compat: "ollama" | "llama.cpp" | "generic" (auto: :11434 = ollama)
 #     reasoning_field      delta field with reasoning text ("reasoning_content" / "reasoning")
@@ -39,6 +42,7 @@
 
 [runtime]
 base_url = "http://localhost:11434/v1"
+# kind = "ollama"                    # native /api/chat for [runtime] (honours num_ctx)
 default_model = "general"
 embedding_model = "embeddinggemma:300m"
 # default_provider = "ollama"        # route profiles without `provider` to native Ollama

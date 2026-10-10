@@ -659,7 +659,7 @@ class RunManager:
                     append_compact(log, row)
                     self._emit(state, run, row)
                     etype = row.get("type")
-                    if etype == "done" and row.get("stop_reason") == "error":
+                    if etype == "done" and row.get("stop_reason") in ("error", "stalled"):
                         status = "error"
                     if run.cancel.is_set():
                         status = "cancelled"

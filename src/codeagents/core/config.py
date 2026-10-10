@@ -22,6 +22,10 @@ _DEFAULT_BASE_URLS = {
     "ollama": "http://127.0.0.1:11434",
     "anthropic": "https://api.anthropic.com",
 }
+# Seconds a streaming model request may stay silent (no byte from the
+# runtime) before the agent cancels it; ``stall_timeout`` in [runtime] /
+# [providers.<id>], ``CODEAGENTS_STALL_TIMEOUT`` overrides, 0 disables.
+DEFAULT_STALL_TIMEOUT = 300.0
 
 
 @dataclass(frozen=True)
@@ -39,6 +43,10 @@ class RuntimeConfig:
     # Provider quirks for the [runtime] endpoint (e.g. ``server = "ollama"``
     # when Ollama listens on a non-default port).
     quirks: dict[str, Any] = field(default_factory=dict)
+    # Adapter for the [runtime] endpoint. ``ollama`` = native /api/chat,
+    # which (unlike Ollama's /v1) honours num_ctx from registry/model_params.
+    kind: str = "openai_compat"
+    stall_timeout: float = DEFAULT_STALL_TIMEOUT
 
 
 @dataclass(frozen=True)
@@ -64,18 +72,20 @@ class ProviderConfig:
     embedding_model: str | None = None
     keep_alive: str | int | None = None
     timeout: float = 1800.0
+    stall_timeout: float = DEFAULT_STALL_TIMEOUT
 
     @classmethod
     def from_runtime(cls, runtime: RuntimeConfig) -> "ProviderConfig":
         return cls(
             id=DEFAULT_PROVIDER_ID,
-            kind="openai_compat",
+            kind=runtime.kind,
             base_url=runtime.base_url,
             locality=_guess_locality(runtime.base_url),
             api_key=runtime.api_key,
             api_key_env=runtime.api_key_env,
             embedding_model=runtime.embedding_model,
             quirks=dict(runtime.quirks),
+            stall_timeout=runtime.stall_timeout,
         )
 
     def resolve_api_key(self) -> str | None:
@@ -180,6 +190,8 @@ def load_app_config(path: Path | None = None) -> AppConfig:
         ),
         api_key_env=api_key_env,
         quirks=dict(runtime_raw.get("quirks") or {}),
+        kind=_parse_kind(runtime_raw.get("kind", "openai_compat"), "[runtime]"),
+        stall_timeout=float(runtime_raw.get("stall_timeout", DEFAULT_STALL_TIMEOUT)),
     )
 
     models: dict[str, ModelProfile] = {}
@@ -187,11 +199,16 @@ def load_app_config(path: Path | None = None) -> AppConfig:
         provider = value.get("provider")
         if provider is not None:
             provider = _known_provider(str(provider), known, f"[models.{key}].provider")
+        context_tokens = value.get("context_tokens")
+        if context_tokens is None:
+            context_tokens = _default_context_tokens(
+                str(value["name"]), provider or runtime.default_provider, providers, runtime
+            )
         models[key] = ModelProfile(
             key=key,
             name=value["name"],
             role=value.get("role", key),
-            context_tokens=int(value.get("context_tokens", 8192)),
+            context_tokens=int(context_tokens),
             temperature=float(value.get("temperature", 0.2)),
             notes=value.get("notes", ""),
             provider=provider,
@@ -202,6 +219,36 @@ def load_app_config(path: Path | None = None) -> AppConfig:
         raise ValueError(f"No model profiles configured in {config_path}")
 
     return AppConfig(runtime=runtime, models=models, providers=providers)
+
+
+def _default_context_tokens(
+    name: str,
+    provider_id: str,
+    providers: dict[str, ProviderConfig],
+    runtime: RuntimeConfig,
+) -> int:
+    """Window of a profile without ``context_tokens``.
+
+    A local model's window is ``num_ctx`` in ``registry/model_params`` (what
+    the runtime is sent), so the profile repeats it instead of carrying a
+    second, drifting number. Cloud profiles must state theirs.
+    """
+    provider = providers.get(provider_id)
+    base_url = provider.base_url if provider is not None else runtime.base_url
+    locality = provider.locality if provider is not None else _guess_locality(base_url)
+    if locality != "local":
+        return 8192
+    from codeagents.core.budget.params import context_window_for
+
+    return context_window_for(name)
+
+
+def _parse_kind(raw: Any, where: str) -> str:
+    kind = str(raw or "openai_compat").strip().lower()
+    kind = _KIND_ALIASES.get(kind, kind)
+    if kind not in PROVIDER_KINDS:
+        raise ValueError(f"{where}: kind must be one of {', '.join(PROVIDER_KINDS)}")
+    return kind
 
 
 def _parse_caps(raw: Any, where: str) -> tuple[str, ...]:
@@ -228,10 +275,7 @@ def _parse_providers(raw: Any, config_path: Path) -> dict[str, ProviderConfig]:
             raise ValueError(f"{where}: provider ids may only use letters, digits, '_', '-', '.'")
         if not isinstance(value, dict):
             raise ValueError(f"{where} must be a table")
-        kind = str(value.get("kind", "openai_compat")).strip().lower()
-        kind = _KIND_ALIASES.get(kind, kind)
-        if kind not in PROVIDER_KINDS:
-            raise ValueError(f"{where}: kind must be one of {', '.join(PROVIDER_KINDS)}")
+        kind = _parse_kind(value.get("kind", "openai_compat"), where)
         base_url = str(value.get("base_url") or _DEFAULT_BASE_URLS.get(kind, "")).strip()
         if not base_url:
             raise ValueError(f"{where}: base_url is required")
@@ -264,6 +308,7 @@ def _parse_providers(raw: Any, config_path: Path) -> dict[str, ProviderConfig]:
             embedding_model=value.get("embedding_model") or None,
             keep_alive=keep_alive if isinstance(keep_alive, (str, int)) else None,
             timeout=float(value.get("timeout", 1800)),
+            stall_timeout=float(value.get("stall_timeout", DEFAULT_STALL_TIMEOUT)),
         )
     return providers
 

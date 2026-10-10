@@ -122,6 +122,10 @@ class RoutedRuntime:
             return
         yield from provider.chat_stream(model=model, **kwargs)
 
+    def complete_json(self, *, model: ModelProfile, **kwargs: Any) -> str | None:
+        """Schema-constrained reply (tool-call repair); None if unsupported."""
+        return self.provider_for(model).complete_json(model=model, **kwargs)
+
     def infer(self, *, model: ModelProfile, chat: Chat, **kwargs: Any) -> InferenceResponse:
         return self.provider_for(model).infer(model=model, chat=chat, **kwargs)
 

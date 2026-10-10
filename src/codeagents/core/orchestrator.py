@@ -4,9 +4,11 @@ import functools
 import json
 import platform
 import queue
+import re
 import shlex
 import shutil
 import subprocess
+import time
 import uuid
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
@@ -35,6 +37,7 @@ from codeagents.core.permissions import (
     load_permission_policy,
 )
 from codeagents.core.runtime.providers import RoutedRuntime
+from codeagents.core.runtime.providers.base import OUTPUT_LIMIT_MESSAGE
 from codeagents.core.schemas import (
     Chat,
     FunctionParameter,
@@ -68,7 +71,35 @@ from codeagents.core.conversation.auto_recall import maybe_recall
 from codeagents.surfaces.mcp.bridge import register_mcp_tools
 from codeagents.core.modes import filter_for_mode
 from codeagents.core.pending_edits import decisions_note
-from codeagents.core.conversation.summarisation import collapse_messages, needs_summary
+from codeagents.core.conversation.loop_guard import LoopGuard
+from codeagents.core.conversation.tool_repair import (
+    REASK_MAX_CHARS,
+    coerce_arguments,
+    example_call,
+    parse_arguments,
+    reask_messages,
+    schema_problems,
+    tool_json_schema,
+    tool_parameters,
+)
+from codeagents.core.conversation.compaction import (
+    apply_saved_summary,
+    goal_note,
+    spill,
+    spill_dir,
+    spill_pointer,
+    summary_record,
+    user_requests,
+    with_goal_note,
+)
+from codeagents.core.conversation.summarisation import (
+    collapse_messages,
+    needs_summary,
+    summary_kind,
+    summary_prompt,
+    summary_target_tokens,
+)
+from codeagents.core.budget.params import configured_output_cap, output_room, prompt_budget
 from codeagents.core.budget.token_counter import TokenBudget
 from codeagents.tools import (
     NATIVE_TOOL_SPECS,
@@ -92,17 +123,52 @@ from codeagents.core.conversation.policies import EXECUTE_PLAN_SYSTEM_ADDENDUM
 # ─── Context hygiene ─────────────────────────────────────────────────
 # Every tool result is appended to the prompt of every later request, so
 # one unbounded result (a 2k-line file, a raw web page) can eat the whole
-# 32k window of a local model.
+# window of a local model. 12k chars (~3.5k tokens) is ~10% of a 32k
+# window; bigger windows get proportionally more (tool_result_max_chars).
 TOOL_RESULT_MAX_CHARS = 12_000
+_TOOL_RESULT_CHARS_PER_CTX_TOKEN = 0.375
+_TOOL_RESULT_MAX_CHARS_CEILING = 48_000
 # Start eliding old tool output / big tool-call arguments above this share
-# of the context window; the LLM summary (needs_summary, 0.85) is the
-# second, more expensive line of defence.
-ELIDE_FRACTION = 0.65
+# of the prompt budget (window minus the output reserve: ~18k tokens of a
+# 32k window); the LLM summary (needs_summary, 0.85) is the second, more
+# expensive line of defence.
+ELIDE_FRACTION = 0.75
 ELIDE_KEEP_LAST_TOOL_RESULTS = 4
 _ELIDE_MIN_CHARS = 600
 _ELIDE_ARG_MIN_CHARS = 400
 
 _SHELL_TOOL_NAMES = frozenset({"bash"})
+
+# ─── Stall watchdog / speed ──────────────────────────────────────────
+# A request the provider cancelled for silence is re-sent this many times
+# before the run ends with stop_reason "stalled".
+MAX_STALL_RETRIES = 1
+# Runtime events that mean the model produced a token.
+_TOKEN_EVENT_TYPES = frozenset(
+    {"delta", "thinking", "tool_call_start", "tool_call_delta", "tool_call"}
+)
+# Decode speed below this share of the model's usual speed is reported.
+SPEED_DROP_FRACTION = 0.5
+_SPEED_MIN_TOKENS = 32  # shorter replies time too noisily
+_SPEED_MIN_SAMPLES = 3
+_SPEED_EMA_ALPHA = 0.3
+
+
+def _rate_since(tokens: int, since: float | None) -> float | None:
+    """Tokens per second from ``since`` (monotonic) until now."""
+    if since is None or tokens <= 0:
+        return None
+    elapsed = time.monotonic() - since
+    return round(tokens / elapsed, 2) if elapsed > 0 else None
+
+
+def _stall_stop_notice(last: str) -> str:
+    return (
+        f"{last} The model stalled twice in a row, so the run was stopped. The model "
+        "server may be overloaded, swapping or hung: check `ollama ps`, memory pressure "
+        "and the Mac's thermal state, then send the message again. (The silence limit is "
+        "`stall_timeout` in config/models.toml, or CODEAGENTS_STALL_TIMEOUT.)"
+    )
 
 # Marker in the notice emitted when tool calls are recovered from plain text;
 # persistence uses it to drop that JSON from the saved assistant reply.
@@ -120,16 +186,29 @@ _LSP_TOOL_NAMES = frozenset(
 )
 
 
-def _cap_tool_text(text: str, limit: int = TOOL_RESULT_MAX_CHARS) -> str:
-    """Head+tail truncation of a tool result with an actionable marker."""
+def tool_result_max_chars(ctx_window: int) -> int:
+    """Per-result cap for a model with ``ctx_window`` tokens (~10% of it)."""
+    scaled = int(max(0, ctx_window) * _TOOL_RESULT_CHARS_PER_CTX_TOKEN)
+    return max(TOOL_RESULT_MAX_CHARS, min(_TOOL_RESULT_MAX_CHARS_CEILING, scaled))
+
+
+def _cap_tool_text(text: str, limit: int = TOOL_RESULT_MAX_CHARS, *, spill_note: str = "") -> str:
+    """Head+tail truncation of a tool result with an actionable marker.
+
+    ``spill_note`` points at a file holding the full text (see
+    :mod:`codeagents.core.conversation.compaction`).
+    """
     if len(text) <= limit:
         return text
     head = int(limit * 0.7)
     tail = limit - head
     omitted = len(text) - head - tail
+    how = spill_note or (
+        "Re-run with a narrower scope (offset/limit, a more specific pattern or path) "
+        "to see the rest."
+    )
     return (
-        f"{text[:head]}\n…[{omitted} chars omitted from this tool result. Re-run with a "
-        "narrower scope (offset/limit, a more specific pattern or path) to see the rest.]…\n"
+        f"{text[:head]}\n…[{omitted} chars omitted from this tool result. {how}]…\n"
         f"{text[-tail:]}"
     )
 
@@ -138,6 +217,11 @@ def _cap_tool_text(text: str, limit: int = TOOL_RESULT_MAX_CHARS) -> str:
 # paper's title/authors/id is what makes models invent them later.
 _STUB_KEYS = ("status", "error", "source", "url", "path", "title", "authors", "year",
               "arxiv_id", "doi", "header", "exit_code")
+# The bulk of a result; its first lines stay in the stub as a preview.
+_STUB_BODY_KEYS = ("text", "content", "markdown", "stdout", "output", "body", "result")
+_ELIDED_MARK = "…[older tool output elided"
+# A pointer a capped result already carries (no need to spill it twice).
+_SPILL_POINTER_RE = re.compile(r"Full text saved: read_file \{[^}]*\} \(use offset/limit[^)]*\)\.")
 
 
 def _stub_head(content: str) -> str:
@@ -153,6 +237,11 @@ def _stub_head(content: str) -> str:
         v = value.get(key)
         if isinstance(v, (str, int, float)) and v != "":
             kept[key] = v[:300] if isinstance(v, str) else v
+    for key in _STUB_BODY_KEYS:
+        v = value.get(key)
+        if isinstance(v, str) and v.strip():
+            kept["preview"] = v[:300]
+            break
     results = value.get("results")
     if isinstance(results, list):
         kept["results"] = [
@@ -164,15 +253,20 @@ def _stub_head(content: str) -> str:
 
 
 def _elide_old_context(
-    messages: list[dict[str, Any]], *, keep_last: int = ELIDE_KEEP_LAST_TOOL_RESULTS
+    messages: list[dict[str, Any]],
+    *,
+    keep_last: int = ELIDE_KEEP_LAST_TOOL_RESULTS,
+    spill: Callable[[dict[str, Any]], str] | None = None,
 ) -> int:
     """Shrink stale bulk in place without an LLM call; returns chars saved.
 
     Old tool results become a short stub, and long string arguments of old
     tool calls (e.g. the full body passed to write_file) are cut — the
-    model can always re-read a file it needs again. Results after the last
-    assistant message are never stubbed: the model has not seen them yet
-    (one turn may make more than ``keep_last`` parallel calls).
+    model can always re-read a file it needs again. ``spill(message)``
+    saves a result's full text first and returns a pointer for the stub.
+    Results after the last assistant message are never stubbed: the model
+    has not seen them yet (one turn may make more than ``keep_last``
+    parallel calls).
     """
     last_assistant = max(
         (i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=-1
@@ -184,10 +278,16 @@ def _elide_old_context(
     saved = 0
     for i in stale:
         content = messages[i].get("content")
-        if isinstance(content, str) and len(content) > _ELIDE_MIN_CHARS:
+        if (
+            isinstance(content, str)
+            and len(content) > _ELIDE_MIN_CHARS
+            and _ELIDED_MARK not in content
+        ):
+            already = _SPILL_POINTER_RE.search(content)
+            pointer = already.group(0) if already else (spill(messages[i]) if spill else "")
             stub = (
-                f"{_stub_head(content)}\n…[older tool output elided ({len(content)} chars) to "
-                "free context; re-run the tool if you need it again]"
+                f"{_stub_head(content)}\n{_ELIDED_MARK} ({len(content)} chars) to "
+                f"free context. {pointer or 'Re-run the tool if you need it again.'}]"
             )
             saved += len(content) - len(stub)
             messages[i] = {**messages[i], "content": stub}
@@ -225,6 +325,17 @@ def _elide_old_context(
             new_calls.append({**call, "function": {**fn, "arguments": new_raw}})
         messages[i] = {**m, "tool_calls": new_calls}
     return saved
+
+
+def _tool_message_content(messages: list[dict[str, Any]], tool_call_id: str) -> str | None:
+    """Current prompt content of the result of ``tool_call_id`` (None if gone)."""
+    if not tool_call_id:
+        return None
+    for message in reversed(messages):
+        if message.get("role") == "tool" and message.get("tool_call_id") == tool_call_id:
+            content = message.get("content")
+            return content if isinstance(content, str) else None
+    return None
 
 
 def _replay_arguments(raw: Any) -> str:
@@ -351,6 +462,18 @@ class AgentCore:
         self._last_estimate: int = 0
         self._last_raw_estimate: int = 0
         self._last_model: str = ""
+        # max_tokens for the next request when the window is tighter than
+        # the per-turn output cap (set by _fit_context).
+        self._turn_max_tokens: int | None = None
+        # Usual decode speed per model: (EMA tokens/s, samples).
+        self._speed_baseline: dict[str, tuple[float, int]] = {}
+        # Compaction state of the current request (_start_compaction_state).
+        self._saved_summary: dict[str, Any] | None = None
+        self._active_summary: dict[str, Any] | None = None
+        self.context_summary_meta: dict[str, Any] | None = None
+        self._compacted = False
+        self._turn_mode = "agent"
+        self._goal_users: list[str] = []
         # Set by whoever drives a turn (the server's run: its Stop button) so
         # work that streams nothing to the caller for a long time — a ``task``
         # sub-agent generating — can still stop early. None = never asked.
@@ -488,6 +611,7 @@ class AgentCore:
             pass
         # After recall, which searches with the user's own words.
         self._append_environment_note(messages)
+        self._start_compaction_state(chat, messages, mode)
 
         yield StreamModelInfoEvent(model=model_name)
 
@@ -508,6 +632,11 @@ class AgentCore:
         # Provider notices (e.g. "audio sent as a placeholder") repeat on
         # every tool turn; surface each one once per request.
         runtime_notices: set[str] = set()
+        # Requests in a row the stall watchdog cancelled (see base.py).
+        stalls_in_row = 0
+        speed_warned = False
+        # Repeated identical tool calls since the user's message (stuck loops).
+        guard = LoopGuard()
         for turn in range(max_turns):
             full_content = ""
             had_thinking = False
@@ -517,6 +646,8 @@ class AgentCore:
             # call"). When set, we feed it back to the model as a
             # corrective nudge instead of stalling the chat.
             stream_error_msg: str | None = None
+            stall_msg: str | None = None
+            first_token_at: float | None = None
 
             # Keep the prompt inside the window the runtime really has —
             # otherwise Ollama silently drops the head (system prompt and
@@ -532,10 +663,13 @@ class AgentCore:
 
             for event in self.runtime.chat_stream(
                 model=model,
-                messages=messages,
+                messages=self._request_messages(messages),
                 tool_schemas=tool_schemas,
+                **self._turn_limits(),
             ):
                 etype = event.get("type")
+                if first_token_at is None and etype in _TOKEN_EVENT_TYPES:
+                    first_token_at = time.monotonic()
                 if etype == "delta":
                     full_content += event.get("content", "")
                     yield StreamDeltaEvent(content=event.get("content", ""))
@@ -548,11 +682,18 @@ class AgentCore:
                     # the persisted chat and the tool result all agree.
                     event["_id"] = f"call_{uuid.uuid4().hex[:16]}"
                     collected_tool_calls.append(event)
-                    yield StreamToolCallEvent(
-                        name=str(event.get("name", "")),
-                        arguments=str(event.get("arguments", "")),
-                        tool_call_id=str(event.get("_id", "")),
-                    )
+                    # Repair first, so the announced, persisted and executed
+                    # arguments are the same; unparsable ones are announced
+                    # after the re-ask below.
+                    repaired = self._repair_call_arguments(event)
+                    if repaired:
+                        yield StreamNoticeEvent(level="info", message=repaired)
+                    if not event.get("_unparsable"):
+                        yield StreamToolCallEvent(
+                            name=str(event.get("name", "")),
+                            arguments=str(event.get("arguments", "")),
+                            tool_call_id=str(event.get("_id", "")),
+                        )
                 elif etype == "tool_call_start":
                     yield StreamToolCallStartEvent(
                         index=int(event.get("index", 0)),
@@ -583,12 +724,23 @@ class AgentCore:
                                 predicted=self._last_raw_estimate,
                                 actual=real_pt,
                             )
+                    completion = int(event.get("completion_tokens", 0) or 0)
+                    tps = event.get("tokens_per_second") or _rate_since(completion, first_token_at)
                     yield StreamContextUsageEvent(
                         prompt_tokens=real_pt,
-                        completion_tokens=int(event.get("completion_tokens", 0) or 0),
+                        completion_tokens=completion,
                         total_tokens=int(event.get("total_tokens", 0) or 0),
                         context_window=cw,
+                        tokens_per_second=tps,
+                        prompt_tokens_per_second=event.get("prompt_tokens_per_second"),
                     )
+                    slow = self._speed_drop_notice(model_name, tps, completion)
+                    if slow and not speed_warned:
+                        speed_warned = True
+                        yield StreamNoticeEvent(level="warn", message=slow)
+                elif etype == "error" and event.get("stalled"):
+                    # Not an error yet: the loop below retries once.
+                    stall_msg = str(event.get("message", "")) or "Model stalled."
                 elif etype == "error":
                     msg = str(event.get("message", ""))
                     stream_error_msg = msg
@@ -603,6 +755,18 @@ class AgentCore:
                             message=msg,
                         )
 
+            # Stall watchdog: the provider closed a request that went silent.
+            # Re-send it once; a second silence in a row ends the run.
+            if stall_msg and not collected_tool_calls:
+                stalls_in_row += 1
+                if stalls_in_row > MAX_STALL_RETRIES:
+                    yield StreamNoticeEvent(level="error", message=_stall_stop_notice(stall_msg))
+                    yield StreamDoneEvent(model=model_name, stop_reason="stalled")
+                    return
+                yield StreamNoticeEvent(level="warn", message=f"{stall_msg} Retrying once.")
+                continue
+            stalls_in_row = 0
+
             if not collected_tool_calls and full_content and '"name"' in full_content:
                 recovered = _parse_text_tool_calls(full_content, allowed_tool_names)
                 if recovered:
@@ -616,6 +780,7 @@ class AgentCore:
                     for call in recovered:
                         call["_id"] = f"call_{uuid.uuid4().hex[:16]}"
                         collected_tool_calls.append(call)
+                        self._repair_call_arguments(call)
                         yield StreamToolCallEvent(
                             name=call["name"],
                             arguments=call["arguments"],
@@ -623,6 +788,19 @@ class AgentCore:
                         )
                     # The JSON was the call, not prose for the transcript.
                     full_content = ""
+
+            # Arguments json_repair could not save: one schema-constrained
+            # re-ask per call (skipped when the reply was cut off — that
+            # would just regenerate a too-long body).
+            for call in collected_tool_calls:
+                if call.get("_unparsable"):
+                    if stream_error_msg != OUTPUT_LIMIT_MESSAGE:
+                        yield from self._reask_call_arguments(call, model=model)
+                    yield StreamToolCallEvent(
+                        name=str(call.get("name", "")),
+                        arguments=str(call.get("arguments", "")),
+                        tool_call_id=str(call["_id"]),
+                    )
 
             # Recover from runtime-level errors (most importantly HTTP 500
             # "model produced invalid JSON in a tool call") by feeding the
@@ -732,7 +910,7 @@ class AgentCore:
                 try:
                     args = _json.loads(tc["arguments"])
                 except (ValueError, TypeError):
-                    args = {}
+                    args = None  # rejected below with an example call
 
                 # Authorise at execution time, not only when listing tools:
                 # hidden or other-mode tools must not run just because the
@@ -749,33 +927,27 @@ class AgentCore:
                         },
                         ensure_ascii=False,
                     )
-                    yield StreamToolResultEvent(
-                        name=name, result=result_text, tool_call_id=tc["_id"]
+                    stuck = yield from self._emit_tool_result(
+                        guard, messages, name=name, args=args, result_text=result_text, tc=tc
                     )
-                    messages.append(
-                        {"role": "tool", "tool_call_id": tc["_id"], "content": result_text}
-                    )
+                    if stuck:
+                        yield from self._stop_stuck(stuck, model_name)
+                        return
                     continue
 
                 needs_confirm = False
                 confirm_warning = ""
                 try:
                     spec = self.tools.get(name)
-                    invalid_args = self._invalid_tool_arguments(name, args, spec)
+                    invalid_args = self._invalid_tool_arguments(name, args, spec, strict=True)
                     if invalid_args is not None:
                         result_text = _json.dumps(invalid_args, ensure_ascii=False)
-                        yield StreamToolResultEvent(
-                            name=name,
-                            result=result_text,
-                            tool_call_id=tc["_id"],
+                        stuck = yield from self._emit_tool_result(
+                            guard, messages, name=name, args=args, result_text=result_text, tc=tc
                         )
-                        messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": tc["_id"],
-                                "content": result_text,
-                            }
-                        )
+                        if stuck:
+                            yield from self._stop_stuck(stuck, model_name)
+                            return
                         continue
                     needs_confirm, confirm_warning = self._confirmation_requirements(
                         name, args, spec
@@ -879,13 +1051,14 @@ class AgentCore:
                     result_text = _json.dumps({"error": str(exc)}, ensure_ascii=False)
                 # The client sees exactly what the model sees, so a replayed
                 # history is byte-identical to the in-flight one.
-                result_text = _cap_tool_text(result_text)
+                result_text = self._cap_result(result_text, str(tc["_id"]), model_name)
 
-                yield StreamToolResultEvent(
-                    name=name,
-                    result=result_text,
-                    tool_call_id=tc["_id"],
+                stuck = yield from self._emit_tool_result(
+                    guard, messages, name=name, args=args, result_text=result_text, tc=tc
                 )
+                if stuck:
+                    yield from self._stop_stuck(stuck, model_name)
+                    return
                 # Phase 2.B.3: surface research progress to the GUI without
                 # making it parse tool result JSON.
                 stage = _RESEARCH_STAGE_BY_TOOL.get(name)
@@ -909,13 +1082,6 @@ class AgentCore:
                             )
                         except Exception:
                             pass
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc["_id"],
-                        "content": result_text,
-                    }
-                )
 
         # Reached max_turns without a clean text answer. Tell the user why so
         # they don't see a silent stop, and ask the model for a final summary.
@@ -1092,34 +1258,71 @@ class AgentCore:
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """Keep the next request inside the real context window.
 
-        Cheap first: stub out stale tool output and big tool-call arguments.
-        Only if that is not enough, fall back to an LLM summary.
+        The prompt is budgeted against the window minus an output reserve
+        (:func:`~codeagents.core.budget.params.output_reserve`), so prompt +
+        reply always fit. Cheap first: stub out stale tool output and big
+        tool-call arguments. Only if that is not enough, fall back to an LLM
+        summary.
         """
         notices: list[str] = []
+        self._turn_max_tokens = None
         ctx_window = self.token_budget.context_window(model_name)
+        output_cap = configured_output_cap(model_name)
+        budget = prompt_budget(ctx_window, output_cap)
         estimate = self.token_budget.estimate(
             model=model_name, messages=messages, tools=tool_schemas
         )
-        if ctx_window and estimate > int(ctx_window * ELIDE_FRACTION):
-            saved = _elide_old_context(messages)
+        over_elide = bool(ctx_window) and estimate > int(budget * ELIDE_FRACTION)
+        if over_elide and self._saved_summary is not None:
+            # The summary an earlier request made of these same messages.
+            reused = apply_saved_summary(messages, self._saved_summary)
+            if reused is not None:
+                messages = reused
+                self._active_summary = self._saved_summary
+                self._compacted = True
+                notices.append("context: reused the saved summary of older messages.")
+                estimate = self.token_budget.estimate(
+                    model=model_name, messages=messages, tools=tool_schemas
+                )
+            self._saved_summary = None
+        if ctx_window and estimate > int(budget * ELIDE_FRACTION):
+            saved = _elide_old_context(messages, spill=self._spill_tool_message)
             if saved:
+                self._compacted = True
                 notices.append(
                     f"context {estimate}/{ctx_window} tokens — elided ~{saved} chars of "
-                    "stale tool output."
+                    "stale tool output (full text saved to files)."
                 )
                 estimate = self.token_budget.estimate(
                     model=model_name, messages=messages, tools=tool_schemas
                 )
-        if needs_summary(estimated_tokens=estimate, ctx_window=ctx_window):
-            result = collapse_messages(
-                messages,
-                summarise=lambda corpus: self._summarise_corpus(corpus, model=model),
-            )
+        if needs_summary(estimated_tokens=estimate, ctx_window=budget):
+            kind = summary_kind(self._turn_mode, messages)
+            produced: list[bool] = []
+
+            def summarise(corpus: str) -> str:
+                text = self._summarise_corpus(
+                    corpus, model=model, kind=kind, target=summary_target_tokens(ctx_window)
+                )
+                produced.append(bool(text.strip()))
+                return text
+
+            result = collapse_messages(messages, summarise=summarise)
             if result.applied:
+                if produced and produced[-1]:  # never persist the lossy fallback
+                    record = summary_record(
+                        messages[result.head_idx : result.tail_start],
+                        str(result.new_messages[result.head_idx].get("content", "")),
+                        previous=self._active_summary,
+                        kind=kind,
+                    )
+                    if record is not None:
+                        self._active_summary = self.context_summary_meta = record
                 messages = result.new_messages
+                self._compacted = True
                 notices.append(
                     f"context cap hit ({estimate}/{ctx_window} tokens) — collapsed "
-                    f"{result.dropped} older messages into a summary."
+                    f"{result.dropped} older messages into a {kind} summary."
                 )
                 estimate = self.token_budget.estimate(
                     model=model_name, messages=messages, tools=tool_schemas
@@ -1130,7 +1333,136 @@ class AgentCore:
         )
         self._last_context_window = ctx_window
         self._last_model = model_name
+        if ctx_window:
+            room = output_room(ctx_window, estimate, output_cap)
+            # Only override the adapters' default cap when the window, not
+            # the per-turn cap, is what limits this reply.
+            if room < output_cap:
+                self._turn_max_tokens = room
         return messages, notices
+
+    def _cap_result(self, result_text: str, call_id: str, model_name: str) -> str:
+        """Cap a tool result to the model's share; the full text is spilled
+        to a file the model can page through with read_file."""
+        limit = tool_result_max_chars(self.token_budget.context_window(model_name))
+        if len(result_text) <= limit:
+            return result_text
+        path = spill(spill_dir(self.workspace.root, self.workspace.chat_id), call_id, result_text)
+        return _cap_tool_text(result_text, limit, spill_note=spill_pointer(path) if path else "")
+
+    def _spill_tool_message(self, message: dict[str, Any]) -> str:
+        """Save an old tool result before it is stubbed; returns the pointer."""
+        content = message.get("content")
+        if not isinstance(content, str):
+            return ""
+        key = str(message.get("tool_call_id") or "")
+        path = spill(spill_dir(self.workspace.root, self.workspace.chat_id), key, content)
+        return spill_pointer(path) if path else ""
+
+    def _start_compaction_state(self, chat: Chat, messages: list[dict[str, Any]], mode: str) -> None:
+        """Per-request state of _fit_context (saved summary, pinned goal)."""
+        saved = (chat.meta or {}).get("context_summary")
+        self._saved_summary = saved if isinstance(saved, dict) else None
+        self._active_summary = None
+        # Persisted into chat meta by the run (surfaces/http/persistence.run_meta).
+        self.context_summary_meta = None
+        self._compacted = False
+        self._turn_mode = mode
+        self._goal_users = user_requests(messages)
+
+    def _request_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """What to send: after compaction, the task is repeated at the end."""
+        if not self._compacted:
+            return messages
+        first, latest = (self._goal_users + ["", ""])[:2]
+        return with_goal_note(messages, goal_note(first, latest, self._active_plan_digest()))
+
+    def _active_plan_digest(self) -> str:
+        """Title and step checklist of this chat's active plan ("" if none)."""
+        chat_id = self.workspace.chat_id
+        if not chat_id:
+            return ""
+        try:
+            from codeagents.stores.plan import ACTIVE_STATUSES, PlanStore
+
+            for plan in PlanStore.global_default().list():
+                if plan.status in ACTIVE_STATUSES and plan.chat_id == chat_id:
+                    marks = {"done": "x", "skipped": "~", "in_progress": ">"}
+                    steps = "\n".join(
+                        f"{s.n}. [{marks.get(s.status, ' ')}] {s.title}" for s in plan.steps
+                    )
+                    return f"{plan.title} ({plan.done_steps}/{plan.total_steps} done)\n{steps}"
+        except Exception:
+            return ""
+        return ""
+
+    def _emit_tool_result(
+        self,
+        guard: LoopGuard,
+        messages: list[dict[str, Any]],
+        *,
+        name: str,
+        args: Any,
+        result_text: str,
+        tc: dict[str, Any],
+    ) -> Generator[AgentStreamEvent, None, str]:
+        """Yield a tool result as the loop guard lets the model see it.
+
+        Appends the ``tool`` message; returns a non-empty explanation when
+        the turn must stop (the model is going in circles).
+        """
+        call_id = str(tc["_id"])
+        verdict = guard.observe(
+            name=name,
+            args=args,
+            result_text=result_text,
+            read_only=self._is_read_only_tool(name),
+            tool_call_id=call_id,
+            visible=lambda ref: _tool_message_content(messages, ref),
+        )
+        yield StreamToolResultEvent(name=name, result=verdict.result_text, tool_call_id=call_id)
+        messages.append({"role": "tool", "tool_call_id": call_id, "content": verdict.result_text})
+        if verdict.notice:
+            yield StreamNoticeEvent(level="warn", message=verdict.notice)
+        return verdict.stop
+
+    @staticmethod
+    def _stop_stuck(reason: str, model_name: str) -> Generator[AgentStreamEvent, None, None]:
+        yield StreamNoticeEvent(level="warn", message=reason)
+        yield StreamDoneEvent(model=model_name, stop_reason="stuck")
+
+    def _is_read_only_tool(self, name: str) -> bool:
+        try:
+            return self.tools.get(name).permission == Permission.READ_ONLY
+        except Exception:
+            return False
+
+    def _speed_drop_notice(self, model_name: str, tps: float | None, tokens: int) -> str:
+        """Track the model's usual decode speed; describe a sharp drop.
+
+        A dense 27–31B model decodes at a steady rate on a given Mac, so a
+        turn at half of it points at thermal throttling, swap, or a second
+        model competing for the GPU.
+        """
+        if not tps or tokens < _SPEED_MIN_TOKENS:
+            return ""
+        baseline, samples = self._speed_baseline.get(model_name, (0.0, 0))
+        slow = samples >= _SPEED_MIN_SAMPLES and tps < baseline * SPEED_DROP_FRACTION
+        ema = tps if not samples else (1 - _SPEED_EMA_ALPHA) * baseline + _SPEED_EMA_ALPHA * tps
+        self._speed_baseline[model_name] = (ema, samples + 1)
+        if not slow:
+            return ""
+        return (
+            f"Generation slowed to {tps:.1f} tok/s (usually ~{baseline:.0f} tok/s for "
+            f"{model_name}). The Mac may be thermally throttling, swapping, or running "
+            "another model at the same time."
+        )
+
+    def _turn_limits(self) -> dict[str, Any]:
+        """Extra ``chat_stream`` kwargs for the next request (see _fit_context)."""
+        if self._turn_max_tokens:
+            return {"max_tokens": self._turn_max_tokens}
+        return {}
 
     def _has_active_plan_for_chat(self, chat: Chat) -> bool:
         """Whether the chat has any plan that's still draft/building."""
@@ -1148,12 +1480,12 @@ class AgentCore:
             return False
         return False
 
-    def _summarise_corpus(self, corpus: str, *, model: Any) -> str:
+    def _summarise_corpus(
+        self, corpus: str, *, model: Any, kind: str = "code", target: int = 400
+    ) -> str:
         """Run a short non-streaming summary call. Used by collapse_messages."""
-        from codeagents.core.conversation.summarisation import SUMMARY_PROMPT
-
         msgs = [
-            {"role": "system", "content": SUMMARY_PROMPT},
+            {"role": "system", "content": summary_prompt(kind, target)},
             {"role": "user", "content": corpus},
         ]
         try:
@@ -1330,41 +1662,130 @@ class AgentCore:
         )
 
     def _invalid_tool_arguments(
-        self, tool_name: str, arguments: Any, spec: ToolSpec
+        self, tool_name: str, arguments: Any, spec: ToolSpec, *, strict: bool = False
     ) -> dict[str, Any] | None:
+        """Error payload for arguments that do not fit the tool, else None.
+
+        Every error carries a correct ``example`` call. ``strict`` (the
+        agent loop) also rejects missing required parameters and wrong
+        types before the tool runs; other callers keep the handlers' own
+        defaults.
+        """
+        types, _required = tool_parameters(spec)
+        allowed = set(types)
+        example = example_call(spec, arguments)
         if not isinstance(arguments, dict):
+            reason = (
+                "The arguments are not valid JSON."
+                if arguments is None
+                else "Tool arguments must be a JSON object."
+            )
             return {
                 "error": "invalid_tool_arguments",
                 "status": "rejected_invalid_arguments",
                 "tool": tool_name,
-                "reason": "Tool arguments must be a JSON object.",
-                "allowed_arguments": [param.name for param in spec.params],
+                "reason": reason,
+                "allowed_arguments": sorted(allowed),
+                "example": example,
                 "message_to_model": (
-                    f"Do not call {tool_name} with non-object arguments. "
-                    "Retry with a JSON object matching the tool schema."
+                    f"{reason} Retry {tool_name} with one JSON object matching the tool "
+                    f"schema, for example: {example}"
                 ),
             }
-        if spec.mcp_input_schema:
-            props = spec.mcp_input_schema.get("properties")
-            allowed = set(props.keys()) if isinstance(props, dict) else set()
-        else:
-            allowed = {param.name for param in spec.params}
         extra = sorted(key for key in arguments if key not in allowed)
-        if not extra:
+        if extra:
+            return {
+                "error": "invalid_tool_arguments",
+                "status": "rejected_invalid_arguments",
+                "tool": tool_name,
+                "reason": "The model passed unsupported extra arguments to the tool.",
+                "extra_arguments": extra,
+                "allowed_arguments": sorted(allowed),
+                "example": example,
+                "message_to_model": (
+                    f"Do not call {tool_name} with unsupported arguments: {', '.join(extra)}. "
+                    f"Allowed arguments are: {', '.join(sorted(allowed)) or '(none)'}. "
+                    f"Retry the tool call using only the declared schema fields, for "
+                    f"example: {example}"
+                ),
+            }
+        if not strict:
             return None
+        missing, wrong = schema_problems(spec, arguments)
+        if not missing and not wrong:
+            return None
+        problems = [f"missing required: {', '.join(missing)}"] if missing else []
+        problems += wrong
         return {
             "error": "invalid_tool_arguments",
             "status": "rejected_invalid_arguments",
             "tool": tool_name,
-            "reason": "The model passed unsupported extra arguments to the tool.",
-            "extra_arguments": extra,
-            "allowed_arguments": sorted(allowed),
+            "reason": "; ".join(problems),
+            "missing_arguments": missing,
+            "wrong_types": wrong,
+            "example": example,
             "message_to_model": (
-                f"Do not call {tool_name} with unsupported arguments: {', '.join(extra)}. "
-                f"Allowed arguments are: {', '.join(sorted(allowed)) or '(none)'}. "
-                "Retry the tool call using only the declared schema fields."
+                f"The {tool_name} call does not match its schema ({'; '.join(problems)}). "
+                f"Retry with all required arguments at the top level, for example: {example}"
             ),
         }
+
+    def _repair_call_arguments(self, call: dict[str, Any]) -> str:
+        """Repair a tool call's arguments in place (see tool_repair).
+
+        Sets ``call["_unparsable"]`` when no JSON could be recovered; returns
+        a notice naming the fixes, or "" when nothing changed.
+        """
+        name = str(call.get("name", ""))
+        raw = call.get("arguments")
+        args, repaired = parse_arguments(raw)
+        if args is None:
+            call["_unparsable"] = True
+            return ""
+        if not isinstance(raw, str) or not raw.strip():
+            call["arguments"] = json.dumps(args, ensure_ascii=False)  # "" → "{}"
+        fixes = ["fixed malformed JSON"] if repaired else []
+        if isinstance(args, dict):
+            try:
+                spec = self.tools.get(name)
+            except Exception:
+                spec = None
+            if spec is not None:
+                args, coerced = coerce_arguments(spec, args)
+                fixes += coerced
+        if not fixes:
+            return ""
+        call["arguments"] = json.dumps(args, ensure_ascii=False)
+        return f"Repaired {name} arguments: {', '.join(fixes)}."
+
+    def _reask_call_arguments(
+        self, call: dict[str, Any], *, model: Any
+    ) -> Generator[AgentStreamEvent, None, None]:
+        """One schema-constrained request for just this call's arguments."""
+        raw = call.get("arguments")
+        complete = getattr(self.runtime, "complete_json", None)
+        if complete is None or not isinstance(raw, str) or len(raw) > REASK_MAX_CHARS:
+            return
+        try:
+            spec = self.tools.get(str(call.get("name", "")))
+            text = complete(
+                model=model, messages=reask_messages(spec, raw), schema=tool_json_schema(spec)
+            )
+        except Exception:
+            return
+        args, _ = parse_arguments(text) if text else (None, False)
+        if not isinstance(args, dict):
+            return
+        args, _ = coerce_arguments(spec, args)
+        call["arguments"] = json.dumps(args, ensure_ascii=False)
+        call.pop("_unparsable", None)
+        yield StreamNoticeEvent(
+            level="info",
+            message=(
+                f"{spec.name} arguments were not valid JSON; re-asked the model for them "
+                "with the tool's schema enforced."
+            ),
+        )
 
     def _confirmation_requirements(
         self, tool_name: str, arguments: dict[str, Any], spec: ToolSpec
