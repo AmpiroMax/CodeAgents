@@ -67,6 +67,17 @@ export type ModelGroup = {
 
 export const DEFAULT_PROVIDER_ID = "default";
 
+/** The picker's "Авто": the server's router picks a model per message
+ *  (mode, attachments, wording). ``""`` (older saved state) means the same. */
+export const AUTO_MODEL = "auto";
+
+export function isAutoModel(value: string | null | undefined): boolean {
+  return !value || value === AUTO_MODEL;
+}
+
+/** Profiles that are not chat models (autocomplete, titles, embeddings). */
+const UTILITY_ROLES = new Set(["fim", "autocomplete", "titles", "embedding", "embeddings"]);
+
 // ── normalisation ────────────────────────────────────────────────────
 
 function str(value: unknown, fallback = ""): string {
@@ -135,10 +146,13 @@ export function normalizeAudioModels(raw: unknown): AudioModelsResult {
       source: str(m.source),
     });
   }
-  return {
+  const result: AudioModelsResult = {
     models,
     transcribe_model: typeof r.transcribe_model === "string" && r.transcribe_model ? r.transcribe_model : null,
   };
+  const stt = r.stt && typeof r.stt === "object" ? (r.stt as Record<string, unknown>) : null;
+  if (stt && str(stt.engine)) result.stt = { engine: str(stt.engine), model: str(stt.model) };
+  return result;
 }
 
 // ── grouping ─────────────────────────────────────────────────────────
@@ -231,9 +245,13 @@ export function buildModelGroups(input: {
     input.models.filter((m) => (m.provider || defaultId) !== defaultId).map((m) => m.name),
   );
   for (const m of input.models) {
+    if (UTILITY_ROLES.has(m.role)) continue;
     const providerId = m.provider || defaultId;
     const onDefault = providerId === defaultId;
-    const id = onDefault && !pinnedNames.has(m.name) ? m.name : m.key;
+    // Profiles sharing a model (code / reasoning / vision on one Qwen) differ
+    // in thinking level: the first is picked by name, the others by key.
+    const byName = onDefault && !pinnedNames.has(m.name) && !taken.has(m.name);
+    const id = byName ? m.name : m.key;
     if (taken.has(id)) continue;
     taken.add(id);
     const group = groupFor(providerId, m.locality);

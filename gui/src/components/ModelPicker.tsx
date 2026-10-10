@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
+  AUTO_MODEL,
   LISTENS_TOOLTIP,
   cloudTooltip,
   findPickerModel,
   flattenGroups,
+  isAutoModel,
   type ModelGroup,
   type PickerModel,
 } from "../lib/models";
@@ -31,8 +33,8 @@ function ListensGlyph() {
  * Model picker grouped by provider (``GET /models`` + ``GET /providers``).
  * Cloud models carry a "cloud" badge (data leaves the machine); models that
  * can listen to audio carry a mic glyph. The selected id is what
- * ``POST /chats/{id}/messages`` gets as ``model``; ``""`` = the router's
- * default.
+ * ``POST /chats/{id}/messages`` gets as ``model``; "Авто" (``"auto"``, also
+ * shown for ``""``) lets the server's router pick per message.
  */
 export function ModelPicker({
   value,
@@ -47,21 +49,23 @@ export function ModelPicker({
   const [active, setActive] = useState(0);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
-  const current = findPickerModel(groups, value);
+  const auto = isAutoModel(value);
+  const current = auto ? null : findPickerModel(groups, value);
   const hostOf = useMemo(() => new Map(groups.map((g) => [g.provider, g.host])), [groups]);
 
-  // Flat option list in display order: default, an unknown current value,
+  // Flat option list in display order: Авто, an unknown current value,
   // then every group's models.
   const options = useMemo<Option[]>(() => {
-    const list: Option[] = [{ id: "", model: null, label: "default model" }];
-    if (value && !current) list.push({ id: value, model: null, label: value });
+    const list: Option[] = [{ id: AUTO_MODEL, model: null, label: "Авто" }];
+    if (!auto && !current) list.push({ id: value, model: null, label: value });
     for (const m of flattenGroups(groups)) list.push({ id: m.id, model: m, label: m.label });
     return list;
-  }, [current, groups, value]);
+  }, [auto, current, groups, value]);
+  const selectedId = auto ? AUTO_MODEL : (current?.id ?? value);
   const selectedIndexRef = useRef(0);
   selectedIndexRef.current = Math.max(
     0,
-    options.findIndex((o) => o.id === (current?.id ?? value)),
+    options.findIndex((o) => o.id === selectedId),
   );
 
   useEffect(() => {
@@ -91,7 +95,7 @@ export function ModelPicker({
 
   const choose = (id: string) => {
     setOpen(false);
-    if (id !== value) onChange(id);
+    if (id !== selectedId) onChange(id);
   };
 
   const onMenuKey = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -118,7 +122,7 @@ export function ModelPicker({
 
   const cloudHost = current?.locality === "cloud" ? (hostOf.get(current.provider) ?? "") : null;
   const buttonTitle = [
-    `Model for the next message: ${current ? `${current.label} (${current.provider})` : value || "default (router decides)"}`,
+    `Model for the next message: ${current ? `${current.label} (${current.provider})` : auto ? "Авто (the router picks per message; the chat shows its choice)" : value}`,
     cloudHost !== null ? cloudTooltip(cloudHost) : null,
     current?.canListen ? LISTENS_TOOLTIP : null,
   ]
@@ -129,13 +133,13 @@ export function ModelPicker({
   const optionButton = (option: Option, extra: { detail?: string; host?: string }) => {
     const i = index++;
     const m = option.model;
-    const selected = option.id === (current?.id ?? value);
+    const selected = option.id === selectedId;
     return (
       <button
         aria-selected={selected}
         className={`model-option${i === active ? " active" : ""}${selected ? " selected" : ""}`}
         data-option-index={i}
-        key={`opt-${option.id || "default"}`}
+        key={`opt-${option.id}`}
         onClick={() => choose(option.id)}
         onMouseEnter={() => setActive(i)}
         role="option"
@@ -169,7 +173,7 @@ export function ModelPicker({
         title={buttonTitle}
         type="button"
       >
-        <span className="model-picker-label">{current?.label ?? (value || "default model")}</span>
+        <span className="model-picker-label">{current?.label ?? (auto ? "Авто" : value)}</span>
         {current?.canListen ? <ListensGlyph /> : null}
         {cloudHost !== null ? <CloudBadge host={cloudHost} /> : null}
         <IconChevronDown size={12} />
@@ -183,8 +187,8 @@ export function ModelPicker({
           role="listbox"
           tabIndex={-1}
         >
-          {optionButton(options[0]!, { detail: "router decides" })}
-          {value && !current ? optionButton(options[1]!, { detail: "not in the catalog" }) : null}
+          {optionButton(options[0]!, { detail: "picks a model per message" })}
+          {!auto && !current ? optionButton(options[1]!, { detail: "not in the catalog" }) : null}
           {groups.map((g) => (
             <div aria-label={`${g.provider} (${g.locality})`} className="model-group" key={g.provider} role="group">
               <div className="model-group-header" title={g.kind ? `${g.kind} · ${g.host}` : g.host}>

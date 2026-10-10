@@ -17,6 +17,8 @@ export type AudioRef = {
   name: string;
   durationS: number | null;
   mime: string;
+  /** Speech-to-text transcript (the server transcribes voice messages). */
+  transcript?: string;
 };
 
 export type TimelineItem =
@@ -48,7 +50,15 @@ export type TimelineItem =
     }
   | { id: string; kind: "notice"; level: string; message: string }
   | { id: string; kind: "terminal"; sessionId: string; chunk: string }
-  | { id: string; kind: "model"; model: string }
+  | {
+      id: string;
+      kind: "model";
+      model: string;
+      /** Why the router picked it (model "Auto", or a missing model swapped). */
+      reason?: string;
+      auto?: boolean;
+    }
+  | { id: string; kind: "transcript"; text: string; engine: string }
   | { id: string; kind: "done"; model: string; stopReason: string }
   | { id: string; kind: "error"; message: string };
 
@@ -73,12 +83,15 @@ export function audioRefFromBlock(block: WireContent): AudioRef | null {
   const path = typeof block.path === "string" && block.path ? block.path : null;
   if (!id && !path) return null;
   const fromPath = path ? path.replace(/\\/g, "/").split("/").pop() ?? "" : "";
-  return {
+  const ref: AudioRef = {
     attachmentId: id,
     name: (typeof block.name === "string" && block.name) || fromPath || "recording",
     durationS: finiteOrNull(block.duration_s),
     mime: typeof block.mime === "string" ? block.mime : "",
   };
+  // On file-backed audio, ``audio`` is the transcript.
+  if (typeof block.audio === "string" && block.audio.trim()) ref.transcript = block.audio.trim();
+  return ref;
 }
 
 /** ``run_start.attachments`` rows → ``AudioRef``s (unknown rows dropped). */
@@ -90,12 +103,14 @@ export function audioRefsFromAttachments(raw: unknown): AudioRef[] {
     const a = item as Record<string, unknown>;
     if (typeof a.attachment_id !== "string" || !a.attachment_id) continue;
     if (a.kind !== undefined && a.kind !== "audio") continue;
-    out.push({
+    const ref: AudioRef = {
       attachmentId: a.attachment_id,
       name: (typeof a.name === "string" && a.name) || "recording",
       durationS: finiteOrNull(a.duration_s),
       mime: typeof a.mime === "string" ? a.mime : "",
-    });
+    };
+    if (typeof a.transcript === "string" && a.transcript.trim()) ref.transcript = a.transcript.trim();
+    out.push(ref);
   }
   return out;
 }
@@ -368,10 +383,25 @@ export function appendStreamRow(
       return appendText(items, "assistant-live", String(row.content ?? ""));
     case "thinking":
       return appendText(items, "thinking", String(row.content ?? ""));
-    case "model_info":
+    case "model_info": {
+      const item: Extract<TimelineItem, { kind: "model" }> = {
+        id: `model-${items.length}`,
+        kind: "model",
+        model: String(row.model ?? ""),
+      };
+      if (typeof row.reason === "string" && row.reason) item.reason = row.reason;
+      if (row.auto === true) item.auto = true;
+      return [...items, item];
+    }
+    case "transcript":
       return [
         ...items,
-        { id: `model-${items.length}`, kind: "model", model: String(row.model ?? "") },
+        {
+          id: `transcript-${items.length}`,
+          kind: "transcript",
+          text: String(row.text ?? ""),
+          engine: String(row.engine ?? ""),
+        },
       ];
     case "tool_call_start": {
       // The runtime guarantees one ``tool_call_start`` per call (gated on

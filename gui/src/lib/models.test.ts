@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest";
 import type { InferenceModel } from "./api";
 import type { AudioModelRow } from "./audio";
 import {
+  AUTO_MODEL,
   buildModelGroups,
   cloudTooltip,
   findPickerModel,
   flattenGroups,
+  isAutoModel,
   normalizeAudioModels,
   normalizeModelInfo,
   normalizeProviderInfo,
@@ -154,6 +156,44 @@ describe("buildModelGroups", () => {
   });
 });
 
+describe("model lineup (Auto, shared models, utility profiles)", () => {
+  const lineup = [
+    model("general", "gemma4:31b", "default"),
+    model("code", "qwen3.8:27b-mlx", "default"),
+    model("reasoning", "qwen3.8:27b-mlx", "default"),
+    model("fast", "qwen3.5:2b-q4_K_M", "default"),
+    { ...model("titles", "qwen3.5:2b-q4_K_M", "default"), role: "titles" },
+    { ...model("fim", "qwen2.5-coder:1.5b-base", "default"), role: "fim" },
+  ];
+  const groups = buildModelGroups({
+    providers,
+    models: lineup,
+    inference: [installed("qwen2.5-coder:1.5b-base"), installed("llama3:8b")],
+    audio: [],
+  });
+  const ids = flattenGroups(groups).map((m) => m.id);
+
+  it("lists profiles sharing a model by key after the first", () => {
+    expect(ids).toContain("qwen3.8:27b-mlx");
+    expect(ids).toContain("reasoning");
+    expect(findPickerModel(groups, "code")?.id).toBe("qwen3.8:27b-mlx");
+    expect(findPickerModel(groups, "reasoning")?.runtimeName).toBe("qwen3.8:27b-mlx");
+  });
+
+  it("hides autocomplete and title models from the chat picker", () => {
+    expect(ids).not.toContain("qwen2.5-coder:1.5b-base");
+    expect(ids).not.toContain("titles");
+    expect(ids).toContain("llama3:8b");
+  });
+
+  it("treats '' and 'auto' as Auto", () => {
+    expect(AUTO_MODEL).toBe("auto");
+    expect(isAutoModel("")).toBe(true);
+    expect(isAutoModel("auto")).toBe(true);
+    expect(isAutoModel("gemma4:31b")).toBe(false);
+  });
+});
+
 describe("normalisation", () => {
   it("parses /models rows", () => {
     expect(normalizeModelInfo({ key: "general", name: "gemma4:31b", provider: "default", locality: "local" })).toMatchObject({
@@ -201,6 +241,9 @@ describe("normalisation", () => {
       transcribe_model: "gemma4:e4b",
     });
     expect(normalizeAudioModels(null)).toEqual({ models: [], transcribe_model: null });
+    expect(
+      normalizeAudioModels({ models: [], transcribe_model: "x", stt: { engine: "qwen3-asr", model: "m" } }).stt,
+    ).toEqual({ engine: "qwen3-asr", model: "m" });
   });
 
   it("describes hosts and the cloud badge", () => {

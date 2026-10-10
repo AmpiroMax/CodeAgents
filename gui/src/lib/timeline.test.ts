@@ -10,6 +10,36 @@ import {
 } from "./timeline";
 import type { WireMessage } from "./api";
 
+describe("voice transcripts and auto routing", () => {
+  it("shows the transcript of a persisted recording", () => {
+    const [item] = wireMessagesToTimeline([
+      {
+        role: "user",
+        index: 0,
+        content: [{ type: "audio", audio: "Найди погоду", path: "a_1.wav", attachment_id: "a_000000000001" }],
+      },
+    ]);
+    expect(item).toMatchObject({ kind: "message", text: "", audio: [{ transcript: "Найди погоду" }] });
+    expect(audioRefsFromAttachments([{ attachment_id: "a_1", transcript: "привет" }])[0]?.transcript).toBe("привет");
+  });
+
+  it("adds live transcript rows and the router's reason", () => {
+    let items = appendStreamRow([], { type: "transcript", text: "Найди погоду", engine: "qwen3-asr" });
+    items = appendStreamRow(items, {
+      type: "model_info",
+      model: "gemma4:31b",
+      auto: true,
+      reason: "general question: «погоду»",
+    });
+    expect(items).toMatchObject([
+      { kind: "transcript", text: "Найди погоду", engine: "qwen3-asr" },
+      { kind: "model", model: "gemma4:31b", auto: true, reason: "general question: «погоду»" },
+    ]);
+    const [plain] = appendStreamRow([], { type: "model_info", model: "m" });
+    expect(plain).toEqual({ id: "model-0", kind: "model", model: "m" });
+  });
+});
+
 describe("audio in user messages", () => {
   const audioBlock = {
     type: "audio",

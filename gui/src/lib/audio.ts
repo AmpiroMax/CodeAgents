@@ -277,6 +277,9 @@ export type AudioModelRow = {
 export type AudioModelsResult = {
   models: AudioModelRow[];
   transcribe_model: string | null;
+  /** Server-side speech-to-text (``[stt]``): voice messages reach every
+   *  model as a transcript. ``null``/absent on older servers. */
+  stt?: { engine: string; model: string } | null;
 };
 
 export type AudioDecision = {
@@ -312,7 +315,8 @@ export function decideAudio(input: {
   catalog: AudioModelsResult | null;
 }): AudioDecision {
   const { caps, catalog } = input;
-  const label = input.model || caps?.name || "the default model";
+  const label =
+    input.model === "auto" ? "the model Auto picks" : input.model || caps?.name || "the default model";
   const listeners = (catalog?.models ?? []).filter((m) => m.can_listen).map((m) => m.name);
   const uniqueListeners = [...new Set(listeners)];
   const dictationAvailable = catalog ? catalog.transcribe_model !== null : true;
@@ -326,6 +330,16 @@ export function decideAudio(input: {
       defaultMode: "voice",
       dictationAvailable,
       hint: `${label} listens to voice messages${clip}.`,
+      attachedHint: null,
+    };
+  }
+  if (catalog?.stt) {
+    // The server transcribes first; the model answers the text.
+    return {
+      canListen: false,
+      defaultMode: "voice",
+      dictationAvailable: true,
+      hint: `Voice messages are transcribed (${catalog.stt.engine}) and sent to ${label} as text.`,
       attachedHint: null,
     };
   }

@@ -41,7 +41,7 @@ import {
   type PendingAudio,
   type VoiceMode,
 } from "./lib/audio";
-import { findPickerModel } from "./lib/models";
+import { AUTO_MODEL, findPickerModel, isAutoModel } from "./lib/models";
 import {
   defaultApiBase,
   listResearchReports,
@@ -491,7 +491,7 @@ function AppInner() {
       const trimmed = text.trim();
       if (!trimmed && attach.length === 0 && clips.length === 0) return { ok: false, key };
       const sendMode = opts.mode ?? mode;
-      const sendModel = model;
+      const sendModel = model || AUTO_MODEL;
       setErrorFor(key, null);
       let chatId = activeChatId;
       try {
@@ -1108,7 +1108,7 @@ function AppInner() {
           model={model || undefined}
           modelLoading={(() => {
             // Only local models load into Ollama; match by runtime name.
-            const runtime = pickedModel?.runtimeName ?? model;
+            const runtime = pickedModel?.runtimeName ?? (isAutoModel(model) ? "" : model);
             return (
               !!runtime &&
               pickedModel?.locality !== "cloud" &&

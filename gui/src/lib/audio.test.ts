@@ -241,6 +241,16 @@ describe("decideAudio", () => {
     expect(d.hint).toContain("text placeholder");
   });
 
+  it("keeps voice messages for any model when the server transcribes them", () => {
+    const d = decideAudio({
+      model: "auto",
+      caps: row("gemma4:31b", false, "general"),
+      catalog: { ...catalog, stt: { engine: "qwen3-asr", model: "Qwen3-ASR" } },
+    });
+    expect(d).toMatchObject({ canListen: false, defaultMode: "voice", dictationAvailable: true, attachedHint: null });
+    expect(d.hint).toBe("Voice messages are transcribed (qwen3-asr) and sent to the model Auto picks as text.");
+  });
+
   it("is optimistic while unknown", () => {
     expect(decideAudio({ model: "m", caps: null, catalog: null })).toEqual({
       canListen: null,
