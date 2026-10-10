@@ -209,10 +209,9 @@ async function acceptEdit(editId: string) {
         return;
     }
     try {
-        // The agent already applied the edit atomically; "accept" is a marker
-        // so the agent / TUI can know the user approved.
-        const proposed = fs.readFileSync(meta.proposed, "utf8");
-        fs.writeFileSync(meta.absolute_path, proposed, "utf8");
+        // The agent already applied the edit; "accept" is only a marker the
+        // agent reads on its next turn. Rewriting the file with the snapshot
+        // would silently undo any later edit to it.
         writeMarker(meta, "accepted");
         cleanupPending(meta);
         vscode.window.setStatusBarMessage(`CodeAgents: accepted ${meta.path}`, 4000);
@@ -234,8 +233,18 @@ async function rejectEdit(editId: string) {
         return;
     }
     try {
-        // Restore the original content (the agent had already applied the edit).
+        // Restore the original content (the agent had already applied the
+        // edit) — only while the file still holds exactly the edited text;
+        // otherwise reverting would throw away later changes.
         const original = fs.readFileSync(meta.original, "utf8");
+        const proposed = fs.readFileSync(meta.proposed, "utf8");
+        if (fs.readFileSync(meta.absolute_path, "utf8") !== proposed) {
+            vscode.window.showWarningMessage(
+                `CodeAgents: ${meta.path} changed after this edit (a later edit or a manual change), ` +
+                    "so it can't be reverted automatically. Reject later edits first, or revert by hand."
+            );
+            return;
+        }
         fs.writeFileSync(meta.absolute_path, original, "utf8");
         writeMarker(meta, "rejected");
         cleanupPending(meta);

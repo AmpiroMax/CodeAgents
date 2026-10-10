@@ -19,9 +19,13 @@ just give the IDE a chance to:
 
 1. Open `vscode.diff(original, proposed)` to visualize the change.
 2. Confirm via the "Accept" / "Reject" buttons in the notification.
-3. On reject, restore the original content from the snapshot.
-4. Drop an `<id>.accepted` or `<id>.rejected` marker file so the agent can
-   observe the user's decision.
+3. On reject, restore the original content from the snapshot — only while
+   the file still holds exactly the edited content (otherwise a later edit
+   or a manual change would be lost, and the extension says so instead).
+4. Drop an `<id>.accepted` or `<id>.rejected` marker file. The agent reads
+   (and clears) the markers on its next turn, so it knows an edit was
+   undone. The CodeAgents GUI offers the same Accept / Reject on its diff
+   cards; old snapshots are pruned by the backend.
 
 ## Build
 
