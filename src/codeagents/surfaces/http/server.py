@@ -44,6 +44,7 @@ from codeagents.surfaces.http.persistence import (
 )
 from codeagents.surfaces.http.edits_api import EditsApiMixin
 from codeagents.surfaces.http.models_api import ModelsApiMixin
+from codeagents.surfaces.http.preview import PREVIEW_PREFIX, PreviewApiMixin
 from codeagents.surfaces.http.runs import VALID_MODES, RunManager, default_agent_pool
 from codeagents.stores.plan import (
     PlanLimitError,
@@ -137,7 +138,9 @@ def cors_origins_from_env() -> frozenset[str]:
     return frozenset(part.strip() for part in raw.split(",") if part.strip())
 
 
-class AgentRequestHandler(ModelsApiMixin, EditsApiMixin, BaseHTTPRequestHandler):
+class AgentRequestHandler(
+    ModelsApiMixin, PreviewApiMixin, EditsApiMixin, BaseHTTPRequestHandler
+):
     # Disable output buffering so NDJSON events flush immediately.
     wbufsize = 0
 
@@ -262,6 +265,8 @@ class AgentRequestHandler(ModelsApiMixin, EditsApiMixin, BaseHTTPRequestHandler)
     def _origin_allowed(self, origin: str) -> bool:
         if origin in self.allowed_cors_origins:
             return True
+        if origin == "null" and self.command == "GET" and self.path.startswith(PREVIEW_PREFIX):
+            return True  # a sandboxed preview page loading its own files
         parts = urlsplit(origin)
         try:
             port = parts.port
@@ -1595,6 +1600,8 @@ AgentRequestHandler._GET_ROUTES = (  # type: ignore[attr-defined]
     _Route("GET", "_get_plan_one", prefix="/plans/"),
     _Route("GET", "_get_models_local", path="/models/local"),
     _Route("GET", "_get_chat_edits", pattern="/chats/{chat_id}/edits"),
+    _Route("GET", "_get_chat_preview", pattern="/chats/{chat_id}/preview"),
+    _Route("GET", "_get_preview_file", prefix=PREVIEW_PREFIX),
 )
 
 AgentRequestHandler._POST_ROUTES = (  # type: ignore[attr-defined]
