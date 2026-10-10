@@ -169,10 +169,17 @@ def _elide_old_context(
 
     Old tool results become a short stub, and long string arguments of old
     tool calls (e.g. the full body passed to write_file) are cut — the
-    model can always re-read a file it needs again.
+    model can always re-read a file it needs again. Results after the last
+    assistant message are never stubbed: the model has not seen them yet
+    (one turn may make more than ``keep_last`` parallel calls).
     """
+    last_assistant = max(
+        (i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=-1
+    )
     tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
-    stale = set(tool_idx[:-keep_last] if keep_last else tool_idx)
+    stale = {
+        i for i in (tool_idx[:-keep_last] if keep_last else tool_idx) if i < last_assistant
+    }
     saved = 0
     for i in stale:
         content = messages[i].get("content")

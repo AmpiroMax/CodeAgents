@@ -259,6 +259,39 @@ def test_elide_old_context_stubs_stale_results_and_big_args() -> None:
     assert first_args["path"] == "f0" and len(first_args["content"]) < 400
 
 
+def test_elide_never_stubs_results_the_model_has_not_seen() -> None:
+    # One turn read six files in parallel: all six results are new to the
+    # model, even though only the last four are "recent" by count.
+    calls = [
+        {
+            "id": f"c{i}",
+            "type": "function",
+            "function": {"name": "read_file", "arguments": json.dumps({"path": f"f{i}.py"})},
+        }
+        for i in range(6)
+    ]
+    big = "x" * 3000
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "read all six"},
+        {"role": "assistant", "tool_calls": calls},
+    ]
+    messages += [
+        {"role": "tool", "tool_call_id": f"c{i}", "content": json.dumps({"path": f"f{i}.py", "content": big})}
+        for i in range(6)
+    ]
+    before = json.loads(json.dumps(messages))
+    assert _elide_old_context(messages) == 0
+    assert messages == before
+
+    # Once the model answered (a later assistant turn), they are old.
+    messages.append({"role": "assistant", "tool_calls": [{**calls[0], "id": "c6"}]})
+    messages.append({"role": "tool", "tool_call_id": "c6", "content": big})
+    assert _elide_old_context(messages) > 0
+    tools = [m for m in messages if m["role"] == "tool"]
+    assert ["elided" in m["content"] for m in tools] == [True] * 3 + [False] * 4
+
+
 def test_bash_cd_persists_across_calls(tmp_path: Path) -> None:
     (tmp_path / "sub").mkdir()
     ws = Workspace.from_path(tmp_path)
