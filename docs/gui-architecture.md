@@ -112,6 +112,12 @@ Ollama + `codeagents serve`, bundles `gui/dist`, and opens `/ui/` in a WebKit
 tab. This keeps the TUI compatible because the API stays at
 `http://127.0.0.1:8765`.
 
+API token: the server hands it to the `/ui/` page (`<meta
+name="codeagents-api-token">` + an HttpOnly cookie) and `lib/auth.ts` adds
+`Authorization: Bearer` to every API `fetch`, so nothing is needed in the
+app. For the Vite dev server set `VITE_CODEAGENTS_API_TOKEN` to the contents
+of `~/.codeagents/api_token`; a LAN client can open `/ui/?token=…` once.
+
 OpenCode's desktop package is the model for a future replacement:
 
 - `main` process owns windows, menus, store, and service lifecycle.
