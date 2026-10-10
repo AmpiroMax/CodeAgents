@@ -212,9 +212,15 @@ export async function startDigest(
   return json(await post(base, "/news/digest", { period }));
 }
 
-export async function listWatch(base: string): Promise<WatchTopic[]> {
-  const body = await json<{ topics: WatchTopic[] }>(await fetch(`${base}/news/watchlists`));
-  return body.topics ?? [];
+/** The user's watchlist and the file it lives in (``.codeagents/news/watchlists.toml``,
+ * seeded from the shipped ``registry/news/watchlists.toml``). */
+export async function fetchWatchlist(
+  base: string,
+): Promise<{ topics: WatchTopic[]; file: string | null }> {
+  const body = await json<{ topics?: WatchTopic[]; file?: string }>(
+    await fetch(`${base}/news/watchlists`),
+  );
+  return { topics: body.topics ?? [], file: body.file ?? null };
 }
 
 export async function saveWatch(

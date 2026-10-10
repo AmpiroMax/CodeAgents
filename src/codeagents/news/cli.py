@@ -130,6 +130,7 @@ def run_news_cli(args: argparse.Namespace) -> None:
                 bell = "" if t["notify"] else " [quiet]"
                 print(f"{t['name']}{bell}: {', '.join(t['keywords']) or '(semantic only)'}"
                       f"  threshold={t['threshold']}")
+            print(f"(file: {service.paths.watchlists})")
         elif sub == "add":
             keywords: Any = args.keywords
             if len(keywords) == 1 and "," in keywords[0]:
@@ -157,7 +158,8 @@ def run_news_cli(args: argparse.Namespace) -> None:
             run = info["last_run"]
             print(f"  last fetch: {run.get('finished') or run.get('started')} — "
                   f"{run.get('new', 0)} new of {run.get('fetched', 0)}")
-        print(f"  watchlist: {', '.join(info['watchlist']) or '(empty)'}")
+        print(f"  watchlist: {', '.join(info['watchlist']) or '(empty)'} "
+              f"({info['watchlist_file']})")
         print("sources:")
         for s in info["sources"]:
             state = "off" if not s["enabled"] else (s["status"] or "never fetched")

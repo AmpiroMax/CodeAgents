@@ -615,7 +615,7 @@ def run_digest(
             cfg=cfg,
             period=period,
             day=day,
-            topics=load_watchlists(paths.watchlists),
+            topics=load_watchlists(paths.watchlists, seed=paths.watchlists_seed),
             llm=llm if use_llm else None,
             model_name=model_name,
             now=now,

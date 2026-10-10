@@ -4,6 +4,7 @@ import {
   clustersQuery,
   deleteWatch,
   fetchClusters,
+  fetchWatchlist,
   parseKeywords,
   plural,
   relativeTime,
@@ -75,5 +76,18 @@ describe("news requests", () => {
     expect(JSON.parse(init.body)).toEqual({ name: "Космос", keywords: ["ракета"] });
     await deleteWatch("", "Космос");
     expect(fetchMock.mock.calls[1][0]).toBe("/news/watchlists/%D0%9A%D0%BE%D1%81%D0%BC%D0%BE%D1%81");
+  });
+
+  it("lists the user's watchlist and where it is stored", async () => {
+    const file = "/repo/.codeagents/news/watchlists.toml";
+    const topic = { name: "Космос", keywords: ["ракета"], threshold: 0.6, notify: true };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ topics: [topic], file })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ topics: [] })));
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await fetchWatchlist("")).toEqual({ topics: [topic], file });
+    expect(fetchMock.mock.calls[0][0]).toBe("/news/watchlists");
+    expect(await fetchWatchlist("")).toEqual({ topics: [], file: null });
   });
 });

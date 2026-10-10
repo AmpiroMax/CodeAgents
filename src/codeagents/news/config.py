@@ -3,13 +3,16 @@
 * ``registry/news/sources.toml`` — ``[settings]``, ``[notify]`` and one
   ``[[source]]`` table per feed / query (kinds: ``rss``, ``google_news``,
   ``hn``, ``gdelt``, ``rsshub``).
-* ``registry/news/watchlists.toml`` — ``[[topic]]`` tables (name, keywords,
-  embedding threshold, notify). The agent tool ``news_watch`` and the GUI
-  rewrite this file, so it is kept to plain values.
+* ``registry/news/watchlists.toml`` — the shipped default watchlist
+  (``[[topic]]`` tables: name, keywords, embedding threshold, notify). It is
+  tracked by git and never rewritten: on first use it is copied to the
+  user's own ``.codeagents/news/watchlists.toml``, which the agent tool
+  ``news_watch``, the CLI and the GUI edit (kept to plain values).
 
 Runtime data lives under ``<repo>/.codeagents/``: the SQLite store
-``news.sqlite3`` and rendered digests in ``news/digests/``. Environment
-overrides (``CODEAGENTS_NEWS_SOURCES``, ``CODEAGENTS_NEWS_WATCHLISTS``,
+``news.sqlite3``, the user's ``news/watchlists.toml`` and rendered digests in
+``news/digests/``. Environment overrides (``CODEAGENTS_NEWS_SOURCES``,
+``CODEAGENTS_NEWS_WATCHLISTS``, ``CODEAGENTS_NEWS_WATCHLISTS_SEED``,
 ``CODEAGENTS_NEWS_DB``, ``CODEAGENTS_NEWS_DIR``) point everything elsewhere,
 which the tests use.
 """
@@ -31,9 +34,11 @@ SOURCE_KINDS = ("rss", "google_news", "hn", "gdelt", "rsshub")
 @dataclass(frozen=True)
 class NewsPaths:
     sources: Path
-    watchlists: Path
+    watchlists: Path  # the user's watchlist, edited by news_watch / CLI / GUI
     db: Path
     data_dir: Path
+    # Shipped default copied to ``watchlists`` the first time it is needed.
+    watchlists_seed: Path | None = None
 
     @property
     def digests_dir(self) -> Path:
@@ -49,11 +54,12 @@ def default_paths() -> NewsPaths:
     data = Path(os.environ.get("CODEAGENTS_NEWS_DIR") or PROJECT_ROOT / ".codeagents" / "news")
     return NewsPaths(
         sources=Path(os.environ.get("CODEAGENTS_NEWS_SOURCES") or registry / "sources.toml"),
-        watchlists=Path(
-            os.environ.get("CODEAGENTS_NEWS_WATCHLISTS") or registry / "watchlists.toml"
-        ),
+        watchlists=Path(os.environ.get("CODEAGENTS_NEWS_WATCHLISTS") or data / "watchlists.toml"),
         db=Path(os.environ.get("CODEAGENTS_NEWS_DB") or data.parent / "news.sqlite3"),
         data_dir=data,
+        watchlists_seed=Path(
+            os.environ.get("CODEAGENTS_NEWS_WATCHLISTS_SEED") or registry / "watchlists.toml"
+        ),
     )
 
 
@@ -165,6 +171,7 @@ def load_news_config(path: Path | None = None) -> NewsConfig:
 _WATCH_HEADER = """\
 # News watchlist: topics to follow. Managed by `codeagents news watch`, the
 # news_watch agent tool and the GUI feed («Лента»); hand edits are fine too.
+# Started as a copy of registry/news/watchlists.toml (the shipped default).
 #
 # A new article matches a topic when one of its keywords occurs in the title
 # or text (case-insensitive), or when its embedding is at least `threshold`
@@ -191,11 +198,39 @@ def _parse_topic(raw: dict[str, Any], where: str) -> WatchTopic:
     )
 
 
-def load_watchlists(path: Path | None = None) -> list[WatchTopic]:
-    path = path or default_paths().watchlists
-    if not path.exists():
+def _resolve(path: Path | None, seed: Path | None) -> tuple[Path, Path | None]:
+    if path is None:
+        paths = default_paths()
+        return paths.watchlists, paths.watchlists_seed
+    return path, seed
+
+
+def ensure_watchlists(path: Path, seed: Path | None) -> Path | None:
+    """The file to read: the user's ``path``, created from ``seed`` (the
+    shipped default) if it does not exist yet. None when neither exists."""
+    if path.exists():
+        return path
+    if seed is None or not seed.exists() or seed.resolve() == path.resolve():
+        return None
+    try:
+        text = seed.read_text(encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        return seed  # read-only data dir: use the default as is
+    return path
+
+
+def load_watchlists(path: Path | None = None, *, seed: Path | None = None) -> list[WatchTopic]:
+    """Topics from the user's watchlist ``path`` (default: ``default_paths()``),
+    seeded from ``seed`` on first use."""
+    path, seed = _resolve(path, seed)
+    source = ensure_watchlists(path, seed)
+    if source is None:
         return []
-    with path.open("rb") as handle:
+    with source.open("rb") as handle:
         raw = tomllib.load(handle)
     return [
         _parse_topic(dict(item), f"[[topic]] #{i + 1}")
@@ -248,15 +283,19 @@ def parse_keywords(value: Any) -> tuple[str, ...]:
     return tuple(out)
 
 
-def upsert_topic(topic: WatchTopic, path: Path | None = None) -> list[WatchTopic]:
-    topics = [t for t in load_watchlists(path) if t.name.lower() != topic.name.lower()]
+def upsert_topic(
+    topic: WatchTopic, path: Path | None = None, *, seed: Path | None = None
+) -> list[WatchTopic]:
+    path, seed = _resolve(path, seed)
+    topics = [t for t in load_watchlists(path, seed=seed) if t.name.lower() != topic.name.lower()]
     topics.append(topic)
     save_watchlists(topics, path)
     return topics
 
 
-def remove_topic(name: str, path: Path | None = None) -> bool:
-    topics = load_watchlists(path)
+def remove_topic(name: str, path: Path | None = None, *, seed: Path | None = None) -> bool:
+    path, seed = _resolve(path, seed)
+    topics = load_watchlists(path, seed=seed)
     kept = [t for t in topics if t.name.lower() != name.strip().lower()]
     if len(kept) == len(topics):
         return False
@@ -274,6 +313,7 @@ __all__ = [
     "WatchTopic",
     "default_paths",
     "dump_watchlists",
+    "ensure_watchlists",
     "load_news_config",
     "load_watchlists",
     "parse_keywords",
