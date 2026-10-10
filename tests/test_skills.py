@@ -185,11 +185,12 @@ def test_system_prompt_lists_skills_before_environment(tmp_path: Path) -> None:
     assert "call use_skill" in text and "to task:" in text
 
 
-def test_every_mode_can_load_skills_but_only_agent_delegates() -> None:
+def test_every_mode_can_load_skills_but_only_agent_and_research_delegate() -> None:
     for mode in ("agent", "plan", "ask", "research"):
         assert "use_skill" in MODE_TOOLS[mode]
-    assert "task" in MODE_TOOLS["agent"]
-    assert not any("task" in MODE_TOOLS[m] for m in ("plan", "ask", "research"))
+    # Research delegates reading a paper (and noting its facts) to a sub-agent.
+    assert "task" in MODE_TOOLS["agent"] and "task" in MODE_TOOLS["research"]
+    assert not any("task" in MODE_TOOLS[m] for m in ("plan", "ask"))
 
 
 # ── use_skill ───────────────────────────────────────────────────────────
