@@ -237,3 +237,18 @@ def test_file_tools_refuse_protected_dirs(tmp_path: Path) -> None:
         with pytest.raises(WorkspaceError):
             write_file(ws, {"path": target, "content": "x"})
     assert write_file(ws, {"path": "ok.txt", "content": "x"})["status"] == "created"
+
+
+def test_elided_stub_keeps_paper_identity() -> None:
+    from codeagents.core.orchestrator import _stub_head
+
+    pdf = json.dumps({"source": "https://arxiv.org/pdf/2505.21864", "title": "DexUMI",
+                      "header": "DexUMI: Using Human Hand ... Mengda Xu, Han Zhang ...",
+                      "text": "x" * 8000})
+    stub = json.loads(_stub_head(pdf))
+    assert stub["title"] == "DexUMI" and "Mengda Xu" in stub["header"] and "text" not in stub
+    search = json.dumps({"results": [{"title": "T", "authors": "A et al.", "arxiv_id": "1",
+                                      "abstract": "y" * 600}]})
+    stub = json.loads(_stub_head(search))
+    assert stub["results"] == [{"title": "T", "authors": "A et al.", "arxiv_id": "1"}]
+    assert _stub_head("plain text " * 100).startswith("plain text")

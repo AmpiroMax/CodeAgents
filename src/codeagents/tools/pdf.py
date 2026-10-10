@@ -476,6 +476,13 @@ def _read(
     title = _guess_title(doc.info(), doc.page(1))
     if title:
         result["title"] = title
+    # The author/affiliation block sits right under the title on page 1; a
+    # `find` jump or a later page range skips it, and models then invent
+    # the authors when they write the review.
+    if find or page_start > 1:
+        head = " ".join(doc.page(1).split())[:600]
+        if head:
+            result["header"] = head
 
     last = min(page_end or n_pages, n_pages, page_start + MAX_PAGES - 1)
     if page_start > last:

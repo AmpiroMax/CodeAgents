@@ -14,13 +14,18 @@ description: Literature review of scientific papers on a topic — find them wit
 - `read_pdf {"url": "<arxiv_id>", "find": "Abstract", "max_chars": 3000}`, then
   `"find": "Method"` (or Approach), `"Results"` (or Experiments), `"Conclusion"`.
   A miss returns the paper outline — retry with a heading from it.
-- Right after each paper, note: problem, method, data/benchmarks, key numbers,
-  limitations. Don't re-read a paper you already noted.
+- Right after each paper, APPEND a block to `notes.md` (write_file/edit_file):
+  exact title, authors (copy them from `header`/paper_search — never from memory),
+  year, arXiv id/URL, problem, method, data/benchmarks, key numbers with units,
+  limitations. Old tool output gets cut from your context as you go, so the notes
+  file is your only reliable memory. Don't re-read a paper you already noted.
 - Many papers and you can use `task`? Delegate one paper per call: "Read arXiv <id> with
   read_pdf (Abstract, Method, Results). Return problem, method, datasets, main numbers,
   limitations in ≤150 words."
 
 ## 3. Write report.md
+- First `read_file notes.md` and write the report ONLY from it: anything that is not in
+  the notes (authors, numbers, hardware) is unknown — say so or re-read the paper.
 - Sections: title; Summary (3-5 sentences); Background; one section per theme or
   approach (not per paper); Comparison table; Open problems; References.
 - Every factual claim cites its source: "… reaches 92% success [3]". Numbers only from

@@ -133,6 +133,35 @@ def _cap_tool_text(text: str, limit: int = TOOL_RESULT_MAX_CHARS) -> str:
     )
 
 
+# Identity fields worth keeping when a stale result is elided: losing a
+# paper's title/authors/id is what makes models invent them later.
+_STUB_KEYS = ("status", "error", "source", "url", "path", "title", "authors", "year",
+              "arxiv_id", "doi", "header", "exit_code")
+
+
+def _stub_head(content: str) -> str:
+    """The part of an elided tool result to keep: identity fields if JSON."""
+    try:
+        value = json.loads(content)
+    except (ValueError, TypeError):
+        return content[:300]
+    if not isinstance(value, dict):
+        return content[:300]
+    kept: dict[str, Any] = {}
+    for key in _STUB_KEYS:
+        v = value.get(key)
+        if isinstance(v, (str, int, float)) and v != "":
+            kept[key] = v[:300] if isinstance(v, str) else v
+    results = value.get("results")
+    if isinstance(results, list):
+        kept["results"] = [
+            {k: r[k] for k in ("title", "authors", "year", "arxiv_id", "url") if k in r}
+            for r in results[:10]
+            if isinstance(r, dict)
+        ]
+    return json.dumps(kept, ensure_ascii=False)[:1500] if kept else content[:300]
+
+
 def _elide_old_context(
     messages: list[dict[str, Any]], *, keep_last: int = ELIDE_KEEP_LAST_TOOL_RESULTS
 ) -> int:
@@ -149,7 +178,7 @@ def _elide_old_context(
         content = messages[i].get("content")
         if isinstance(content, str) and len(content) > _ELIDE_MIN_CHARS:
             stub = (
-                f"{content[:300]}\n…[older tool output elided ({len(content)} chars) to "
+                f"{_stub_head(content)}\n…[older tool output elided ({len(content)} chars) to "
                 "free context; re-run the tool if you need it again]"
             )
             saved += len(content) - len(stub)
