@@ -1,13 +1,44 @@
-# Native audio input
+# Voice and audio input
 
-Recordings go **straight to models with their own audio encoders** — no
-separate speech-to-text step. A model that cannot listen gets a text
-placeholder instead, so a voice message never breaks a chat.
+A voice message is **transcribed first** (speech-to-text), and the text goes
+to the chosen model — or, on Авто, to the model the router picks for it
+(`docs/runtime.md`). The user message keeps the recording plus the
+transcript: the chat shows it, chat titles use it, and models that can't
+listen get it instead of a placeholder. Models with their own audio encoders
+(Gemma 4 E2B/E4B, Qwen3-Omni) still hear the recording itself when chosen.
 
-Code: `src/codeagents/core/audio.py` (conversion, chunking, capability table,
-wire parts), `core/chat_attachments.py` (storage), the provider adapters in
+Code: `src/codeagents/core/stt.py` (speech-to-text engines),
+`core/audio.py` (conversion, chunking, capability table, wire parts),
+`core/chat_attachments.py` (storage), the provider adapters in
 `core/runtime/providers/`, HTTP in `surfaces/http/server.py`. API shapes:
 `docs/api-sessions-v2.md` → *Attachments and audio*.
+
+## Speech-to-text (`[stt]`)
+
+```toml
+[stt]
+engine = "auto"            # auto | qwen3-asr | gigaam | native | off
+qwen3_asr_model = "mlx-community/Qwen3-ASR-1.7B-8bit"
+language = ""              # "" = detect; "ru", "en", ...
+keep_loaded_s = 300        # idle seconds before the in-process model is freed
+```
+
+| Engine | Model | Notes |
+|---|---|---|
+| `qwen3-asr` | Qwen3-ASR-1.7B on MLX (`pip install 'codeagents[stt]'` → `mlx-qwen3-asr`) | Russian + English with punctuation. The 8-bit weights (2.5 GB, same output as fp16 `Qwen/Qwen3-ASR-1.7B`) download from Hugging Face on first use. Here: «Алло, привет. Слушай, можешь мне найти погоду в Москве за сегодня?» transcribed exactly, 0.2–0.5 s per clip once loaded (load 1.7 s). |
+| `gigaam` | GigaAM-v3 (`ai-sage/GigaAM-v3`, MIT) | Russian only, best Russian WER. Offered only when `torch` and `gigaam` are already installed (CodeAgents never pulls torch in). Recordings over 25 s are cut into windows. |
+| `native` | an audio-capable chat model (`gemma4:e4b`, `[stt].native_model`) | the pre-STT path; last resort of `auto`. |
+
+`auto` tries Qwen3-ASR, then GigaAM, then the native model, and falls
+through on errors. The transcript is stored in the message
+(`{"type": "audio", ..., "audio": "<transcript>"}`) and in the attachment's
+metadata (`transcript`, `transcript_engine`), so a recording is never
+transcribed twice; a run streams it as
+`{"type": "transcript", "attachment_id", "text", "engine", "model"}` before
+`model_info`. When the user explicitly picked a model that listens, only an
+in-process engine runs (the native one would repeat what the model hears).
+`POST /audio/transcribe` (dictation) uses the same engines unless the request
+names a model; `GET /audio/models` reports `"stt": {"engine", "model"}`.
 
 ## Models and runtimes
 
@@ -126,11 +157,15 @@ The composer has a mic button with a `voice | dictate` switch
   lands in the composer.
 - Esc or × cancels. Recordings shorter than 0.5 s are rejected in the
   browser, and recording stops by itself at 20 min.
-- The default comes from `GET /audio/models`. A model that can listen
-  gets voice messages. A model that can't gets dictation, plus a hint naming
-  models that can. When nothing can listen, voice messages still work: the
-  model gets a placeholder, and dictation is disabled. A `503 no_audio_model`
-  from `/audio/transcribe` shows install instructions.
+- The default comes from `GET /audio/models`. With a speech-to-text engine
+  (`stt` in the answer) every model gets voice messages, as a transcript.
+  Without one: a model that can listen gets voice messages; a model that
+  can't gets dictation, plus a hint naming models that can. When nothing can
+  listen, voice messages still work: the model gets a placeholder, and
+  dictation is disabled. A `503 no_audio_model` from `/audio/transcribe`
+  shows install instructions.
+- While a run streams, the transcript appears as a `transcript:` row; once
+  the chat reloads it sits under the recording's player.
 - Audio files picked with the paperclip become chips and use the same upload
   path. User messages show an `<audio>` player for each recording, using the
   original file or `?format=wav` when the browser can't decode it.
@@ -163,8 +198,11 @@ The composer has a mic button with a `voice | dictate` switch
 - `POST /audio/transcribe` on an `openai_compat` provider is one non-streaming
   request (`quirks.request_timeout`, default 120 s) — very long recordings
   may need a larger timeout.
-- Russian recognition quality of Gemma 4 / Qwen3-Omni is unmeasured here
-  (plan: ~50 own clips vs. GigaAM-v3, see `docs/architecture-v2-proposal.md` §6).
+- Russian recognition quality of Gemma 4 / Qwen3-Omni is unmeasured here;
+  Qwen3-ASR-1.7B transcribed the one clip with a known text exactly and 4
+  more Russian clips plausibly (plan: ~50 clips vs.
+  GigaAM-v3, see `docs/architecture-v2-proposal.md` §6).
+- The transcript can't be edited in the chat yet.
 - No audio output; assistant audio is not generated.
 
 ## Live check (when the GPU is free)

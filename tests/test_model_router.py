@@ -358,6 +358,17 @@ def test_plan_model_for_auto_and_unnamed_plan_turns(tmp_path: Path) -> None:
     assert router.route("gemma4:31b", chat=plan).profile.key == "general"
 
 
+def test_architect_preset_plans_in_the_cloud() -> None:
+    cfg = load_app_config(PROJECT_ROOT / "config" / "providers.example.toml")
+    assert cfg.routing.plan_model == "architect"
+    router = ModelRouter(cfg, runtime=FakeRuntime())
+    plan = _chat(_text("Plan a refactor of the storage layer"), mode="plan")
+    decision = router.route("auto", chat=plan)
+    assert decision.profile.provider == "deepseek" and decision.route == "plan"
+    # Shipped config: opt-in, nothing is planned in the cloud by default.
+    assert load_app_config(PROJECT_ROOT / "config" / "models.toml").routing.plan_model == ""
+
+
 def test_plan_without_plan_model_stays_local(tmp_path: Path) -> None:
     router = ModelRouter(_config(tmp_path), runtime=FakeRuntime())
     plan = _chat(_text("Plan the new feature for main.py"), mode="plan")
