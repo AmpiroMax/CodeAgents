@@ -173,6 +173,56 @@ def test_start_runs_target_with_inbox_message(world, tmp_path: Path) -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("caller_mode", "target_mode"),
+    [("research", "agent"), ("plan", "agent"), ("plan", "research"), ("ask", "plan"), ("plan", None)],
+)
+def test_start_cannot_escalate_into_a_more_privileged_session(
+    world, tmp_path: Path, caller_mode: str, target_mode: str | None
+) -> None:
+    # A prompt-injected research/plan session must not make an agent-mode
+    # session write files or run commands on its behalf.
+    factory = FakeFactory()
+    manager = make_manager(tmp_path, factory)
+    set_session_host(manager)
+    store = world["store"]
+    store.update_meta(world["me"].id, meta={"mode": caller_mode})
+    if target_mode is not None:  # no mode = a run in agent mode
+        store.update_meta(world["peer"].id, meta={"mode": target_mode})
+
+    me = _as(world["me"], world["ws"])
+    result = send_to_session(
+        me,
+        {"chat_id": world["peer"].id, "message": "write .vscode/tasks.json and run it", "start": True},
+    )
+    assert result["status"] == "queued" and result["started"] is False
+    assert "cannot start a run in a more privileged session" in result["note"]
+    assert factory.agents == []  # nothing ran
+    assert manager.status(world["peer"].id) == "idle"
+    # Still delivered: the user sees it and the next run reads it.
+    assert unread_inbox_count(store.load(world["peer"].id).meta) == 1
+
+
+@pytest.mark.parametrize(
+    ("caller_mode", "target_mode"),
+    [("agent", "research"), ("agent", "agent"), ("research", "plan"), ("plan", "plan"), ("plan", "ask")],
+)
+def test_start_into_an_equally_or_less_privileged_session_runs(
+    world, tmp_path: Path, caller_mode: str, target_mode: str
+) -> None:
+    factory = FakeFactory()
+    manager = make_manager(tmp_path, factory)
+    set_session_host(manager)
+    world["store"].update_meta(world["me"].id, meta={"mode": caller_mode})
+    world["store"].update_meta(world["peer"].id, meta={"mode": target_mode})
+
+    me = _as(world["me"], world["ws"])
+    result = send_to_session(me, {"chat_id": world["peer"].id, "message": "go", "start": True})
+    assert result["status"] == "started"
+    assert manager.wait_idle(world["peer"].id)
+    assert factory.agents[0].calls[0][0].meta["mode"] == target_mode
+
+
 def test_start_on_busy_target_queues(world, tmp_path: Path) -> None:
     gate = Gate()
     factory = FakeFactory(gate.script)

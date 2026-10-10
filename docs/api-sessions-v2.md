@@ -198,6 +198,10 @@ gets `list_sessions` / `read_session` only — see the backend notes below.)
   immediately starts a run in the target with that message. Otherwise it is
   delivered at the start of the target's next run as a user message
   `"[Message from session «<title>» (<chat_id>)]\n<message>"`.
+  A session never starts a run in a session whose mode allows more than its
+  own (e.g. plan or research → agent): the message is still queued and the
+  result is `{status: "queued", started: false, note: "…cannot start a run
+  in a more privileged session…"}`.
 
 ## Embedding (VS Code / Cursor)
 
