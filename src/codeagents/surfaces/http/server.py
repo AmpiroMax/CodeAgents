@@ -99,6 +99,11 @@ _LAZY_LOCK = threading.RLock()
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 # Bind addresses that are not a name clients can use in ``Host``.
 _WILDCARD_HOSTS = frozenset({"0.0.0.0", "::", "[::]"})
+# Who may frame the web UI (``/ui/``): the GUI itself and VS Code webviews
+# (desktop: vscode-webview:// inside vscode-file://; web: *.vscode-cdn.net).
+GUI_FRAME_ANCESTORS = (
+    "frame-ancestors 'self' vscode-webview: vscode-file: https://*.vscode-cdn.net"
+)
 _SIMPLE_BODY_TYPES = frozenset(
     {"text/plain", "application/x-www-form-urlencoded", "multipart/form-data"}
 )
@@ -215,6 +220,9 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Content-Type-Options", "nosniff")
+        # No clickjacking: only our own pages and the VS Code webview (the
+        # extension's session panel iframes the GUI) may frame the GUI.
+        self.send_header("Content-Security-Policy", GUI_FRAME_ANCESTORS)
         self.end_headers()
         self.wfile.write(data)
         self._log_request("GET", {}, 200, started)
