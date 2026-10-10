@@ -280,7 +280,7 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         name='web_search',
         kind='native',
         permission=Permission('network'),
-        description='Web search. Returns {provider, results: [{title, url, snippet}]} (snippets <= 300 chars; answer-style providers add a short `answer`). provider=auto rotates the configured providers (Ollama/Yandex first, then SearXNG/Jina/Brave) with retries and caching. Then web_fetch the 2-3 best URLs. For scientific papers use paper_search instead.\n\nExample: web_search {"query":"FastAPI dependency injection docs","limit":5}\nExample: web_search {"query":"новости робототехники","provider":"yandex","language":"ru","time_range":"month"}',
+        description='Web search. Returns {provider, results: [{title, url, snippet, published?}]} (snippets <= 300 chars; answer-style providers add a short `answer`). provider=auto uses the local SearXNG when it runs, then keyed providers (Brave, Ollama, Yandex, Tavily), then Jina, with retries and caching. For news, prices, releases and anything recent set time_range (day, week, month, year). Then web_fetch the 2-3 best URLs. For scientific papers use paper_search instead.\n\nExample: web_search {"query":"FastAPI dependency injection docs","limit":5}\nExample: web_search {"query":"новости робототехники","language":"ru","time_range":"week"}',
         params=(
             ParamSpec(
                 name='query',
@@ -299,7 +299,7 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
                 type='string',
                 description='Search provider. Default: auto (uses whatever is configured)',
                 required=False,
-                enum=('auto', 'ollama', 'yandex', 'searxng', 'jina', 'brave', 'rambler_proxy', 'gigachat'),
+                enum=('auto', 'searxng', 'brave', 'ollama', 'yandex', 'tavily', 'jina', 'rambler_proxy', 'gigachat'),
             ),
             ParamSpec(
                 name='language',
@@ -310,8 +310,9 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
             ParamSpec(
                 name='time_range',
                 type='string',
-                description='SearXNG time filter when supported: day, month, or year',
+                description='Only results from the last day, week, month or year',
                 required=False,
+                enum=('day', 'week', 'month', 'year'),
             ),
         ),
     ),

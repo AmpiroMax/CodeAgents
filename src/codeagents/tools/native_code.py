@@ -240,8 +240,8 @@ def register_code_tools(
             kind="native",
             permission=Permission.READ_ONLY,
             description=(
-                "Web search. Tries ollama/yandex first (round-robin), falls back to "
-                "searxng/jina/brave. Params: query (required), limit=5, provider='auto'."
+                "Web search. Local SearXNG first, then brave/ollama/yandex/tavily, then "
+                "jina. Params: query (required), limit=5, provider='auto', time_range."
             ),
         ),
         handler=lambda args: web_search(workspace, args),
@@ -252,8 +252,9 @@ def register_code_tools(
             kind="native",
             permission=Permission.READ_ONLY,
             description=(
-                "Fetch a web page as cleaned markdown. Returns {title, markdown, truncated, "
-                "links (<= 10)}; markdown is capped by max_chars (default 8000). Use for docs, "
+                "Fetch a web page as markdown of its main content. Returns {title, markdown, "
+                "truncated, links (<= 10), published?}; markdown is capped by max_chars "
+                "(default 8000). Use for docs, "
                 "GitHub pages, articles; follow links[].url to navigate. PDF URLs are routed "
                 "through read_pdf (for papers prefer read_pdf with find). "
                 'Example: web_fetch {"url": "https://docs.python.org/3/library/venv.html", '
@@ -273,7 +274,10 @@ def register_code_tools(
                     "provider": {
                         "type": "string",
                         "enum": ["auto", "jina", "direct", "ollama"],
-                        "description": "Fetch backend; ``auto`` picks the best available.",
+                        "description": (
+                            "auto (default): download on this machine; a cloud reader only "
+                            "for pages that need JavaScript. direct: never use the cloud."
+                        ),
                     },
                     "include_html": {
                         "type": "boolean",
