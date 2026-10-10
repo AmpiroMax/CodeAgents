@@ -143,3 +143,38 @@ def test_versions_dates_and_reference_markers_are_not_claims(
     text: str, expected: list[tuple[str, float]]
 ) -> None:
     assert _report_numbers(text) == expected
+
+
+# ── 7. DOIs and URLs with balanced parentheses ────────────────────────
+
+
+@pytest.mark.parametrize(
+    "line, idents",
+    [
+        ("See https://doi.org/10.1016/S0140-6736(20)30183-5 [S1]",
+         ["doi:10.1016/s0140-6736(20)30183-5", "S1"]),
+        ("doi:10.1016/S0092-8674(00)81683-9.", ["doi:10.1016/s0092-8674(00)81683-9"]),
+        ("(doi:10.1016/S0092-8674(00)81683-9)", ["doi:10.1016/s0092-8674(00)81683-9"]),
+        ("[Transformer](https://en.wikipedia.org/wiki/Transformer_(deep_learning_architecture))",
+         ["url:en.wikipedia.org/wiki/Transformer_(deep_learning_architecture)"]),
+        ("(see https://example.com/a)", ["url:example.com/a"]),
+    ],
+)
+def test_identifiers_keep_balanced_parentheses(line: str, idents: list[str]) -> None:
+    assert [o.ident for o in C._line_occurrences(line)] == idents
+
+
+def test_parenthesised_doi_and_wiki_url_are_not_reported_unopened() -> None:
+    report = (
+        "# Review\n\n"
+        "Smith et al. (doi:10.1016/S0140-6736(20)30183-5) describe the outbreak.\n"
+        "See also https://en.wikipedia.org/wiki/Transformer_(deep_learning_architecture) for background.\n"
+    )
+    opened = [
+        "https://doi.org/10.1016/S0140-6736(20)30183-5",
+        "https://en.wikipedia.org/wiki/Transformer_(deep_learning_architecture)",
+    ]
+    res = C.verify_report(report, opened=opened)
+    assert res.ok and not res.mismatches
+    assert C.identity("https://doi.org/10.1000/ABC(2)") == "doi:10.1000/abc(2)"
+    assert C.identity("doi:10.1000/abc).") == "doi:10.1000/abc"

@@ -43,8 +43,13 @@ ARXIV_URL_RE = re.compile(
 _ARXIV_TAG_RE = re.compile(rf"\barxiv\s*[:：]?\s*({_ARXIV_NEW}|{_ARXIV_OLD})(?:v\d+)?", re.I)
 _ARXIV_BARE_RE = re.compile(rf"(?<![\w./-])({_ARXIV_NEW})(?:v\d+)?(?![\w/]|\.\d)")
 _ARXIV_ID_RE = re.compile(rf"^(?:arxiv\s*[:：]?\s*)?({_ARXIV_NEW}|{_ARXIV_OLD})(?:v\d+)?$", re.I)
-_DOI_RE = re.compile(r"\b(10\.\d{4,9}/[^\s\"'<>\]\)\|,;]+)", re.I)
-_URL_RE = re.compile(r"https?://[^\s<>\]\)\|\"'`]+", re.I)
+# Parentheses belong to a DOI or URL only in balanced pairs
+# ("10.1016/S0140-6736(20)30183-5", "wiki/Transformer_(deep_learning)"),
+# so "(doi:10.1/x)" still ends before its closing parenthesis.
+_DOI_RE = re.compile(
+    r"\b(10\.\d{4,9}/(?:[^\s\"'<>\]()|,;]|\([^\s\"'<>\]()|,;]*\))+)", re.I
+)
+_URL_RE = re.compile(r"https?://(?:[^\s<>\]()|\"'`]|\([^\s<>\]()|\"'`]*\))+", re.I)
 _KEY_RE = re.compile(r"\[\s*(S\d+(?:\s*[,;–—-]\s*S?\d+)*)\s*\]")
 _TRACKING_PARAMS = re.compile(r"^(utm_|ref$|ref_src$|fbclid$|gclid$)")
 
@@ -57,7 +62,19 @@ def normalize_arxiv_id(value: str) -> str | None:
 
 def normalize_doi(value: str) -> str:
     doi = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", value.strip(), flags=re.I)
-    return doi.rstrip(".,;:)").lower()
+    return _trim_closing(doi).lower()
+
+
+def _trim_closing(text: str) -> str:
+    """Drop trailing punctuation and closing parentheses that close nothing."""
+    while text:
+        if text[-1] in ".,;:":
+            text = text[:-1]
+        elif text[-1] == ")" and text.count(")") > text.count("("):
+            text = text[:-1]
+        else:
+            break
+    return text
 
 
 def normalize_url(url: str) -> str:
@@ -156,7 +173,7 @@ def _token_set_ratio(a: str, b: str) -> float:
 
 def _strip_md(text: str) -> str:
     text = re.sub(r"<[^>]+>", "", text or "")
-    text = re.sub(r"\[([^\]]*)\]\((?:[^)]*)\)", r"\1", text)  # [text](url) -> text
+    text = re.sub(r"\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)", r"\1", text)  # [text](url) -> text
     text = re.sub(r"[*_`]+", "", text)
     return " ".join(text.split())
 
