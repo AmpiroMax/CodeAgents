@@ -301,52 +301,58 @@ class WorkspaceIndexer:
         embedding_client: EmbeddingClient,
         model: str | None,
     ) -> None:
-        rows = list(
-            conn.execute(
-                """
-                select c.id, c.text
-                from chunks c
-                left join embeddings e on e.chunk_id = c.id and e.model = ?
-                where e.chunk_id is null
-                order by c.path, c.start_line
-                """,
-                (model or "",),
-            )
-        )
+        """Embed chunks without a vector for ``model``.
+
+        Switching ``[runtime].embedding_model`` rebuilds the vectors: those of
+        other models are dropped, and so are this model's vectors of another
+        size (a re-pulled model under the same name); ``vec_chunks`` is
+        recreated with the new dimensions.
+        """
+        model_key = model or ""
+        conn.execute("delete from embeddings where model != ?", (model_key,))
+        rows = _missing_chunks(conn, model_key)
         batch_size = 32
-        # Detect sqlite-vec lazily so embedding still works on installs
-        # without the extension. ``_init_db`` already attempted to load it.
-        has_vec = False
-        try:
-            has_vec = bool(
-                conn.execute(
-                    "select 1 from sqlite_master where name = 'vec_chunks'"
-                ).fetchone()
-            )
-        except sqlite3.OperationalError:
-            has_vec = False
-        for i in range(0, len(rows), batch_size):
+        has_vec: bool | None = None  # decided once the dimensions are known
+        i = 0
+        while i < len(rows):
             batch = rows[i : i + batch_size]
             vectors = embedding_client.embed([row[1] for row in batch], model=model)
+            if has_vec is None and vectors:
+                dims = len(vectors[0])
+                # Same model name, other size: those vectors are stale too.
+                stale = list(
+                    conn.execute(
+                        """
+                        select c.id, c.text from embeddings e join chunks c on c.id = e.chunk_id
+                        where e.model = ? and e.dimensions != ?
+                        """,
+                        (model_key, dims),
+                    )
+                )
+                if stale:
+                    conn.execute(
+                        "delete from embeddings where model = ? and dimensions != ?",
+                        (model_key, dims),
+                    )
+                    rows.extend(stale)
+                has_vec = _ensure_vec_table(conn, model_key, dims)
             for row, vector in zip(batch, vectors, strict=True):
                 conn.execute(
                     """
                     insert or replace into embeddings(chunk_id, model, dimensions, vector_json)
                     values (?, ?, ?, ?)
                     """,
-                    (row[0], model or "", len(vector), json.dumps(vector, separators=(",", ":"))),
+                    (row[0], model_key, len(vector), json.dumps(vector, separators=(",", ":"))),
                 )
-                if has_vec and len(vector) == 768:
+                if has_vec:
                     try:
-                        import struct
-
-                        blob = struct.pack(f"{len(vector)}f", *vector)
                         conn.execute(
                             "insert or replace into vec_chunks(chunk_id, embedding) values (?, ?)",
-                            (row[0], blob),
+                            (row[0], _pack(vector)),
                         )
                     except sqlite3.OperationalError:
                         has_vec = False
+            i += len(batch)
 
     def _symbol_search(
         self, conn: sqlite3.Connection, query: str, *, limit: int
@@ -433,14 +439,23 @@ class WorkspaceIndexer:
         limit: int,
     ) -> list[SearchResult]:
         query_vector = embedding_client.embed([query], model=model)[0]
+        # Only vectors of this model and size compare. The model now answers
+        # with another size (re-pulled under the same name): drop the stale
+        # vectors so the next build re-embeds them.
+        stale = conn.execute(
+            "delete from embeddings where model = ? and dimensions != ?",
+            (model or "", len(query_vector)),
+        ).rowcount
+        if stale:
+            conn.commit()
         rows = conn.execute(
             """
             select c.path, c.kind, c.start_line, c.end_line, c.preview, e.vector_json
             from embeddings e
             join chunks c on c.id = e.chunk_id
-            where e.model = ?
+            where e.model = ? and e.dimensions = ?
             """,
-            (model or "",),
+            (model or "", len(query_vector)),
         )
         scored: list[SearchResult] = []
         for row in rows:
@@ -640,22 +655,76 @@ def _init_db(conn: sqlite3.Connection) -> bool:
         )
         """
     )
-    if has_vec:
-        # Mirror table for fast k-NN. We keep ``embeddings`` as the source
-        # of truth (json) so queries still work without the extension; vec
-        # acts as an accelerator overlay populated alongside.
-        try:
-            conn.execute(
-                """
-                create virtual table if not exists vec_chunks
-                using vec0(chunk_id text primary key, embedding float[768])
-                """
-            )
-        except sqlite3.OperationalError:
-            # Some sqlite-vec builds reject the schema (older API) — just
-            # disable the accelerator path.
-            return False
+    conn.execute("create table if not exists index_meta (key text primary key, value text not null)")
+    # ``vec_chunks`` (the k-NN mirror) is created by _ensure_vec_table once
+    # the embedding dimensions are known.
     return has_vec
+
+
+def _missing_chunks(conn: sqlite3.Connection, model_key: str) -> list[tuple[str, str]]:
+    return list(
+        conn.execute(
+            """
+            select c.id, c.text
+            from chunks c
+            left join embeddings e on e.chunk_id = c.id and e.model = ?
+            where e.chunk_id is null
+            order by c.path, c.start_line
+            """,
+            (model_key,),
+        )
+    )
+
+
+def _pack(vector: list[float]) -> bytes:
+    import struct
+
+    return struct.pack(f"{len(vector)}f", *vector)
+
+
+def _ensure_vec_table(conn: sqlite3.Connection, model_key: str, dims: int) -> bool:
+    """Mirror table for fast k-NN, sized for ``dims``.
+
+    ``embeddings`` stays the source of truth (json) so queries still work
+    without the extension; vec is an accelerator overlay populated
+    alongside. A table made for another model or size (older indexes:
+    ``float[768]`` for embeddinggemma) is dropped and refilled from
+    ``embeddings``. False when sqlite-vec is unavailable.
+    """
+    try:
+        loaded = bool(conn.execute("select vec_version()").fetchone())
+    except sqlite3.OperationalError:
+        return False
+    if not loaded or dims <= 0:
+        return False
+    meta = dict(conn.execute("select key, value from index_meta").fetchall())
+    exists = bool(
+        conn.execute("select 1 from sqlite_master where name = 'vec_chunks'").fetchone()
+    )
+    if exists and meta.get("vec_model") == model_key and meta.get("vec_dimensions") == str(dims):
+        return True
+    try:
+        conn.execute("drop table if exists vec_chunks")
+        conn.execute(
+            f"create virtual table vec_chunks using vec0(chunk_id text primary key, embedding float[{int(dims)}])"
+        )
+        for chunk_id, vector_json in conn.execute(
+            "select chunk_id, vector_json from embeddings where model = ? and dimensions = ?",
+            (model_key, dims),
+        ).fetchall():
+            conn.execute(
+                "insert or replace into vec_chunks(chunk_id, embedding) values (?, ?)",
+                (chunk_id, _pack(json.loads(vector_json))),
+            )
+    except sqlite3.OperationalError:
+        # Some sqlite-vec builds reject the schema (older API) — just
+        # disable the accelerator path.
+        return False
+    conn.executemany(
+        "insert or replace into index_meta(key, value) values (?, ?)",
+        [("vec_model", model_key), ("vec_dimensions", str(dims))],
+    )
+    return True
 
 
 def _is_excluded(root: Path, path: Path) -> bool:
