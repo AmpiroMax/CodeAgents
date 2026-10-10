@@ -57,14 +57,19 @@ before it eats into that reserve.
   <https://docs.unsloth.ai/>
 - **Qwen team posts** → "Advanced Generation Parameters" wiki pages on DeepWiki.
 
-## Quick reference for the bundled models (May 2026)
+## Quick reference for the bundled models (October 2026)
 
-| Model | temp | top_p | top_k | repeat_penalty | Source |
-| --- | --- | --- | --- | --- | --- |
-| `gpt-oss:20b` | 1.0 | 1.0 | 0 (off) | 1.1 | [openai/gpt-oss](https://github.com/openai/gpt-oss/blob/main/README.md) |
-| `qwen2.5-coder:7b` | 0.7 | 0.8 | 20 | 1.1 | [HF generation_config.json](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct/blob/main/generation_config.json) |
-| `qwen3.6:27b-coding-nvfp4` | 0.6 | 0.95 | 20 | 1.0 | [Qwen3.6 model card (precise coding profile)](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) |
-| `gemma4:31b` | 1.0 | 0.95 | 64 | 1.0 | [Google AI Gemma 4 card](https://ai.google.dev/gemma/docs/core/model_card_4) |
+| Model | Profiles | temp | top_p | top_k | presence | Source |
+| --- | --- | --- | --- | --- | --- | --- |
+| `qwen3.8:27b-mlx` | code, reasoning, vision | 0.6 | 0.95 | 20 | 0.0 | [Qwen3.8 card](https://huggingface.co/Qwen/Qwen3.8-27B) (thinking; precise coding) |
+| `qwen3.6:27b-coding-nvfp4` | code_prev (fallback) | 0.6 | 0.95 | 20 | 0.0 | [Qwen3.6 model card (precise coding profile)](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) |
+| `gemma4:31b` | general | 1.0 | 0.95 | 64 | 0.0 | [Google AI Gemma 4 card](https://ai.google.dev/gemma/docs/core/model_card_4) |
+| `qwen3.5:2b-q4_K_M` | fast, titles (thinking off) | 0.7 | 0.8 | 20 | 1.5 | [Qwen3.5-2B card](https://huggingface.co/Qwen/Qwen3.5-2B) (non-thinking) |
+| `qwen2.5-coder:1.5b-base` | fim | 0.2 | 0.95 | 20 | 0.0 | [HF](https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B) (no recipe; low temp for FIM) |
+| `qwen3-embedding:0.6b` | embeddings | — | — | — | — | [HF](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B) |
+
+The thinking level is not a sampling field: it comes from the profile's
+`reasoning_effort` in `config/models.toml`.
 
 ## Fighting loops
 

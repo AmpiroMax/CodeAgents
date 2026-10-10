@@ -38,6 +38,7 @@ from codeagents.core.runtime.providers.base import (
     emit_tool_calls,
     humanize_runtime_error,
     iter_lines,
+    map_think_level,
     parse_embedding_response,
     per_second,
     pop_reasoning,
@@ -113,9 +114,15 @@ class OllamaNativeProvider(BaseProvider):
         level = str(effort).strip().lower()
         if level in {"none", "off", "false", "0", "disabled"}:
             return False
-        if level == "minimal":
-            level = "low"
-        if level in _EFFORT_LEVELS:
+        if level in _EFFORT_LEVELS | {"minimal", "xhigh"}:
+            # What the model reports (Ollama >= 0.40 /api/show thinking.values).
+            mapped = map_think_level(level, self._ollama_think_values(self._root, model_name))
+            if mapped is not None:
+                return mapped
+            if level == "minimal":
+                level = "low"
+            elif level == "xhigh":
+                level = "high"
             if self.quirks.get("think_levels") or "gpt-oss" in model_name.lower():
                 return level
             return True

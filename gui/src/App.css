@@ -1026,6 +1026,18 @@ body.resizing .sidebar-resizer {
   color: var(--text-dim);
   font-variant-numeric: tabular-nums;
 }
+.audio-clip-transcript {
+  margin-top: 4px;
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  color: var(--text-muted, inherit);
+}
+
+.model-route-reason {
+  opacity: 0.75;
+}
+
 .audio-clip audio {
   width: 100%;
   height: 32px;

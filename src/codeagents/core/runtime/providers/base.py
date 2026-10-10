@@ -409,6 +409,7 @@ class BaseProvider:
         self.logger = RuntimeRequestLogger()
         self._audio_cache: dict[tuple[str, tuple[str, ...]], tuple[float, AudioCaps]] = {}
         self._audio_lock = threading.Lock()
+        self._show_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
 
     @property
     def id(self) -> str:
@@ -655,22 +656,47 @@ class BaseProvider:
         message = report.notice(model.name)
         return [{"type": "notice", "level": "warn", "message": message}] if message else []
 
-    def _ollama_reports_audio(self, root: str, model_name: str) -> bool | None:
-        """Ollama ``POST /api/show`` → ``"audio" in capabilities`` (reads the
-        manifest only; never loads the model)."""
+    def _ollama_show(self, root: str, model_name: str) -> dict[str, Any] | None:
+        """Ollama ``POST /api/show`` (reads the manifest only; never loads the
+        model). Cached; None when the runtime could not answer."""
+        now = time.monotonic()
+        with self._audio_lock:
+            hit = self._show_cache.get(model_name)
+            if hit is not None and hit[0] > now:
+                return hit[1]
+        raw: Any = None
         try:
             request = self._request(f"{root}/api/show", {"model": model_name})
             with self.opener.open(request, timeout=5) as response:
                 raw = json.loads(response.read().decode("utf-8"))
         except Exception:
-            return None
+            raw = None
         if not isinstance(raw, dict) or raw.get("error"):
+            raw = None
+        ttl = self.AUDIO_CAPS_TTL if raw is not None else self.AUDIO_CAPS_RETRY_TTL
+        with self._audio_lock:
+            self._show_cache[model_name] = (now + ttl, raw)
+        return raw
+
+    def _ollama_reports_audio(self, root: str, model_name: str) -> bool | None:
+        """Ollama ``/api/show`` → ``"audio" in capabilities``."""
+        raw = self._ollama_show(root, model_name)
+        if raw is None:
             return None
         capabilities = raw.get("capabilities")
         if isinstance(capabilities, list):
             return "audio" in capabilities
         # Builds that predate capability reporting predate audio input too.
         return False
+
+    def _ollama_think_values(self, root: str, model_name: str) -> tuple[Any, ...] | None:
+        """Ollama ``/api/show`` → ``thinking.values`` (e.g. ``[false, true]``
+        or ``["low", "medium", "high"]``); None when not reported."""
+        raw = self._ollama_show(root, model_name)
+        thinking = raw.get("thinking") if raw is not None else None
+        if isinstance(thinking, dict) and isinstance(thinking.get("values"), list):
+            return tuple(thinking["values"])
+        return None
 
     def _llama_server_reports_audio(self, root: str) -> bool | None:
         """llama-server ``GET /props`` → ``modalities.audio``."""
@@ -691,6 +717,42 @@ class BaseProvider:
         return humanize_runtime_error(exc.code, detail)
 
 
+_LEVEL_ORDER = ("minimal", "low", "medium", "high", "xhigh")
+
+
+def map_think_level(effort: str, values: tuple[Any, ...] | list[Any] | None) -> bool | str | None:
+    """The ``think`` value to send for ``effort`` given a model's reported
+    ``thinking.values``.
+
+    Levels the model knows pass through; others go to the nearest level it
+    has (Qwen3.8 has low/medium/xhigh: "high" → "xhigh") — Ollama would
+    otherwise fall back to the model default, which for Qwen3.8 is the
+    longest. Boolean-only models get ``True``. None = values unknown.
+    """
+    level = (effort or "").strip().lower()
+    if level in {"none", "off", "false", "disabled"}:
+        return False
+    if not values:
+        return None
+    levels = [v for v in values if isinstance(v, str) and v.lower() in _LEVEL_ORDER]
+    if not levels:
+        return True if any(v is True for v in values) else None
+    by_name = {v.lower(): v for v in levels}
+    if level in by_name:
+        return by_name[level]
+    if level not in _LEVEL_ORDER:
+        return None
+    want = _LEVEL_ORDER.index(level)
+    # Ties go the way the request leans: "high" → "xhigh" over "medium".
+    lean = -1 if want > _LEVEL_ORDER.index("medium") else 1
+
+    def _distance(name: str) -> tuple[int, int]:
+        index = _LEVEL_ORDER.index(name)
+        return abs(index - want), lean * index
+
+    return by_name[min(by_name, key=_distance)]
+
+
 __all__ = [
     "BaseProvider",
     "ChatResult",
@@ -699,6 +761,7 @@ __all__ = [
     "RuntimeErrorWithHint",
     "StreamTimeouts",
     "auth_headers",
+    "map_think_level",
     "emit_tool_calls",
     "humanize_runtime_error",
     "iter_lines",

@@ -42,6 +42,7 @@ from codeagents.core.chat_attachments import (
     public_attachment,
 )
 from codeagents.core.routing import submit_confirmation
+from codeagents.core.runtime.router import AUTO_ALIASES
 from codeagents.core.schemas import Chat, TextContent, UserMessage
 from codeagents.core.sessions import (
     ChatBusyError,
@@ -696,9 +697,12 @@ class RunManager:
         *,
         final: bool = False,
     ) -> Chat | None:
+        extra: dict[str, Any] = {"mode": run.mode}
+        if run.model and run.model.strip().lower() in AUTO_ALIASES:
+            extra["last_model"] = run.model  # the chat stays on "auto"
         try:
             saved, new_messages = persist_run(
-                self.chat_store, chat, log, agent=agent, extra_meta={"mode": run.mode}
+                self.chat_store, chat, log, agent=agent, extra_meta=extra
             )
         except Exception:
             # Persistence must never kill a run; the next flush retries.

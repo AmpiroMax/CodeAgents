@@ -44,7 +44,7 @@
 base_url = "http://localhost:11434/v1"
 # kind = "ollama"                    # native /api/chat for [runtime] (honours num_ctx)
 default_model = "general"
-embedding_model = "embeddinggemma:300m"
+embedding_model = "qwen3-embedding:0.6b"
 # default_provider = "ollama"        # route profiles without `provider` to native Ollama
 # embedding_provider = "default"
 
@@ -139,6 +139,9 @@ api_key_env = "ANTHROPIC_API_KEY"
 # quirks = { thinking = "adaptive" }
 
 # ── Model profiles ──────────────────────────────────────────────────────
+# Profile keys: reasoning_effort ("none".."xhigh", mapped to the levels the
+# model reports) and fallback (profiles/models used when it isn't installed);
+# see docs/runtime.md.
 
 [models.general]
 name = "gemma4:31b"
@@ -172,3 +175,18 @@ provider = "openrouter"
 role = "general"
 context_tokens = 1048576
 temperature = 0.3
+
+# Plan mode on a stronger (cloud) model, Build on the local code model
+# (imp-architect, docs/runtime.md). Opt-in: copy both tables. Plans leave the
+# machine — use a paid tier for private code. Check the model id with
+# `POST /providers/deepseek/test`.
+[models.architect]
+name = "deepseek-flash"
+provider = "deepseek"
+role = "planning"
+context_tokens = 131072
+temperature = 0.3
+notes = "Planner for plan mode ([routing].plan_model)."
+
+[routing]
+plan_model = "architect"

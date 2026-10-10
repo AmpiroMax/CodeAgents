@@ -38,7 +38,7 @@ from codeagents.core.audio import (
 from codeagents.core.budget.params import ModelParams
 from codeagents.core.budget.token_counter import TokenBudget
 from codeagents.core.chat_attachments import resolve_audio_path
-from codeagents.core.config import ModelProfile, ProviderConfig
+from codeagents.core.config import ModelProfile, ProviderConfig, SttConfig
 from codeagents.core.runtime.providers import anthropic as anthropic_mod
 from codeagents.core.runtime.providers import ollama as ollama_mod
 from codeagents.core.runtime.providers import openai_compat as openai_mod
@@ -687,6 +687,9 @@ def test_agent_loop_passes_references_and_surfaces_notice_once(
             name = "big-model-1"
             provider = "cloud"
             context_tokens = 100000
+
+            [stt]
+            engine = "off"
             """
         ),
         encoding="utf-8",
@@ -779,6 +782,8 @@ class AudioHarness:
                 "listen": profile("gemma4:e4b", provider=None),
             },
             runtime=SimpleNamespace(default_provider="default"),
+            # Only the chat model transcribes here (no in-process ASR engine).
+            stt=SttConfig(engine="native"),
         )
 
         class H(AgentRequestHandler):
@@ -976,7 +981,7 @@ def test_transcribe_endpoint(audio_harness: AudioHarness) -> None:
     recording = "data:audio/wav;base64," + _b64(wav_bytes([(1.5, True)]))
     status, body = h.request("POST", "/audio/transcribe", {"content_base64": recording, "language": "ru"})
     assert status == 200, body
-    assert body == {"text": "hello world", "model": "gemma4:e4b", "duration_s": 1.5}
+    assert body == {"text": "hello world", "model": "gemma4:e4b", "duration_s": 1.5, "engine": "native"}
     [call] = runtime.calls
     assert call["model"] == "gemma4:e4b" and call["reasoning_effort"] == "none" and call["file_ok"]
     assert "ru" in call["messages"][0]["content"]

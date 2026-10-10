@@ -53,6 +53,10 @@ news = [
   "scikit-learn>=1.3",
   "trafilatura>=2.0",
 ]
+# Speech-to-text for voice messages (core/stt.py): Qwen3-ASR on MLX, Apple Silicon.
+stt = [
+  "mlx-qwen3-asr>=0.4; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
 
 [project.scripts]
 codeagents = "codeagents.cli:main"

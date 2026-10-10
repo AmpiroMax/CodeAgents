@@ -61,6 +61,11 @@ function AudioClip({ clip }: { clip: AudioRef }) {
           <a href={src}>{clip.name}</a>
         </audio>
       ) : null}
+      {clip.transcript ? (
+        <div className="audio-clip-transcript" title="Speech-to-text transcript">
+          {clip.transcript}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -371,8 +376,16 @@ const TimelineEntry = memo(function TimelineEntry({
       );
     case "model":
       return (
-        <article className="notice-row">
+        <article className="notice-row" title={item.reason}>
           <StatusIcon status="muted" /> model: {item.model || "loading"}
+          {item.auto ? " · auto" : ""}
+          {item.reason ? <span className="model-route-reason"> — {item.reason}</span> : null}
+        </article>
+      );
+    case "transcript":
+      return (
+        <article className="notice-row transcript-row" title={item.engine ? `speech-to-text: ${item.engine}` : undefined}>
+          <StatusIcon status="muted" /> transcript: «{item.text}»
         </article>
       );
     case "notice":

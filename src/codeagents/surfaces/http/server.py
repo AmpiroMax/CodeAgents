@@ -53,7 +53,8 @@ from codeagents.stores.plan import (
     PlanNotFoundError,
     PlanStore,
 )
-from codeagents.core.config import load_app_config
+from codeagents.core.config import SttConfig, load_app_config
+from codeagents.core.stt import SttError, describe as describe_stt, transcribe_file as stt_transcribe_file
 from codeagents.rag.workspace_index import build_index, index_summary, search_index
 from codeagents.observability.inference_log import InferenceLogger
 from codeagents.core.runtime.service import LocalModelService, RegisteredModel
@@ -411,6 +412,8 @@ class AgentRequestHandler(
                         "context_tokens": model.context_tokens,
                         "provider": model.provider or default_provider,
                         "locality": config.provider_for(model).locality,
+                        "reasoning_effort": model.reasoning_effort,
+                        "fallback": list(model.fallback),
                     }
                     for model in config.models.values()
                 ]
@@ -871,23 +874,65 @@ class AgentRequestHandler(
             if value is not None and not isinstance(value, str):
                 raise ValueError(f"{key} must be a string")
         try:
-            result = transcribe_bytes(
-                data,
-                runtime=self.agent.runtime,
-                router=self.agent.router,
-                config=self.agent.config,
-                filename=fields["filename"],
-                mime=fields["mime"] or data_mime,
-                model=fields["model"] or None,
-                language=fields["language"] or None,
-            )
+            if fields["model"]:
+                # A named model transcribes itself (it must be able to listen).
+                result = transcribe_bytes(
+                    data,
+                    runtime=self.agent.runtime,
+                    router=self.agent.router,
+                    config=self.agent.config,
+                    filename=fields["filename"],
+                    mime=fields["mime"] or data_mime,
+                    model=fields["model"],
+                    language=fields["language"] or None,
+                )
+                result["engine"] = "native"
+            else:
+                result = self._stt_transcribe(
+                    data,
+                    filename=fields["filename"],
+                    mime=fields["mime"] or data_mime,
+                    language=fields["language"] or "",
+                )
         except NoAudioModelError as exc:
             self._respond_coded(HTTPStatus.SERVICE_UNAVAILABLE, "no_audio_model", str(exc))
             return
         except ModelCannotListenError as exc:
             self._respond_coded(HTTPStatus.BAD_REQUEST, "model_cannot_listen", str(exc))
             return
+        except SttError as exc:
+            self._respond_coded(HTTPStatus.SERVICE_UNAVAILABLE, "stt_failed", str(exc))
+            return
         self._respond(result)
+
+    def _stt_transcribe(
+        self, data: bytes, *, filename: str | None, mime: str | None, language: str
+    ) -> dict[str, Any]:
+        """Dictation through the ``[stt]`` engines (``core/stt.py``)."""
+        import tempfile
+
+        from codeagents.core.audio import audio_extension, normalize_audio
+
+        agent = self.agent
+        stt_config = getattr(agent.config, "stt", None) or SttConfig()
+        with tempfile.TemporaryDirectory(prefix="codeagents-dictation-") as tmp:
+            source = Path(tmp) / f"upload{audio_extension(filename, mime)}"
+            source.write_bytes(data)
+            normalized = normalize_audio(source, Path(tmp) / "input.wav")
+            transcript = stt_transcribe_file(
+                normalized.path,
+                stt=stt_config,
+                language=language,
+                runtime=agent.runtime,
+                router=agent.router,
+                config=agent.config,
+            )
+        return {
+            "text": transcript.text,
+            "model": transcript.model,
+            "duration_s": round(normalized.duration_s, 2),
+            "engine": transcript.engine,
+        }
 
     def _get_audio_models(self) -> None:
         # Which models can listen (``?model=<name or key>`` for one). Probes
@@ -924,7 +969,12 @@ class AgentRequestHandler(
                 }
             )
         transcriber = next((row["name"] for row in rows if row["can_listen"]), None)
-        self._respond({"models": rows, "transcribe_model": transcriber})
+        # Speech-to-text front end: voice messages reach every model as text.
+        stt = describe_stt(getattr(agent.config, "stt", None) or SttConfig())
+        body: dict[str, Any] = {"models": rows, "transcribe_model": transcriber or (stt or {}).get("model")}
+        if stt is not None:
+            body["stt"] = stt
+        self._respond(body)
 
     def _respond_coded(self, status: HTTPStatus, error: str, message: str) -> None:
         self._send_json({"error": error, "message": message}, status=status)
@@ -1150,6 +1200,8 @@ class AgentRequestHandler(
                     raise ValueError("Missing chat id in path")
                 prompt = _require_str(payload, "prompt")
                 model_name = payload.get("model")
+                # A voice message is titled by what was said, not "Voice message".
+                prompt = _title_source(self.chat_store, chat_id) or prompt
                 title = self._generate_chat_title(
                     prompt,
                     model_name if isinstance(model_name, str) else None,
@@ -1466,10 +1518,7 @@ class AgentRequestHandler(
         )
         answer = ""
         try:
-            # Resolve to the model the GUI is currently using; ``for_task``
-            # transparently builds an ad-hoc profile for any installed
-            # Ollama model name passed as ``task``.
-            profile = self.agent.router.for_task(model_name or "general")
+            profile = self._title_profile(model_name)
             answer = self.agent.runtime.chat(
                 model=profile,
                 chat=title_chat,
@@ -1479,6 +1528,19 @@ class AgentRequestHandler(
             answer = ""
         title = _normalize_title(answer) or _normalize_title(user_text) or "New chat"
         return title
+
+    def _title_profile(self, model_name: str | None) -> Any:
+        """The model the GUI is using; on "auto" (or none) the small
+        ``titles`` profile, if configured and installed. ``for_task`` builds
+        an ad-hoc profile for any installed Ollama model name."""
+        from codeagents.core.runtime.router import AUTO_ALIASES
+
+        router = self.agent.router
+        config = getattr(self.agent, "config", None)
+        auto = not model_name or model_name.strip().lower() in AUTO_ALIASES
+        if auto and "titles" in (getattr(config, "models", None) or {}) and hasattr(router, "route"):
+            return router.route("titles").profile
+        return router.for_task(model_name or "general")
 
     def log_message(self, format: str, *args: Any) -> None:
         # Keep stdout useful for API responses and explicit logs.
@@ -1855,6 +1917,26 @@ def _require_str(payload: dict[str, Any], key: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"Missing required string field: {key}")
     return value
+
+
+def _title_source(store: ChatStore, chat_id: str) -> str:
+    """Typed text plus transcripts of the chat's first user message when it
+    carries a transcribed recording; "" otherwise (the client's prompt is
+    used then)."""
+    from codeagents.core.schemas import AudioContent, TextContent, UserMessage
+
+    try:
+        chat = store.load(chat_id)
+    except Exception:
+        return ""
+    first = next((m for m in chat.messages if isinstance(m, UserMessage)), None)
+    if first is None:
+        return ""
+    texts = [c.text for c in first.content if isinstance(c, TextContent) and c.text.strip()]
+    spoken = [
+        c.audio for c in first.content if isinstance(c, AudioContent) and c.path and c.audio.strip()
+    ]
+    return "\n".join([*texts, *spoken]).strip() if spoken else ""
 
 
 def _normalize_title(raw: str) -> str:

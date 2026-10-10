@@ -15,6 +15,11 @@ When ``sqlite-vec`` is loaded, embeddings are mirrored into ``vec_msgs``
 for fast k-NN. The Phase 1 plan keeps this strictly recall-only: no
 auto-substitution into the live context, the agent must explicitly call
 ``recall_chat`` when it wants old turns back.
+
+Changing ``[runtime].embedding_model`` (or re-pulling a model with other
+dimensions) makes the stored vectors useless: ``meta`` remembers the model
+and dimensions the vectors were made with, and a mismatch drops them and
+re-embeds the chat's chunks (a bounded batch per call) instead of failing.
 """
 
 from __future__ import annotations
@@ -24,7 +29,7 @@ import json
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 from codeagents.rag.workspace_index import _line_chunks, _maybe_load_vec, cosine_similarity
 
@@ -77,6 +82,13 @@ class ChatEmbeddingStore:
                 (message_index,),
             ).fetchone()
             if existing:
+                # Already chunked; vectors may still be missing for the
+                # current embedding model (it was switched, or was offline).
+                try:
+                    _embed_missing(conn, embedding_client, embedding_model)
+                except Exception:
+                    pass
+                conn.commit()
                 return 0
             chunks = _line_chunks(
                 rel=f"msg-{message_index}",
@@ -115,14 +127,9 @@ class ChatEmbeddingStore:
                 # Embedder offline — keep the chunks; recall stays lexical.
                 conn.commit()
                 return len(chunks)
-            for cid, vector in zip(ids, vectors, strict=False):
-                conn.execute(
-                    """
-                    insert or replace into embeddings(chunk_id, model, vector_json)
-                    values (?, ?, ?)
-                    """,
-                    (cid, embedding_model or "", json.dumps(vector, separators=(",", ":"))),
-                )
+            if vectors:
+                _check_model(conn, embedding_model, len(vectors[0]))
+            _store_vectors(conn, embedding_model, zip(ids, vectors, strict=False))
             conn.commit()
             return len(chunks)
 
@@ -142,6 +149,11 @@ class ChatEmbeddingStore:
             _init_chat_db(conn)
             try:
                 qvec = embedding_client.embed([query], model=embedding_model)[0]
+                # Vectors of another model / size are dropped and the chat
+                # re-embedded (bounded) — never compared with this query.
+                _check_model(conn, embedding_model, len(qvec))
+                _embed_missing(conn, embedding_client, embedding_model)
+                conn.commit()
             except Exception:
                 return self._lexical_recall(conn, query, k=k)
             rows = conn.execute(
@@ -226,6 +238,71 @@ def _init_chat_db(conn: sqlite3.Connection) -> None:
           primary key(chunk_id, model)
         )
         """
+    )
+    conn.execute("create table if not exists meta (key text primary key, value text not null)")
+
+
+# Chunks re-embedded per call after a model switch (the rest follow later).
+REEMBED_LIMIT = 256
+
+
+def _check_model(conn: sqlite3.Connection, model: str | None, dims: int) -> None:
+    """Drop vectors made by another model or with other dimensions.
+
+    Older stores have no ``meta``: one stored vector of this model tells
+    whether they still fit.
+    """
+    model_key = model or ""
+    stored = dict(conn.execute("select key, value from meta").fetchall())
+    if stored.get("model") == model_key and stored.get("dimensions") == str(dims):
+        return
+    if not stored:
+        row = conn.execute(
+            "select vector_json from embeddings where model = ? limit 1", (model_key,)
+        ).fetchone()
+        keep_same = row is not None and len(json.loads(row[0])) == dims
+    else:
+        keep_same = False
+    if keep_same:
+        conn.execute("delete from embeddings where model != ?", (model_key,))
+    else:
+        conn.execute("delete from embeddings")
+    conn.executemany(
+        "insert or replace into meta(key, value) values (?, ?)",
+        [("model", model_key), ("dimensions", str(dims))],
+    )
+
+
+def _embed_missing(conn: sqlite3.Connection, client: Any, model: str | None) -> int:
+    """Embed chunks that have no vector for ``model`` yet (bounded)."""
+    rows = conn.execute(
+        """
+        select c.id, c.text from chunks c
+        left join embeddings e on e.chunk_id = c.id and e.model = ?
+        where e.chunk_id is null
+        order by c.message_index desc
+        limit ?
+        """,
+        (model or "", REEMBED_LIMIT),
+    ).fetchall()
+    done = 0
+    for start in range(0, len(rows), 32):
+        batch = rows[start : start + 32]
+        vectors = client.embed([row[1] for row in batch], model=model)
+        if vectors and done == 0:
+            _check_model(conn, model, len(vectors[0]))
+        _store_vectors(conn, model, zip((row[0] for row in batch), vectors, strict=False))
+        done += len(batch)
+    return done
+
+
+def _store_vectors(conn: sqlite3.Connection, model: str | None, pairs: Iterable[tuple[str, Any]]) -> None:
+    conn.executemany(
+        "insert or replace into embeddings(chunk_id, model, vector_json) values (?, ?, ?)",
+        [
+            (cid, model or "", json.dumps(vector, separators=(",", ":")))
+            for cid, vector in pairs
+        ],
     )
 
 
