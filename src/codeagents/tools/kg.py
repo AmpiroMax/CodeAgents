@@ -5,9 +5,10 @@ Three tools, all read-mostly and exposed only in ``mode=research``:
 - ``kg_add({claim, source_url, entities[], relations[]})`` — usually
   invoked as a side-effect of ``extract_facts`` (Phase 2.C.4) but also
   callable directly. Idempotent on (entity_id, relation triple).
-- ``kg_query(entity, depth=1)`` — return neighbours and any matching
-  community summary. Used during ``draft_section`` to deduplicate
-  claims and find context.
+- ``kg_query(entity, depth=1)`` — return neighbours and the cluster of
+  related entities it belongs to (reclustered on demand when the graph
+  changed). Used during ``draft_section`` to deduplicate claims and find
+  context.
 - ``kg_resolve_conflicts(report_id)`` — list disagreements between
   relations sharing the same (src, dst). Used by ``assemble_report``
   to render a "Conflicting claims" appendix.
@@ -158,6 +159,15 @@ def kg_query(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         return {"neighbours": [], "summary": "", "note": "entity not found"}
 
     edges = store.neighbours(target.id, depth=depth)
+    # Clusters are computed here, on demand (no background worker): a
+    # per-chat graph is small, so reclustering takes a few milliseconds.
+    try:
+        if store.is_dirty():
+            from codeagents.rag.kg_indexer import reindex_kg
+
+            reindex_kg(store)
+    except Exception:
+        pass
     summary = ""
     for community in store.list_communities():
         if target.id in community.member_ids:
@@ -252,8 +262,8 @@ def register_kg_tools(registry: ToolRegistry, workspace: Workspace) -> None:
             kind="native",
             permission=Permission.READ_ONLY,
             description=(
-                "Look up an entity in the KG. Returns neighbours and the "
-                "community summary it belongs to. Params: entity (label), depth=1."
+                "Look up an entity in the KG. Returns its neighbours and the "
+                "cluster of related entities it belongs to. Params: entity (label), depth=1."
             ),
             params=(
                 ParamSpec(name="entity", description="Entity label", required=True),

@@ -9,9 +9,9 @@ Schema
 ``relations(src_id, dst_id, rel, weight, sources_json, created_ts)``
 ``communities(id, level, member_ids_json, summary, dirty, updated_ts)``
 
-The ``dirty`` flag on ``communities`` is set when the underlying graph
-changes; the background indexer (Phase 2.C.2) consumes it to decide when
-to recompute the leiden clustering.
+``kg_meta.graph_dirty`` is stamped whenever the graph changes;
+``kg_query`` recomputes the clustering on demand when it is newer than
+``kg_meta.last_indexed`` (see :func:`codeagents.rag.kg_indexer.reindex_kg`).
 
 Why per-chat
 ------------
@@ -184,13 +184,32 @@ class KGStore:
             )
             conn.commit()
 
+    def replace_communities(self, communities: Iterable[Community]) -> None:
+        """Swap the whole clustering in one transaction (no stale clusters)."""
+        now = time.time()
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("delete from communities")
+            conn.executemany(
+                """
+                insert into communities(id,level,member_ids_json,summary,dirty,updated_ts)
+                values (?,?,?,?,0,?)
+                """,
+                [
+                    (c.id, c.level, json.dumps(c.member_ids, ensure_ascii=False), c.summary, now)
+                    for c in communities
+                ],
+            )
+            conn.commit()
+
     def _mark_dirty(self, conn: sqlite3.Connection) -> None:
+        # Nanoseconds: a fact added in the same second as the last reindex
+        # must still mark the graph dirty.
         conn.execute(
             """
             insert into kg_meta(key,value) values('graph_dirty', ?)
             on conflict(key) do update set value = excluded.value
             """,
-            (str(int(time.time())),),
+            (str(time.time_ns()),),
         )
 
     def is_dirty(self) -> bool:
@@ -217,7 +236,7 @@ class KGStore:
                 insert into kg_meta(key,value) values('last_indexed', ?)
                 on conflict(key) do update set value = excluded.value
                 """,
-                (str(int(time.time())),),
+                (str(time.time_ns()),),
             )
             conn.commit()
 
