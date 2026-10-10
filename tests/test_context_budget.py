@@ -22,6 +22,7 @@ from codeagents.core.budget.params import (
 )
 from codeagents.core.config import load_app_config
 from codeagents.core.orchestrator import (
+    ELIDE_FRACTION,
     TOOL_RESULT_MAX_CHARS,
     AgentCore,
     tool_result_max_chars,
@@ -219,7 +220,7 @@ def test_compaction_starts_before_the_output_reserve_is_touched(
     agent.token_budget.observe_context_window(model.name, 32768)
     big = " ".join(f"alpha{j}" for j in range(600))  # ~1.2k tokens
     messages: list[dict[str, Any]] = [{"role": "system", "content": "s"}, {"role": "user", "content": "go"}]
-    for i in range(14):
+    for i in range(16):
         messages.append(
             {"role": "assistant", "tool_calls": [{"id": f"c{i}", "type": "function",
                                                   "function": {"name": "read_file", "arguments": "{}"}}]}
@@ -227,9 +228,9 @@ def test_compaction_starts_before_the_output_reserve_is_touched(
         messages.append({"role": "tool", "tool_call_id": f"c{i}", "content": big})
     messages.append({"role": "assistant", "content": "ok"})
     before = agent.token_budget.estimate(model=model.name, messages=messages)
-    # Below the old trigger (65% of the full window) but above 65% of the
-    # prompt budget (window minus reserve): elision must already run.
-    assert int(prompt_budget(32768) * 0.65) < before < int(32768 * 0.65)
+    # Below the old trigger (65% of the full window) but above the share of
+    # the prompt budget (window minus reserve): elision must already run.
+    assert int(prompt_budget(32768) * ELIDE_FRACTION) < before < int(32768 * 0.65)
     fitted, notices = agent._fit_context(messages, tool_schemas=None, model=model, model_name=model.name)
     assert any("elided" in n for n in notices)
     assert agent.token_budget.estimate(model=model.name, messages=fitted) < before

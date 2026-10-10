@@ -128,9 +128,10 @@ TOOL_RESULT_MAX_CHARS = 12_000
 _TOOL_RESULT_CHARS_PER_CTX_TOKEN = 0.375
 _TOOL_RESULT_MAX_CHARS_CEILING = 48_000
 # Start eliding old tool output / big tool-call arguments above this share
-# of the prompt budget (window minus the output reserve); the LLM summary
-# (needs_summary, 0.85) is the second, more expensive line of defence.
-ELIDE_FRACTION = 0.65
+# of the prompt budget (window minus the output reserve: ~18k tokens of a
+# 32k window); the LLM summary (needs_summary, 0.85) is the second, more
+# expensive line of defence.
+ELIDE_FRACTION = 0.75
 ELIDE_KEEP_LAST_TOOL_RESULTS = 4
 _ELIDE_MIN_CHARS = 600
 _ELIDE_ARG_MIN_CHARS = 400

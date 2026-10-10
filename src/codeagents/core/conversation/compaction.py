@@ -5,7 +5,7 @@ their PDF text had been elided from the 32k context before it wrote the
 report. Compaction now loses less:
 
 * **Spill files.** Before a long tool result is cut (at execution, past the
-  per-result cap) or stubbed (older results, past 65% of the prompt
+  per-result cap) or stubbed (older results, past 75% of the prompt
   budget), its full text is written to
   ``<workspace>/.codeagents/spill/<chat_id>/<tool_call_id>.txt`` in a
   line-pageable form; the prompt keeps a short head and a pointer the
