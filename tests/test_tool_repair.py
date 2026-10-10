@@ -75,8 +75,8 @@ def test_aliases_types_and_empty_extras_are_fixed(tools) -> None:
     )
     assert args == {"path": "a.txt", "offset": 10, "limit": 20}
 
-    args, _ = coerce_arguments(tools.get("ls"), {"path": ".", "all": "true"})
-    assert args["all"] is True
+    args, _ = coerce_arguments(tools.get("ls"), {"path": ".", "all": "true", "long": 0})
+    assert args["all"] is True and args["long"] is False
 
     edits = [{"line": 1, "old_lines": ["a"], "new_lines": ["b"]}]
     args, _ = coerce_arguments(tools.get("edit_file"), {"path": "a", "edits": json.dumps(edits)})
@@ -102,6 +102,8 @@ def test_schema_problems_and_example_calls(tools) -> None:
     assert schema_problems(tools.get("read_file"), {"path": "a", "limit": "x"})[1] == [
         "limit: expected integer, got str"
     ]
+    # An empty string is a value (an empty __init__.py), not a missing one.
+    assert schema_problems(tools.get("write_file"), {"path": "pkg/__init__.py", "content": ""}) == ([], [])
     # The example closest to what the model tried.
     assert example_call(edit, {"path": "a", "old_text": "x"}).startswith(
         'edit_file {"path":"README.md","old_text"'

@@ -163,6 +163,8 @@ def _coerce(value: Any, typ: Any) -> Any:
     elif typ == "boolean":
         if isinstance(value, str) and value.strip().lower() in {"true", "false"}:
             return value.strip().lower() == "true"
+        if isinstance(value, int) and not isinstance(value, bool) and value in (0, 1):
+            return bool(value)
     elif typ == "string":
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return str(value)
@@ -189,7 +191,8 @@ _TYPE_CHECKS: dict[str, Any] = {
 def schema_problems(spec: ToolSpec, args: dict[str, Any]) -> tuple[list[str], list[str]]:
     """``(missing required parameters, "param: expected type" mismatches)``."""
     types, required = tool_parameters(spec)
-    missing = [name for name in required if args.get(name) in (None, "")]
+    # Absent only: "" can be meant (write_file of an empty __init__.py).
+    missing = [name for name in required if args.get(name) is None]
     wrong = [
         f"{key}: expected {types[key]}, got {type(value).__name__}"
         for key, value in args.items()
