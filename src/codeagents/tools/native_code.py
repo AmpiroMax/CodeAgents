@@ -777,10 +777,12 @@ def register_code_tools(
                 "Run a bash command in the current directory and return exit_code, stdout, "
                 "stderr and the resulting cwd. `cd` inside the command persists for later "
                 "calls, like a terminal. Use it to build, run tests, run scripts, check "
-                "syntax (node --check, python -m py_compile), git, etc. Long-running "
-                "servers are killed at the timeout, so don't start them in the foreground. "
+                "syntax (node --check, python -m py_compile), git, etc. Foreground commands "
+                "are killed at the timeout: start servers and watchers with background=true "
+                "(returns a process id; manage it with the process tool). "
                 "Commands containing `rm` are refused — use the rm tool. "
-                'Example: bash {"command": "node --check game.js && ls -la"}'
+                'Example: bash {"command": "node --check game.js && ls -la"}\n'
+                'Example: bash {"command": "python3 -m http.server 8000", "background": true}'
             ),
             params=(
                 ParamSpec(name="command", description="Bash command line to execute."),
@@ -793,6 +795,12 @@ def register_code_tools(
                 ParamSpec(
                     name="cwd",
                     description="Directory to run in (default: current directory).",
+                    required=False,
+                ),
+                ParamSpec(
+                    name="background",
+                    type="boolean",
+                    description="Run in the background (dev servers); output goes to a log file.",
                     required=False,
                 ),
             ),

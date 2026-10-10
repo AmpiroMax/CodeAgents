@@ -1,0 +1,20 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Hangs</title></head>
+<body>
+<canvas id="game" width="200" height="120"></canvas>
+<script>
+const ctx = document.getElementById("game").getContext("2d");
+let y = 0;
+function canMove() { return true; }
+function hardDrop() {
+  while (canMove()) { y += 1; }
+}
+addEventListener("keydown", (e) => { if (e.key === " ") hardDrop(); });
+ctx.fillStyle = "#08f";
+ctx.fillRect(0, 0, 200, 120);
+ctx.fillStyle = "#fc0";
+ctx.fillRect(90, 10, 20, 20);
+</script>
+</body>
+</html>

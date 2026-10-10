@@ -1,0 +1,26 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Good game</title></head>
+<body style="background:#222">
+<canvas id="game" width="200" height="120"></canvas>
+<script>
+const ctx = document.getElementById("game").getContext("2d");
+const state = { x: 20, score: 0 };
+addEventListener("keydown", (e) => {
+  if (e.key === "ArrowRight") state.x += 20;
+  if (e.key === "ArrowLeft") state.x -= 20;
+  if (e.key === " ") state.score += 1;
+});
+function draw() {
+  ctx.fillStyle = "#000";
+  ctx.fillRect(0, 0, 200, 120);
+  ctx.fillStyle = "#e33";
+  ctx.fillRect(state.x, 50, 20, 20);
+  ctx.fillStyle = "#fff";
+  ctx.fillText("Score: " + state.score, 8, 14);
+}
+setInterval(draw, 50);
+draw();
+</script>
+</body>
+</html>

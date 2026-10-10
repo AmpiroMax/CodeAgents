@@ -377,6 +377,11 @@ def dangerous_shell(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any
             ),
             "command": command,
         }
+    if str(args.get("background", "")).lower() == "true":
+        from codeagents.tools.processes import start_background
+
+        cwd = _command_cwd(workspace, args.get("cwd"))
+        return start_background(workspace, ["/bin/bash", "-c", command], command=command, cwd=cwd)
     # Report the shell's final directory so `cd` inside a command persists
     # across calls, like an interactive terminal.
     wrapped = (

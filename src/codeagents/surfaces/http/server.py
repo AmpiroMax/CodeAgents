@@ -57,6 +57,7 @@ from codeagents.observability.resource_metrics import collect_resource_snapshot
 from codeagents.core.runtime.openai_client import RuntimeErrorWithHint
 from codeagents.core.stream_events import StreamErrorEvent, stream_event_to_json
 from codeagents.core.schemas import BatchInferenceRequest, Chat, InferenceRequest
+from codeagents.tools.processes import kill_all_processes, kill_chat_processes
 
 
 def _agent_for(workspace: Path, chat_id: str) -> AgentCore:
@@ -1357,6 +1358,7 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError("Missing chat id in path")
                 # Stop a run first; its final flush skips deleted chats.
                 self._runs().cancel(validate_chat_id(chat_id))
+                kill_chat_processes(chat_id)
                 removed = self.chat_store.delete(chat_id)
                 if not removed:
                     self._send_json({"error": "chat_not_found"}, status=HTTPStatus.NOT_FOUND)
@@ -1710,6 +1712,7 @@ def serve(
     finally:
         # Cancel in-flight runs so their final flush lands on disk.
         Handler.run_manager.shutdown(timeout=3.0)
+        kill_all_processes()
         set_session_host(None)
         server.server_close()
         signal.signal(signal.SIGINT, previous_sigint)
