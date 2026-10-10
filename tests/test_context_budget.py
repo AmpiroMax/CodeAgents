@@ -107,6 +107,10 @@ def test_auto_bumped_windows_are_lowered_but_hand_set_ones_kept(params_dir: Path
     _write_params(params_dir, "big:1b", 131072)
     params_mod.ensure_for_models(["big:1b"])
     assert configured_num_ctx("big:1b") == 131072
+    # A plain 8192 is a deliberate window (FIM, embeddings), never bumped.
+    _write_params(params_dir, "qwen2.5-coder:1.5b-base", 8192)
+    params_mod.ensure_for_models(["qwen2.5-coder:1.5b-base"])
+    assert configured_num_ctx("qwen2.5-coder:1.5b-base") == 8192
 
 
 def test_local_profiles_take_their_window_from_params(

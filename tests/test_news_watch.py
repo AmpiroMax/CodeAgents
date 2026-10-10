@@ -73,7 +73,7 @@ def test_shipped_configs_load() -> None:
     jobs = {j.name: j for j in load_jobs(PROJECT_ROOT / "registry" / "jobs.toml")}
     assert jobs["news-fetch"].schedule.every == 1800
     assert jobs["news-digest-daily"].schedule.cron.expr == "30 7 * * *"
-    assert jobs["nightly-regression"].enabled is False
+    assert jobs["nightly-regression"].enabled is True
     assert jobs["nightly-regression"].command == "codeagents bench nightly"
 
 

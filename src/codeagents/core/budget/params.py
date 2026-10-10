@@ -320,24 +320,18 @@ _AUTO_BUMPED_RE = re.compile(r"^num_ctx = (\d+)\s*# auto-bumped from 8192 to fam
 
 
 def _migrate_legacy_num_ctx(model_name: str, path: Path) -> None:
-    """Bump ``num_ctx`` from the legacy 8192 default to the family
-    default if (and only if) the file still contains the legacy value.
+    """Lower ``num_ctx`` values an earlier version auto-bumped.
 
-    Earlier versions bumped it to the family's full native window (128k–
-    256k); that was harmless while Ollama's /v1 ignored ``num_ctx``, but the
-    native adapter allocates it. Such auto-bumped values are lowered to
-    :data:`DEFAULT_LOCAL_NUM_CTX`; hand-set values are never touched.
+    Earlier versions bumped the legacy 8192 default to the family's full
+    native window (128k–256k); that was harmless while Ollama's /v1 ignored
+    ``num_ctx``, but the native adapter allocates it. Such auto-bumped values
+    are lowered to :data:`DEFAULT_LOCAL_NUM_CTX`. A plain ``num_ctx = 8192``
+    is left alone: it is now a deliberate choice (the FIM and embedding
+    models), not a leftover default.
     """
 
     if not path.exists():
         return
-    try:
-        with path.open("rb") as fh:
-            raw = tomllib.load(fh)
-    except Exception:
-        return
-    gen = raw.get("generation", raw) if isinstance(raw, dict) else {}
-    current = gen.get("num_ctx") if isinstance(gen, dict) else None
     text = path.read_text(encoding="utf-8")
     bumped = _AUTO_BUMPED_RE.search(text)
     if bumped and int(bumped.group(1)) > DEFAULT_LOCAL_NUM_CTX:
@@ -348,18 +342,6 @@ def _migrate_legacy_num_ctx(model_name: str, path: Path) -> None:
         )
         path.write_text(new_text, encoding="utf-8")
         return
-    if current != 8192:
-        return  # custom value or already migrated
-    target = _default_num_ctx_for(model_name, fallback=8192)
-    if target <= 8192:
-        return
-    new_text = text.replace(
-        f"num_ctx = 8192",
-        f"num_ctx = {target}  # auto-bumped from 8192 to family default",
-        1,
-    )
-    if new_text != text:
-        path.write_text(new_text, encoding="utf-8")
 
 
 __all__ = [
