@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import gzip
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -26,9 +27,11 @@ from typing import Any
 
 from bs4 import BeautifulSoup
 
+from codeagents.core.secrets import resolve_secret_ref
 from codeagents.core.workspace import Workspace, WorkspaceError
 
 
+logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _LOCAL_CONFIG_CACHE: dict[str, Any] | None = None
 _GIGACHAT_TOKEN_CACHE: dict[str, Any] = {}
@@ -91,10 +94,28 @@ def _http_request_bytes(
         },
         method=method,
     )
+    if not verify_ssl_certs:
+        _warn_unverified_tls(url)
     context = None if verify_ssl_certs else ssl._create_unverified_context()
     with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
         data = response.read()
         return response.status, response.headers, data
+
+
+_UNVERIFIED_TLS_WARNED: set[str] = set()
+
+
+def _warn_unverified_tls(url: str) -> None:
+    """Log once per host that TLS certificates are not checked for it."""
+    host = urllib.parse.urlparse(url).hostname or url
+    if host in _UNVERIFIED_TLS_WARNED:
+        return
+    _UNVERIFIED_TLS_WARNED.add(host)
+    logger.warning(
+        "TLS certificate verification is OFF for %s (verify_ssl_certs = false in "
+        "config/local.toml); traffic to it can be intercepted.",
+        host,
+    )
 
 
 def _http_post_text(
@@ -233,7 +254,10 @@ def _deep_merge(target: dict[str, Any], source: dict[str, Any]) -> None:
 def _config_value(section: str, key: str, *env_names: str) -> str | None:
     value = _local_config().get(section, {}).get(key)
     if value is not None and value != "":
-        return str(value)
+        # ``keychain:<service>/<account>`` values are looked up in the Keychain.
+        resolved = resolve_secret_ref(str(value))
+        if resolved:
+            return resolved
     for env_name in env_names:
         env_value = os.getenv(env_name)
         if env_value:

@@ -34,14 +34,14 @@ from pathlib import Path
 # any system Python, even outside the project venv. The chats-dir resolution
 # is duplicated from ``codeagents.chat_store.default_chats_dir`` — keep them in
 # sync if that logic ever changes.
-HARDCODED_CHATS_DIR = Path("/Users/ampiro/programs/CodeAgents/.codeagents/chats")
+DEFAULT_CHATS_DIR = Path(__file__).resolve().parents[1] / ".codeagents" / "chats"
 
 
 def default_chats_dir() -> Path:
     raw = os.environ.get("CODEAGENTS_CHATS_DIR", "").strip()
     if raw:
         return Path(raw).expanduser().resolve()
-    return HARDCODED_CHATS_DIR.resolve()
+    return DEFAULT_CHATS_DIR.resolve()
 
 
 def _legacy_plans_dir(chats_dir: Path) -> Path:

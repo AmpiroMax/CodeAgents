@@ -141,6 +141,30 @@ def main() -> None:
         help="Model profile keys to benchmark.",
     )
 
+    secrets_parser = subparsers.add_parser(
+        "secrets", help="Manage API keys (move them into the macOS Keychain)."
+    )
+    secrets_sub = secrets_parser.add_subparsers(dest="secrets_command", required=True)
+    migrate_parser = secrets_sub.add_parser(
+        "migrate",
+        help=(
+            "Move plaintext keys from config/local.toml into the Keychain and replace "
+            "them with keychain:<service>/<account> references."
+        ),
+    )
+    migrate_parser.add_argument(
+        "--dry-run", action="store_true", help="Only list what would be moved."
+    )
+    migrate_parser.add_argument(
+        "--config",
+        type=Path,
+        default=PROJECT_ROOT / "config" / "local.toml",
+        help="Config file to migrate (default: config/local.toml).",
+    )
+    migrate_parser.add_argument(
+        "--service", default="codeagents", help="Keychain service name (default: codeagents)."
+    )
+
     args = parser.parse_args()
 
     if args.command == "models":
@@ -210,6 +234,43 @@ def main() -> None:
         print(json.dumps(InferenceLogger().tail(args.limit), ensure_ascii=False, indent=2))
     elif args.command == "benchmark":
         benchmark(Path(args.evals), model_keys=args.models)
+    elif args.command == "secrets" and args.secrets_command == "migrate":
+        sys.exit(secrets_migrate(args.config, service=args.service, dry_run=args.dry_run))
+
+
+def secrets_migrate(path: Path, *, service: str, dry_run: bool) -> int:
+    from codeagents.core.secret_migration import migrate_secrets
+
+    if sys.platform != "darwin" and not dry_run:
+        print("The macOS Keychain is not available on this platform.", file=sys.stderr)
+        return 1
+    try:
+        report = migrate_secrets(path, service=service, dry_run=dry_run)
+    except (OSError, ValueError) as exc:
+        print(f"secrets migrate: {exc}", file=sys.stderr)
+        return 1
+    print(f"Config: {report.path}")
+    if report.already_refs:
+        print("Already in the Keychain: " + ", ".join(report.already_refs))
+    if not report.planned:
+        print("No plaintext keys found.")
+    elif dry_run:
+        print(f"Would move {len(report.planned)} key(s) to Keychain service '{service}':")
+        for entry in report.planned:
+            print(f"  {entry.account}  ->  keychain:{service}/{entry.account}")
+        print("Run again without --dry-run to apply.")
+    else:
+        for name in report.migrated:
+            print(f"  moved {name}")
+        for name, reason in report.failed:
+            print(f"  NOT moved {name}: {reason}", file=sys.stderr)
+    for name in report.insecure_tls:
+        print(
+            f"Warning: {name} = false disables TLS certificate checks; prefer adding the "
+            "corporate CA to the system trust store.",
+            file=sys.stderr,
+        )
+    return 1 if report.failed else 0
 
 
 def list_models() -> None:

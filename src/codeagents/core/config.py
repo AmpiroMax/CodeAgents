@@ -79,10 +79,15 @@ class ProviderConfig:
         )
 
     def resolve_api_key(self) -> str | None:
-        from codeagents.core.secrets import read_env_secret, read_keychain_secret
+        from codeagents.core.secrets import (
+            read_env_secret,
+            read_keychain_secret,
+            resolve_secret_ref,
+        )
 
         if self.api_key:
-            return self.api_key
+            # ``api_key = "keychain:<service>/<account>"`` is a reference.
+            return resolve_secret_ref(self.api_key)
         value = read_env_secret(self.api_key_env)
         if value:
             return value
@@ -96,7 +101,9 @@ class ProviderConfig:
         if self.api_key_env:
             return f"env:{self.api_key_env}"
         if self.api_key:
-            return "inline"
+            from codeagents.core.secrets import parse_keychain_ref
+
+            return "keychain" if parse_keychain_ref(self.api_key) else "inline"
         if self.api_key_keychain:
             return "keychain"
         return "none"
