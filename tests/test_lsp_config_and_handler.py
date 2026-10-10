@@ -39,19 +39,20 @@ args = ["-v"]
     assert rows[1].enabled is False
 
 
-def test_load_lsp_servers_for_project_merges(tmp_path: Path) -> None:
-    """``registry/lsp.toml`` overrides ``config/lsp.toml`` by entry name."""
+def test_load_lsp_servers_for_project_reads_registry_only(tmp_path: Path) -> None:
+    """Only ``registry/lsp.toml`` counts; the legacy ``config/lsp.toml`` is gone."""
     (tmp_path / "config").mkdir()
     (tmp_path / "registry").mkdir()
     (tmp_path / "config" / "lsp.toml").write_text(
-        '[servers.shared]\nenabled = false\ncommand = "old"\nargs = []\n',
+        '[servers.legacy]\nenabled = true\ncommand = "old"\nargs = []\n',
         encoding="utf-8",
     )
     (tmp_path / "registry" / "lsp.toml").write_text(
-        '[servers.shared]\nenabled = true\ncommand = "new"\nargs = ["--stdio"]\n',
+        '[servers.shared]\nenabled = true\ncommand = "pyright-langserver"\nargs = ["--stdio"]\n',
         encoding="utf-8",
     )
     rows = load_lsp_servers_for_project(tmp_path)
-    by_name = {r.name: r for r in rows}
-    assert by_name["shared"].command == "new"
-    assert by_name["shared"].enabled is True
+    assert [r.name for r in rows] == ["shared"]
+    assert rows[0].enabled is True
+    # No ``languages`` given: guessed from the command.
+    assert rows[0].languages == ("python",)

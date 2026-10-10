@@ -11,8 +11,8 @@ Contents:
   in-process queue ``_PENDING_DECISIONS`` — bridge between the HTTP
   ``/confirm`` endpoint and the agent's tool-call loop.
 * :class:`ToolCallResult` — return type of ``AgentCore.call_tool``.
-* :func:`allowed_permissions_for_mode` — convenience wrapper kept for
-  the legacy import path ``codeagents.agent._allowed_permissions_for_mode``.
+* :func:`allowed_permissions_for_mode` — thin wrapper over
+  :func:`codeagents.core.modes.allowed_permissions_for`.
 * :data:`RESEARCH_STAGE_BY_TOOL` — mapping used to tag streaming events
   emitted while research tools execute.
 * :data:`CODING_TASKS` — task labels that should route to a coding-tuned
@@ -71,8 +71,6 @@ class ToolCallResult:
 
 # Maps research tool names to a stream "stage" tag (Phase 2.B.3).
 RESEARCH_STAGE_BY_TOOL: dict[str, str] = {
-    "clarify_research": "clarify_ready",
-    "submit_clarify_answers": "clarify_answered",
     "plan_research": "plan_ready",
     "expand_query": "queries_ready",
     "extract_facts": "facts_extracted",
