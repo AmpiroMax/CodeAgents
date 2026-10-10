@@ -253,8 +253,8 @@ Prompts are cached per process; restart the server after editing.
 Run from the repo root.
 
 ```bash
-# Run the test suite (one pre-existing eval test is deselected).
-python -m pytest -q --deselect tests/test_evals_manifest.py
+# Run the test suite.
+python -m pytest -q
 
 # A single file or test:
 python -m pytest -q tests/test_web_tools.py

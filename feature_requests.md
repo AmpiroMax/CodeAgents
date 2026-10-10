@@ -27,7 +27,7 @@
 Пачка фичреквестов 3
 Сделано: да
 
-[+] 1) `registry/system_prompts.json` + `system_prompts.py` резолвят addendum под (model, mode). `registry/model_params/<model>.toml` для параметров генерации.
+[+] 1) Промпты режимов: `registry/prompts/modes/<mode>.json` — `default` плюс короткие приписки моделей в `models` (резолвер `core/modes/prompts.py`). `registry/model_params/<model>.toml` для параметров генерации.
 
 Пачка фичреквестов 4.1
 Сделано: частично (Phase 1 закрыл foundation; авто-RAG в контекст — Phase 2)
@@ -85,19 +85,18 @@
 
 ## Pack 7 — slim tool surface  [+]
 
-- Видимых модели тулов: **19** (~3.7k tokens) вместо 30+ (~7.5k tokens).
-- Активные: `read_file`, `write_file`, `edit_file`, `glob_files`, `grep`, `ls`,
-  `pwd`, `rm`, `bash`, `web_search`, `web_fetch`, `cd`, `change_workspace`,
-  `create_plan`, `patch_plan`, `mark_step`, `list_plans`, `search_code`,
-  `recall_chat`.
-- Скрытые (`enabled=False`, остаются доступны через прямой API/тесты):
-  `cat`, `head`, `tail`, `wc`, `mkdir`, `mv`, `create_file`, `list_directory`,
-  `search`, `propose_patch`, `safe_shell`, `shell` (alias bash), `run_python`,
-  `python_module`, `flake8`, `pip_install`, `conda_*`, `git_diff`, `git_status`,
-  `run_tests`, `curl`, `docs_search`.
+- Модель видит только инструменты из белого списка своего режима
+  (`_MODE_TOOLS` в `src/codeagents/core/modes/__init__.py`).
+- 26 бывших скрытых алиасов (`cat`, `head`, `tail`, `wc`, `mkdir`, `mv`,
+  `create_file`, `list_directory`, `search`, `propose_patch`, `safe_shell`,
+  `shell`, `run_python`, `python_module`, `flake8`, `pip_install`, `conda_*`,
+  `git_diff`, `git_status`, `run_tests`, `curl`, `docs_search`) удалены
+  совсем (октябрь 2026): их покрывают `bash`, `read_file`, `write_file`,
+  `web_fetch` и `web_search`.
 - `bash` принимает любые команды, кроме содержащих `rm` — удаления только
   через отдельный `rm`-тул с явным подтверждением.
-- Описания тулов в `config/tools.toml` сжаты до 1–3 строк + 1–2 примеров.
+- Описания тулов — только в `src/codeagents/tools/_native_specs.py`
+  (1–3 строки + 1–2 примера).
 
 ## Phase 2 эпики (предложение)
 

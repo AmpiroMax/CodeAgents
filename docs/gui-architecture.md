@@ -17,9 +17,9 @@ at `/ui/` by `codeagents serve --gui-dir ...` and bundled into
 | `thirdparty/claude-code-source/ink.ts` | Single render/provider entry point | [`gui/src/components/AppProviders.tsx`](../gui/src/components/AppProviders.tsx) |
 | `thirdparty/claude-code-source/components/design-system/ThemeProvider.tsx` | saved theme, preview, `auto` resolution | [`gui/src/design-system/ThemeProvider.tsx`](../gui/src/design-system/ThemeProvider.tsx) |
 | `thirdparty/claude-code-source/components/AgentProgressLine.tsx` | compact tool/agent progress line with glyph hierarchy | [`gui/src/components/ChatTimeline.tsx`](../gui/src/components/ChatTimeline.tsx) (`ToolCard`) |
-| `thirdparty/claude-code-source/components/BashModeProgress.tsx` | command/progress/output split | [`gui/src/components/TerminalPanel.tsx`](../gui/src/components/TerminalPanel.tsx) + tool cards |
+| `thirdparty/claude-code-source/components/BashModeProgress.tsx` | command/progress/output split | tool cards and inline terminal blocks in [`gui/src/components/ChatTimeline.tsx`](../gui/src/components/ChatTimeline.tsx) |
 | `thirdparty/claude-code-source/components/FileEditToolDiff.tsx` | framed lazy diff preview | [`gui/src/lib/timeline.ts`](../gui/src/lib/timeline.ts) (`extractDiffSummary`) + timeline diff cards |
-| `thirdparty/opencode/packages/app/src/pages/layout.tsx` | sidebar + persisted session layout | [`gui/src/components/SessionSidebar.tsx`](../gui/src/components/SessionSidebar.tsx), [`gui/src/hooks/usePersistentState.ts`](../gui/src/hooks/usePersistentState.ts) |
+| `thirdparty/opencode/packages/app/src/pages/layout.tsx` | sidebar + persisted session layout | [`gui/src/components/Sidebar.tsx`](../gui/src/components/Sidebar.tsx), [`gui/src/hooks/usePersistentState.ts`](../gui/src/hooks/usePersistentState.ts) |
 | `thirdparty/opencode/packages/app/src/pages/session.tsx` | session timeline + composer | [`gui/src/App.tsx`](../gui/src/App.tsx), [`gui/src/components/Composer.tsx`](../gui/src/components/Composer.tsx) |
 | OpenCode `Tab` mode toggle and `Cmd+K` palette | Tab cycles agent/plan/ask, palette as the only chrome | [`gui/src/App.tsx`](../gui/src/App.tsx), [`gui/src/components/CommandPalette.tsx`](../gui/src/components/CommandPalette.tsx) |
 | OpenCode bottom status row | streaming progress bar + context-window readout | [`gui/src/components/StatusBar.tsx`](../gui/src/components/StatusBar.tsx) |
@@ -35,7 +35,7 @@ composer plus a thin status bar.
 flowchart TB
   DesktopShell["CodeAgents.app or browser"] --> WebUi["React SPA at /ui/"]
   WebUi --> Providers["AppProviders and ThemeProvider"]
-  Providers --> Layout["SessionSidebar + SessionHeader"]
+  Providers --> Layout["Sidebar + ChatHeader"]
   Layout --> Timeline["Claude-like timeline"]
   Timeline --> Messages["messages and thinking"]
   Timeline --> ToolCards["tool cards and permission dialog"]
@@ -60,7 +60,7 @@ flowchart TB
 ### Workspace Defaulting
 
 The composer never asks for a path. The browser sends an empty `workspace` and
-[`src/codeagents/server.py`](../src/codeagents/server.py)'s `/chat/stream`
+[`src/codeagents/surfaces/http/server.py`](../src/codeagents/surfaces/http/server.py)'s `/chat/stream`
 handler falls back to `Path.home()`. The agent itself navigates via tools when
 the user instructs it where to work.
 
@@ -83,7 +83,7 @@ timeline items:
 - `tool_call_start` / `tool_call_delta` / `tool_call` / `tool_result` → one
   `ToolCard`
 - `tool_pending` → permission card + dialog using `POST /chat/confirm`
-- `terminal_output` → inline terminal block + bottom terminal panel
+- `terminal_output` → inline terminal block
 - `notice`, `model_info`, `done`, `error` → timeline status rows
 - `context_usage` (added) → not appended; routed via `contextUsageFromRow()`
   into the bottom `StatusBar` (`prompt_tokens` / `total_tokens` /
