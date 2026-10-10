@@ -55,6 +55,15 @@ TIGHT_SHARE = 0.85
 # is unknown: llama3-8B ≈ 128 KiB/token, qwen2.5-32B ≈ 256 KiB/token.
 _KV_PER_TOKEN_PER_SQRT_B = 42 * 1024
 _DEFAULT_NUM_CTX = 8192
+# Sliding-window models whose GGUF has no per-layer pattern: every N-th
+# layer attends to the whole context, the others only to the window.
+_SWA_EVERY = {"gpt-oss": 2, "gemma2": 2, "gemma3": 6}
+# Families where most layers are recurrent (no KV cache) — MLX builds of
+# them report no attention metadata, so the fallback divides by 4.
+_HYBRID_FAMILIES = (
+    "qwen3_5", "qwen3next", "qwen3_next", "nemotron_h", "granitehybrid", "lfm2", "jamba",
+    "falcon_h1", "mamba", "rwkv",
+)
 
 # Model names Ollama accepts: ``name[:tag]``, ``user/name:tag``,
 # ``hf.co/org/repo:quant``. No whitespace, no ``..``.
@@ -118,20 +127,30 @@ def ollama_models_dir() -> Path:
 
 @dataclass(frozen=True)
 class KvShape:
-    """What the KV cache size depends on: K+V elements cached per token."""
+    """What the KV cache size depends on, in K+V elements cached per token:
+    layers attending to the whole context, and sliding-window layers that
+    keep only the last ``window`` tokens."""
 
-    elems_per_token: int  # sum over layers of kv_heads * (key_length + value_length)
-    layers: int
-    source: str  # "model_info" | "estimate"
+    full_elems: int
+    window_elems: int = 0
+    window: int = 0
+    layers: int = 0
+    source: str = "model_info"  # "model_info" | "estimate"
 
-    def bytes_per_token(self, bytes_per_elem: float) -> float:
-        return self.elems_per_token * bytes_per_elem
+    def bytes_for(self, num_ctx: int, bytes_per_elem: float) -> int:
+        window_tokens = min(num_ctx, self.window) if self.window > 0 else num_ctx
+        return int((self.full_elems * num_ctx + self.window_elems * window_tokens) * bytes_per_elem)
 
 
 def kv_shape_from_model_info(info: dict[str, Any]) -> KvShape | None:
-    """Read ``<arch>.block_count`` / ``attention.head_count_kv`` / ``key_length``
-    from ``/api/show``'s ``model_info``. ``head_count_kv`` may be a per-layer
-    array (hybrid models: 0 for recurrent layers)."""
+    """Read the attention layout from ``/api/show``'s ``model_info``.
+
+    Per layer: ``head_count_kv`` (an array for hybrid models, 0 for
+    recurrent layers), key/value lengths (``*_swa`` variants for
+    sliding-window layers), and which layers use the sliding window
+    (``sliding_window_pattern``: per-layer booleans or "every N-th is
+    global"; known defaults per architecture otherwise).
+    """
     if not isinstance(info, dict):
         return None
     arch = info.get("general.architecture")
@@ -147,27 +166,43 @@ def kv_shape_from_model_info(info: dict[str, Any]) -> KvShape | None:
         return None
     raw_kv = info.get(f"{arch}.attention.head_count_kv")
     if isinstance(raw_kv, list):
-        kv_total = sum(int(v) for v in raw_kv if isinstance(v, (int, float)) and v > 0)
+        kv_heads = [int(v) if isinstance(v, (int, float)) and v > 0 else 0 for v in raw_kv][:layers]
+        kv_heads += [0] * (layers - len(kv_heads))
     elif isinstance(raw_kv, (int, float)) and raw_kv > 0:
-        kv_total = int(raw_kv) * layers
+        kv_heads = [int(raw_kv)] * layers
     else:
-        heads = info.get(f"{arch}.attention.head_count")
-        kv_total = int(heads) * layers if isinstance(heads, (int, float)) and heads > 0 else 0
-    if kv_total <= 0:
+        kv_heads = [num("attention.head_count") or 0] * layers
+    if sum(kv_heads) <= 0:
         return None
     key_len = num("attention.key_length")
-    value_len = num("attention.value_length")
     if not key_len:
-        embedding = num("embedding_length")
-        heads = info.get(f"{arch}.attention.head_count")
-        head_count = int(heads) if isinstance(heads, (int, float)) and heads > 0 else 0
-        if not embedding or not head_count:
+        embedding, heads = num("embedding_length"), num("attention.head_count")
+        if not embedding or not heads:
             return None
-        key_len = embedding // head_count
+        key_len = embedding // heads
+    value_len = num("attention.value_length") or key_len
+    key_swa = num("attention.key_length_swa") or key_len
+    value_swa = num("attention.value_length_swa") or value_len
+    window = num("attention.sliding_window") or 0
+    pattern = info.get(f"{arch}.attention.sliding_window_pattern")
+    every = pattern if isinstance(pattern, int) and pattern > 1 else _SWA_EVERY.get(arch, 0)
+
+    def sliding(layer: int) -> bool:
+        if not window:
+            return False
+        if isinstance(pattern, list):
+            return layer < len(pattern) and bool(pattern[layer])
+        # Unknown layout: count every layer as full (never under-estimate).
+        return bool(every) and (layer + 1) % every != 0
+
+    full = swa = 0
+    for layer, heads in enumerate(kv_heads):
+        if sliding(layer):
+            swa += heads * (key_swa + value_swa)
+        else:
+            full += heads * (key_len + value_len)
     return KvShape(
-        elems_per_token=kv_total * (key_len + (value_len or key_len)),
-        layers=layers,
-        source="model_info",
+        full_elems=full, window_elems=swa, window=window, layers=layers, source="model_info"
     )
 
 
@@ -191,10 +226,33 @@ def parameter_billions(parameter_size: Any, size_bytes: int = 0, quant: str = ""
     return 0.0
 
 
-def estimated_kv_shape(billions: float) -> KvShape:
-    """Rough per-token KV size for models whose architecture is unknown."""
-    per_token_f16 = _KV_PER_TOKEN_PER_SQRT_B * math.sqrt(max(billions, 0.1))
-    return KvShape(elems_per_token=max(1, int(per_token_f16 / 2)), layers=0, source="estimate")
+def estimated_kv_shape(
+    billions: float, info: dict[str, Any] | None = None, family: str = ""
+) -> KvShape:
+    """Rough KV size for models without attention metadata (MLX builds).
+
+    With ``block_count`` and ``embedding_length``: K+V of a 4:1 grouped-query
+    model (exact for llama3-8B, ~25% high for qwen2.5-32B); hybrid families
+    keep KV in ~1/4 of their layers, Gemma in ~1/6 (sliding window). Without
+    them: scaled from the parameter count.
+    """
+    arch = (info or {}).get("general.architecture")
+    layers = embedding = 0
+    if isinstance(arch, str) and arch:
+        raw_layers = (info or {}).get(f"{arch}.block_count")
+        raw_embedding = (info or {}).get(f"{arch}.embedding_length")
+        layers = int(raw_layers) if isinstance(raw_layers, (int, float)) else 0
+        embedding = int(raw_embedding) if isinstance(raw_embedding, (int, float)) else 0
+    if layers > 0 and embedding > 0:
+        elems = layers * embedding // 2
+    else:
+        elems = int(_KV_PER_TOKEN_PER_SQRT_B * math.sqrt(max(billions, 0.1)) / 2)
+    kind = f"{family} {arch or ''}".lower()
+    if any(name in kind for name in _HYBRID_FAMILIES):
+        elems //= 4
+    elif "gemma" in kind:
+        elems //= 6
+    return KvShape(full_elems=max(1, elems), layers=layers, source="estimate")
 
 
 def kv_bytes_per_elem() -> float:
@@ -444,7 +502,9 @@ class OllamaModelManager:
         quant = str(details.get("quantization_level") or "")
         info = self.model_info(name, str(tag.get("digest") or ""))
         shape = kv_shape_from_model_info(info) or estimated_kv_shape(
-            parameter_billions(details.get("parameter_size"), size, quant)
+            parameter_billions(details.get("parameter_size"), size, quant),
+            info,
+            str(details.get("family") or ""),
         )
         if num_ctx and num_ctx > 0:
             ctx, ctx_source = int(num_ctx), "override"
@@ -455,7 +515,7 @@ class OllamaModelManager:
         # Ollama never allocates more context than the model was trained on.
         if isinstance(max_ctx, int) and max_ctx > 0:
             ctx = min(ctx, max_ctx)
-        kv = int(shape.bytes_per_token(kv_bytes_per_elem()) * ctx)
+        kv = shape.bytes_for(ctx, kv_bytes_per_elem())
         total = size + kv + RUNTIME_OVERHEAD
         return {
             "name": name,

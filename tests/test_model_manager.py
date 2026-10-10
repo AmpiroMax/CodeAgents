@@ -153,7 +153,8 @@ def test_kv_shape_from_llama_model_info() -> None:
     shape = kv_shape_from_model_info(_llama_info())
     assert shape is not None and shape.source == "model_info"
     # 32 layers × 8 KV heads × (128 + 128) × 2 bytes = 128 KiB per token.
-    assert shape.bytes_per_token(2.0) == 131072
+    assert shape.bytes_for(1, 2.0) == 131072
+    assert shape.bytes_for(32768, 2.0) == 4 * GIB
 
 
 def test_kv_shape_per_layer_array_and_fallback_head_size() -> None:
@@ -163,7 +164,7 @@ def test_kv_shape_per_layer_array_and_fallback_head_size() -> None:
         "qwen3next.attention.head_count_kv": [0, 2, 0, 2],
         "qwen3next.attention.key_length": 256,
     }
-    assert kv_shape_from_model_info(hybrid).bytes_per_token(2.0) == 4 * 512 * 2  # type: ignore[union-attr]
+    assert kv_shape_from_model_info(hybrid).bytes_for(1, 2.0) == 4 * 512 * 2  # type: ignore[union-attr]
     no_key_len = {
         "general.architecture": "x",
         "x.block_count": 2,
@@ -172,8 +173,58 @@ def test_kv_shape_per_layer_array_and_fallback_head_size() -> None:
         "x.embedding_length": 1024,
     }
     # head size = 1024 / 8 = 128 → 2 layers × 4 heads × 256 elems
-    assert kv_shape_from_model_info(no_key_len).elems_per_token == 2048  # type: ignore[union-attr]
+    assert kv_shape_from_model_info(no_key_len).full_elems == 2048  # type: ignore[union-attr]
     assert kv_shape_from_model_info({}) is None
+
+
+def test_kv_shape_sliding_window_layers() -> None:
+    # gemma4:31b as Ollama reports it: 5 of every 6 layers use a 1024-token
+    # window with 16 KV heads of 256; the global ones 4 heads of 512.
+    pattern = [(i + 1) % 6 != 0 for i in range(60)]
+    gemma = {
+        "general.architecture": "gemma4",
+        "gemma4.block_count": 60,
+        "gemma4.attention.head_count": 32,
+        "gemma4.attention.head_count_kv": [16 if swa else 4 for swa in pattern],
+        "gemma4.attention.key_length": 512,
+        "gemma4.attention.value_length": 512,
+        "gemma4.attention.key_length_swa": 256,
+        "gemma4.attention.value_length_swa": 256,
+        "gemma4.attention.sliding_window": 1024,
+        "gemma4.attention.sliding_window_pattern": pattern,
+    }
+    shape = kv_shape_from_model_info(gemma)
+    assert shape is not None
+    assert shape.full_elems == 10 * 4 * 1024 and shape.window_elems == 50 * 16 * 512
+    at_32k = shape.bytes_for(32768, 2.0)
+    assert at_32k == (40960 * 32768 + 409600 * 1024) * 2  # ≈ 3.3 GiB, not 52
+    # gpt-oss: no pattern in the metadata; every other layer is global.
+    gpt_oss = {
+        "general.architecture": "gpt-oss",
+        "gpt-oss.block_count": 24,
+        "gpt-oss.attention.head_count_kv": 8,
+        "gpt-oss.attention.key_length": 64,
+        "gpt-oss.attention.value_length": 64,
+        "gpt-oss.attention.sliding_window": 128,
+    }
+    shape = kv_shape_from_model_info(gpt_oss)
+    assert shape.full_elems == shape.window_elems == 12 * 8 * 128  # type: ignore[union-attr]
+    # Unknown architecture with a window but no pattern: all layers count as full.
+    other = {**gpt_oss, "general.architecture": "x"}
+    other = {k.replace("gpt-oss.", "x."): v for k, v in other.items()}
+    assert kv_shape_from_model_info(other).window_elems == 0  # type: ignore[union-attr]
+
+
+def test_estimated_kv_shape_for_mlx_models() -> None:
+    from codeagents.core.runtime.model_manager import estimated_kv_shape
+
+    info = {"general.architecture": "qwen3_5", "qwen3_5.block_count": 64, "qwen3_5.embedding_length": 5120}
+    hybrid = estimated_kv_shape(27.4, info, "qwen3_5")
+    assert hybrid.source == "estimate" and hybrid.full_elems == 64 * 5120 // 2 // 4
+    dense = estimated_kv_shape(8.0, {"general.architecture": "llama", "llama.block_count": 32,
+                                     "llama.embedding_length": 4096})
+    assert dense.bytes_for(1, 2.0) == 131072  # matches llama3-8B
+    assert estimated_kv_shape(8.0).full_elems > 0  # no metadata at all
 
 
 def test_fit_labels() -> None:
