@@ -1,3 +1,5 @@
+mod auth;
+
 use std::{
     collections::BTreeMap,
     env,
@@ -1385,11 +1387,13 @@ fn install_model(key: &str) -> Result<()> {
 fn chat(host: &str, port: u16, task: &str, prompt: &str) -> Result<()> {
     let client = Client::builder().no_proxy().build()?;
     let url = format!("http://{host}:{port}/chat");
-    let response = client
-        .post(&url)
-        .json(&json!({ "task": task, "prompt": prompt }))
-        .send()
-        .with_context(|| format!("cannot reach {url} — {BACKEND_HINT}"))?;
+    let response = auth::authorize(
+        client
+            .post(&url)
+            .json(&json!({ "task": task, "prompt": prompt })),
+    )
+    .send()
+    .with_context(|| format!("cannot reach {url} — {BACKEND_HINT}"))?;
     let status = response.status();
     let text = response.text()?;
     if !status.is_success() {
