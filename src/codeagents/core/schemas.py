@@ -368,6 +368,11 @@ Message = Annotated[
     Field(discriminator="role"),
 ]
 
+# Replayed as the result of a tool call that never got one (the run was
+# stopped or killed while the tool ran); strict providers reject a history
+# with unanswered calls.
+INTERRUPTED_TOOL_RESULT = "(no result: run interrupted)"
+
 
 class Chat(BaseModel):
     id: str = ""
@@ -405,29 +410,67 @@ class Chat(BaseModel):
     def to_openai_messages(self) -> list[dict[str, Any]]:
         """Serialize for an OpenAI-compatible chat endpoint.
 
-        Tool results are re-linked to the preceding assistant's
-        ``tool_calls`` by position when their stored ids disagree (older
-        chats persisted hashed call ids), so every ``tool`` message points
-        at a call the model actually made.
+        Keeps the tool-call protocol valid for strict providers:
+
+        * Tool results are re-linked to the preceding assistant's
+          ``tool_calls`` by position when their stored ids disagree (older
+          chats persisted hashed call ids), so every ``tool`` message points
+          at a call the model actually made.
+        * Call ids are unique: an empty id or one already used earlier in
+          the chat (older chats hashed name+arguments, so a repeated
+          identical call reused its id) gets a fresh positional id.
+        * Every call is answered: calls left without a result (the run was
+          cancelled or killed mid-tool) get a stub result before the next
+          non-tool message and at the end of the list.
         """
         out: list[dict[str, Any]] = []
-        pending_ids: list[str] = []
-        for message in self.messages:
+        pending: list[str] = []  # calls of the last assistant still unanswered
+        aliases: dict[str, list[str]] = {}  # stored call id -> replayed ids
+        seen: set[str] = set()
+
+        def _answer_pending() -> None:
+            for call_id in pending:
+                out.append(
+                    {"role": "tool", "tool_call_id": call_id, "content": INTERRUPTED_TOOL_RESULT}
+                )
+            pending.clear()
+
+        for position, message in enumerate(self.messages):
+            if isinstance(message, FunctionMessage):
+                payload = message.to_openai()
+                stored = message.function_call_id or ""
+                call_id = next((a for a in aliases.get(stored, ()) if a in pending), "")
+                if not call_id and pending:
+                    call_id = pending[0]
+                if call_id:
+                    pending.remove(call_id)
+                else:
+                    call_id = stored
+                if call_id:
+                    payload = {"role": "tool", "tool_call_id": call_id, "content": message.text()}
+                out.append(payload)
+                continue
+            _answer_pending()
             if isinstance(message, UserMessage):
                 payload = message.to_openai(resolve_audio=self._resolve_audio)
             else:
                 payload = message.to_openai()
-            if payload.get("role") == "assistant":
-                pending_ids = [tc["id"] for tc in payload.get("tool_calls", [])]
-            elif isinstance(message, FunctionMessage):
-                call_id = message.function_call_id or ""
-                if call_id in pending_ids:
-                    pending_ids.remove(call_id)
-                elif pending_ids:
-                    call_id = pending_ids.pop(0)
-                if call_id:
-                    payload = {"role": "tool", "tool_call_id": call_id, "content": message.text()}
+            if isinstance(message, AssistantMessage):
+                aliases = {}
+                for k, call in enumerate(payload.get("tool_calls", [])):
+                    stored = call["id"]
+                    if not stored or stored in seen:
+                        fresh = f"call_m{position}_{k}"
+                        n = 0
+                        while fresh in seen:
+                            n += 1
+                            fresh = f"call_m{position}_{k}_{n}"
+                        call["id"] = fresh
+                    seen.add(call["id"])
+                    pending.append(call["id"])
+                    aliases.setdefault(stored, []).append(call["id"])
             out.append(payload)
+        _answer_pending()
         return out
 
     def _resolve_audio(self, content: AudioContent) -> str | None:
