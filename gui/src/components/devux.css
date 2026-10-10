@@ -237,6 +237,10 @@
 }
 
 /* ── page preview ─────────────────────────────────────────────────── */
+.icon-button.active {
+  background: var(--surface-2);
+  color: var(--text);
+}
 .preview-panel {
   display: flex;
   flex: 0 0 auto;
