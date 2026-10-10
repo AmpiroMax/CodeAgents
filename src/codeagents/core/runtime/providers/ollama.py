@@ -299,6 +299,38 @@ class OllamaNativeProvider(BaseProvider):
             yield usage
         yield {"type": "done"}
 
+    def complete_json(
+        self,
+        *,
+        model: ModelProfile,
+        messages: list[dict[str, Any]],
+        schema: dict[str, Any],
+        max_tokens: int = 2048,
+    ) -> str | None:
+        """Ollama structured output: ``format`` = the JSON schema."""
+        payload = self._build_payload(
+            model=model,
+            messages=messages,
+            temperature=0.0,
+            max_tokens=max_tokens,
+            reasoning_effort=None,
+            tool_schemas=None,
+        )
+        payload["stream"] = False
+        payload["format"] = schema
+        started = time.perf_counter()
+        try:
+            request = self._request(f"{self._root}/api/chat", payload)
+            timeout = float(self.quirks.get("request_timeout", 120))
+            with self.opener.open(request, timeout=timeout) as response:
+                raw = json.loads(response.read().decode("utf-8"))
+        except Exception as exc:
+            self._log(model=model.name, payload=payload, started=started, error=str(exc))
+            return None
+        self._log(model=model.name, payload=payload, started=started, response=raw)
+        content = (raw.get("message") or {}).get("content") if isinstance(raw, dict) else None
+        return content if isinstance(content, str) and content.strip() else None
+
     # Embeddings / discovery ────────────────────────────────────────────
 
     def embed(self, texts: list[str], *, model: str | None = None) -> list[list[float]]:

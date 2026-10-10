@@ -544,6 +544,22 @@ class BaseProvider:
             raw=result.raw,
         )
 
+    def complete_json(
+        self,
+        *,
+        model: ModelProfile,
+        messages: list[dict[str, Any]],
+        schema: dict[str, Any],
+        max_tokens: int = 2048,
+    ) -> str | None:
+        """One non-streaming reply constrained to the JSON ``schema``.
+
+        Used only to repair a broken tool call (never on normal turns, where
+        constrained decoding suppresses tool calls). None when the provider
+        cannot constrain output or the request fails.
+        """
+        return None
+
     def embed(self, texts: list[str], *, model: str | None = None) -> list[list[float]]:
         raise RuntimeErrorWithHint(
             f"Provider '{self.id}' ({self.kind}) does not serve embeddings; "

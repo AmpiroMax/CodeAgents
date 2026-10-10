@@ -36,6 +36,7 @@ from codeagents.core.permissions import (
     load_permission_policy,
 )
 from codeagents.core.runtime.providers import RoutedRuntime
+from codeagents.core.runtime.providers.base import OUTPUT_LIMIT_MESSAGE
 from codeagents.core.schemas import (
     Chat,
     FunctionParameter,
@@ -69,6 +70,16 @@ from codeagents.core.conversation.auto_recall import maybe_recall
 from codeagents.surfaces.mcp.bridge import register_mcp_tools
 from codeagents.core.modes import filter_for_mode
 from codeagents.core.conversation.loop_guard import LoopGuard
+from codeagents.core.conversation.tool_repair import (
+    REASK_MAX_CHARS,
+    coerce_arguments,
+    example_call,
+    parse_arguments,
+    reask_messages,
+    schema_problems,
+    tool_json_schema,
+    tool_parameters,
+)
 from codeagents.core.conversation.summarisation import collapse_messages, needs_summary
 from codeagents.core.budget.params import configured_output_cap, output_room, prompt_budget
 from codeagents.core.budget.token_counter import TokenBudget
@@ -606,11 +617,18 @@ class AgentCore:
                     # the persisted chat and the tool result all agree.
                     event["_id"] = f"call_{uuid.uuid4().hex[:16]}"
                     collected_tool_calls.append(event)
-                    yield StreamToolCallEvent(
-                        name=str(event.get("name", "")),
-                        arguments=str(event.get("arguments", "")),
-                        tool_call_id=str(event.get("_id", "")),
-                    )
+                    # Repair first, so the announced, persisted and executed
+                    # arguments are the same; unparsable ones are announced
+                    # after the re-ask below.
+                    repaired = self._repair_call_arguments(event)
+                    if repaired:
+                        yield StreamNoticeEvent(level="info", message=repaired)
+                    if not event.get("_unparsable"):
+                        yield StreamToolCallEvent(
+                            name=str(event.get("name", "")),
+                            arguments=str(event.get("arguments", "")),
+                            tool_call_id=str(event.get("_id", "")),
+                        )
                 elif etype == "tool_call_start":
                     yield StreamToolCallStartEvent(
                         index=int(event.get("index", 0)),
@@ -697,6 +715,7 @@ class AgentCore:
                     for call in recovered:
                         call["_id"] = f"call_{uuid.uuid4().hex[:16]}"
                         collected_tool_calls.append(call)
+                        self._repair_call_arguments(call)
                         yield StreamToolCallEvent(
                             name=call["name"],
                             arguments=call["arguments"],
@@ -704,6 +723,19 @@ class AgentCore:
                         )
                     # The JSON was the call, not prose for the transcript.
                     full_content = ""
+
+            # Arguments json_repair could not save: one schema-constrained
+            # re-ask per call (skipped when the reply was cut off — that
+            # would just regenerate a too-long body).
+            for call in collected_tool_calls:
+                if call.get("_unparsable"):
+                    if stream_error_msg != OUTPUT_LIMIT_MESSAGE:
+                        yield from self._reask_call_arguments(call, model=model)
+                    yield StreamToolCallEvent(
+                        name=str(call.get("name", "")),
+                        arguments=str(call.get("arguments", "")),
+                        tool_call_id=str(call["_id"]),
+                    )
 
             # Recover from runtime-level errors (most importantly HTTP 500
             # "model produced invalid JSON in a tool call") by feeding the
@@ -813,7 +845,7 @@ class AgentCore:
                 try:
                     args = _json.loads(tc["arguments"])
                 except (ValueError, TypeError):
-                    args = {}
+                    args = None  # rejected below with an example call
 
                 # Authorise at execution time, not only when listing tools:
                 # hidden or other-mode tools must not run just because the
@@ -842,7 +874,7 @@ class AgentCore:
                 confirm_warning = ""
                 try:
                     spec = self.tools.get(name)
-                    invalid_args = self._invalid_tool_arguments(name, args, spec)
+                    invalid_args = self._invalid_tool_arguments(name, args, spec, strict=True)
                     if invalid_args is not None:
                         result_text = _json.dumps(invalid_args, ensure_ascii=False)
                         stuck = yield from self._emit_tool_result(
@@ -1476,41 +1508,130 @@ class AgentCore:
         )
 
     def _invalid_tool_arguments(
-        self, tool_name: str, arguments: Any, spec: ToolSpec
+        self, tool_name: str, arguments: Any, spec: ToolSpec, *, strict: bool = False
     ) -> dict[str, Any] | None:
+        """Error payload for arguments that do not fit the tool, else None.
+
+        Every error carries a correct ``example`` call. ``strict`` (the
+        agent loop) also rejects missing required parameters and wrong
+        types before the tool runs; other callers keep the handlers' own
+        defaults.
+        """
+        types, _required = tool_parameters(spec)
+        allowed = set(types)
+        example = example_call(spec, arguments)
         if not isinstance(arguments, dict):
+            reason = (
+                "The arguments are not valid JSON."
+                if arguments is None
+                else "Tool arguments must be a JSON object."
+            )
             return {
                 "error": "invalid_tool_arguments",
                 "status": "rejected_invalid_arguments",
                 "tool": tool_name,
-                "reason": "Tool arguments must be a JSON object.",
-                "allowed_arguments": [param.name for param in spec.params],
+                "reason": reason,
+                "allowed_arguments": sorted(allowed),
+                "example": example,
                 "message_to_model": (
-                    f"Do not call {tool_name} with non-object arguments. "
-                    "Retry with a JSON object matching the tool schema."
+                    f"{reason} Retry {tool_name} with one JSON object matching the tool "
+                    f"schema, for example: {example}"
                 ),
             }
-        if spec.mcp_input_schema:
-            props = spec.mcp_input_schema.get("properties")
-            allowed = set(props.keys()) if isinstance(props, dict) else set()
-        else:
-            allowed = {param.name for param in spec.params}
         extra = sorted(key for key in arguments if key not in allowed)
-        if not extra:
+        if extra:
+            return {
+                "error": "invalid_tool_arguments",
+                "status": "rejected_invalid_arguments",
+                "tool": tool_name,
+                "reason": "The model passed unsupported extra arguments to the tool.",
+                "extra_arguments": extra,
+                "allowed_arguments": sorted(allowed),
+                "example": example,
+                "message_to_model": (
+                    f"Do not call {tool_name} with unsupported arguments: {', '.join(extra)}. "
+                    f"Allowed arguments are: {', '.join(sorted(allowed)) or '(none)'}. "
+                    f"Retry the tool call using only the declared schema fields, for "
+                    f"example: {example}"
+                ),
+            }
+        if not strict:
             return None
+        missing, wrong = schema_problems(spec, arguments)
+        if not missing and not wrong:
+            return None
+        problems = [f"missing required: {', '.join(missing)}"] if missing else []
+        problems += wrong
         return {
             "error": "invalid_tool_arguments",
             "status": "rejected_invalid_arguments",
             "tool": tool_name,
-            "reason": "The model passed unsupported extra arguments to the tool.",
-            "extra_arguments": extra,
-            "allowed_arguments": sorted(allowed),
+            "reason": "; ".join(problems),
+            "missing_arguments": missing,
+            "wrong_types": wrong,
+            "example": example,
             "message_to_model": (
-                f"Do not call {tool_name} with unsupported arguments: {', '.join(extra)}. "
-                f"Allowed arguments are: {', '.join(sorted(allowed)) or '(none)'}. "
-                "Retry the tool call using only the declared schema fields."
+                f"The {tool_name} call does not match its schema ({'; '.join(problems)}). "
+                f"Retry with all required arguments at the top level, for example: {example}"
             ),
         }
+
+    def _repair_call_arguments(self, call: dict[str, Any]) -> str:
+        """Repair a tool call's arguments in place (see tool_repair).
+
+        Sets ``call["_unparsable"]`` when no JSON could be recovered; returns
+        a notice naming the fixes, or "" when nothing changed.
+        """
+        name = str(call.get("name", ""))
+        raw = call.get("arguments")
+        args, repaired = parse_arguments(raw)
+        if args is None:
+            call["_unparsable"] = True
+            return ""
+        if not isinstance(raw, str) or not raw.strip():
+            call["arguments"] = json.dumps(args, ensure_ascii=False)  # "" → "{}"
+        fixes = ["fixed malformed JSON"] if repaired else []
+        if isinstance(args, dict):
+            try:
+                spec = self.tools.get(name)
+            except Exception:
+                spec = None
+            if spec is not None:
+                args, coerced = coerce_arguments(spec, args)
+                fixes += coerced
+        if not fixes:
+            return ""
+        call["arguments"] = json.dumps(args, ensure_ascii=False)
+        return f"Repaired {name} arguments: {', '.join(fixes)}."
+
+    def _reask_call_arguments(
+        self, call: dict[str, Any], *, model: Any
+    ) -> Generator[AgentStreamEvent, None, None]:
+        """One schema-constrained request for just this call's arguments."""
+        raw = call.get("arguments")
+        complete = getattr(self.runtime, "complete_json", None)
+        if complete is None or not isinstance(raw, str) or len(raw) > REASK_MAX_CHARS:
+            return
+        try:
+            spec = self.tools.get(str(call.get("name", "")))
+            text = complete(
+                model=model, messages=reask_messages(spec, raw), schema=tool_json_schema(spec)
+            )
+        except Exception:
+            return
+        args, _ = parse_arguments(text) if text else (None, False)
+        if not isinstance(args, dict):
+            return
+        args, _ = coerce_arguments(spec, args)
+        call["arguments"] = json.dumps(args, ensure_ascii=False)
+        call.pop("_unparsable", None)
+        yield StreamNoticeEvent(
+            level="info",
+            message=(
+                f"{spec.name} arguments were not valid JSON; re-asked the model for them "
+                "with the tool's schema enforced."
+            ),
+        )
 
     def _confirmation_requirements(
         self, tool_name: str, arguments: dict[str, Any], spec: ToolSpec

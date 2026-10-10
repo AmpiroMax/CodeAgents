@@ -388,6 +388,44 @@ class OpenAICompatProvider(BaseProvider):
 
         yield {"type": "done"}
 
+    def complete_json(
+        self,
+        *,
+        model: ModelProfile,
+        messages: list[dict[str, Any]],
+        schema: dict[str, Any],
+        max_tokens: int = 2048,
+    ) -> str | None:
+        """``response_format`` json_schema (Ollama /v1, llama-server, OpenAI);
+        ``quirks.supports_json_schema = false`` turns it off."""
+        if not self.quirks.get("supports_json_schema", True):
+            return None
+        payload, _ = self._build_payload(
+            model=model,
+            messages=messages,
+            stream=False,
+            temperature=0.0,
+            max_tokens=max_tokens,
+            reasoning_effort=None,
+            tool_schemas=None,
+        )
+        payload["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "tool_arguments", "schema": schema, "strict": False},
+        }
+        started = time.perf_counter()
+        try:
+            request = self._request(f"{self._base}/chat/completions", payload)
+            timeout = float(self.quirks.get("request_timeout", 120))
+            with self.opener.open(request, timeout=timeout) as response:
+                raw = json.loads(response.read().decode("utf-8"))
+            content = raw["choices"][0]["message"]["content"]
+        except Exception as exc:
+            self._log(model=model.name, payload=payload, started=started, error=str(exc))
+            return None
+        self._log(model=model.name, payload=payload, started=started, response=raw)
+        return content if isinstance(content, str) and content.strip() else None
+
     # Embeddings / discovery ────────────────────────────────────────────
 
     def embed(self, texts: list[str], *, model: str | None = None) -> list[list[float]]:

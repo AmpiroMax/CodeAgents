@@ -25,6 +25,11 @@ kg = [
   "python-igraph>=0.11",
   "leidenalg>=0.10",
 ]
+# Repairs malformed tool-call JSON from local models (optional; without it
+# such calls are re-asked or rejected with an example).
+repair = [
+  "json_repair>=0.30",
+]
 
 [project.scripts]
 codeagents = "codeagents.cli:main"
