@@ -1,0 +1,78 @@
+# SearXNG settings for the local CodeAgents instance (deploy/searxng).
+# Everything not set here comes from SearXNG's defaults:
+# https://docs.searxng.org/admin/settings/index.html
+use_default_settings:
+  engines:
+    # A short list keeps each search fast and spares the engines' rate limits.
+    keep_only:
+      # web
+      - google
+      - bing
+      - duckduckgo
+      - brave
+      - mojeek
+      - yandex
+      # reference
+      - wikipedia
+      - wikidata
+      - currency
+      # science (categories=science)
+      - arxiv
+      # news (categories=news)
+      - google news
+      - bing news
+      - duckduckgo news
+      - brave.news
+      - wikinews
+      # code (categories=it)
+      - github
+      - stackoverflow
+      - pypi
+
+general:
+  instance_name: "CodeAgents SearXNG"
+  enable_metrics: false
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  # "auto" detects the language of the query: Russian queries get Russian results.
+  default_lang: "auto"
+  # json is what web_search reads; html keeps the web UI usable.
+  formats:
+    - html
+    - json
+
+server:
+  port: 8080
+  bind_address: "0.0.0.0"
+  # Replaced at runtime by SEARXNG_SECRET from deploy/searxng/.env.
+  secret_key: "replaced-by-SEARXNG_SECRET"
+  # Only this machine talks to the instance (the port is bound to 127.0.0.1),
+  # so no bot limiter and no Valkey/Redis.
+  limiter: false
+  public_instance: false
+  image_proxy: false
+  method: "GET"
+
+outgoing:
+  request_timeout: 4.0
+  max_request_timeout: 10.0
+  # If some engines are only reachable through a proxy, uncomment and point
+  # it at the proxy (from the container, the Mac is host.docker.internal):
+  # proxies:
+  #   all://:
+  #     - http://host.docker.internal:3128
+
+# Engines that SearXNG ships disabled or inactive; the rest of each engine's
+# settings stay at their defaults.
+engines:
+  - name: google
+    disabled: false
+  - name: bing
+    disabled: false
+  - name: mojeek
+    inactive: false
+    disabled: false
+  - name: yandex
+    disabled: false

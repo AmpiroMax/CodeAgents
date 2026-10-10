@@ -25,6 +25,10 @@ kg = [
   "python-igraph>=0.11",
   "leidenalg>=0.10",
 ]
+# Main-content extraction for web_fetch (markdownify is the fallback).
+web = [
+  "trafilatura>=2.0",
+]
 
 [project.scripts]
 codeagents = "codeagents.cli:main"
