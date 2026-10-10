@@ -3,13 +3,10 @@ from __future__ import annotations
 import functools
 import json
 import platform
-import queue
 import re
 import shlex
 import shutil
 import subprocess
-import time
-import uuid
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from datetime import date
@@ -18,11 +15,8 @@ from typing import Any
 
 from codeagents.core.routing import (
     CODING_TASKS,
-    RESEARCH_STAGE_BY_TOOL as _RESEARCH_STAGE_BY_TOOL,
-    ConfirmationDecision,
     ToolCallResult,
-    _PENDING_DECISIONS,
-    allowed_permissions_for_mode as _allowed_permissions_for_mode,
+    allowed_permissions_for_mode as _allowed_permissions_for_mode,  # noqa: F401 (re-exported)
     has_shell_metacharacters as _has_shell_metacharacters,
     submit_confirmation,
     summarize_result as _summarize_result,
@@ -39,36 +33,23 @@ from codeagents.core.permissions import (
 )
 from codeagents.core.command_policy import destructive_reason, pattern_problem, suggest_pattern
 from codeagents.core.runtime.providers import RoutedRuntime
-from codeagents.core.runtime.providers.base import OUTPUT_LIMIT_MESSAGE
 from codeagents.core.schemas import (
     Chat,
     FunctionParameter,
     FunctionSpec,
     function_parameters_from_json_schema,
-    merge_chat_meta,
     SystemMessage,
     TextContent,
 )
 from codeagents.core.stream_events import (
     AgentStreamEvent,
-    StreamDeltaEvent,
     StreamDoneEvent,
-    StreamErrorEvent,
-    StreamModelInfoEvent,
     StreamNoticeEvent,
-    StreamContextUsageEvent,
-    StreamThinkingEvent,
-    StreamToolCallDeltaEvent,
-    StreamToolCallEvent,
-    StreamToolCallStartEvent,
-    StreamToolPendingEvent,
     StreamToolResultEvent,
-    StreamResearchProgressEvent,
 )
 
 
 from codeagents.capabilities import capability_prompt_sections
-from codeagents.capabilities.subagents import run_task
 from codeagents.core.conversation.auto_recall import maybe_recall
 from codeagents.surfaces.mcp.bridge import register_mcp_tools
 from codeagents.core.modes import filter_for_mode
@@ -102,6 +83,13 @@ from codeagents.core.conversation.summarisation import (
     summary_target_tokens,
 )
 from codeagents.core.budget.params import configured_output_cap, output_room, prompt_budget
+from codeagents.core.loop import run_agent_loop
+# Re-exported: persistence, sub-agents and tests import these from here.
+from codeagents.core.loop.model_call import MAX_STALL_RETRIES  # noqa: F401
+from codeagents.core.loop.tool_calls import (  # noqa: F401
+    TEXT_TOOL_CALL_NOTICE,
+    parse_text_tool_calls as _parse_text_tool_calls,
+)
 from codeagents.core.budget.token_counter import TokenBudget
 from codeagents.tools import (
     NATIVE_TOOL_SPECS,
@@ -141,40 +129,13 @@ _ELIDE_ARG_MIN_CHARS = 400
 
 _SHELL_TOOL_NAMES = frozenset({"bash"})
 
-# ─── Stall watchdog / speed ──────────────────────────────────────────
-# A request the provider cancelled for silence is re-sent this many times
-# before the run ends with stop_reason "stalled".
-MAX_STALL_RETRIES = 1
-# Runtime events that mean the model produced a token.
-_TOKEN_EVENT_TYPES = frozenset(
-    {"delta", "thinking", "tool_call_start", "tool_call_delta", "tool_call"}
-)
+# ─── Speed ───────────────────────────────────────────────────────────
+# (The stall watchdog lives in codeagents.core.loop.model_call.)
 # Decode speed below this share of the model's usual speed is reported.
 SPEED_DROP_FRACTION = 0.5
 _SPEED_MIN_TOKENS = 32  # shorter replies time too noisily
 _SPEED_MIN_SAMPLES = 3
 _SPEED_EMA_ALPHA = 0.3
-
-
-def _rate_since(tokens: int, since: float | None) -> float | None:
-    """Tokens per second from ``since`` (monotonic) until now."""
-    if since is None or tokens <= 0:
-        return None
-    elapsed = time.monotonic() - since
-    return round(tokens / elapsed, 2) if elapsed > 0 else None
-
-
-def _stall_stop_notice(last: str) -> str:
-    return (
-        f"{last} The model stalled twice in a row, so the run was stopped. The model "
-        "server may be overloaded, swapping or hung: check `ollama ps`, memory pressure "
-        "and the Mac's thermal state, then send the message again. (The silence limit is "
-        "`stall_timeout` in config/models.toml, or CODEAGENTS_STALL_TIMEOUT.)"
-    )
-
-# Marker in the notice emitted when tool calls are recovered from plain text;
-# persistence uses it to drop that JSON from the saved assistant reply.
-TEXT_TOOL_CALL_NOTICE = "tool call(s) as text"
 
 _LSP_TOOL_NAMES = frozenset(
     {
@@ -341,56 +302,6 @@ def _tool_message_content(messages: list[dict[str, Any]], tool_call_id: str) -> 
     return None
 
 
-def _replay_arguments(raw: Any) -> str:
-    """Tool-call arguments serialized the way a replay of the saved chat
-    renders them (``AssistantMessage.to_openai``), so the next request's
-    history is a byte-for-byte prefix extension of this one."""
-    if isinstance(raw, dict):
-        return json.dumps(raw, ensure_ascii=False)
-    if not isinstance(raw, str):
-        return str(raw)
-    try:
-        value = json.loads(raw)
-    except (ValueError, TypeError):
-        return raw
-    return json.dumps(value, ensure_ascii=False) if isinstance(value, dict) else raw
-
-
-def _parse_text_tool_calls(text: str, allowed: set[str]) -> list[dict[str, str]]:
-    """Recover tool calls a model wrote as plain text.
-
-    Smaller local models (and some chat templates) emit
-    ``{"name": "write_file", "arguments": {...}}`` — bare, in ```json fences
-    or inside ``<tool_call>`` tags — instead of structured ``tool_calls``.
-    Only objects naming an allowed tool are accepted.
-    """
-    decoder = json.JSONDecoder()
-    calls: list[dict[str, str]] = []
-    pos = 0
-    while True:
-        start = text.find("{", pos)
-        if start == -1:
-            break
-        try:
-            obj, end = decoder.raw_decode(text, start)
-        except ValueError:
-            pos = start + 1
-            continue
-        pos = end
-        if not isinstance(obj, dict):
-            continue
-        name = obj.get("name")
-        args = obj.get("arguments", obj.get("parameters", {}))
-        if isinstance(args, str):
-            try:
-                args = json.loads(args)
-            except ValueError:
-                continue
-        if isinstance(name, str) and name in allowed and isinstance(args, dict):
-            calls.append({"name": name, "arguments": json.dumps(args, ensure_ascii=False)})
-    return calls
-
-
 @functools.lru_cache(maxsize=1)
 def _toolchain_summary() -> str:
     """Versions of common dev tools, probed once per process."""
@@ -424,14 +335,6 @@ def _directory_listing(path: Path, limit: int = 40) -> str:
         return "(empty)"
     shown = ", ".join(names[:limit])
     return shown + (f", … (+{len(names) - limit} more)" if len(names) > limit else "")
-
-# TODO(stage-5 follow-up): the body of :meth:`AgentCore.complete_chat_stream`
-# is still ~700 LOC. The natural next move is to extract it into
-# ``core/conversation/loop.py`` with a small ``ConversationContext``
-# dataclass capturing the per-turn state (chat, mode, model, audit,
-# token budget, runtime). Skipped here because the method threads
-# dozens of ``self.*`` references and a safe carve-out warrants its
-# own focused PR.
 
 class AgentCore:
     def __init__(
@@ -580,563 +483,13 @@ class AgentCore:
         If the turn ends with tool calls, we execute them and continue.
         The TUI handles visual reclassification of deltas as thinking
         when tool_calls follow.
+
+        The loop runs as stages in :mod:`codeagents.core.loop` (prepare,
+        call the model, parse tool calls, run tools, continue or stop);
+        they call back into this object for routing, context fitting,
+        tool policy and execution.
         """
-        import json as _json
-
-        from codeagents.core.stt import transcribe_turn
-
-        # Voice messages become text first, so "auto" routing and the model
-        # see the transcript; an explicit model choice always wins.
-        self.router.runtime = self.runtime
-        yield from transcribe_turn(
-            chat, task=task, config=self.config, runtime=self.runtime, router=self.router
-        )
-        route = self.router.route(task, chat=chat)
-        model = route.profile
-        model_name = model.name
-        # Pin the active chat id onto the workspace so plan tools (and any
-        # future per-chat side-effects) write into <chats_dir>/<chat_id>/plans/
-        # without forcing the model to thread chat_id through every call.
-        self.workspace.chat_id = chat.id or ""
-        self.workspace.chat_model = model  # research sub-calls reuse it
-        self._restore_cwd(chat)
-        meta = merge_chat_meta(chat.meta)
-        mode = meta.mode
-        if mode == "general":
-            mode = "agent"
-        allowed = _allowed_permissions_for_mode(mode)
-        # The mode decides what the model may call; a client-supplied
-        # ``chat.functions`` list must not widen it.
-        tools = self._agent_tools_as_specs(allowed_permissions=allowed, mode=mode)
-        allowed_tool_names = {t.name for t in tools}
-        chat = self._ensure_system_prompt(chat, mode=mode, model_name=model_name)
-
-        messages = chat.to_openai_messages()
-        tool_schemas = [t.to_json_schema() for t in tools] if tools else None
-
-        # ── Auto chat-RAG (Phase 2.A.3) ──
-        # On every turn, if history is long enough, ask the per-chat
-        # embedding store for relevant earlier messages and inject them
-        # as a hidden ``system`` block right before the latest user msg.
-        try:
-            self._inject_auto_recall(messages)
-        except Exception:
-            pass
-        # After recall, which searches with the user's own words.
-        self._append_environment_note(messages)
-        self._start_compaction_state(chat, messages, mode)
-
-        yield StreamModelInfoEvent(model=model_name, **route.event_fields())
-
-        # Cloud / non-Ollama providers cannot be asked what window they
-        # allocated; budget with the configured one from the first turn.
-        try:
-            hinted_ctx = self.runtime.context_window_hint(model)
-            if hinted_ctx:
-                self.token_budget.observe_context_window(model_name, hinted_ctx)
-        except Exception:
-            pass
-
-        max_turns = 1000
-        # Consecutive empty/errored turns tolerated before giving up; reset
-        # whenever the model makes progress.
-        max_auto_continues = 3
-        auto_continues_used = 0
-        # Provider notices (e.g. "audio sent as a placeholder") repeat on
-        # every tool turn; surface each one once per request.
-        runtime_notices: set[str] = set()
-        # Requests in a row the stall watchdog cancelled (see base.py).
-        stalls_in_row = 0
-        speed_warned = False
-        # Repeated identical tool calls since the user's message (stuck loops).
-        guard = LoopGuard()
-        for turn in range(max_turns):
-            full_content = ""
-            had_thinking = False
-            thinking_parts: list[str] = []
-            collected_tool_calls: list[dict[str, Any]] = []
-            # Captured runtime error (e.g. HTTP 500 "invalid JSON in tool
-            # call"). When set, we feed it back to the model as a
-            # corrective nudge instead of stalling the chat.
-            stream_error_msg: str | None = None
-            stall_msg: str | None = None
-            first_token_at: float | None = None
-
-            # Keep the prompt inside the window the runtime really has —
-            # otherwise Ollama silently drops the head (system prompt and
-            # the user's request) once it overflows.
-            try:
-                messages, notices = self._fit_context(
-                    messages, tool_schemas=tool_schemas, model=model, model_name=model_name
-                )
-                for notice in notices:
-                    yield StreamNoticeEvent(level="info", message=notice)
-            except Exception as exc:
-                yield StreamNoticeEvent(level="warn", message=f"context check failed: {exc}")
-
-            for event in self.runtime.chat_stream(
-                model=model,
-                messages=self._request_messages(messages),
-                tool_schemas=tool_schemas,
-                **self._turn_limits(),
-            ):
-                etype = event.get("type")
-                if first_token_at is None and etype in _TOKEN_EVENT_TYPES:
-                    first_token_at = time.monotonic()
-                if etype == "delta":
-                    full_content += event.get("content", "")
-                    yield StreamDeltaEvent(content=event.get("content", ""))
-                elif etype == "thinking":
-                    had_thinking = True
-                    thinking_parts.append(str(event.get("content", "")))
-                    yield StreamThinkingEvent(content=event.get("content", ""))
-                elif etype == "tool_call":
-                    # Assign the id before announcing the call so clients,
-                    # the persisted chat and the tool result all agree.
-                    event["_id"] = f"call_{uuid.uuid4().hex[:16]}"
-                    collected_tool_calls.append(event)
-                    # Repair first, so the announced, persisted and executed
-                    # arguments are the same; unparsable ones are announced
-                    # after the re-ask below.
-                    repaired = self._repair_call_arguments(event)
-                    if repaired:
-                        yield StreamNoticeEvent(level="info", message=repaired)
-                    if not event.get("_unparsable"):
-                        yield StreamToolCallEvent(
-                            name=str(event.get("name", "")),
-                            arguments=str(event.get("arguments", "")),
-                            tool_call_id=str(event.get("_id", "")),
-                        )
-                elif etype == "tool_call_start":
-                    yield StreamToolCallStartEvent(
-                        index=int(event.get("index", 0)),
-                        name=str(event.get("name", "")),
-                    )
-                elif etype == "tool_call_delta":
-                    yield StreamToolCallDeltaEvent(
-                        index=int(event.get("index", 0)),
-                        delta=str(event.get("delta", "")),
-                        name=str(event.get("name", "")),
-                    )
-                elif etype == "context_usage":
-                    real_pt = int(event.get("prompt_tokens", 0) or 0)
-                    cw = int(event.get("context_window", 0) or 0)
-                    observed_ctx = self.runtime.loaded_context_length(model)
-                    if observed_ctx:
-                        self.token_budget.observe_context_window(model_name, observed_ctx)
-                        cw = observed_ctx
-                    if real_pt > 0:
-                        self._last_prompt_tokens = real_pt
-                        if cw > 0:
-                            self._last_context_window = cw
-                        # Calibrate the local TokenBudget against the real
-                        # prompt_eval_count reported by the runtime.
-                        if self._last_raw_estimate > 0:
-                            self.token_budget.record(
-                                model=self._last_model or model_name,
-                                predicted=self._last_raw_estimate,
-                                actual=real_pt,
-                            )
-                    completion = int(event.get("completion_tokens", 0) or 0)
-                    tps = event.get("tokens_per_second") or _rate_since(completion, first_token_at)
-                    yield StreamContextUsageEvent(
-                        prompt_tokens=real_pt,
-                        completion_tokens=completion,
-                        total_tokens=int(event.get("total_tokens", 0) or 0),
-                        context_window=cw,
-                        tokens_per_second=tps,
-                        prompt_tokens_per_second=event.get("prompt_tokens_per_second"),
-                    )
-                    slow = self._speed_drop_notice(model_name, tps, completion)
-                    if slow and not speed_warned:
-                        speed_warned = True
-                        yield StreamNoticeEvent(level="warn", message=slow)
-                elif etype == "error" and event.get("stalled"):
-                    # Not an error yet: the loop below retries once.
-                    stall_msg = str(event.get("message", "")) or "Model stalled."
-                elif etype == "error":
-                    msg = str(event.get("message", ""))
-                    stream_error_msg = msg
-                    yield StreamErrorEvent(message=msg)
-                elif etype == "notice":
-                    msg = str(event.get("message", ""))
-                    if msg and msg not in runtime_notices:
-                        runtime_notices.add(msg)
-                        level = event.get("level")
-                        yield StreamNoticeEvent(
-                            level=level if level in {"info", "warn", "error"} else "info",
-                            message=msg,
-                        )
-
-            # Stall watchdog: the provider closed a request that went silent.
-            # Re-send it once; a second silence in a row ends the run.
-            if stall_msg and not collected_tool_calls:
-                stalls_in_row += 1
-                if stalls_in_row > MAX_STALL_RETRIES:
-                    yield StreamNoticeEvent(level="error", message=_stall_stop_notice(stall_msg))
-                    yield StreamDoneEvent(model=model_name, stop_reason="stalled")
-                    return
-                yield StreamNoticeEvent(level="warn", message=f"{stall_msg} Retrying once.")
-                continue
-            stalls_in_row = 0
-
-            if not collected_tool_calls and full_content and '"name"' in full_content:
-                recovered = _parse_text_tool_calls(full_content, allowed_tool_names)
-                if recovered:
-                    yield StreamNoticeEvent(
-                        level="info",
-                        message=(
-                            f"model wrote {len(recovered)} {TEXT_TOOL_CALL_NOTICE} — "
-                            "executing them as structured calls."
-                        ),
-                    )
-                    for call in recovered:
-                        call["_id"] = f"call_{uuid.uuid4().hex[:16]}"
-                        collected_tool_calls.append(call)
-                        self._repair_call_arguments(call)
-                        yield StreamToolCallEvent(
-                            name=call["name"],
-                            arguments=call["arguments"],
-                            tool_call_id=call["_id"],
-                        )
-                    # The JSON was the call, not prose for the transcript.
-                    full_content = ""
-
-            # Arguments json_repair could not save: one schema-constrained
-            # re-ask per call (skipped when the reply was cut off — that
-            # would just regenerate a too-long body).
-            for call in collected_tool_calls:
-                if call.get("_unparsable"):
-                    if stream_error_msg != OUTPUT_LIMIT_MESSAGE:
-                        yield from self._reask_call_arguments(call, model=model)
-                    yield StreamToolCallEvent(
-                        name=str(call.get("name", "")),
-                        arguments=str(call.get("arguments", "")),
-                        tool_call_id=str(call["_id"]),
-                    )
-
-            # Recover from runtime-level errors (most importantly HTTP 500
-            # "model produced invalid JSON in a tool call") by feeding the
-            # error message back to the model as a corrective nudge so the
-            # chat doesn't simply stall with a red banner.
-            if stream_error_msg and not collected_tool_calls and not full_content.strip():
-                if auto_continues_used >= max_auto_continues:
-                    yield StreamDoneEvent(model=model_name, stop_reason="error")
-                    return
-                auto_continues_used += 1
-                is_tool_json_error = "invalid JSON in a tool call" in stream_error_msg
-                if is_tool_json_error:
-                    nudge = (
-                        "Your previous tool call failed because its JSON "
-                        "arguments were malformed. Runtime said: "
-                        f"{stream_error_msg}\n\n"
-                        "RETRY the same tool call, but make sure every "
-                        "string argument is valid JSON:\n"
-                        "  - backslashes must be doubled (\\\\)\n"
-                        "  - double quotes must be escaped (\\\")\n"
-                        "  - newlines must be \\n, tabs \\t.\n"
-                        "Do NOT change the tool name or the intent — just "
-                        "fix the escaping and call it again."
-                    )
-                else:
-                    nudge = (
-                        "Your previous turn errored out at the runtime level: "
-                        f"{stream_error_msg}\n\nRetry the action."
-                    )
-                yield StreamNoticeEvent(
-                    level="info",
-                    message=(
-                        f"Auto-continue ({auto_continues_used}/{max_auto_continues}): "
-                        f"{'tool-call JSON error' if is_tool_json_error else 'runtime error'}"
-                    ),
-                )
-                messages.append({"role": "assistant", "content": ""})
-                messages.append({"role": "user", "content": nudge})
-                continue
-
-            # Auto-continue when the model produced an empty turn (no text and
-            # no tool calls). This happens with reasoning models that "think"
-            # but forget to emit a final answer or tool call. Inject a nudge
-            # and retry, capped to avoid infinite loops.
-            if not collected_tool_calls and not full_content.strip():
-                if auto_continues_used >= max_auto_continues:
-                    reason = (
-                        "Stopped: model produced empty responses for "
-                        f"{max_auto_continues + 1} turns in a row "
-                        f"(thinking only={had_thinking})."
-                    )
-                    yield StreamNoticeEvent(level="warn", message=reason)
-                    yield StreamDoneEvent(model=model_name, stop_reason="empty_turns")
-                    return
-                auto_continues_used += 1
-                nudge = (
-                    "Your previous turn was empty (no text, no tool calls). "
-                    "Continue the user's task. If you finished, say so explicitly. "
-                    "If you need to call a tool, do it now."
-                )
-                yield StreamNoticeEvent(
-                    level="info",
-                    message=(
-                        f"Auto-continue ({auto_continues_used}/{max_auto_continues}): empty turn"
-                    ),
-                )
-                messages.append({"role": "assistant", "content": ""})
-                messages.append({"role": "user", "content": nudge})
-                continue
-
-            if not collected_tool_calls:
-                yield StreamDoneEvent(model=model_name, stop_reason="completed")
-                return
-            auto_continues_used = 0
-
-            # Intermediate turn with tool calls — execute every one of them.
-            # Each call produces its own tool_result (success or error JSON),
-            # so the model can see exactly which ones worked and which failed
-            # before deciding the next turn.
-            tc_openai = []
-            for tc in collected_tool_calls:
-                tc_openai.append(
-                    {
-                        "id": tc["_id"],
-                        "type": "function",
-                        "function": {
-                            "name": tc["name"],
-                            "arguments": _replay_arguments(tc["arguments"]),
-                        },
-                    }
-                )
-
-            assistant_msg: dict[str, Any] = {"role": "assistant"}
-            if full_content:
-                assistant_msg["content"] = full_content
-            if tc_openai:
-                assistant_msg["tool_calls"] = tc_openai
-            if thinking_parts:
-                # Providers drop this unless they need it back
-                # (``quirks.send_back_reasoning``, e.g. DeepSeek + tools).
-                assistant_msg["reasoning_content"] = "".join(thinking_parts)
-            messages.append(assistant_msg)
-
-            for tc in collected_tool_calls:
-                name = tc["name"]
-                result_value: Any = None
-                try:
-                    args = _json.loads(tc["arguments"])
-                except (ValueError, TypeError):
-                    args = None  # rejected below with an example call
-
-                # Authorise at execution time, not only when listing tools:
-                # hidden or other-mode tools must not run just because the
-                # model guessed their name.
-                if name not in allowed_tool_names:
-                    result_text = _json.dumps(
-                        {
-                            "error": "unknown_tool",
-                            "message_to_model": (
-                                f"Tool '{name}' does not exist or is not available in "
-                                f"{mode} mode. Use only these tools: "
-                                f"{', '.join(sorted(allowed_tool_names))}."
-                            ),
-                        },
-                        ensure_ascii=False,
-                    )
-                    stuck = yield from self._emit_tool_result(
-                        guard, messages, name=name, args=args, result_text=result_text, tc=tc
-                    )
-                    if stuck:
-                        yield from self._stop_stuck(stuck, model_name)
-                        return
-                    continue
-
-                needs_confirm = False
-                confirm_warning = ""
-                try:
-                    spec = self.tools.get(name)
-                    invalid_args = self._invalid_tool_arguments(name, args, spec, strict=True)
-                    if invalid_args is not None:
-                        result_text = _json.dumps(invalid_args, ensure_ascii=False)
-                        stuck = yield from self._emit_tool_result(
-                            guard, messages, name=name, args=args, result_text=result_text, tc=tc
-                        )
-                        if stuck:
-                            yield from self._stop_stuck(stuck, model_name)
-                            return
-                        continue
-                    needs_confirm, confirm_warning = self._confirmation_requirements(
-                        name, args, spec
-                    )
-                except Exception:
-                    pass
-
-                if needs_confirm:
-                    decision_id = uuid.uuid4().hex
-                    decision_q: queue.Queue = queue.Queue(maxsize=1)
-                    _PENDING_DECISIONS[decision_id] = decision_q
-                    yield StreamToolPendingEvent(
-                        decision_id=decision_id,
-                        name=name,
-                        arguments=str(tc["arguments"]),
-                        remember_supported=self._remember_supported(name, args),
-                        remember_pattern=self._suggested_remember_pattern(name, args),
-                        warning=confirm_warning,
-                        tool_call_id=tc["_id"],
-                    )
-                    try:
-                        decision = decision_q.get(timeout=300)
-                    except queue.Empty:
-                        decision = ConfirmationDecision(approved=False)
-                    finally:
-                        _PENDING_DECISIONS.pop(decision_id, None)
-                    if not decision.approved:
-                        result_text = _json.dumps(
-                            {"status": "rejected_by_user", "tool": name}
-                        )
-                        yield StreamToolResultEvent(
-                            name=name,
-                            result=result_text,
-                            tool_call_id=tc["_id"],
-                        )
-                        messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": tc["_id"],
-                                "content": result_text,
-                            }
-                        )
-                        continue
-                    if decision.remember and self._remember_supported(name, args):
-                        try:
-                            approval_label = self._persist_remembered_approval(
-                                name, args, spec, pattern=decision.remember_pattern
-                            )
-                            yield StreamNoticeEvent(
-                                level="info",
-                                message=(
-                                    f"Approved {approval_label} for future use in workspace "
-                                    f"{self.workspace.root}."
-                                ),
-                            )
-                        except Exception as exc:
-                            yield StreamNoticeEvent(
-                                level="warn",
-                                message=f"Failed to persist approval for {name}: {exc}",
-                            )
-
-                try:
-                    if name == "task":
-                        # The sub-agent loop runs here, not in a tool handler, so
-                        # its progress streams as notices; only its final answer
-                        # becomes the tool result.
-                        result_value = yield from run_task(self, args, model=model)
-                    elif needs_confirm:
-                        # User-approved: execute directly to bypass policy gate.
-                        spec = self.tools.get(name)
-                        invalid_args = self._invalid_tool_arguments(name, args, spec)
-                        if invalid_args is not None:
-                            result_value = invalid_args
-                            result_text = _json.dumps(result_value, ensure_ascii=False)
-                            yield StreamToolResultEvent(
-                                name=name,
-                                result=result_text,
-                                tool_call_id=tc["_id"],
-                            )
-                            messages.append(
-                                {
-                                    "role": "tool",
-                                    "tool_call_id": tc["_id"],
-                                    "content": result_text,
-                                }
-                            )
-                            continue
-                        handler = self.tools.handler(name)
-                        result_value = handler(args)
-                        self.audit.record(
-                            tool_name=name,
-                            permission=spec.permission.value,
-                            arguments=args,
-                            result_summary=_summarize_result(result_value),
-                            confirmation_required=True,
-                        )
-                    else:
-                        call_result = self.call_tool(name, args)
-                        result_value = call_result.result
-                    result_text = _json.dumps(result_value, ensure_ascii=False, default=str)
-                except Exception as exc:
-                    result_text = _json.dumps({"error": str(exc)}, ensure_ascii=False)
-                # The client sees exactly what the model sees, so a replayed
-                # history is byte-identical to the in-flight one.
-                result_text = self._cap_result(result_text, str(tc["_id"]), model_name)
-
-                stuck = yield from self._emit_tool_result(
-                    guard, messages, name=name, args=args, result_text=result_text, tc=tc
-                )
-                if stuck:
-                    yield from self._stop_stuck(stuck, model_name)
-                    return
-                # Phase 2.B.3: surface research progress to the GUI without
-                # making it parse tool result JSON.
-                stage = _RESEARCH_STAGE_BY_TOOL.get(name)
-                if stage and isinstance(result_value, dict):
-                    if "error" not in result_value:
-                        try:
-                            yield StreamResearchProgressEvent(
-                                chat_id=self.workspace.chat_id or "",
-                                report_id=str(result_value.get("report_id", "")),
-                                stage=stage,
-                                section_idx=(
-                                    int(result_value["section_idx"])
-                                    if isinstance(result_value.get("section_idx"), int)
-                                    else None
-                                ),
-                                detail={
-                                    k: v
-                                    for k, v in result_value.items()
-                                    if k in {"status", "title", "count", "sections", "sources"}
-                                },
-                            )
-                        except Exception:
-                            pass
-
-        # Reached max_turns without a clean text answer. Tell the user why so
-        # they don't see a silent stop, and ask the model for a final summary.
-        yield StreamNoticeEvent(
-            level="warn",
-            message=(
-                f"Reached the {max_turns}-turn tool-calling limit. "
-                "Asking the model to summarize progress and what is left."
-            ),
-        )
-        messages.append(
-            {
-                "role": "user",
-                "content": (
-                    "You've reached the maximum number of tool-call iterations for this "
-                    "request. Stop calling tools now. In plain text, summarize: (1) what "
-                    "you did, (2) what is still left, (3) any blockers."
-                ),
-            }
-        )
-        try:
-            for event in self.runtime.chat_stream(
-                model=model, messages=messages, tool_schemas=None
-            ):
-                etype = event.get("type")
-                if etype == "delta":
-                    yield StreamDeltaEvent(content=event.get("content", ""))
-                elif etype == "thinking":
-                    yield StreamThinkingEvent(content=event.get("content", ""))
-                elif etype == "context_usage":
-                    yield StreamContextUsageEvent(
-                        prompt_tokens=int(event.get("prompt_tokens", 0) or 0),
-                        completion_tokens=int(event.get("completion_tokens", 0) or 0),
-                        total_tokens=int(event.get("total_tokens", 0) or 0),
-                        context_window=int(event.get("context_window", 0) or 0),
-                    )
-                elif etype == "error":
-                    yield StreamErrorEvent(message=str(event.get("message", "")))
-        except Exception as exc:
-            yield StreamErrorEvent(message=f"Summary turn failed: {exc}")
-        yield StreamDoneEvent(model=model_name, stop_reason="max_turns")
+        yield from run_agent_loop(self, chat, task=task)
 
     def _ensure_system_prompt(
         self,

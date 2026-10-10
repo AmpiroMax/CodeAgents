@@ -1,0 +1,251 @@
+{
+ "runs": [
+  {
+   "events": [
+    {
+     "event": "StreamModelInfoEvent",
+     "type": "model_info",
+     "model": "<model>",
+     "profile": null,
+     "reason": null,
+     "auto": null,
+     "route": null
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "edit_file",
+     "arguments": "{\"edits\": [{\"line\": 1, \"old_lines\": [\"a\"], \"new_lines\": [\"b\"], \"path\": \"t.js\"}]}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "edit_file",
+     "result": "{\"error\": \"invalid_tool_arguments\", \"status\": \"rejected_invalid_arguments\", \"tool\": \"edit_file\", \"reason\": \"missing required: path\", \"missing_arguments\": [\"path\"], \"wrong_types\": [], \"example\": \"edit_file {\\\"path\\\":\\\"src/app.py\\\",\\\"edits\\\":[{\\\"line\\\":10,\\\"old_lines\\\":[\\\"def hello():\\\"],\\\"new_lines\\\":[\\\"def hello(name: str):\\\"]}]}\", \"message_to_model\": \"The edit_file call does not match its schema (missing required: path). Retry with all required arguments at the top level, for example: edit_file {\\\"path\\\":\\\"src/app.py\\\",\\\"edits\\\":[{\\\"line\\\":10,\\\"old_lines\\\":[\\\"def hello():\\\"],\\\"new_lines\\\":[\\\"def hello(name: str):\\\"]}]}\"}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"t.js\", \"bogus\": 1}",
+     "_id": "call_#2"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "{\"error\": \"invalid_tool_arguments\", \"status\": \"rejected_invalid_arguments\", \"tool\": \"read_file\", \"reason\": \"The model passed unsupported extra arguments to the tool.\", \"extra_arguments\": [\"bogus\"], \"allowed_arguments\": [\"limit\", \"offset\", \"path\"], \"example\": \"read_file {\\\"path\\\":\\\"src/codeagents/agent.py\\\",\\\"offset\\\":1,\\\"limit\\\":80}\", \"message_to_model\": \"Do not call read_file with unsupported arguments: bogus. Allowed arguments are: limit, offset, path. Retry the tool call using only the declared schema fields, for example: read_file {\\\"path\\\":\\\"src/codeagents/agent.py\\\",\\\"offset\\\":1,\\\"limit\\\":80}\"}",
+     "_id": "call_#2"
+    },
+    {
+     "event": "StreamDeltaEvent",
+     "type": "delta",
+     "content": "ok"
+    },
+    {
+     "event": "StreamDoneEvent",
+     "type": "done",
+     "model": "<model>",
+     "stop_reason": "completed"
+    }
+   ],
+   "persisted": [
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#1",
+        "name": "edit_file",
+        "arguments": {
+         "edits": [
+          {
+           "line": 1,
+           "old_lines": [
+            "a"
+           ],
+           "new_lines": [
+            "b"
+           ],
+           "path": "t.js"
+          }
+         ]
+        }
+       }
+      }
+     ],
+     "index": 1,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"error\": \"invalid_tool_arguments\", \"status\": \"rejected_invalid_arguments\", \"tool\": \"edit_file\", \"reason\": \"missing required: path\", \"missing_arguments\": [\"path\"], \"wrong_types\": [], \"example\": \"edit_file {\\\"path\\\":\\\"src/app.py\\\",\\\"edits\\\":[{\\\"line\\\":10,\\\"old_lines\\\":[\\\"def hello():\\\"],\\\"new_lines\\\":[\\\"def hello(name: str):\\\"]}]}\", \"message_to_model\": \"The edit_file call does not match its schema (missing required: path). Retry with all required arguments at the top level, for example: edit_file {\\\"path\\\":\\\"src/app.py\\\",\\\"edits\\\":[{\\\"line\\\":10,\\\"old_lines\\\":[\\\"def hello():\\\"],\\\"new_lines\\\":[\\\"def hello(name: str):\\\"]}]}\"}"
+      }
+     ],
+     "index": 2,
+     "name": "edit_file",
+     "function_call_id": "call_#1"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#2",
+        "name": "read_file",
+        "arguments": {
+         "path": "t.js",
+         "bogus": 1
+        }
+       }
+      }
+     ],
+     "index": 3,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"error\": \"invalid_tool_arguments\", \"status\": \"rejected_invalid_arguments\", \"tool\": \"read_file\", \"reason\": \"The model passed unsupported extra arguments to the tool.\", \"extra_arguments\": [\"bogus\"], \"allowed_arguments\": [\"limit\", \"offset\", \"path\"], \"example\": \"read_file {\\\"path\\\":\\\"src/codeagents/agent.py\\\",\\\"offset\\\":1,\\\"limit\\\":80}\", \"message_to_model\": \"Do not call read_file with unsupported arguments: bogus. Allowed arguments are: limit, offset, path. Retry the tool call using only the declared schema fields, for example: read_file {\\\"path\\\":\\\"src/codeagents/agent.py\\\",\\\"offset\\\":1,\\\"limit\\\":80}\"}"
+      }
+     ],
+     "index": 4,
+     "name": "read_file",
+     "function_call_id": "call_#2"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "text",
+       "text": "ok"
+      }
+     ],
+     "index": 5,
+     "model": "<model>"
+    }
+   ],
+   "context_summary": null
+  }
+ ],
+ "requests": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, t.js\nDate: <today>\n</environment>"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, t.js\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "edit_file",
+        "arguments": "{\"edits\": [{\"line\": 1, \"old_lines\": [\"a\"], \"new_lines\": [\"b\"], \"path\": \"t.js\"}]}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"error\": \"invalid_tool_arguments\", \"status\": \"rejected_invalid_arguments\", \"tool\": \"edit_file\", \"reason\": \"missing required: path\", \"missing_arguments\": [\"path\"], \"wrong_types\": [], \"example\": \"edit_file {\\\"path\\\":\\\"src/app.py\\\",\\\"edits\\\":[{\\\"line\\\":10,\\\"old_lines\\\":[\\\"def hello():\\\"],\\\"new_lines\\\":[\\\"def hello(name: str):\\\"]}]}\", \"message_to_model\": \"The edit_file call does not match its schema (missing required: path). Retry with all required arguments at the top level, for example: edit_file {\\\"path\\\":\\\"src/app.py\\\",\\\"edits\\\":[{\\\"line\\\":10,\\\"old_lines\\\":[\\\"def hello():\\\"],\\\"new_lines\\\":[\\\"def hello(name: str):\\\"]}]}\"}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, t.js\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "edit_file",
+        "arguments": "{\"edits\": [{\"line\": 1, \"old_lines\": [\"a\"], \"new_lines\": [\"b\"], \"path\": \"t.js\"}]}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"error\": \"invalid_tool_arguments\", \"status\": \"rejected_invalid_arguments\", \"tool\": \"edit_file\", \"reason\": \"missing required: path\", \"missing_arguments\": [\"path\"], \"wrong_types\": [], \"example\": \"edit_file {\\\"path\\\":\\\"src/app.py\\\",\\\"edits\\\":[{\\\"line\\\":10,\\\"old_lines\\\":[\\\"def hello():\\\"],\\\"new_lines\\\":[\\\"def hello(name: str):\\\"]}]}\", \"message_to_model\": \"The edit_file call does not match its schema (missing required: path). Retry with all required arguments at the top level, for example: edit_file {\\\"path\\\":\\\"src/app.py\\\",\\\"edits\\\":[{\\\"line\\\":10,\\\"old_lines\\\":[\\\"def hello():\\\"],\\\"new_lines\\\":[\\\"def hello(name: str):\\\"]}]}\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#2",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"t.js\", \"bogus\": 1}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#2",
+     "content": "{\"error\": \"invalid_tool_arguments\", \"status\": \"rejected_invalid_arguments\", \"tool\": \"read_file\", \"reason\": \"The model passed unsupported extra arguments to the tool.\", \"extra_arguments\": [\"bogus\"], \"allowed_arguments\": [\"limit\", \"offset\", \"path\"], \"example\": \"read_file {\\\"path\\\":\\\"src/codeagents/agent.py\\\",\\\"offset\\\":1,\\\"limit\\\":80}\", \"message_to_model\": \"Do not call read_file with unsupported arguments: bogus. Allowed arguments are: limit, offset, path. Retry the tool call using only the declared schema fields, for example: read_file {\\\"path\\\":\\\"src/codeagents/agent.py\\\",\\\"offset\\\":1,\\\"limit\\\":80}\"}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  }
+ ],
+ "reasks": [],
+ "audit": [],
+ "spilled": []
+}

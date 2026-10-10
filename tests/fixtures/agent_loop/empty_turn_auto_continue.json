@@ -1,0 +1,138 @@
+{
+ "runs": [
+  {
+   "events": [
+    {
+     "event": "StreamModelInfoEvent",
+     "type": "model_info",
+     "model": "<model>",
+     "profile": null,
+     "reason": null,
+     "auto": null,
+     "route": null
+    },
+    {
+     "event": "StreamThinkingEvent",
+     "type": "thinking",
+     "content": "Hmm."
+    },
+    {
+     "event": "StreamNoticeEvent",
+     "type": "notice",
+     "level": "info",
+     "message": "Auto-continue (1/3): empty turn"
+    },
+    {
+     "event": "StreamNoticeEvent",
+     "type": "notice",
+     "level": "info",
+     "message": "Auto-continue (2/3): empty turn"
+    },
+    {
+     "event": "StreamDeltaEvent",
+     "type": "delta",
+     "content": "Here is the answer."
+    },
+    {
+     "event": "StreamDoneEvent",
+     "type": "done",
+     "model": "<model>",
+     "stop_reason": "completed"
+    }
+   ],
+   "persisted": [
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "thinking",
+       "thinking": "Hmm."
+      },
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "text",
+       "text": "Here is the answer."
+      }
+     ],
+     "index": 1,
+     "model": "<model>"
+    }
+   ],
+   "context_summary": null
+  }
+ ],
+ "requests": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/\nDate: <today>\n</environment>"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Your previous turn was empty (no text, no tool calls). Continue the user's task. If you finished, say so explicitly. If you need to call a tool, do it now."
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Your previous turn was empty (no text, no tool calls). Continue the user's task. If you finished, say so explicitly. If you need to call a tool, do it now."
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Your previous turn was empty (no text, no tool calls). Continue the user's task. If you finished, say so explicitly. If you need to call a tool, do it now."
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  }
+ ],
+ "reasks": [],
+ "audit": [],
+ "spilled": []
+}

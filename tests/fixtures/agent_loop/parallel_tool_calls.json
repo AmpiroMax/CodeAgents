@@ -1,0 +1,300 @@
+{
+ "runs": [
+  {
+   "events": [
+    {
+     "event": "StreamModelInfoEvent",
+     "type": "model_info",
+     "model": "<model>",
+     "profile": null,
+     "reason": null,
+     "auto": null,
+     "route": null
+    },
+    {
+     "event": "StreamThinkingEvent",
+     "type": "thinking",
+     "content": "Two files to compare."
+    },
+    {
+     "event": "StreamDeltaEvent",
+     "type": "delta",
+     "content": "Let me look at both."
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"a.txt\"}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"b.txt\"}",
+     "_id": "call_#2"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "ls",
+     "arguments": "{\"path\": \".\"}",
+     "_id": "call_#3"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "{\"path\": \"a.txt\", \"total_lines\": 1, \"content\": \"1|one\"}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "{\"path\": \"b.txt\", \"total_lines\": 2, \"content\": \"1|one\\n2|two\"}",
+     "_id": "call_#2"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "ls",
+     "result": "{\"path\": \".\", \"entries\": [\"a.txt\", \"b.txt\"], \"count\": 2}",
+     "_id": "call_#3"
+    },
+    {
+     "event": "StreamDeltaEvent",
+     "type": "delta",
+     "content": "a has 1 line, b has 2."
+    },
+    {
+     "event": "StreamDoneEvent",
+     "type": "done",
+     "model": "<model>",
+     "stop_reason": "completed"
+    }
+   ],
+   "persisted": [
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "thinking",
+       "thinking": "Two files to compare."
+      },
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "text",
+       "text": "Let me look at both."
+      },
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#1",
+        "name": "read_file",
+        "arguments": {
+         "path": "a.txt"
+        }
+       }
+      },
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#2",
+        "name": "read_file",
+        "arguments": {
+         "path": "b.txt"
+        }
+       }
+      },
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#3",
+        "name": "ls",
+        "arguments": {
+         "path": "."
+        }
+       }
+      }
+     ],
+     "index": 1,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"path\": \"a.txt\", \"total_lines\": 1, \"content\": \"1|one\"}"
+      }
+     ],
+     "index": 2,
+     "name": "read_file",
+     "function_call_id": "call_#1"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"path\": \"b.txt\", \"total_lines\": 2, \"content\": \"1|one\\n2|two\"}"
+      }
+     ],
+     "index": 3,
+     "name": "read_file",
+     "function_call_id": "call_#2"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"path\": \".\", \"entries\": [\"a.txt\", \"b.txt\"], \"count\": 2}"
+      }
+     ],
+     "index": 4,
+     "name": "ls",
+     "function_call_id": "call_#3"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "text",
+       "text": "a has 1 line, b has 2."
+      }
+     ],
+     "index": 5,
+     "model": "<model>"
+    }
+   ],
+   "context_summary": null
+  }
+ ],
+ "requests": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, a.txt, b.txt\nDate: <today>\n</environment>"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, a.txt, b.txt\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "content": "Let me look at both.",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"a.txt\"}"
+       }
+      },
+      {
+       "id": "call_#2",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"b.txt\"}"
+       }
+      },
+      {
+       "id": "call_#3",
+       "type": "function",
+       "function": {
+        "name": "ls",
+        "arguments": "{\"path\": \".\"}"
+       }
+      }
+     ],
+     "reasoning_content": "Two files to compare."
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"path\": \"a.txt\", \"total_lines\": 1, \"content\": \"1|one\"}"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#2",
+     "content": "{\"path\": \"b.txt\", \"total_lines\": 2, \"content\": \"1|one\\n2|two\"}"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#3",
+     "content": "{\"path\": \".\", \"entries\": [\"a.txt\", \"b.txt\"], \"count\": 2}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  }
+ ],
+ "reasks": [],
+ "audit": [
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "a.txt"
+   },
+   "result_summary": "content_chars=5",
+   "confirmation_required": false
+  },
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "b.txt"
+   },
+   "result_summary": "content_chars=11",
+   "confirmation_required": false
+  },
+  {
+   "tool_name": "ls",
+   "permission": "read_only",
+   "arguments": {
+    "path": "."
+   },
+   "result_summary": "ok",
+   "confirmation_required": false
+  }
+ ],
+ "spilled": []
+}

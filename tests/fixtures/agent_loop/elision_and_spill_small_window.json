@@ -1,0 +1,458 @@
+{
+ "runs": [
+  {
+   "events": [
+    {
+     "event": "StreamModelInfoEvent",
+     "type": "model_info",
+     "model": "<model>",
+     "profile": null,
+     "reason": null,
+     "auto": null,
+     "route": null
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"big.txt\"}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "<12185 chars sha256:c23785482d36cea1> {\"path\": \"big.txt\", \"total_lines\": 200, \"content\": \"1|big 0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n2|big 0001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"s0.txt\"}",
+     "_id": "call_#2"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"s1.txt\"}",
+     "_id": "call_#3"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"s2.txt\"}",
+     "_id": "call_#4"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"s3.txt\"}",
+     "_id": "call_#5"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "{\"path\": \"s0.txt\", \"total_lines\": 1, \"content\": \"1|small 0\"}",
+     "_id": "call_#2"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "{\"path\": \"s1.txt\", \"total_lines\": 1, \"content\": \"1|small 1\"}",
+     "_id": "call_#3"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "{\"path\": \"s2.txt\", \"total_lines\": 1, \"content\": \"1|small 2\"}",
+     "_id": "call_#4"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "{\"path\": \"s3.txt\", \"total_lines\": 1, \"content\": \"1|small 3\"}",
+     "_id": "call_#5"
+    },
+    {
+     "event": "StreamNoticeEvent",
+     "type": "notice",
+     "level": "info",
+     "message": "context 3556/6144 tokens — elided ~11688 chars of stale tool output (full text saved to files)."
+    },
+    {
+     "event": "StreamDeltaEvent",
+     "type": "delta",
+     "content": "Summarised the big file."
+    },
+    {
+     "event": "StreamDoneEvent",
+     "type": "done",
+     "model": "<model>",
+     "stop_reason": "completed"
+    }
+   ],
+   "persisted": [
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#1",
+        "name": "read_file",
+        "arguments": {
+         "path": "big.txt"
+        }
+       }
+      }
+     ],
+     "index": 1,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "<12185 chars sha256:c23785482d36cea1> {\"path\": \"big.txt\", \"total_lines\": 200, \"content\": \"1|big 0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n2|big 0001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…"
+      }
+     ],
+     "index": 2,
+     "name": "read_file",
+     "function_call_id": "call_#1"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#2",
+        "name": "read_file",
+        "arguments": {
+         "path": "s0.txt"
+        }
+       }
+      },
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#3",
+        "name": "read_file",
+        "arguments": {
+         "path": "s1.txt"
+        }
+       }
+      },
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#4",
+        "name": "read_file",
+        "arguments": {
+         "path": "s2.txt"
+        }
+       }
+      },
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#5",
+        "name": "read_file",
+        "arguments": {
+         "path": "s3.txt"
+        }
+       }
+      }
+     ],
+     "index": 3,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"path\": \"s0.txt\", \"total_lines\": 1, \"content\": \"1|small 0\"}"
+      }
+     ],
+     "index": 4,
+     "name": "read_file",
+     "function_call_id": "call_#2"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"path\": \"s1.txt\", \"total_lines\": 1, \"content\": \"1|small 1\"}"
+      }
+     ],
+     "index": 5,
+     "name": "read_file",
+     "function_call_id": "call_#3"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"path\": \"s2.txt\", \"total_lines\": 1, \"content\": \"1|small 2\"}"
+      }
+     ],
+     "index": 6,
+     "name": "read_file",
+     "function_call_id": "call_#4"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"path\": \"s3.txt\", \"total_lines\": 1, \"content\": \"1|small 3\"}"
+      }
+     ],
+     "index": 7,
+     "name": "read_file",
+     "function_call_id": "call_#5"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "text",
+       "text": "Summarised the big file."
+      }
+     ],
+     "index": 8,
+     "model": "<model>"
+    }
+   ],
+   "context_summary": null
+  }
+ ],
+ "requests": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, big.txt, s0.txt, s1.txt, s2.txt, s3.txt\nDate: <today>\n</environment>"
+    }
+   ],
+   "tools": true,
+   "kwargs": {
+    "max_tokens": 5743
+   }
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, big.txt, s0.txt, s1.txt, s2.txt, s3.txt\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"big.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "<12185 chars sha256:c23785482d36cea1> {\"path\": \"big.txt\", \"total_lines\": 200, \"content\": \"1|big 0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n2|big 0001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…"
+    }
+   ],
+   "tools": true,
+   "kwargs": {
+    "max_tokens": 2562
+   }
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, big.txt, s0.txt, s1.txt, s2.txt, s3.txt\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"big.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"path\": \"big.txt\", \"total_lines\": 200, \"content\": \"1|big 0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n2|big 0001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n3|big 0002 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n4|big 0003 xxxxxxxxxxxx\n…[older tool output elided (12312 chars) to free context. Full text saved: read_file {\"path\": \"<ws>/.codeagents/spill/52abdf17b22f3e235a20fd5a/call_#1.txt\"} (use offset/limit to page through it).]"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#2",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s0.txt\"}"
+       }
+      },
+      {
+       "id": "call_#3",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s1.txt\"}"
+       }
+      },
+      {
+       "id": "call_#4",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s2.txt\"}"
+       }
+      },
+      {
+       "id": "call_#5",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s3.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#2",
+     "content": "{\"path\": \"s0.txt\", \"total_lines\": 1, \"content\": \"1|small 0\"}"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#3",
+     "content": "{\"path\": \"s1.txt\", \"total_lines\": 1, \"content\": \"1|small 1\"}"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#4",
+     "content": "{\"path\": \"s2.txt\", \"total_lines\": 1, \"content\": \"1|small 2\"}"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#5",
+     "content": "{\"path\": \"s3.txt\", \"total_lines\": 1, \"content\": \"1|small 3\"}\n\n<task-reminder>\nOlder context was compacted to fit the window (summaries and saved-file pointers above). Keep working on the user's task:\ngo\n</task-reminder>"
+    }
+   ],
+   "tools": true,
+   "kwargs": {
+    "max_tokens": 5241
+   }
+  }
+ ],
+ "reasks": [],
+ "audit": [
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "big.txt"
+   },
+   "result_summary": "content_chars=15091",
+   "confirmation_required": false
+  },
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "s0.txt"
+   },
+   "result_summary": "content_chars=9",
+   "confirmation_required": false
+  },
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "s1.txt"
+   },
+   "result_summary": "content_chars=9",
+   "confirmation_required": false
+  },
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "s2.txt"
+   },
+   "result_summary": "content_chars=9",
+   "confirmation_required": false
+  },
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "s3.txt"
+   },
+   "result_summary": "content_chars=9",
+   "confirmation_required": false
+  }
+ ],
+ "spilled": [
+  "52abdf17b22f3e235a20fd5a/call_#1.txt"
+ ]
+}

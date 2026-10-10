@@ -1,0 +1,164 @@
+{
+ "runs": [
+  {
+   "events": [
+    {
+     "event": "StreamModelInfoEvent",
+     "type": "model_info",
+     "model": "<model>",
+     "profile": null,
+     "reason": null,
+     "auto": null,
+     "route": null
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "expand_query",
+     "arguments": "{\"subgoal\": \"solar\"}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "expand_query",
+     "result": "{\"report_id\": \"r1\", \"status\": \"queries_ready\", \"count\": 2, \"queries\": [\"solar 2026\", \"solar review\"]}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamResearchProgressEvent",
+     "type": "research_progress",
+     "chat_id": "52abdf17b22f3e235a20fd5a",
+     "report_id": "r1",
+     "stage": "queries_ready",
+     "section_idx": null,
+     "detail": {
+      "status": "queries_ready",
+      "count": 2
+     }
+    },
+    {
+     "event": "StreamDeltaEvent",
+     "type": "delta",
+     "content": "Queries ready."
+    },
+    {
+     "event": "StreamDoneEvent",
+     "type": "done",
+     "model": "<model>",
+     "stop_reason": "completed"
+    }
+   ],
+   "persisted": [
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#1",
+        "name": "expand_query",
+        "arguments": {
+         "subgoal": "solar"
+        }
+       }
+      }
+     ],
+     "index": 1,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"report_id\": \"r1\", \"status\": \"queries_ready\", \"count\": 2, \"queries\": [\"solar 2026\", \"solar review\"]}"
+      }
+     ],
+     "index": 2,
+     "name": "expand_query",
+     "function_call_id": "call_#1"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "text",
+       "text": "Queries ready."
+      }
+     ],
+     "index": 3,
+     "model": "<model>"
+    }
+   ],
+   "context_summary": null
+  }
+ ],
+ "requests": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for research mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/\nDate: <today>\n</environment>"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for research mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "expand_query",
+        "arguments": "{\"subgoal\": \"solar\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"report_id\": \"r1\", \"status\": \"queries_ready\", \"count\": 2, \"queries\": [\"solar 2026\", \"solar review\"]}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  }
+ ],
+ "reasks": [],
+ "audit": [
+  {
+   "tool_name": "expand_query",
+   "permission": "read_only",
+   "arguments": {
+    "subgoal": "solar"
+   },
+   "result_summary": "queries_ready",
+   "confirmation_required": false
+  }
+ ],
+ "spilled": []
+}

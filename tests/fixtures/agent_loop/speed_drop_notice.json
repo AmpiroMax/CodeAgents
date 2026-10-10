@@ -1,0 +1,750 @@
+{
+ "runs": [
+  {
+   "events": [
+    {
+     "event": "StreamModelInfoEvent",
+     "type": "model_info",
+     "model": "<model>",
+     "profile": null,
+     "reason": null,
+     "auto": null,
+     "route": null
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"f0.txt\"}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamContextUsageEvent",
+     "type": "context_usage",
+     "prompt_tokens": 200,
+     "completion_tokens": 100,
+     "total_tokens": 300,
+     "context_window": 32768,
+     "tokens_per_second": 40.0,
+     "prompt_tokens_per_second": 400.0
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "{\"path\": \"f0.txt\", \"total_lines\": 1, \"content\": \"1|file 0\"}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"f1.txt\"}",
+     "_id": "call_#2"
+    },
+    {
+     "event": "StreamContextUsageEvent",
+     "type": "context_usage",
+     "prompt_tokens": 201,
+     "completion_tokens": 100,
+     "total_tokens": 301,
+     "context_window": 32768,
+     "tokens_per_second": 42.0,
+     "prompt_tokens_per_second": 400.0
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "{\"path\": \"f1.txt\", \"total_lines\": 1, \"content\": \"1|file 1\"}",
+     "_id": "call_#2"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"f2.txt\"}",
+     "_id": "call_#3"
+    },
+    {
+     "event": "StreamContextUsageEvent",
+     "type": "context_usage",
+     "prompt_tokens": 202,
+     "completion_tokens": 100,
+     "total_tokens": 302,
+     "context_window": 32768,
+     "tokens_per_second": 41.0,
+     "prompt_tokens_per_second": 400.0
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "{\"path\": \"f2.txt\", \"total_lines\": 1, \"content\": \"1|file 2\"}",
+     "_id": "call_#3"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"f3.txt\"}",
+     "_id": "call_#4"
+    },
+    {
+     "event": "StreamContextUsageEvent",
+     "type": "context_usage",
+     "prompt_tokens": 203,
+     "completion_tokens": 100,
+     "total_tokens": 303,
+     "context_window": 32768,
+     "tokens_per_second": 12.0,
+     "prompt_tokens_per_second": 400.0
+    },
+    {
+     "event": "StreamNoticeEvent",
+     "type": "notice",
+     "level": "warn",
+     "message": "Generation slowed to 12.0 tok/s (usually ~41 tok/s for <model>). The Mac may be thermally throttling, swapping, or running another model at the same time."
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "{\"path\": \"f3.txt\", \"total_lines\": 1, \"content\": \"1|file 3\"}",
+     "_id": "call_#4"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"f4.txt\"}",
+     "_id": "call_#5"
+    },
+    {
+     "event": "StreamContextUsageEvent",
+     "type": "context_usage",
+     "prompt_tokens": 204,
+     "completion_tokens": 100,
+     "total_tokens": 304,
+     "context_window": 32768,
+     "tokens_per_second": 10.0,
+     "prompt_tokens_per_second": 400.0
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "{\"path\": \"f4.txt\", \"total_lines\": 1, \"content\": \"1|file 4\"}",
+     "_id": "call_#5"
+    },
+    {
+     "event": "StreamDeltaEvent",
+     "type": "delta",
+     "content": "done"
+    },
+    {
+     "event": "StreamContextUsageEvent",
+     "type": "context_usage",
+     "prompt_tokens": 400,
+     "completion_tokens": 100,
+     "total_tokens": 500,
+     "context_window": 32768,
+     "tokens_per_second": 9.0,
+     "prompt_tokens_per_second": 400.0
+    },
+    {
+     "event": "StreamDoneEvent",
+     "type": "done",
+     "model": "<model>",
+     "stop_reason": "completed"
+    }
+   ],
+   "persisted": [
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#1",
+        "name": "read_file",
+        "arguments": {
+         "path": "f0.txt"
+        }
+       }
+      }
+     ],
+     "index": 1,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"path\": \"f0.txt\", \"total_lines\": 1, \"content\": \"1|file 0\"}"
+      }
+     ],
+     "index": 2,
+     "name": "read_file",
+     "function_call_id": "call_#1"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#2",
+        "name": "read_file",
+        "arguments": {
+         "path": "f1.txt"
+        }
+       }
+      }
+     ],
+     "index": 3,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"path\": \"f1.txt\", \"total_lines\": 1, \"content\": \"1|file 1\"}"
+      }
+     ],
+     "index": 4,
+     "name": "read_file",
+     "function_call_id": "call_#2"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#3",
+        "name": "read_file",
+        "arguments": {
+         "path": "f2.txt"
+        }
+       }
+      }
+     ],
+     "index": 5,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"path\": \"f2.txt\", \"total_lines\": 1, \"content\": \"1|file 2\"}"
+      }
+     ],
+     "index": 6,
+     "name": "read_file",
+     "function_call_id": "call_#3"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#4",
+        "name": "read_file",
+        "arguments": {
+         "path": "f3.txt"
+        }
+       }
+      }
+     ],
+     "index": 7,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"path\": \"f3.txt\", \"total_lines\": 1, \"content\": \"1|file 3\"}"
+      }
+     ],
+     "index": 8,
+     "name": "read_file",
+     "function_call_id": "call_#4"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#5",
+        "name": "read_file",
+        "arguments": {
+         "path": "f4.txt"
+        }
+       }
+      }
+     ],
+     "index": 9,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"path\": \"f4.txt\", \"total_lines\": 1, \"content\": \"1|file 4\"}"
+      }
+     ],
+     "index": 10,
+     "name": "read_file",
+     "function_call_id": "call_#5"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "text",
+       "text": "done"
+      }
+     ],
+     "index": 11,
+     "model": "<model>"
+    }
+   ],
+   "context_summary": null
+  }
+ ],
+ "requests": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, f0.txt, f1.txt, f2.txt, f3.txt, f4.txt\nDate: <today>\n</environment>"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, f0.txt, f1.txt, f2.txt, f3.txt, f4.txt\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"f0.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"path\": \"f0.txt\", \"total_lines\": 1, \"content\": \"1|file 0\"}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, f0.txt, f1.txt, f2.txt, f3.txt, f4.txt\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"f0.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"path\": \"f0.txt\", \"total_lines\": 1, \"content\": \"1|file 0\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#2",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"f1.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#2",
+     "content": "{\"path\": \"f1.txt\", \"total_lines\": 1, \"content\": \"1|file 1\"}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, f0.txt, f1.txt, f2.txt, f3.txt, f4.txt\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"f0.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"path\": \"f0.txt\", \"total_lines\": 1, \"content\": \"1|file 0\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#2",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"f1.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#2",
+     "content": "{\"path\": \"f1.txt\", \"total_lines\": 1, \"content\": \"1|file 1\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#3",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"f2.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#3",
+     "content": "{\"path\": \"f2.txt\", \"total_lines\": 1, \"content\": \"1|file 2\"}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, f0.txt, f1.txt, f2.txt, f3.txt, f4.txt\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"f0.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"path\": \"f0.txt\", \"total_lines\": 1, \"content\": \"1|file 0\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#2",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"f1.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#2",
+     "content": "{\"path\": \"f1.txt\", \"total_lines\": 1, \"content\": \"1|file 1\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#3",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"f2.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#3",
+     "content": "{\"path\": \"f2.txt\", \"total_lines\": 1, \"content\": \"1|file 2\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#4",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"f3.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#4",
+     "content": "{\"path\": \"f3.txt\", \"total_lines\": 1, \"content\": \"1|file 3\"}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, f0.txt, f1.txt, f2.txt, f3.txt, f4.txt\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"f0.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"path\": \"f0.txt\", \"total_lines\": 1, \"content\": \"1|file 0\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#2",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"f1.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#2",
+     "content": "{\"path\": \"f1.txt\", \"total_lines\": 1, \"content\": \"1|file 1\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#3",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"f2.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#3",
+     "content": "{\"path\": \"f2.txt\", \"total_lines\": 1, \"content\": \"1|file 2\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#4",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"f3.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#4",
+     "content": "{\"path\": \"f3.txt\", \"total_lines\": 1, \"content\": \"1|file 3\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#5",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"f4.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#5",
+     "content": "{\"path\": \"f4.txt\", \"total_lines\": 1, \"content\": \"1|file 4\"}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  }
+ ],
+ "reasks": [],
+ "audit": [
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "f0.txt"
+   },
+   "result_summary": "content_chars=8",
+   "confirmation_required": false
+  },
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "f1.txt"
+   },
+   "result_summary": "content_chars=8",
+   "confirmation_required": false
+  },
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "f2.txt"
+   },
+   "result_summary": "content_chars=8",
+   "confirmation_required": false
+  },
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "f3.txt"
+   },
+   "result_summary": "content_chars=8",
+   "confirmation_required": false
+  },
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "f4.txt"
+   },
+   "result_summary": "content_chars=8",
+   "confirmation_required": false
+  }
+ ],
+ "spilled": []
+}

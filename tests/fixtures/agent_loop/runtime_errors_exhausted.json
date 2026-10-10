@@ -1,0 +1,172 @@
+{
+ "runs": [
+  {
+   "events": [
+    {
+     "event": "StreamModelInfoEvent",
+     "type": "model_info",
+     "model": "<model>",
+     "profile": null,
+     "reason": null,
+     "auto": null,
+     "route": null
+    },
+    {
+     "event": "StreamErrorEvent",
+     "type": "error",
+     "message": "HTTP 500: {\"error\":\"model produced invalid JSON in a tool call\"}"
+    },
+    {
+     "event": "StreamNoticeEvent",
+     "type": "notice",
+     "level": "info",
+     "message": "Auto-continue (1/3): tool-call JSON error"
+    },
+    {
+     "event": "StreamErrorEvent",
+     "type": "error",
+     "message": "HTTP 500: {\"error\":\"model produced invalid JSON in a tool call\"}"
+    },
+    {
+     "event": "StreamNoticeEvent",
+     "type": "notice",
+     "level": "info",
+     "message": "Auto-continue (2/3): tool-call JSON error"
+    },
+    {
+     "event": "StreamErrorEvent",
+     "type": "error",
+     "message": "HTTP 500: {\"error\":\"model produced invalid JSON in a tool call\"}"
+    },
+    {
+     "event": "StreamNoticeEvent",
+     "type": "notice",
+     "level": "info",
+     "message": "Auto-continue (3/3): tool-call JSON error"
+    },
+    {
+     "event": "StreamErrorEvent",
+     "type": "error",
+     "message": "HTTP 500: {\"error\":\"model produced invalid JSON in a tool call\"}"
+    },
+    {
+     "event": "StreamDoneEvent",
+     "type": "done",
+     "model": "<model>",
+     "stop_reason": "error"
+    }
+   ],
+   "persisted": [],
+   "context_summary": null
+  }
+ ],
+ "requests": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/\nDate: <today>\n</environment>"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Your previous tool call failed because its JSON arguments were malformed. Runtime said: HTTP 500: {\"error\":\"model produced invalid JSON in a tool call\"}\n\nRETRY the same tool call, but make sure every string argument is valid JSON:\n  - backslashes must be doubled (\\\\)\n  - double quotes must be escaped (\\\")\n  - newlines must be \\n, tabs \\t.\nDo NOT change the tool name or the intent — just fix the escaping and call it again."
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Your previous tool call failed because its JSON arguments were malformed. Runtime said: HTTP 500: {\"error\":\"model produced invalid JSON in a tool call\"}\n\nRETRY the same tool call, but make sure every string argument is valid JSON:\n  - backslashes must be doubled (\\\\)\n  - double quotes must be escaped (\\\")\n  - newlines must be \\n, tabs \\t.\nDo NOT change the tool name or the intent — just fix the escaping and call it again."
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Your previous tool call failed because its JSON arguments were malformed. Runtime said: HTTP 500: {\"error\":\"model produced invalid JSON in a tool call\"}\n\nRETRY the same tool call, but make sure every string argument is valid JSON:\n  - backslashes must be doubled (\\\\)\n  - double quotes must be escaped (\\\")\n  - newlines must be \\n, tabs \\t.\nDo NOT change the tool name or the intent — just fix the escaping and call it again."
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Your previous tool call failed because its JSON arguments were malformed. Runtime said: HTTP 500: {\"error\":\"model produced invalid JSON in a tool call\"}\n\nRETRY the same tool call, but make sure every string argument is valid JSON:\n  - backslashes must be doubled (\\\\)\n  - double quotes must be escaped (\\\")\n  - newlines must be \\n, tabs \\t.\nDo NOT change the tool name or the intent — just fix the escaping and call it again."
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Your previous tool call failed because its JSON arguments were malformed. Runtime said: HTTP 500: {\"error\":\"model produced invalid JSON in a tool call\"}\n\nRETRY the same tool call, but make sure every string argument is valid JSON:\n  - backslashes must be doubled (\\\\)\n  - double quotes must be escaped (\\\")\n  - newlines must be \\n, tabs \\t.\nDo NOT change the tool name or the intent — just fix the escaping and call it again."
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Your previous tool call failed because its JSON arguments were malformed. Runtime said: HTTP 500: {\"error\":\"model produced invalid JSON in a tool call\"}\n\nRETRY the same tool call, but make sure every string argument is valid JSON:\n  - backslashes must be doubled (\\\\)\n  - double quotes must be escaped (\\\")\n  - newlines must be \\n, tabs \\t.\nDo NOT change the tool name or the intent — just fix the escaping and call it again."
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  }
+ ],
+ "reasks": [],
+ "audit": [],
+ "spilled": []
+}

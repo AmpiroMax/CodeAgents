@@ -1,0 +1,1247 @@
+{
+ "runs": [
+  {
+   "events": [
+    {
+     "event": "StreamModelInfoEvent",
+     "type": "model_info",
+     "model": "<model>",
+     "profile": null,
+     "reason": null,
+     "auto": null,
+     "route": null
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"s0.txt\"}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "{\"path\": \"s0.txt\", \"total_lines\": 1, \"content\": \"1|small 0\"}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"s1.txt\"}",
+     "_id": "call_#2"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "{\"path\": \"s1.txt\", \"total_lines\": 1, \"content\": \"1|small 1\"}",
+     "_id": "call_#2"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"s2.txt\"}",
+     "_id": "call_#3"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "{\"path\": \"s2.txt\", \"total_lines\": 1, \"content\": \"1|small 2\"}",
+     "_id": "call_#3"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"s3.txt\"}",
+     "_id": "call_#4"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "{\"path\": \"s3.txt\", \"total_lines\": 1, \"content\": \"1|small 3\"}",
+     "_id": "call_#4"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"s4.txt\"}",
+     "_id": "call_#5"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "{\"path\": \"s4.txt\", \"total_lines\": 1, \"content\": \"1|small 4\"}",
+     "_id": "call_#5"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"m0.txt\"}",
+     "_id": "call_#6"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"m1.txt\"}",
+     "_id": "call_#7"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"m2.txt\"}",
+     "_id": "call_#8"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"m3.txt\"}",
+     "_id": "call_#9"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "<3841 chars sha256:6d7cccb0446370df> {\"path\": \"m0.txt\", \"total_lines\": 50, \"content\": \"1|m0 0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n2|m0 0001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n…",
+     "_id": "call_#6"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "<3841 chars sha256:2a34c094e4075257> {\"path\": \"m1.txt\", \"total_lines\": 50, \"content\": \"1|m1 0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n2|m1 0001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n…",
+     "_id": "call_#7"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "<3841 chars sha256:e0773531bf3ad6c8> {\"path\": \"m2.txt\", \"total_lines\": 50, \"content\": \"1|m2 0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n2|m2 0001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n…",
+     "_id": "call_#8"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "<3841 chars sha256:cc1ebcac7c0ce3f8> {\"path\": \"m3.txt\", \"total_lines\": 50, \"content\": \"1|m3 0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n2|m3 0001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n…",
+     "_id": "call_#9"
+    },
+    {
+     "event": "StreamNoticeEvent",
+     "type": "notice",
+     "level": "info",
+     "message": "context cap hit (4604/6144 tokens) — collapsed 4 older messages into a conversation summary."
+    },
+    {
+     "event": "StreamDeltaEvent",
+     "type": "delta",
+     "content": "All files read."
+    },
+    {
+     "event": "StreamDoneEvent",
+     "type": "done",
+     "model": "<model>",
+     "stop_reason": "completed"
+    }
+   ],
+   "persisted": [
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#1",
+        "name": "read_file",
+        "arguments": {
+         "path": "s0.txt"
+        }
+       }
+      }
+     ],
+     "index": 1,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"path\": \"s0.txt\", \"total_lines\": 1, \"content\": \"1|small 0\"}"
+      }
+     ],
+     "index": 2,
+     "name": "read_file",
+     "function_call_id": "call_#1"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#2",
+        "name": "read_file",
+        "arguments": {
+         "path": "s1.txt"
+        }
+       }
+      }
+     ],
+     "index": 3,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"path\": \"s1.txt\", \"total_lines\": 1, \"content\": \"1|small 1\"}"
+      }
+     ],
+     "index": 4,
+     "name": "read_file",
+     "function_call_id": "call_#2"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#3",
+        "name": "read_file",
+        "arguments": {
+         "path": "s2.txt"
+        }
+       }
+      }
+     ],
+     "index": 5,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"path\": \"s2.txt\", \"total_lines\": 1, \"content\": \"1|small 2\"}"
+      }
+     ],
+     "index": 6,
+     "name": "read_file",
+     "function_call_id": "call_#3"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#4",
+        "name": "read_file",
+        "arguments": {
+         "path": "s3.txt"
+        }
+       }
+      }
+     ],
+     "index": 7,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"path\": \"s3.txt\", \"total_lines\": 1, \"content\": \"1|small 3\"}"
+      }
+     ],
+     "index": 8,
+     "name": "read_file",
+     "function_call_id": "call_#4"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#5",
+        "name": "read_file",
+        "arguments": {
+         "path": "s4.txt"
+        }
+       }
+      }
+     ],
+     "index": 9,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"path\": \"s4.txt\", \"total_lines\": 1, \"content\": \"1|small 4\"}"
+      }
+     ],
+     "index": 10,
+     "name": "read_file",
+     "function_call_id": "call_#5"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#6",
+        "name": "read_file",
+        "arguments": {
+         "path": "m0.txt"
+        }
+       }
+      },
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#7",
+        "name": "read_file",
+        "arguments": {
+         "path": "m1.txt"
+        }
+       }
+      },
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#8",
+        "name": "read_file",
+        "arguments": {
+         "path": "m2.txt"
+        }
+       }
+      },
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#9",
+        "name": "read_file",
+        "arguments": {
+         "path": "m3.txt"
+        }
+       }
+      }
+     ],
+     "index": 11,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "<3841 chars sha256:6d7cccb0446370df> {\"path\": \"m0.txt\", \"total_lines\": 50, \"content\": \"1|m0 0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n2|m0 0001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n…"
+      }
+     ],
+     "index": 12,
+     "name": "read_file",
+     "function_call_id": "call_#6"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "<3841 chars sha256:2a34c094e4075257> {\"path\": \"m1.txt\", \"total_lines\": 50, \"content\": \"1|m1 0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n2|m1 0001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n…"
+      }
+     ],
+     "index": 13,
+     "name": "read_file",
+     "function_call_id": "call_#7"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "<3841 chars sha256:e0773531bf3ad6c8> {\"path\": \"m2.txt\", \"total_lines\": 50, \"content\": \"1|m2 0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n2|m2 0001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n…"
+      }
+     ],
+     "index": 14,
+     "name": "read_file",
+     "function_call_id": "call_#8"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "<3841 chars sha256:cc1ebcac7c0ce3f8> {\"path\": \"m3.txt\", \"total_lines\": 50, \"content\": \"1|m3 0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n2|m3 0001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n…"
+      }
+     ],
+     "index": 15,
+     "name": "read_file",
+     "function_call_id": "call_#9"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "text",
+       "text": "All files read."
+      }
+     ],
+     "index": 16,
+     "model": "<model>"
+    }
+   ],
+   "context_summary": {
+    "text": "[summary v1] summary of the older messages",
+    "start_key": "call:call_#1",
+    "end_key": "tool:call_#2",
+    "kind": "conversation"
+   }
+  },
+  {
+   "events": [
+    {
+     "event": "StreamModelInfoEvent",
+     "type": "model_info",
+     "model": "<model>",
+     "profile": null,
+     "reason": null,
+     "auto": null,
+     "route": null
+    },
+    {
+     "event": "StreamNoticeEvent",
+     "type": "notice",
+     "level": "info",
+     "message": "context: reused the saved summary of older messages."
+    },
+    {
+     "event": "StreamNoticeEvent",
+     "type": "notice",
+     "level": "info",
+     "message": "context cap hit (4495/6144 tokens) — collapsed 3 older messages into a conversation summary."
+    },
+    {
+     "event": "StreamDeltaEvent",
+     "type": "delta",
+     "content": "Lines of x."
+    },
+    {
+     "event": "StreamDoneEvent",
+     "type": "done",
+     "model": "<model>",
+     "stop_reason": "completed"
+    }
+   ],
+   "persisted": [
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "text",
+       "text": "Lines of x."
+      }
+     ],
+     "index": 18,
+     "model": "<model>"
+    }
+   ],
+   "context_summary": {
+    "text": "[summary v2] summary v2 of the older messages",
+    "start_key": "call:call_#1",
+    "end_key": "tool:call_#3",
+    "kind": "conversation"
+   }
+  }
+ ],
+ "requests": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "read every file\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, m0.txt, m1.txt, m2.txt, m3.txt, s0.txt, s1.txt, s2.txt, s3.txt, s4.txt\nDate: <today>\n</environment>"
+    }
+   ],
+   "tools": true,
+   "kwargs": {
+    "max_tokens": 5732
+   }
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "read every file\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, m0.txt, m1.txt, m2.txt, m3.txt, s0.txt, s1.txt, s2.txt, s3.txt, s4.txt\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s0.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"path\": \"s0.txt\", \"total_lines\": 1, \"content\": \"1|small 0\"}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {
+    "max_tokens": 5654
+   }
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "read every file\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, m0.txt, m1.txt, m2.txt, m3.txt, s0.txt, s1.txt, s2.txt, s3.txt, s4.txt\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s0.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"path\": \"s0.txt\", \"total_lines\": 1, \"content\": \"1|small 0\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#2",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s1.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#2",
+     "content": "{\"path\": \"s1.txt\", \"total_lines\": 1, \"content\": \"1|small 1\"}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {
+    "max_tokens": 5577
+   }
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "read every file\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, m0.txt, m1.txt, m2.txt, m3.txt, s0.txt, s1.txt, s2.txt, s3.txt, s4.txt\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s0.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"path\": \"s0.txt\", \"total_lines\": 1, \"content\": \"1|small 0\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#2",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s1.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#2",
+     "content": "{\"path\": \"s1.txt\", \"total_lines\": 1, \"content\": \"1|small 1\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#3",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s2.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#3",
+     "content": "{\"path\": \"s2.txt\", \"total_lines\": 1, \"content\": \"1|small 2\"}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {
+    "max_tokens": 5499
+   }
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "read every file\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, m0.txt, m1.txt, m2.txt, m3.txt, s0.txt, s1.txt, s2.txt, s3.txt, s4.txt\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s0.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"path\": \"s0.txt\", \"total_lines\": 1, \"content\": \"1|small 0\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#2",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s1.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#2",
+     "content": "{\"path\": \"s1.txt\", \"total_lines\": 1, \"content\": \"1|small 1\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#3",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s2.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#3",
+     "content": "{\"path\": \"s2.txt\", \"total_lines\": 1, \"content\": \"1|small 2\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#4",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s3.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#4",
+     "content": "{\"path\": \"s3.txt\", \"total_lines\": 1, \"content\": \"1|small 3\"}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {
+    "max_tokens": 5422
+   }
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "read every file\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, m0.txt, m1.txt, m2.txt, m3.txt, s0.txt, s1.txt, s2.txt, s3.txt, s4.txt\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s0.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"path\": \"s0.txt\", \"total_lines\": 1, \"content\": \"1|small 0\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#2",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s1.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#2",
+     "content": "{\"path\": \"s1.txt\", \"total_lines\": 1, \"content\": \"1|small 1\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#3",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s2.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#3",
+     "content": "{\"path\": \"s2.txt\", \"total_lines\": 1, \"content\": \"1|small 2\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#4",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s3.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#4",
+     "content": "{\"path\": \"s3.txt\", \"total_lines\": 1, \"content\": \"1|small 3\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#5",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s4.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#5",
+     "content": "{\"path\": \"s4.txt\", \"total_lines\": 1, \"content\": \"1|small 4\"}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {
+    "max_tokens": 5344
+   }
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Summarise this conversation between a user and an AI assistant. Headings: What the user wants (goals, preferences, constraints); Facts given (names, numbers, dates, places, sources); Answers and decisions so far; Open questions.\n\nRules: copy exact values verbatim — numbers with their units, names of people, authors, functions and files, versions, IDs (arXiv, DOI), URLs, paths, commands and error messages. Never invent or round a value you are unsure about; leave it out instead. Keep every 'Full text saved' file path so details can be re-read. Say what was verified (read in full, test passed) and what was only seen in search results. Drop greetings and filler. Output dense bullet lists under the headings, at most 400 tokens."
+    },
+    {
+     "role": "user",
+     "content": "[assistant] \n\n[tool] {\"path\": \"s0.txt\", \"total_lines\": 1, \"content\": \"1|small 0\"}\n\n[assistant] \n\n[tool] {\"path\": \"s1.txt\", \"total_lines\": 1, \"content\": \"1|small 1\"}"
+    }
+   ],
+   "tools": false,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "read every file\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, m0.txt, m1.txt, m2.txt, m3.txt, s0.txt, s1.txt, s2.txt, s3.txt, s4.txt\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "system",
+     "content": "[summary v1] summary of the older messages"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#3",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s2.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#3",
+     "content": "{\"path\": \"s2.txt\", \"total_lines\": 1, \"content\": \"1|small 2\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#4",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s3.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#4",
+     "content": "{\"path\": \"s3.txt\", \"total_lines\": 1, \"content\": \"1|small 3\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#5",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s4.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#5",
+     "content": "{\"path\": \"s4.txt\", \"total_lines\": 1, \"content\": \"1|small 4\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#6",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"m0.txt\"}"
+       }
+      },
+      {
+       "id": "call_#7",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"m1.txt\"}"
+       }
+      },
+      {
+       "id": "call_#8",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"m2.txt\"}"
+       }
+      },
+      {
+       "id": "call_#9",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"m3.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#6",
+     "content": "<3841 chars sha256:6d7cccb0446370df> {\"path\": \"m0.txt\", \"total_lines\": 50, \"content\": \"1|m0 0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n2|m0 0001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n…"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#7",
+     "content": "<3841 chars sha256:2a34c094e4075257> {\"path\": \"m1.txt\", \"total_lines\": 50, \"content\": \"1|m1 0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n2|m1 0001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n…"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#8",
+     "content": "<3841 chars sha256:e0773531bf3ad6c8> {\"path\": \"m2.txt\", \"total_lines\": 50, \"content\": \"1|m2 0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n2|m2 0001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n…"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#9",
+     "content": "<4013 chars sha256:5684ff8100b9ef60> {\"path\": \"m3.txt\", \"total_lines\": 50, \"content\": \"1|m3 0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n2|m3 0001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n…"
+    }
+   ],
+   "tools": true,
+   "kwargs": {
+    "max_tokens": 1369
+   }
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "Summarise this conversation between a user and an AI assistant. Headings: What the user wants (goals, preferences, constraints); Facts given (names, numbers, dates, places, sources); Answers and decisions so far; Open questions.\n\nRules: copy exact values verbatim — numbers with their units, names of people, authors, functions and files, versions, IDs (arXiv, DOI), URLs, paths, commands and error messages. Never invent or round a value you are unsure about; leave it out instead. Keep every 'Full text saved' file path so details can be re-read. Say what was verified (read in full, test passed) and what was only seen in search results. Drop greetings and filler. Output dense bullet lists under the headings, at most 400 tokens."
+    },
+    {
+     "role": "user",
+     "content": "[summary v1] summary of the older messages\n\n[assistant] \n\n[tool] {\"path\": \"s2.txt\", \"total_lines\": 1, \"content\": \"1|small 2\"}"
+    }
+   ],
+   "tools": false,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "read every file"
+    },
+    {
+     "role": "system",
+     "content": "[summary v2] summary v2 of the older messages"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#4",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s3.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#4",
+     "content": "{\"path\": \"s3.txt\", \"total_lines\": 1, \"content\": \"1|small 3\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#5",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"s4.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#5",
+     "content": "{\"path\": \"s4.txt\", \"total_lines\": 1, \"content\": \"1|small 4\"}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#6",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"m0.txt\"}"
+       }
+      },
+      {
+       "id": "call_#7",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"m1.txt\"}"
+       }
+      },
+      {
+       "id": "call_#8",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"m2.txt\"}"
+       }
+      },
+      {
+       "id": "call_#9",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"m3.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#6",
+     "content": "<3841 chars sha256:6d7cccb0446370df> {\"path\": \"m0.txt\", \"total_lines\": 50, \"content\": \"1|m0 0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n2|m0 0001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n…"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#7",
+     "content": "<3841 chars sha256:2a34c094e4075257> {\"path\": \"m1.txt\", \"total_lines\": 50, \"content\": \"1|m1 0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n2|m1 0001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n…"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#8",
+     "content": "<3841 chars sha256:e0773531bf3ad6c8> {\"path\": \"m2.txt\", \"total_lines\": 50, \"content\": \"1|m2 0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n2|m2 0001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n…"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#9",
+     "content": "<3841 chars sha256:cc1ebcac7c0ce3f8> {\"path\": \"m3.txt\", \"total_lines\": 50, \"content\": \"1|m3 0000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n2|m3 0001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n…"
+    },
+    {
+     "role": "assistant",
+     "content": "All files read."
+    },
+    {
+     "role": "user",
+     "content": "thanks, what was in m0?\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, m0.txt, m1.txt, m2.txt, m3.txt, s0.txt, s1.txt, s2.txt, s3.txt, s4.txt\nDate: <today>\n</environment>\n\n<task-reminder>\nOlder context was compacted to fit the window (summaries and saved-file pointers above). Keep working on the user's task:\nread every file\nLatest user message: thanks, what was in m0?\n</task-reminder>"
+    }
+   ],
+   "tools": true,
+   "kwargs": {
+    "max_tokens": 1419
+   }
+  }
+ ],
+ "reasks": [],
+ "audit": [
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "s0.txt"
+   },
+   "result_summary": "content_chars=9",
+   "confirmation_required": false
+  },
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "s1.txt"
+   },
+   "result_summary": "content_chars=9",
+   "confirmation_required": false
+  },
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "s2.txt"
+   },
+   "result_summary": "content_chars=9",
+   "confirmation_required": false
+  },
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "s3.txt"
+   },
+   "result_summary": "content_chars=9",
+   "confirmation_required": false
+  },
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "s4.txt"
+   },
+   "result_summary": "content_chars=9",
+   "confirmation_required": false
+  },
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "m0.txt"
+   },
+   "result_summary": "content_chars=3740",
+   "confirmation_required": false
+  },
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "m1.txt"
+   },
+   "result_summary": "content_chars=3740",
+   "confirmation_required": false
+  },
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "m2.txt"
+   },
+   "result_summary": "content_chars=3740",
+   "confirmation_required": false
+  },
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "m3.txt"
+   },
+   "result_summary": "content_chars=3740",
+   "confirmation_required": false
+  }
+ ],
+ "spilled": []
+}

@@ -1,0 +1,227 @@
+{
+ "runs": [
+  {
+   "events": [
+    {
+     "event": "StreamModelInfoEvent",
+     "type": "model_info",
+     "model": "<model>",
+     "profile": null,
+     "reason": null,
+     "auto": null,
+     "route": null
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "task",
+     "arguments": "{\"prompt\": \"Find where hello is printed.\", \"description\": \"find hello\"}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamNoticeEvent",
+     "type": "notice",
+     "level": "info",
+     "message": "[task] explore: find hello (up to 25 tool calls)"
+    },
+    {
+     "event": "StreamNoticeEvent",
+     "type": "notice",
+     "level": "info",
+     "message": "[task] grep hello"
+    },
+    {
+     "event": "StreamNoticeEvent",
+     "type": "notice",
+     "level": "info",
+     "message": "[task] completed: 1 tool calls, 27 chars returned"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "task",
+     "result": "{\"status\": \"completed\", \"answer\": \"hello is printed in a.py:1.\", \"tool_calls\": 1}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamDeltaEvent",
+     "type": "delta",
+     "content": "It is in a.py, line 1."
+    },
+    {
+     "event": "StreamDoneEvent",
+     "type": "done",
+     "model": "<model>",
+     "stop_reason": "completed"
+    }
+   ],
+   "persisted": [
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#1",
+        "name": "task",
+        "arguments": {
+         "prompt": "Find where hello is printed.",
+         "description": "find hello"
+        }
+       }
+      }
+     ],
+     "index": 1,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"status\": \"completed\", \"answer\": \"hello is printed in a.py:1.\", \"tool_calls\": 1}"
+      }
+     ],
+     "index": 2,
+     "name": "task",
+     "function_call_id": "call_#1"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "text",
+       "text": "It is in a.py, line 1."
+      }
+     ],
+     "index": 3,
+     "model": "<model>"
+    }
+   ],
+   "context_summary": null
+  }
+ ],
+ "requests": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, a.py\nDate: <today>\n</environment>"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<1023 chars sha256:6a4f55dbca63fe7d> You are an explorer sub-agent. Another agent delegated one question to you. Investigate it with your tools and answer it. You start with no other context: everything you know about the task is in the …"
+    },
+    {
+     "role": "user",
+     "content": "Find where hello is printed."
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<1023 chars sha256:6a4f55dbca63fe7d> You are an explorer sub-agent. Another agent delegated one question to you. Investigate it with your tools and answer it. You start with no other context: everything you know about the task is in the …"
+    },
+    {
+     "role": "user",
+     "content": "Find where hello is printed."
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "sub_0_0",
+       "type": "function",
+       "function": {
+        "name": "grep",
+        "arguments": "{\"pattern\": \"hello\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "sub_0_0",
+     "content": "{\"error\": \"invalid_tool_arguments\", \"status\": \"rejected_invalid_arguments\", \"tool\": \"grep\", \"reason\": \"The model passed unsupported extra arguments to the tool.\", \"extra_arguments\": [\"pattern\"], \"allowed_arguments\": [\"ignore_case\", \"max_count\", \"path\", \"query\"], \"example\": \"grep {\\\"query\\\":\\\"PermissionPolicy\\\",\\\"path\\\":\\\"src/codeagents\\\"}\", \"message_to_model\": \"Do not call grep with unsupported arguments: pattern. Allowed arguments are: ignore_case, max_count, path, query. Retry the tool call using only the declared schema fields, for example: grep {\\\"query\\\":\\\"PermissionPolicy\\\",\\\"path\\\":\\\"src/codeagents\\\"}\"}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, a.py\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "task",
+        "arguments": "{\"prompt\": \"Find where hello is printed.\", \"description\": \"find hello\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"status\": \"completed\", \"answer\": \"hello is printed in a.py:1.\", \"tool_calls\": 1}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  }
+ ],
+ "reasks": [],
+ "audit": [
+  {
+   "tool_name": "grep",
+   "permission": "read_only",
+   "arguments": {
+    "pattern": "hello"
+   },
+   "result_summary": "rejected_invalid_arguments",
+   "confirmation_required": false
+  },
+  {
+   "tool_name": "task",
+   "permission": "read_only",
+   "arguments": {
+    "description": "find hello",
+    "mode": "explore"
+   },
+   "result_summary": "completed after 1 tool calls",
+   "confirmation_required": false
+  }
+ ],
+ "spilled": []
+}

@@ -1,0 +1,274 @@
+{
+ "runs": [
+  {
+   "events": [
+    {
+     "event": "StreamModelInfoEvent",
+     "type": "model_info",
+     "model": "<model>",
+     "profile": null,
+     "reason": null,
+     "auto": null,
+     "route": null
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "write_file",
+     "arguments": "{\"path\": \"a.txt\", \"content\": \"one\\n\"}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamToolPendingEvent",
+     "type": "tool_pending",
+     "decision_id": "decision_#1",
+     "name": "write_file",
+     "arguments": "{\"path\": \"a.txt\", \"content\": \"one\\n\"}",
+     "remember_supported": true,
+     "remember_pattern": null,
+     "warning": "",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "write_file",
+     "result": "{\"status\": \"created\", \"path\": \"a.txt\", \"bytes\": 4}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "write_file",
+     "arguments": "{\"path\": \"b.txt\", \"content\": \"two\\n\"}",
+     "_id": "call_#2"
+    },
+    {
+     "event": "StreamToolPendingEvent",
+     "type": "tool_pending",
+     "decision_id": "decision_#2",
+     "name": "write_file",
+     "arguments": "{\"path\": \"b.txt\", \"content\": \"two\\n\"}",
+     "remember_supported": true,
+     "remember_pattern": null,
+     "warning": "",
+     "_id": "call_#2"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "write_file",
+     "result": "{\"status\": \"rejected_by_user\", \"tool\": \"write_file\"}",
+     "_id": "call_#2"
+    },
+    {
+     "event": "StreamDeltaEvent",
+     "type": "delta",
+     "content": "Wrote both."
+    },
+    {
+     "event": "StreamDoneEvent",
+     "type": "done",
+     "model": "<model>",
+     "stop_reason": "completed"
+    }
+   ],
+   "persisted": [
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#1",
+        "name": "write_file",
+        "arguments": {
+         "path": "a.txt",
+         "content": "one\n"
+        }
+       }
+      }
+     ],
+     "index": 1,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"status\": \"created\", \"path\": \"a.txt\", \"bytes\": 4}"
+      }
+     ],
+     "index": 2,
+     "name": "write_file",
+     "function_call_id": "call_#1"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#2",
+        "name": "write_file",
+        "arguments": {
+         "path": "b.txt",
+         "content": "two\n"
+        }
+       }
+      }
+     ],
+     "index": 3,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"status\": \"rejected_by_user\", \"tool\": \"write_file\"}"
+      }
+     ],
+     "index": 4,
+     "name": "write_file",
+     "function_call_id": "call_#2"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "text",
+       "text": "Wrote both."
+      }
+     ],
+     "index": 5,
+     "model": "<model>"
+    }
+   ],
+   "context_summary": null
+  }
+ ],
+ "requests": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/\nDate: <today>\n</environment>"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "write_file",
+        "arguments": "{\"path\": \"a.txt\", \"content\": \"one\\n\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"status\": \"created\", \"path\": \"a.txt\", \"bytes\": 4}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "write_file",
+        "arguments": "{\"path\": \"a.txt\", \"content\": \"one\\n\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"status\": \"created\", \"path\": \"a.txt\", \"bytes\": 4}"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#2",
+       "type": "function",
+       "function": {
+        "name": "write_file",
+        "arguments": "{\"path\": \"b.txt\", \"content\": \"two\\n\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#2",
+     "content": "{\"status\": \"rejected_by_user\", \"tool\": \"write_file\"}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  }
+ ],
+ "reasks": [],
+ "audit": [
+  {
+   "tool_name": "write_file",
+   "permission": "workspace_write",
+   "arguments": {
+    "path": "a.txt",
+    "content": "one\n"
+   },
+   "result_summary": "created",
+   "confirmation_required": true
+  }
+ ],
+ "spilled": []
+}
