@@ -1,0 +1,5 @@
+# relay service settings
+[server]
+host = "0.0.0.0"
+workers = 4
+# The listening port is configured in config/network.ini

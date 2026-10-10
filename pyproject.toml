@@ -25,6 +25,11 @@ kg = [
   "python-igraph>=0.11",
   "leidenalg>=0.10",
 ]
+# Nightly suite (codeagents bench nightly): fuzzy title match, blank-screen check.
+bench = [
+  "rapidfuzz>=3",
+  "pymupdf>=1.24",
+]
 
 [project.scripts]
 codeagents = "codeagents.cli:main"

@@ -35,13 +35,13 @@ flowchart TD
 
 ## Python source layout (post-honest-refactor, May 2026)
 
-Only four files now live at the package root: `__init__.py`, `_version.py`,
-`benchmark.py`, `cli.py`. Everything else is owned by a subpackage:
+Only three files now live at the package root: `__init__.py`, `_version.py`,
+`cli.py`. Everything else is owned by a subpackage:
 
 ```
 src/codeagents/
 ├── cli.py                  CLI entry points (codeagents …)
-├── benchmark.py            standalone benchmarking harness
+├── bench/                  nightly regression suite (tasks in bench/tasks/)
 ├── capabilities/           skills, sub-agents, project instructions (AGENTS.md)
 │   └── skills.py · subagents.py · project_instructions.py
 ├── core/                   agent core, runtime client, conversation, modes

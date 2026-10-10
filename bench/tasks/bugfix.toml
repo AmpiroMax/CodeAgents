@@ -1,0 +1,30 @@
+# Bug fix in a tiny repo: two bugs make the pytest suite fail. Passes when
+# the tests pass afterwards and the test files are untouched.
+id = "bugfix"
+title = "Fix failing pytest"
+mode = "agent"
+order = 30
+fixture = "bugfix"
+max_minutes = 15
+max_tool_calls = 60
+prompt = """В этом репозитории падают тесты (`python -m pytest -q`). Найди причину \
+и исправь код в пакете textstats; тесты не меняй. В конце запусти тесты и \
+кратко напиши, что исправил."""
+
+[grader]
+kind = "pytest"
+# Files the agent must not change (paths relative to the fixture).
+protect = ["tests/test_stats.py", "pytest.ini"]
+timeout_seconds = 120
+
+# Scripted turns for `--models fake` dry runs.
+[[fake.turns]]
+tool = "edit_file"
+arguments = { path = "textstats/stats.py", old_text = "ordered[mid] + ordered[mid + 1]", new_text = "ordered[mid - 1] + ordered[mid]" }
+
+[[fake.turns]]
+tool = "edit_file"
+arguments = { path = "textstats/stats.py", old_text = "words = text.lower().split()", new_text = "words = WORD_RE.findall(text.lower())" }
+
+[[fake.turns]]
+text = "Исправил median для чётной длины и word_frequencies (знаки препинания)."
