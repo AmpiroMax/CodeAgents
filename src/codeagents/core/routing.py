@@ -40,10 +40,17 @@ _PENDING_DECISIONS: dict[str, queue.Queue] = {}
 class ConfirmationDecision:
     approved: bool
     remember: bool = False
+    # With ``remember``: a pattern such as ``python3 -m pytest *`` to
+    # remember instead of the exact command (shell tools only).
+    remember_pattern: str | None = None
 
 
 def submit_confirmation(
-    decision_id: str, approved: bool, *, remember: bool = False
+    decision_id: str,
+    approved: bool,
+    *,
+    remember: bool = False,
+    remember_pattern: str | None = None,
 ) -> bool:
     """Deliver a decision for a pending tool confirmation.
 
@@ -56,7 +63,13 @@ def submit_confirmation(
     if q is None:
         return False
     try:
-        q.put_nowait(ConfirmationDecision(approved=approved, remember=remember))
+        q.put_nowait(
+            ConfirmationDecision(
+                approved=approved,
+                remember=remember,
+                remember_pattern=(remember_pattern or "").strip() or None,
+            )
+        )
     except queue.Full:
         return False
     return True

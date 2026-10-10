@@ -135,11 +135,16 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
 }
 
 
+# NETWORK only reaches the whitelisted web tools (web_search, web_fetch,
+# read_pdf, paper_search); [network] policy in registry/permissions.toml
+# decides whether they run, ask or are refused.
 _MODE_PERMISSIONS: dict[str, frozenset[Permission] | None] = {
-    "ask": frozenset({Permission.READ_ONLY}),
-    "plan": frozenset({Permission.READ_ONLY, Permission.PROPOSE}),
+    "ask": frozenset({Permission.READ_ONLY, Permission.NETWORK}),
+    "plan": frozenset({Permission.READ_ONLY, Permission.PROPOSE, Permission.NETWORK}),
     # WORKSPACE_WRITE reaches only whitelisted tools here: save_report (.md).
-    "research": frozenset({Permission.READ_ONLY, Permission.PROPOSE, Permission.WORKSPACE_WRITE}),
+    "research": frozenset(
+        {Permission.READ_ONLY, Permission.PROPOSE, Permission.WORKSPACE_WRITE, Permission.NETWORK}
+    ),
     "agent": frozenset(
         {
             Permission.READ_ONLY,

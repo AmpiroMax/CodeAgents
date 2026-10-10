@@ -29,6 +29,7 @@ from bs4 import BeautifulSoup
 
 from codeagents.core.secrets import resolve_secret_ref
 from codeagents.core.workspace import Workspace, WorkspaceError
+from codeagents.tools import netguard
 
 
 logger = logging.getLogger(__name__)
@@ -97,7 +98,9 @@ def _http_request_bytes(
     if not verify_ssl_certs:
         _warn_unverified_tls(url)
     context = None if verify_ssl_certs else ssl._create_unverified_context()
-    with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
+    # Fetching a model-chosen URL: refuse local/private targets on every hop.
+    opener = netguard.open_url if netguard.public_only_active() else urllib.request.urlopen
+    with opener(request, timeout=timeout, context=context) as response:
         data = response.read()
         return response.status, response.headers, data
 
@@ -1197,6 +1200,10 @@ def _web_fetch_view(page: dict[str, Any], *, max_chars: int, include_html: bool,
 
 def web_fetch(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     url = _require_url(args, "url")
+    try:
+        netguard.check_url(url)
+    except netguard.BlockedURLError as exc:
+        return {"error": str(exc), "url": url}
     max_chars = max(1, min(int(args.get("max_chars") or WEB_FETCH_MAX_CHARS), 100_000))
     include_html = bool(args.get("include_html", False))
     timeout = int(args.get("timeout", 30))
@@ -1275,11 +1282,12 @@ def web_fetch(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
                 return {"error": f"web_fetch failed: {exc}", "url": url, "provider": provider}
     if provider in {"auto", "direct"} and not text:
         try:
-            status, text = _call_with_retries(
-                lambda: _http_get_text(url, timeout=timeout),
-                attempts=retry_attempts,
-                delay_seconds=retry_delay_seconds,
-            )
+            with netguard.public_only():
+                status, text = _call_with_retries(
+                    lambda: _http_get_text(url, timeout=timeout),
+                    attempts=retry_attempts,
+                    delay_seconds=retry_delay_seconds,
+                )
             used_provider = "direct"
         except Exception as exc:
             errors.append(f"direct: {exc}")
@@ -1313,6 +1321,7 @@ def web_fetch(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
 
 def curl(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     url = _require_url(args, "url")
+    netguard.check_url(url)
     method = str(args.get("method", "GET")).upper()
     if method not in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"}:
         raise ValueError("method must be GET, POST, PUT, PATCH, DELETE, or HEAD")
@@ -1326,13 +1335,14 @@ def curl(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     output_path = args.get("output_path")
     output_file = _curl_output_path(workspace, str(output_path)) if output_path else None
 
-    status, response_headers, body = _http_request_bytes(
-        url,
-        method=method,
-        headers=headers,
-        data=data,
-        timeout=timeout,
-    )
+    with netguard.public_only():
+        status, response_headers, body = _http_request_bytes(
+            url,
+            method=method,
+            headers=headers,
+            data=data,
+            timeout=timeout,
+        )
     content_type = response_headers.get("Content-Type", "")
     if output_file is not None:
         body = _decode_http_bytes(body, headers=response_headers)

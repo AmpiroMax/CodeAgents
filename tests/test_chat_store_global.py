@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from codeagents import __version__
-from codeagents.stores.chat import HARDCODED_CHATS_DIR, ChatStore, default_chats_dir
+from codeagents.stores.chat import DEFAULT_CHATS_DIR, ChatStore, default_chats_dir
 
 
 def test_default_chats_dir_uses_env_var(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -15,15 +15,14 @@ def test_default_chats_dir_uses_env_var(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert default_chats_dir() == target.resolve()
 
 
-def test_default_chats_dir_falls_back_to_hardcoded_path(
+def test_default_chats_dir_falls_back_to_repo_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("CODEAGENTS_CHATS_DIR", raising=False)
-    assert default_chats_dir() == HARDCODED_CHATS_DIR.resolve()
-    # Sanity: the constant is exactly the path the user pinned for dev/debug.
-    assert HARDCODED_CHATS_DIR == Path(
-        "/Users/ampiro/programs/CodeAgents/.codeagents/chats"
-    )
+    assert default_chats_dir() == DEFAULT_CHATS_DIR.resolve()
+    # Derived from the repo (no hard-coded user path): <repo>/.codeagents/chats.
+    repo = Path(__file__).resolve().parents[1]
+    assert DEFAULT_CHATS_DIR.resolve() == (repo / ".codeagents" / "chats").resolve()
 
 
 def test_global_default_creates_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

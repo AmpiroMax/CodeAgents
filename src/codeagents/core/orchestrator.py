@@ -33,7 +33,9 @@ from codeagents.core.permissions import (
     PermissionPolicy,
     WorkspaceApprovalStore,
     load_permission_policy,
+    network_target,
 )
+from codeagents.core.command_policy import destructive_reason, pattern_problem, suggest_pattern
 from codeagents.core.runtime.providers import RoutedRuntime
 from codeagents.core.schemas import (
     Chat,
@@ -781,6 +783,7 @@ class AgentCore:
                         name=name,
                         arguments=str(tc["arguments"]),
                         remember_supported=self._remember_supported(name, args),
+                        remember_pattern=self._suggested_remember_pattern(name, args),
                         warning=confirm_warning,
                         tool_call_id=tc["_id"],
                     )
@@ -810,7 +813,7 @@ class AgentCore:
                     if decision.remember and self._remember_supported(name, args):
                         try:
                             approval_label = self._persist_remembered_approval(
-                                name, args, spec
+                                name, args, spec, pattern=decision.remember_pattern
                             )
                             yield StreamNoticeEvent(
                                 level="info",
@@ -1294,7 +1297,10 @@ class AgentCore:
         confirmation_required, _warning = self._confirmation_requirements(
             tool_name, arguments, spec
         )
-        if confirmation_required:
+        blocked = self._network_block(tool_name, arguments, spec)
+        if blocked is not None:
+            result = blocked
+        elif confirmation_required:
             result = {"status": "confirmation_required", "tool": tool_name}
         else:
             handler = self.tools.handler(tool_name)
@@ -1353,14 +1359,20 @@ class AgentCore:
     def _confirmation_requirements(
         self, tool_name: str, arguments: dict[str, Any], spec: ToolSpec
     ) -> tuple[bool, str]:
+        if spec.permission == Permission.NETWORK:
+            return self._network_confirmation(tool_name, arguments, spec)
+        if tool_name in _SHELL_TOOL_NAMES:
+            forced = self._shell_forced_confirmation(arguments)
+            if forced is not None:
+                return forced
         if not self.policy.requires_confirmation(spec.permission):
             return False, ""
         warning = self._confirmation_warning(tool_name, arguments)
-        shell_command = self._shell_command_name(tool_name, arguments)
+        argv = self._shell_argv(tool_name, arguments)
         if (
-            shell_command
+            argv
             and not warning
-            and self.approvals.is_shell_command_approved(shell_command, spec.permission)
+            and self.approvals.is_shell_command_approved(argv, spec.permission)
         ):
             return False, ""
         if tool_name in _SHELL_TOOL_NAMES:
@@ -1369,18 +1381,108 @@ class AgentCore:
             return False, ""
         return True, warning
 
+    def _shell_forced_confirmation(self, arguments: dict[str, Any]) -> tuple[bool, str] | None:
+        """Shell decisions that no policy or remembered approval can change.
+
+        A command the bash tool refuses anyway (``rm``) needs no prompt; a
+        destructive one (``find -delete``, ``git clean -f`` …) or a run
+        outside the sandbox always asks, and is never remembered.
+        """
+        from codeagents.tools.shell import bash_refusal, wants_unsandboxed
+
+        command = arguments.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return None
+        if bash_refusal(command):
+            return False, ""
+        reason = destructive_reason(command)
+        if reason:
+            return True, (
+                f"BIG WARNING: this command looks destructive ({reason}) — it can delete or "
+                "discard data. Approve only if that is intended; it cannot be remembered."
+            )
+        if wants_unsandboxed(arguments):
+            return True, (
+                "BIG WARNING: this command asks to run OUTSIDE the bash sandbox, with write "
+                "access to everything your user can write. Approve once only if needed; it "
+                "cannot be remembered."
+            )
+        return None
+
+    def _network_confirmation(
+        self, tool_name: str, arguments: dict[str, Any], spec: ToolSpec
+    ) -> tuple[bool, str]:
+        goes_online, host = network_target(tool_name, arguments)
+        if not goes_online or self.policy.network.decide(host) != "ask":
+            # "deny" is refused by call_tool, not prompted.
+            return False, ""
+        if host and self.approvals.is_network_host_approved(host):
+            return False, ""
+        if not host and self.approvals.is_tool_approved(tool_name, spec.permission):
+            return False, ""
+        return True, ""
+
+    def _network_block(
+        self, tool_name: str, arguments: dict[str, Any], spec: ToolSpec
+    ) -> dict[str, Any] | None:
+        if spec.permission != Permission.NETWORK:
+            return None
+        goes_online, host = network_target(tool_name, arguments)
+        if not goes_online or self.policy.network.decide(host) != "deny":
+            return None
+        allowed = ", ".join(self.policy.network.allow_domains) or "none"
+        return {
+            "error": "network_disabled",
+            "status": "blocked_by_policy",
+            "tool": tool_name,
+            "host": host,
+            "message_to_model": (
+                "Network access is turned off by the user's policy ([network] policy = "
+                f"\"never\" in registry/permissions.toml). Reachable hosts: {allowed}. Do not "
+                "retry; answer from what you already know or tell the user what you need."
+            ),
+        }
+
     def _remember_supported(self, tool_name: str, arguments: dict[str, Any]) -> bool:
         if tool_name in _SHELL_TOOL_NAMES:
-            return self._shell_command_name(tool_name, arguments) is not None
+            if self._shell_forced_confirmation(arguments) is not None:
+                return False
+            return self._shell_argv(tool_name, arguments) is not None
         return not self._confirmation_warning(tool_name, arguments)
 
+    def _suggested_remember_pattern(
+        self, tool_name: str, arguments: dict[str, Any]
+    ) -> str | None:
+        """A broader "remember" offer for shell commands (``python3 -m pytest *``)."""
+        if not self._remember_supported(tool_name, arguments):
+            return None
+        argv = self._shell_argv(tool_name, arguments)
+        return suggest_pattern(argv) if argv else None
+
     def _persist_remembered_approval(
-        self, tool_name: str, arguments: dict[str, Any], spec: ToolSpec
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        spec: ToolSpec,
+        *,
+        pattern: str | None = None,
     ) -> str:
-        shell_command = self._shell_command_name(tool_name, arguments)
-        if shell_command:
-            self.approvals.approve_shell_command(shell_command, spec.permission)
-            return f"shell command `{shell_command}`"
+        from codeagents.core.command_policy import canonical_command, pattern_matches
+
+        argv = self._shell_argv(tool_name, arguments)
+        if argv:
+            # A pattern is remembered only if it covers this very command
+            # and is not too broad (``python3 *``); otherwise the exact line.
+            if pattern and pattern_problem(pattern) is None and pattern_matches(pattern, argv):
+                self.approvals.approve_shell_pattern(pattern, spec.permission)
+                return f"shell commands matching `{pattern}`"
+            self.approvals.approve_shell_command(argv, spec.permission)
+            return f"shell command `{canonical_command(argv)}`"
+        if spec.permission == Permission.NETWORK:
+            _online, host = network_target(tool_name, arguments)
+            if host:
+                self.approvals.approve_network_host(host)
+                return f"network access to {host}"
         self.approvals.approve_tool(tool_name, spec.permission)
         return tool_name
 
@@ -1389,7 +1491,7 @@ class AgentCore:
             command = arguments.get("command")
             if not isinstance(command, str) or not command.strip():
                 return ""
-            if self._shell_command_name(tool_name, arguments) is None:
+            if self._shell_argv(tool_name, arguments) is None:
                 return (
                     "BIG WARNING: this shell command uses shell syntax such as pipes, "
                     "redirects, variables, subcommands, or command chaining. Persistent "
@@ -1428,9 +1530,11 @@ class AgentCore:
             )
         return ""
 
-    def _shell_command_name(
-        self, tool_name: str, arguments: dict[str, Any]
-    ) -> str | None:
+    def _shell_argv(self, tool_name: str, arguments: dict[str, Any]) -> list[str] | None:
+        """argv of a plain shell command (no pipes, ``;``, ``$``…), else None.
+
+        Only such commands can be covered by a remembered approval.
+        """
         if tool_name not in _SHELL_TOOL_NAMES:
             return None
         command = arguments.get("command")
@@ -1445,7 +1549,7 @@ class AgentCore:
         # A remembered approval for `git` must not also cover `./evil/git`.
         if not argv or "/" in argv[0]:
             return None
-        return argv[0]
+        return argv
 
     def _with_workspace_context(self, prompt: str, *, task: str | None) -> str:
         if task not in CODING_TASKS:

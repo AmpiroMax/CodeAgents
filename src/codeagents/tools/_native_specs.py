@@ -318,7 +318,7 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name='paper_search',
         kind='native',
-        permission=Permission('read_only'),
+        permission=Permission('network'),
         description='Find scientific papers on arXiv + Semantic Scholar (merged, deduped). Returns compact results: title, authors, year, venue, citations, abstract (<= 600 chars), arxiv_id, pdf_url, url. Use sort="date" for recent work and year_from to filter by year. Then read a paper in pieces: read_pdf {"url": <arxiv_id or pdf_url>, "find": "Conclusion"}.\n\nExample: paper_search {"query":"dexterous manipulation","limit":5,"sort":"date","year_from":2025}\nExample: paper_search {"query":"diffusion policy tactile sensing","source":"arxiv"}',
         params=(
             ParamSpec(
@@ -422,7 +422,7 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         name='rm',
         kind='native',
         permission=Permission('shell_dangerous'),
-        description='Delete a file or directory inside the current workspace. The bash tool refuses any command containing rm — this is the only path to delete. Always requires user confirmation. Use recursive=true for dirs.\n\nExample: rm {"path":"old_file.py"}\nExample: rm {"path":"build_output","recursive":true}\nExample: rm {"path":"maybe_missing.tmp","force":true}',
+        description='Delete a file or directory inside the current workspace by moving it to the Trash (recoverable). The bash tool refuses any command containing rm — this is the only path to delete. Always requires user confirmation. Use recursive=true for dirs.\n\nExample: rm {"path":"old_file.py"}\nExample: rm {"path":"build_output","recursive":true}\nExample: rm {"path":"maybe_missing.tmp","force":true}',
         params=(
             ParamSpec(
                 name='path',

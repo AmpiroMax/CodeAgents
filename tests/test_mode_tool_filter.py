@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from codeagents.core.orchestrator import AgentCore
+from codeagents.core.orchestrator import AgentCore, _allowed_permissions_for_mode
 from codeagents.core.modes import MODE_TOOLS, filter_for_mode, whitelist_for
 
 
@@ -49,10 +49,10 @@ def test_agent_visible_tools_per_mode(tmp_path: Path) -> None:
     agent = AgentCore.from_workspace(tmp_path)
 
     ask_specs = agent._agent_tools_as_specs(
-        allowed_permissions={agent.tools.get("read_file").permission}, mode="ask"
+        allowed_permissions=_allowed_permissions_for_mode("ask"), mode="ask"
     )
     plan_specs = agent._agent_tools_as_specs(
-        allowed_permissions={agent.tools.get("read_file").permission}, mode="plan"
+        allowed_permissions=_allowed_permissions_for_mode("plan"), mode="plan"
     )
     agent_specs = agent._agent_tools_as_specs(mode="agent")
 

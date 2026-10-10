@@ -238,7 +238,7 @@ def register_code_tools(
         ToolSpec(
             name="web_search",
             kind="native",
-            permission=Permission.READ_ONLY,
+            permission=Permission.NETWORK,
             description=(
                 "Web search. Tries ollama/yandex first (round-robin), falls back to "
                 "searxng/jina/brave. Params: query (required), limit=5, provider='auto'."
@@ -250,7 +250,7 @@ def register_code_tools(
         ToolSpec(
             name="web_fetch",
             kind="native",
-            permission=Permission.READ_ONLY,
+            permission=Permission.NETWORK,
             description=(
                 "Fetch a web page as cleaned markdown. Returns {title, markdown, truncated, "
                 "links (<= 10)}; markdown is capped by max_chars (default 8000). Use for docs, "
@@ -291,7 +291,7 @@ def register_code_tools(
         ToolSpec(
             name="paper_search",
             kind="native",
-            permission=Permission.READ_ONLY,
+            permission=Permission.NETWORK,
             description="Search arXiv + Semantic Scholar for scientific papers.",
         ),
         handler=lambda args: paper_search(workspace, args),
@@ -301,7 +301,7 @@ def register_code_tools(
             name="docs_search",
             kind="native",
             enabled=False,
-            permission=Permission.READ_ONLY,
+            permission=Permission.NETWORK,
             description="Hidden: use web_search with domain hint instead.",
         ),
         handler=lambda args: docs_search(workspace, args),
@@ -612,8 +612,8 @@ def register_code_tools(
             kind="native",
             permission=Permission.SHELL_DANGEROUS,
             description=(
-                "Remove a file or directory. The bash tool refuses any command containing "
-                "rm; this is the only path to delete. Requires user confirmation. "
+                "Move a file or directory to the Trash. The bash tool refuses any command "
+                "containing rm; this is the only path to delete. Requires user confirmation. "
                 "Params: path (required), recursive=false, force=false."
             ),
         ),
@@ -779,11 +779,21 @@ def register_code_tools(
                 "calls, like a terminal. Use it to build, run tests, run scripts, check "
                 "syntax (node --check, python -m py_compile), git, etc. Long-running "
                 "servers are killed at the timeout, so don't start them in the foreground. "
-                "Commands containing `rm` are refused — use the rm tool. "
+                "Commands containing `rm` are refused — use the rm tool. Runs in a sandbox: "
+                "files can be written only in the workspace, temp dirs and package caches. "
                 'Example: bash {"command": "node --check game.js && ls -la"}'
             ),
             params=(
                 ParamSpec(name="command", description="Bash command line to execute."),
+                ParamSpec(
+                    name="sandbox",
+                    type="boolean",
+                    description=(
+                        "Set false only after a run failed because of the sandbox and the "
+                        "write outside the workspace is needed; the user must approve it."
+                    ),
+                    required=False,
+                ),
                 ParamSpec(
                     name="timeout",
                     type="integer",

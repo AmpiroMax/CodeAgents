@@ -16,7 +16,9 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from codeagents.core.command_policy import RM_COMMAND_RE
 from codeagents.core.workspace import Workspace
+from codeagents.tools.sandbox import SANDBOX_HINT, build_sandbox, looks_sandbox_blocked
 
 
 SAFE_COMMANDS = {
@@ -41,7 +43,8 @@ SAFE_COMMANDS = {
 
 
 _CWD_MARKER = "__CODEAGENTS_CWD__="
-_RM_PATTERN = re.compile(r"(?:^|[\s;&|`(])(?:sudo\s+)?rm(?:\s|$)")
+# ``rm`` in any spelling (``/bin/rm``, ``\\rm``, ``sudo rm``, ``xargs rm``).
+_RM_PATTERN = RM_COMMAND_RE
 
 
 # ── Subprocess core ───────────────────────────────────────────────────
@@ -357,26 +360,38 @@ def pip_install(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     return _run(_python_argv(workspace, command), cwd=workspace.root, timeout=int(args.get("timeout", 600)))
 
 
+def bash_refusal(command: str) -> str | None:
+    """Why the bash tool refuses ``command`` outright, or None."""
+    if _RM_PATTERN.search(command):
+        return (
+            "bash refuses commands containing 'rm'. Use the dedicated "
+            "rm tool (it has its own approval prompt and moves files to the Trash)."
+        )
+    return None
+
+
+def wants_unsandboxed(args: dict[str, Any]) -> bool:
+    """``sandbox=false`` — the user must approve such a call each time."""
+    value = args.get("sandbox")
+    return value is False or (isinstance(value, str) and value.strip().lower() in {"false", "0", "no"})
+
+
 def dangerous_shell(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     """Run an arbitrary shell command. Confirmation is gated by PermissionPolicy at the agent level.
 
     The bash tool refuses any command that contains ``rm`` (including
     pipes, sub-shells and ``sudo rm``). Deletions must go through the
     dedicated ``rm`` tool so the user always sees a separate approval
-    prompt for destructive ops.
+    prompt for destructive ops. Commands run under the macOS sandbox
+    (:mod:`codeagents.tools.sandbox`) unless ``sandbox=false`` was approved.
     """
 
     command = args.get("command")
     if not isinstance(command, str) or not command.strip():
         raise ValueError("Provide 'command' as a non-empty string")
-    if _RM_PATTERN.search(command):
-        return {
-            "error": (
-                "bash refuses commands containing 'rm'. Use the dedicated "
-                "rm tool (it has its own approval prompt)."
-            ),
-            "command": command,
-        }
+    refusal = bash_refusal(command)
+    if refusal:
+        return {"error": refusal, "command": command}
     # Report the shell's final directory so `cd` inside a command persists
     # across calls, like an interactive terminal.
     wrapped = (
@@ -385,8 +400,12 @@ def dangerous_shell(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any
         f"printf '\\n{_CWD_MARKER}%s\\n' \"$PWD\"\n"
         "exit $__ca_status\n"
     )
+    argv = ["/bin/bash", "-c", wrapped]
+    sandbox = None if wants_unsandboxed(args) else build_sandbox(workspace)
+    if sandbox is not None:
+        argv = sandbox.wrap(argv)
     result = _run(
-        ["/bin/bash", "-c", wrapped],
+        argv,
         cwd=_command_cwd(workspace, args.get("cwd")),
         timeout=int(args.get("timeout", 120)),
     )
@@ -397,12 +416,15 @@ def dangerous_shell(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any
         stdout = stdout[:marker_at].rstrip("\n")
         if new_cwd and Path(new_cwd).is_dir():
             workspace.cwd = Path(new_cwd).resolve()
-    return {
+    out = {
         "exit_code": result["exit_code"],
         "stdout": stdout,
         "stderr": result.get("stderr", ""),
         "cwd": str(workspace.cwd),
     }
+    if sandbox is not None and looks_sandbox_blocked(out):
+        out["sandbox"] = SANDBOX_HINT
+    return out
 
 
 def conda_env_list(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:

@@ -1193,7 +1193,13 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 decision_id = _require_str(payload, "decision_id")
                 approved = bool(payload.get("approved", False))
                 remember = bool(payload.get("remember", False))
-                delivered = submit_confirmation(decision_id, approved, remember=remember)
+                pattern = payload.get("remember_pattern")
+                delivered = submit_confirmation(
+                    decision_id,
+                    approved,
+                    remember=remember,
+                    remember_pattern=pattern if isinstance(pattern, str) else None,
+                )
                 self._send_json({"delivered": delivered})
                 self._log_request("POST", payload, 200, started)
                 return

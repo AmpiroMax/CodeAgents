@@ -743,10 +743,9 @@ def test_agent_exposes_web_tools_with_safe_defaults(tmp_path: Path) -> None:
     # registered. Use ``include_disabled=True`` to see them.
     names = {tool.name for tool in agent.tools.list(include_disabled=True)}
     assert {"web_search", "docs_search", "curl", "web_fetch"}.issubset(names)
-    assert agent.tools.get("curl").permission.value == "network"
-    assert agent.tools.get("web_search").permission.value == "read_only"
-    assert agent.tools.get("docs_search").permission.value == "read_only"
-    assert agent.tools.get("web_fetch").permission.value == "read_only"
+    # Network tools sit under the NETWORK permission ([network] policy).
+    for name in ("curl", "web_search", "docs_search", "web_fetch", "paper_search", "read_pdf"):
+        assert agent.tools.get(name).permission.value == "network", name
 
     # And the model-visible surface is small.
     visible = {tool.name for tool in agent.tools.list()}

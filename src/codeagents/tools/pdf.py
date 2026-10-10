@@ -33,7 +33,7 @@ from typing import Any, Iterable
 from urllib.parse import urlparse
 
 from codeagents.core.permissions import Permission
-from codeagents.tools import ParamSpec, ToolRegistry, ToolSpec
+from codeagents.tools import ParamSpec, ToolRegistry, ToolSpec, netguard
 from codeagents.core.workspace import Workspace
 
 
@@ -119,7 +119,8 @@ def _download_pdf(url: str, *, timeout: int, dest: str | None = None) -> str:
         fd, tmp_path = tempfile.mkstemp(suffix=".part", dir=str(Path(dest).parent))
     try:
         with os.fdopen(fd, "wb") as fh, httpx.Client(
-            follow_redirects=True, timeout=timeout
+            # SSRF guard on every redirect hop and on the connected peer.
+            follow_redirects=True, timeout=timeout, event_hooks=netguard.httpx_event_hooks()
         ) as client:
             with client.stream("GET", url) as response:
                 response.raise_for_status()
@@ -528,7 +529,9 @@ def register_pdf_tools(registry: ToolRegistry, workspace: Workspace) -> None:
         ToolSpec(
             name="read_pdf",
             kind="native",
-            permission=Permission.READ_ONLY,
+            # A local path never goes online; the network policy only applies
+            # to URLs / arXiv ids (see permissions.network_target).
+            permission=Permission.NETWORK,
             description=(
                 "Read text from a PDF: an HTTPS URL, an arXiv id/abs link (e.g. 2401.12345), "
                 "or a local path. Returns {title, n_pages, pages_read, text, truncated}; text "

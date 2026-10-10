@@ -95,11 +95,11 @@ def test_resolve_for_read_allows_outside_paths(tmp_path: Path) -> None:
     assert resolved == other.resolve()
 
 
-def test_web_search_registered_as_read_only(tmp_path: Path) -> None:
+def test_web_search_registered_as_network(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     registry = ToolRegistry()
     register_code_tools(registry, ws)
     from codeagents.core.permissions import Permission
 
-    assert registry.get("web_search").permission == Permission.READ_ONLY
-    assert registry.get("docs_search").permission == Permission.READ_ONLY
+    assert registry.get("web_search").permission == Permission.NETWORK
+    assert registry.get("docs_search").permission == Permission.NETWORK

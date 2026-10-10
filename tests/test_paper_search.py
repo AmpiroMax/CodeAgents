@@ -316,7 +316,7 @@ def test_paper_search_registered_and_callable(
 ) -> None:
     agent = AgentCore.from_workspace(tmp_path)
     spec = agent.tools.get("paper_search")
-    assert spec.permission == Permission.READ_ONLY
+    assert spec.permission == Permission.NETWORK
     assert spec.permission == agent.tools.get("web_search").permission
     assert {p.name for p in spec.params} == {"query", "limit", "source", "year_from", "sort"}
     assert "Example: paper_search" in spec.description
