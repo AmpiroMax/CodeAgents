@@ -534,13 +534,17 @@ def bibliography(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
 
 def verify_citations(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     raw_path = str(args.get("path") or "").strip()
-    if not raw_path:
-        return {"error": "missing argument: path (the saved report, e.g. reports/topic.md)"}
-    path = workspace.resolve_for_read(raw_path)
-    try:
-        text = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        return {"error": f"cannot read {raw_path}: {exc}"}
+    text = args.get("content") if isinstance(args.get("content"), str) else ""
+    if raw_path:
+        path = workspace.resolve_for_read(raw_path)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            return {"error": f"cannot read {raw_path}: {exc}"}
+    if not text.strip():
+        return {
+            "error": "pass path=<saved report, e.g. reports/topic.md> or content=<the answer text>"
+        }
     ledger = EvidenceLedger.for_workspace(workspace)
     ensure_metadata(workspace, ledger, cited_keys(text))
 
@@ -564,9 +568,14 @@ def verify_citations(workspace: Workspace, args: dict[str, Any]) -> dict[str, An
             " (warnings are optional to fix)." if result.warnings else "."
         )
     else:
+        again = (
+            "save_report with overwrite=true and run verify_citations again"
+            if raw_path
+            else "run verify_citations on the corrected text again"
+        )
         out["next"] = (
             "Fix every error: correct the text from read_notes, drop claims you cannot back with a "
-            "noted quote, then save_report with overwrite=true and run verify_citations again."
+            f"noted quote, then {again}."
         )
     return out
 
@@ -667,13 +676,18 @@ def register_evidence_tools(registry: ToolRegistry, workspace: Workspace) -> Non
             kind="native",
             permission=Permission.READ_ONLY,
             description=(
-                "Check a saved report: every cited source must have been opened in this chat; "
+                "Check a report: every cited source must have been opened in this chat; "
                 "titles, authors and years must match arXiv/Crossref/OpenAlex; every number next "
                 "to a citation must appear in a noted quote of that source. Returns the "
-                "mismatches to fix. Run it after save_report and fix every error before finishing.\n\n"
-                'Example: verify_citations {"path": "reports/topic.md"}'
+                "mismatches to fix. Run it after save_report (path) or on an answer you give in "
+                "chat (content), and fix every error before finishing.\n\n"
+                'Example: verify_citations {"path": "reports/topic.md"}\n'
+                'Example: verify_citations {"content": "DexUMI reaches 86% success [S2]."}'
             ),
-            params=(ParamSpec(name="path", description="Workspace path of the saved report"),),
+            params=(
+                ParamSpec(name="path", description="Workspace path of the saved report", required=False),
+                ParamSpec(name="content", description="Answer text to check instead of a file", required=False),
+            ),
         ),
         handler=_wrap(verify_citations),
     )

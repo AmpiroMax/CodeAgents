@@ -214,6 +214,12 @@ def test_verify_citations_reports_what_to_fix(ws: Workspace) -> None:
     again = E.verify_citations(ws, {"path": "reports/r.md"})
     assert again["ok"] is True and again["mismatches"] == []
     assert "error" in E.verify_citations(ws, {"path": "reports/none.md"})
+    assert "error" in E.verify_citations(ws, {})
+
+    # An answer given in chat can be checked without saving a file.
+    chat = E.verify_citations(ws, {"content": "D-Cubed reaches 92% on bags [S2]."})
+    assert [m["kind"] for m in chat["mismatches"]] == ["number"]
+    assert "verify_citations on the corrected text" in chat["next"]
 
 
 def test_verify_citations_flags_unopened_and_wrong_authors(ws: Workspace) -> None:
