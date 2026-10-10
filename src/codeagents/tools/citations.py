@@ -1167,9 +1167,12 @@ _REFS_SECTION_RE = re.compile(
 
 
 def replace_references(text: str, bibliography: str) -> str:
-    """Drop the report's own References section(s) and append ``bibliography``."""
-    m = _REFS_SECTION_RE.search(text)
-    if m:
+    """Drop every References / Sources section of the report and append
+    ``bibliography``."""
+    while True:
+        m = _REFS_SECTION_RE.search(text)
+        if not m:
+            break
         level = len(re.match(r"\s*(#+)", m.group(0)).group(1))
         rest = text[m.end() :]
         nxt = re.search(rf"(?m)^\s{{0,3}}#{{1,{level}}}\s", rest)
@@ -1179,6 +1182,16 @@ def replace_references(text: str, bibliography: str) -> str:
 
 
 # ── Run logs ──────────────────────────────────────────────────────────
+
+
+def _json_value(value: Any) -> Any:
+    """A logged tool argument/result: parsed already, or a JSON string."""
+    if isinstance(value, (str, bytes, bytearray)):
+        try:
+            return json.loads(value or "{}")
+        except ValueError:
+            return None
+    return value
 
 
 def opened_from_events(events: str | Path | Iterable[Mapping[str, Any]]) -> set[str]:
@@ -1200,22 +1213,22 @@ def opened_from_events(events: str | Path | Iterable[Mapping[str, Any]]) -> set[
     pending: dict[str, list[str]] = {}
     out: set[str] = set()
     for row in rows:
+        if not isinstance(row, Mapping):
+            continue
         name = str(row.get("name") or "")
         if name not in {"read_pdf", "web_fetch"}:
             continue
         if row.get("type") == "tool_call":
-            try:
-                args = json.loads(row.get("arguments") or "{}")
-            except ValueError:
+            args = _json_value(row.get("arguments"))
+            if not isinstance(args, dict):
                 args = {}
             pending.setdefault(name, []).append(str(args.get("url") or args.get("path") or ""))
         elif row.get("type") == "tool_result" and pending.get(name):
             target = pending[name].pop(0)
-            try:
-                result = json.loads(row.get("result") or "{}")
-            except ValueError:
-                result = {}
-            if isinstance(result, dict) and result.get("error"):
+            result = _json_value(row.get("result"))
+            if not isinstance(result, dict):
+                result = {}  # plain text or a list: the read worked
+            if result.get("error"):
                 continue
             for raw in (target, str(result.get("source") or ""), str(result.get("url") or "")):
                 ident = identity(raw)

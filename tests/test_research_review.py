@@ -294,3 +294,47 @@ def test_transient_failure_is_retried_next_time(tmp_path: Path, monkeypatch: pyt
     assert pdf._cached_parts_doc(workspace, url, pdf._arxiv_html_doc, timeout=5) is None  # asked again
     assert pdf._cached_parts_doc(workspace, url, pdf._arxiv_html_doc, timeout=5) is None  # 404 cached
     assert len(calls) == 2
+
+
+# ── 11. every References section is replaced ──────────────────────────
+
+
+def test_replace_references_drops_every_reference_section() -> None:
+    text = (
+        "# R\n\nBody [S1].\n\n## References\n\n- old ref 1\n\n## Appendix\n\nstuff\n\n"
+        "## Sources\n\n- more old refs\n"
+    )
+    out = C.replace_references(text, "## References\n\n[S1] new")
+    assert "old ref" not in out
+    assert out == "# R\n\nBody [S1].\n\n## Appendix\n\nstuff\n\n## References\n\n[S1] new\n"
+
+
+# ── 12. a page opened by its DOI keeps the DOI ────────────────────────
+
+
+def test_doi_url_records_the_doi(ws: Workspace) -> None:
+    led = E.EvidenceLedger.for_workspace(ws)
+    key = led.record_open(url="https://doi.org/10.1145/3292500.3330701", via="web_fetch",
+                          title="KDD paper", text="x" * 100)
+    src = led.sources()[key]
+    assert src["doi"] == "10.1145/3292500.3330701" and src["kind"] == "paper"
+    # The DOI alone now resolves to the same source.
+    assert led.resolve("10.1145/3292500.3330701") == key
+    assert led.record_open(url="doi:10.1145/3292500.3330701", via="read_pdf") == key
+
+
+# ── 14. opened_from_events accepts parsed rows ────────────────────────
+
+
+def test_opened_from_events_accepts_parsed_rows() -> None:
+    rows = [
+        {"type": "tool_call", "name": "read_pdf", "arguments": {"url": "2401.12345"}},
+        {"type": "tool_result", "name": "read_pdf", "result": {"text": "ok", "source": "2401.12345"}},
+        {"type": "tool_call", "name": "web_fetch", "arguments": '{"url": "https://a.org/x"}'},
+        {"type": "tool_result", "name": "web_fetch", "result": '["x"]'},
+        {"type": "tool_call", "name": "web_fetch", "arguments": {"url": "https://b.org/y"}},
+        {"type": "tool_result", "name": "web_fetch", "result": {"error": "404"}},
+        {"type": "tool_call", "name": "read_pdf", "arguments": None},
+        {"type": "tool_result", "name": "read_pdf", "result": 42},
+    ]
+    assert C.opened_from_events(rows) == {"arxiv:2401.12345", "url:a.org/x"}

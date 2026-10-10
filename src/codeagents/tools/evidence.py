@@ -168,8 +168,10 @@ class EvidenceLedger:
         if doi:
             idents.add(f"doi:{normalize_doi(doi)}")
         if not arxiv_id:
-            arxiv = next((i[6:] for i in idents if i.startswith("arxiv:")), None)
-            arxiv_id = arxiv
+            arxiv_id = next((i[6:] for i in idents if i.startswith("arxiv:")), None)
+        if not doi:
+            # A page opened through doi.org is that paper.
+            doi = next((i[4:] for i in idents if i.startswith("doi:")), None)
         with _LOCK:
             sources = self.sources()
             key = next((k for k, s in sources.items() if source_identities(s) & idents), None)
