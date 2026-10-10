@@ -28,8 +28,7 @@ _SESSION_TOOLS: tuple[str, ...] = ("list_sessions", "read_session", "send_to_ses
 # Skills are listed in every mode's prompt; use_skill loads one on demand.
 _SKILL_TOOLS: tuple[str, ...] = ("use_skill",)
 
-# Tool whitelists used to live in ``codeagents.mode_tools``. The data is
-# now owned here; that module re-exports for back-compat.
+# Tool whitelist per mode.
 _MODE_TOOLS: dict[str, tuple[str, ...]] = {
     "ask": (
         "read_file",
@@ -91,9 +90,6 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "web_search",
         "web_fetch",
         "paper_search",
-        # Clarify questions are now asked in plain chat, so the
-        # clarify_research / submit_clarify_answers tools are intentionally
-        # NOT exposed in this whitelist.
         "plan_research",
         "expand_query",
         "extract_facts",
@@ -250,7 +246,7 @@ def list_modes() -> list[dict[str, Any]]:
 
 from codeagents.core.modes.prompts import resolve_prompt  # noqa: E402
 
-# Public alias for legacy ``codeagents.mode_tools.MODE_TOOLS`` callers.
+# Public name for the whitelists.
 MODE_TOOLS = _MODE_TOOLS
 
 __all__ = [

@@ -113,11 +113,11 @@ The native tool surface is in `src/codeagents/tools/`:
 tools/
 ├── _registry.py         # ToolSpec / ParamSpec / ToolRegistry types
 ├── _native_specs.py     # SINGLE SOURCE OF TRUTH for descriptions seen by the model
-├── native_code.py       # thin handler-registration wiring
-├── filesystem.py        # read_file / write_file / edit_file / ls / grep / glob / rm / ...
-├── shell.py             # bash, run_python, conda_*, run_tests + subprocess helpers
-├── web.py               # web_fetch / web_search / curl / docs_search + provider stack
-├── git.py               # git_diff / git_status
+├── native_code.py       # thin handler-registration wiring (name → handler)
+├── filesystem.py        # read_file / write_file / edit_file / ls / pwd / grep / glob_files / rm
+├── shell.py             # bash + subprocess helpers
+├── web.py               # web_fetch / web_search + provider stack
+├── papers.py            # paper_search (arXiv + Semantic Scholar)
 ├── plans.py             # create_plan / patch_plan / mark_step / list_plans
 ├── workspace_ctl.py     # cd / change_workspace
 ├── rag.py               # search_code (vector+lexical) / recall_chat
@@ -139,13 +139,13 @@ tools/
    `tools/_native_specs.py`. The description shown there is what the
    model literally sees; include `Example: tool_name {"arg":"value"}`
    lines so `tests/test_tool_descriptions.py` stays green.
-3. In `tools/native_code.py::register_code_tools` register the handler
-   with the same name. The shared `ToolSpec` from `_native_specs.py`
-   merges in automatically.
+3. In `tools/native_code.py::register_code_tools` add the handler to
+   the `handlers` table under the same name. Description, params and
+   permission all come from the `_native_specs.py` entry; don't repeat
+   them at the registration site.
 4. Add the name to `_MODE_TOOLS[<mode>]` in
    `src/codeagents/core/modes/__init__.py` for every mode that should
-   see it. (Note: `agent` mode uses an empty tuple = "open mode" and
-   gets every enabled tool; to *restrict* it, list names explicitly.)
+   see it. Every mode lists its tools explicitly.
 
 **Read:** `GET /tools` returns the per-mode payload the GUI palette uses.
 Or run the CLI: `.venv/bin/codeagents tools`. In the desktop app:
@@ -157,7 +157,8 @@ re-checking which modes are still allowed to use the tool (see
 `_MODE_PERMISSIONS`).
 
 **Delete:** remove from `_native_specs.py`, the registration in
-`native_code.py`, the handler, and any `_MODE_TOOLS` entries.
+`native_code.py`, the handler, and any `_MODE_TOOLS` entries. Don't
+keep removed tools around as hidden (`enabled=False`) aliases.
 
 ### Mode whitelists
 
@@ -227,30 +228,33 @@ System prompts live as JSON under `registry/prompts/modes/<mode>.json`:
 {
   "default": "<full system prompt for this mode>",
   "models": {
-    "qwen3-coder":          "<full prompt with model-specific tweaks>",
-    "qwen3-coder:480b":     "<even more specific override>"
+    "qwen3.6":      "<a few model-specific lines>",
+    "qwen3.6:27b":  "<lines for one exact tag>"
   }
 }
 ```
 
-The resolver (`src/codeagents/core/modes/prompts.py::resolve_prompt`)
-picks the first non-empty match in this order:
+Per-model entries are short *appendices*, not copies of the prompt. The
+resolver (`src/codeagents/core/modes/prompts.py::resolve_prompt`) returns
+the mode's `default`, plus a `## Model profile` section with the first
+non-empty match of:
 
 1. exact `<name:tag>`,
-2. `<family>` (everything before `:`),
-3. the mode's `default`.
+2. `<family>` (everything before `:`).
 
-Per-model entries are *full replacements*, not appendices — keep that in
-mind when overriding. Edit the JSON, save, the next chat sees the new
-prompt (`reload_prompts()` is called per request).
+So a fix to the shared text goes into `default` once. Shipped profiles:
+`qwen3.6`, `qwen3.8`, `qwen2.5-coder`, `gpt-oss`, `gemma4`. Only name
+tools the mode can call: `tests/test_prompt_tool_names.py` fails on any
+tool a prompt mentions that is missing from the mode's whitelist.
+Prompts are cached per process; restart the server after editing.
 
 ## Development
 
 Run from the repo root.
 
 ```bash
-# Run the test suite (one pre-existing eval test is deselected).
-python -m pytest -q --deselect tests/test_evals_manifest.py
+# Run the test suite.
+python -m pytest -q
 
 # A single file or test:
 python -m pytest -q tests/test_web_tools.py

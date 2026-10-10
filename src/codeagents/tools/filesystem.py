@@ -1,6 +1,6 @@
 """Filesystem-flavoured native tools.
 
-Read/write/edit files, directory listing/walking, glob, grep (with rg
+Read/write/edit/remove files, directory listing, glob, grep (with rg
 fallback to a pure-python search), and the LSP-diagnostics post-processor
 that ``write_file``/``edit_file`` use.
 """
@@ -25,19 +25,6 @@ def _require_str(args: dict[str, Any], key: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"Missing required string argument: {key}")
     return value
-
-
-def _workspace_relative_or_error(
-    workspace: Workspace, path: Path, original: str
-) -> Path | dict[str, str]:
-    try:
-        return path.relative_to(workspace.root)
-    except ValueError:
-        return {"error": f"Path escapes workspace: {original}"}
-
-
-def _is_internal_codeagents_path(rel_path: Path) -> bool:
-    return bool(rel_path.parts and rel_path.parts[0] == ".codeagents")
 
 
 # ── Read / list ───────────────────────────────────────────────────────
@@ -93,26 +80,6 @@ def ls(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     return {"path": relative, "entries": entries, "count": len(entries)}
 
 
-def cat(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    path = workspace.resolve_for_read(_require_str(args, "path"))
-    if not path.exists():
-        return {"error": f"File not found: {workspace.display_path(path)}"}
-    if not path.is_file():
-        return {"error": f"Not a file: {workspace.display_path(path)}"}
-    offset = int(args.get("offset", 1))
-    limit = int(args.get("limit", 400))
-    text = path.read_text(encoding="utf-8")
-    lines = text.splitlines()
-    selected = lines[max(offset - 1, 0) : max(offset - 1, 0) + limit]
-    return {
-        "path": workspace.display_path(path),
-        "offset": offset,
-        "limit": limit,
-        "total_lines": len(lines),
-        "content": "\n".join(selected),
-    }
-
-
 def grep(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     query = _require_str(args, "query")
     relative = str(args.get("path", "."))
@@ -132,48 +99,7 @@ def grep(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     return _python_search(workspace, query=query, max_count=max_count, root=target, ignore_case=ignore_case)
 
 
-def head(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    limit = int(args.get("lines", 20))
-    return cat(workspace, {"path": _require_str(args, "path"), "offset": 1, "limit": limit})
-
-
-def tail(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    path = workspace.resolve_for_read(_require_str(args, "path"))
-    if not path.exists():
-        return {"error": f"File not found: {workspace.display_path(path)}"}
-    if not path.is_file():
-        return {"error": f"Not a file: {workspace.display_path(path)}"}
-    limit = int(args.get("lines", 20))
-    text = path.read_text(encoding="utf-8")
-    lines = text.splitlines()
-    selected = lines[-limit:] if limit > 0 else []
-    start = max(len(lines) - len(selected) + 1, 1)
-    return {
-        "path": workspace.display_path(path),
-        "offset": start,
-        "limit": limit,
-        "total_lines": len(lines),
-        "content": "\n".join(selected),
-    }
-
-
-def wc(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    path = workspace.resolve_for_read(_require_str(args, "path"))
-    if not path.exists():
-        return {"error": f"File not found: {workspace.display_path(path)}"}
-    if not path.is_file():
-        return {"error": f"Not a file: {workspace.display_path(path)}"}
-    raw = path.read_bytes()
-    text = raw.decode("utf-8")
-    return {
-        "path": workspace.display_path(path),
-        "lines": len(text.splitlines()),
-        "words": len(text.split()),
-        "bytes": len(raw),
-    }
-
-
-# ── Write / edit / move ───────────────────────────────────────────────
+# ── Write / edit / remove ─────────────────────────────────────────────
 
 
 def rm(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
@@ -217,91 +143,6 @@ def write_file(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         "path": relative,
         "bytes": len(content.encode("utf-8")),
     }
-
-
-def mkdir(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    relative = _require_str(args, "path")
-    parents = bool(args.get("parents", True))
-    exist_ok = bool(args.get("exist_ok", True))
-    try:
-        path = workspace.resolve_writable(relative)
-    except WorkspaceError as exc:
-        return {"error": str(exc)}
-    try:
-        rel_path = path.relative_to(workspace.root)
-    except ValueError:
-        return {"error": f"Path escapes workspace: {relative}"}
-    if path == workspace.root:
-        return {"status": "exists", "path": ".", "kind": "directory"}
-    if rel_path.parts and rel_path.parts[0] == ".codeagents":
-        return {"error": "Refusing to create directories inside CodeAgents internal state"}
-    if path.exists() and not path.is_dir():
-        return {"error": f"Path exists and is not a directory: {relative}"}
-    existed = path.exists()
-    try:
-        path.mkdir(parents=parents, exist_ok=exist_ok)
-    except FileNotFoundError:
-        return {"error": f"Parent directory does not exist: {relative}. Pass parents=true."}
-    except FileExistsError:
-        return {"error": f"Directory already exists: {relative}. Pass exist_ok=true."}
-    return {
-        "status": "exists" if existed else "created",
-        "path": str(rel_path),
-        "kind": "directory",
-        "parents": parents,
-        "exist_ok": exist_ok,
-    }
-
-
-def mv(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    source_arg = _require_str(args, "source")
-    destination_arg = _require_str(args, "destination")
-    overwrite = bool(args.get("overwrite", False))
-    try:
-        source = workspace.resolve_writable(source_arg)
-        destination = workspace.resolve_writable(destination_arg)
-    except WorkspaceError as exc:
-        return {"error": str(exc)}
-    source_rel = _workspace_relative_or_error(workspace, source, source_arg)
-    if isinstance(source_rel, dict):
-        return source_rel
-    destination_rel = _workspace_relative_or_error(workspace, destination, destination_arg)
-    if isinstance(destination_rel, dict):
-        return destination_rel
-    if source == workspace.root:
-        return {"error": "Refusing to move the workspace root"}
-    if _is_internal_codeagents_path(source_rel) or _is_internal_codeagents_path(destination_rel):
-        return {"error": "Refusing to move CodeAgents internal state"}
-    if not source.exists():
-        return {"error": f"Source not found: {source_arg}"}
-    if destination.exists() and not overwrite:
-        return {"error": f"Destination already exists: {destination_arg}. Pass overwrite=true to replace it."}
-    if destination.exists() and overwrite:
-        if destination.is_dir():
-            shutil.rmtree(destination)
-        else:
-            destination.unlink()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    kind = "directory" if source.is_dir() else "file"
-    shutil.move(str(source), str(destination))
-    return {
-        "status": "moved",
-        "source": str(source_rel),
-        "destination": str(destination_rel),
-        "kind": kind,
-        "overwrite": overwrite,
-    }
-
-
-def create_file(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    relative = _require_str(args, "path")
-    content = _require_str(args, "content")
-    path = workspace.resolve_writable(relative)
-    if path.exists():
-        return {"error": f"File already exists: {relative}. Use write_file to overwrite."}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
-    return {"status": "created", "path": relative, "bytes": len(content.encode("utf-8"))}
 
 
 def edit_file(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
@@ -517,48 +358,7 @@ def _publish_pending_edit(
     return edit_id
 
 
-# ── Directory walking / search ────────────────────────────────────────
-
-
-def list_directory(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    relative = str(args.get("path", "."))
-    recursive = bool(args.get("recursive", False))
-    max_depth = int(args.get("max_depth", 2))
-    target = workspace.resolve_inside(relative)
-    if not target.exists():
-        return {"error": f"Path not found: {relative}"}
-    if not target.is_dir():
-        return {"error": f"Not a directory: {relative}"}
-
-    entries: list[str] = []
-    _walk_dir(target, workspace.root, entries, depth=0, max_depth=max_depth if recursive else 1, limit=500)
-    return {"path": relative, "entries": entries, "count": len(entries)}
-
-
-def _walk_dir(
-    target: Path, root: Path, out: list[str],
-    *, depth: int, max_depth: int, limit: int,
-) -> None:
-    if depth >= max_depth or len(out) >= limit:
-        return
-    skip = {".git", ".codeagents", "__pycache__", "node_modules", ".venv", "target"}
-    try:
-        children = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
-    except PermissionError:
-        return
-    for child in children:
-        if child.name in skip:
-            continue
-        if len(out) >= limit:
-            out.append("... (truncated)")
-            return
-        rel = child.relative_to(root)
-        if child.is_dir():
-            out.append(f"  {'  ' * depth}📁 {rel}/")
-            _walk_dir(child, root, out, depth=depth + 1, max_depth=max_depth, limit=limit)
-        else:
-            size = child.stat().st_size
-            out.append(f"  {'  ' * depth}📄 {rel}  ({_human(size)})")
+# ── Listing / glob ────────────────────────────────────────────────────
 
 
 def _human(n: int) -> str:
@@ -592,32 +392,6 @@ def glob_files(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         if len(matches) >= max_results:
             break
     return {"pattern": pattern, "matches": matches, "count": len(matches)}
-
-
-def search(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    query = _require_str(args, "query")
-    max_count = int(args.get("max_count", 50))
-    if shutil.which("rg") is None:
-        return _python_search(workspace, query=query, max_count=max_count)
-    return _run(
-        ["rg", "--line-number", "--max-count", str(max_count), "-e", query, "--", str(workspace.root)],
-        cwd=workspace.root,
-    )
-
-
-def propose_patch(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    relative_path = _require_str(args, "path")
-    old_text = args.get("old_text", "")
-    new_text = _require_str(args, "new_text")
-    path = workspace.resolve_inside(relative_path)
-    before = path.read_text(encoding="utf-8") if path.exists() else old_text
-    diff = difflib.unified_diff(
-        before.splitlines(keepends=True),
-        new_text.splitlines(keepends=True),
-        fromfile=f"a/{relative_path}",
-        tofile=f"b/{relative_path}",
-    )
-    return {"path": relative_path, "diff": "".join(diff)}
 
 
 # ── LSP diagnostics post-processor ────────────────────────────────────

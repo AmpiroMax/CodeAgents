@@ -1,7 +1,7 @@
 """LSP server configuration loader.
 
-Reads ``[servers.<name>]`` tables from ``registry/lsp.toml`` (preferred)
-or the legacy ``config/lsp.toml``. Each entry now describes:
+Reads ``[servers.<name>]`` tables from ``registry/lsp.toml``. Each entry
+describes:
 
 * ``command``/``args`` — how to start the server.
 * ``languages`` — list of language ids the server should handle (matched
@@ -16,9 +16,8 @@ or the legacy ``config/lsp.toml``. Each entry now describes:
   ``CODEAGENTS_LSP_AUTO=0`` turns every ``"auto"`` entry off, so tests and
   CI never spawn real language servers.
 
-The legacy single-field shape (``command`` only) keeps working through
-:data:`_LEGACY_LANGUAGES` heuristics so existing ``config/lsp.toml``
-files don't break on upgrade.
+An entry without ``languages`` (the old single-field shape, ``command``
+only) gets them guessed from the command via :data:`_LEGACY_LANGUAGES`.
 """
 
 from __future__ import annotations
@@ -33,7 +32,7 @@ from typing import Any, Iterable
 # ``CODEAGENTS_LSP_AUTO=0`` (or false/no/off) disables ``enabled = "auto"``.
 LSP_AUTO_ENV = "CODEAGENTS_LSP_AUTO"
 
-# Heuristic mapping for legacy config files that only specify ``command``.
+# Heuristic mapping for entries that only specify ``command``.
 # Pyright/pylsp/jedi-language-server are all Python; rust-analyzer is Rust;
 # gopls is Go; typescript-language-server / tsserver / vscode-* speak
 # TS/JS/JSX/TSX.
@@ -82,7 +81,7 @@ def _resolve_enabled(raw: Any, command: str) -> tuple[bool, bool]:
 
 
 def _legacy_languages_for(command: str) -> tuple[str, ...]:
-    """Best-effort language guess for legacy ``config/lsp.toml`` rows."""
+    """Best-effort language guess for rows without a ``languages`` list."""
     base = Path(command).name
     return _LEGACY_LANGUAGES.get(base, ())
 
@@ -90,8 +89,7 @@ def _legacy_languages_for(command: str) -> tuple[str, ...]:
 def load_lsp_servers(path: Path) -> list[LspServerEntry]:
     """Parse one TOML file into a list of :class:`LspServerEntry`.
 
-    Returns an empty list if ``path`` does not exist (callers chain
-    ``registry/lsp.toml`` and ``config/lsp.toml`` themselves).
+    Returns an empty list if ``path`` does not exist.
     """
     if not path.exists():
         return []
@@ -130,19 +128,8 @@ def load_lsp_servers(path: Path) -> list[LspServerEntry]:
 
 
 def load_lsp_servers_for_project(project_root: Path) -> list[LspServerEntry]:
-    """Merge ``registry/lsp.toml`` (preferred) with legacy ``config/lsp.toml``.
-
-    Entries with the same ``name`` from registry win; legacy entries fill
-    in only what registry hasn't defined.
-    """
-    registry_path = project_root / "registry" / "lsp.toml"
-    legacy_path = project_root / "config" / "lsp.toml"
-    by_name: dict[str, LspServerEntry] = {}
-    for entry in load_lsp_servers(legacy_path):
-        by_name[entry.name] = entry
-    for entry in load_lsp_servers(registry_path):
-        by_name[entry.name] = entry  # registry overrides
-    return list(by_name.values())
+    """Servers declared in ``<project_root>/registry/lsp.toml``."""
+    return load_lsp_servers(project_root / "registry" / "lsp.toml")
 
 
 def filter_enabled(entries: Iterable[LspServerEntry]) -> list[LspServerEntry]:

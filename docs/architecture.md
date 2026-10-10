@@ -42,6 +42,8 @@ Only four files now live at the package root: `__init__.py`, `_version.py`,
 src/codeagents/
 ├── cli.py                  CLI entry points (codeagents …)
 ├── benchmark.py            standalone benchmarking harness
+├── capabilities/           skills, sub-agents, project instructions (AGENTS.md)
+│   └── skills.py · subagents.py · project_instructions.py
 ├── core/                   agent core, runtime client, conversation, modes
 │   ├── orchestrator.py     AgentCore + lifecycle / tool dispatch / chat loop
 │   ├── routing.py          ConfirmationDecision, ToolCallResult, helpers
@@ -51,8 +53,10 @@ src/codeagents/
 │   ├── stream_events.py    NDJSON stream event union
 │   ├── chat_attachments.py per-message attachment metadata
 │   ├── config.py           AppConfig / ModelProfile / runtime settings
-│   ├── runtime/            OpenAI-compatible client, model router, services
+│   ├── audio.py · secrets.py · sessions.py
+│   ├── runtime/            model router, services, provider gateway
 │   │   ├── openai_client.py · router.py · service.py
+│   │   └── providers/      base · openai_compat · ollama · anthropic · registry
 │   ├── conversation/       per-turn helpers
 │   │   ├── auto_recall.py · summarisation.py · policies.py
 │   ├── budget/             token-budget machinery
@@ -61,11 +65,14 @@ src/codeagents/
 │       └── prompts.py      reads registry/prompts/modes/<mode>.json
 ├── tools/                  single source of truth for native tools
 │   ├── _registry.py        ToolSpec / ParamSpec / ToolRegistry
-│   ├── _native_specs.py    descriptions + parameter schemas
-│   ├── native_code.py      remaining filesystem/shell/web handlers
-│   ├── git.py              git_diff, git_status (extracted)
+│   ├── _native_specs.py    descriptions + parameter schemas + permissions
+│   ├── native_code.py      maps native tool names to handlers
+│   ├── filesystem.py       read/write/edit/ls/grep/glob/rm
+│   ├── shell.py · web.py · papers.py
 │   ├── plans.py            create_plan / patch_plan / mark_step / list_plans
 │   ├── workspace_ctl.py    cd, change_workspace
+│   ├── sessions.py         list_sessions / read_session / send_to_session
+│   ├── capabilities.py     use_skill / task
 │   ├── lsp.py              5 narrow LSP lookup tools
 │   ├── code_context.py     umbrella LSP+RAG context tool
 │   ├── repo_map.py         ranked, token-budgeted repo outline (Aider-style)
@@ -75,15 +82,14 @@ src/codeagents/
 ├── rag/                    workspace + chat embeddings, background indexers
 │   └── workspace_index.py · chat_embeddings.py
 │   └── background_worker.py · kg_indexer.py
-├── stores/                 chat / plan / research / KG persistence
-│   └── chat.py · plan.py · research.py · kg.py
+├── stores/                 chat / plan / research / KG / project persistence
+│   └── chat.py · plan.py · research.py · kg.py · projects.py
 ├── observability/          audit + inference / runtime / request logs + metrics
 │   └── audit.py · inference_log.py · request_log.py · runtime_log.py
 │   └── metrics_sampler.py · resource_metrics.py · _jsonl.py
-├── surfaces/
-│   ├── http/               server.py + router.py (NDJSON streaming HTTP API)
-│   └── mcp/                server.py + adapter.py + bridge.py (MCP stdio)
-└── platform/               per-OS document/index location helpers
+└── surfaces/
+    ├── http/               server.py + router.py + runs.py + persistence.py (NDJSON streaming HTTP API)
+    └── mcp/                server.py + adapter.py + bridge.py (MCP stdio)
 ```
 
 Hard-deleted in this refactor (backups in `thirdparty/old_dumps/2026-05-07/`):
@@ -105,8 +111,9 @@ Single sources of truth:
   One entry per mode covers tool whitelist, permission filter and UI colour.
 * **System prompts** —
   [`registry/prompts/modes/<mode>.json`](../registry/prompts/modes/).
-  Each file ships a ``default`` plus a ``models`` map of full per-model
-  prompts. Loader: `core/modes/prompts.py::resolve_prompt(mode, model)`.
+  Each file ships a ``default`` plus a ``models`` map of short per-model
+  appendices, added under a ``## Model profile`` heading. Loader:
+  `core/modes/prompts.py::resolve_prompt(mode, model)`.
 * **MCP server registry** —
   [`registry/mcp.toml`](../registry/mcp.toml) (was inside ``config/tools.toml``).
 * **Default permission policy** —
@@ -121,19 +128,16 @@ Single sources of truth:
 : Python orchestration layer: prompts, model routing, tool loop, permissions, session state, and audit log.
 
 `tool-registry`
-: A unified registry for internal tools and MCP-imported tools. The agent loop talks to one interface regardless of whether a tool is native Python, Rust, or MCP.
+: A unified registry for internal tools and MCP-imported tools. The agent loop talks to one interface regardless of whether a tool is native Python or MCP.
 
 `mcp-client`
 : MCP integration layer. It imports MCP server tools/resources as normal tool specs with JSON schemas, permission tags, and audit logging.
 
 `code-agent`
-: Repository assistant: search, read, patch proposal, safe shell commands, tests, git diff summarization, and repo Q&A.
+: Repository assistant (agent mode): read, search, edit and write files; bash for builds, tests and git; web and paper search; repo Q&A.
 
 `chat-agent`
 : General assistant: local chat, memory, model profiles, optional RAG over selected local documents.
-
-`rust tool-host`
-: Future high-performance service for file scanning, shell sandboxing, tree-sitter parsing, and long-running tool processes.
 
 ## Model Profiles
 
@@ -168,23 +172,18 @@ The stable internal abstraction is `ToolSpec`; MCP tools are adapted into that a
 
 ## Typed streaming and chat metadata
 
-- NDJSON events are modeled in Python by [`src/codeagents/stream_events.py`](../src/codeagents/stream_events.py) (`AgentStreamEvent` union). The HTTP layer serializes with `stream_event_to_json` before writing each line.
-- [`ChatMeta`](../src/codeagents/schemas.py) describes structured `Chat.meta` fields (`mode`: `plan` | `agent` | `ask`, LSP folders, terminal session stubs). Merging uses `merge_chat_meta`.
-- Session `mode` filters native tools by `Permission` (`ask` → read-only; `plan` → read-only + propose).
+- NDJSON events are modeled in Python by [`src/codeagents/core/stream_events.py`](../src/codeagents/core/stream_events.py) (`AgentStreamEvent` union). The HTTP layer serializes with `stream_event_to_json` before writing each line.
+- [`ChatMeta`](../src/codeagents/core/schemas.py) describes structured `Chat.meta` fields (`mode`: `agent` | `plan` | `ask` | `research`, LSP folders, terminal session stubs). Merging uses `merge_chat_meta`.
+- Session `mode` picks the tools the model sees: a per-mode whitelist plus a permission filter, both in [`core/modes/__init__.py`](../src/codeagents/core/modes/__init__.py).
 
 ## MCP client and CodeAgents MCP server
 
-- [`src/codeagents/mcp/bridge.py`](../src/codeagents/mcp/bridge.py) discovers enabled servers from `[mcp.*]` in `registry/mcp.toml`, runs `tools/list` over stdio, and registers each remote tool as `mcp.<server>.<tool>` with `mcp_input_schema` for OpenAI-style payloads. Set `CODEAGENTS_DISABLE_MCP=1` to skip.
-- [`src/codeagents/mcp_server.py`](../src/codeagents/mcp_server.py) exposes native workspace tools to external MCP clients (`codeagents-mcp` entry point). Workspace root: env `CODEAGENTS_WORKSPACE`.
+- [`src/codeagents/surfaces/mcp/bridge.py`](../src/codeagents/surfaces/mcp/bridge.py) discovers enabled servers from `[mcp.*]` in `registry/mcp.toml`, runs `tools/list` over stdio, and registers each remote tool as `mcp.<server>.<tool>` with `mcp_input_schema` for OpenAI-style payloads. Set `CODEAGENTS_DISABLE_MCP=1` to skip.
+- [`src/codeagents/surfaces/mcp/server.py`](../src/codeagents/surfaces/mcp/server.py) exposes native workspace tools to external MCP clients (`codeagents-mcp` entry point). Workspace root: env `CODEAGENTS_WORKSPACE`.
 
 ## LSP (optional)
 
-- [`registry/lsp.toml`](../registry/lsp.toml) (legacy fallback: [`config/lsp.toml`](../config/lsp.toml)): language servers under `[servers.*]` for the LSP lookup tools. `enabled = "auto"` (the default for pyright, rust-analyzer, typescript-language-server and gopls) turns a server on when its `command` is on `PATH`; `CODEAGENTS_LSP_AUTO=0` switches auto entries off. Implementation: [`src/codeagents/lsp/`](../src/codeagents/lsp/).
-
-## Platform hooks (indexing, documents, evals)
-
-- [`src/codeagents/platform/`](../src/codeagents/platform/): `CodeIndexBackend` (SQLite adapter), `DocumentExtractor` / `ExtractedDocument` placeholders for PDF/vision pipelines.
-- [`evals/manifest.toml`](../evals/manifest.toml) and [`scripts/download_benchmarks.sh`](../scripts/download_benchmarks.sh): benchmark download stub.
+- [`registry/lsp.toml`](../registry/lsp.toml): one `[servers.<name>]` table per language server (`command`, `args`, `languages`, `root_markers`, `idle_timeout_seconds`). `enabled = "auto"` (the default for pyright, rust-analyzer, typescript-language-server and gopls) turns a server on when its `command` is on `PATH`; `CODEAGENTS_LSP_AUTO=0` switches auto entries off. With an enabled server the agent gets `lsp_definition`, `lsp_references`, `lsp_hover`, `lsp_workspace_symbol`, `lsp_diagnostics` and `code_context`, and `write_file` / `edit_file` results carry `diagnostics`. Implementation: [`src/codeagents/lsp/`](../src/codeagents/lsp/).
 
 ## HTTP: attachments
 

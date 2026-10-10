@@ -2,8 +2,8 @@
 
 Each mode owns its own JSON file at ``registry/prompts/modes/<mode>.json``
 with a ``default`` string and a ``models`` map. ``resolve_prompt(mode, model)``
-returns the FULL system message; per-model entries fully replace the
-default for that model.
+returns the FULL system message: the default plus, when the model (or its
+family) has an entry, a ``## Model profile`` section with that appendix.
 """
 from __future__ import annotations
 
@@ -12,7 +12,26 @@ from pathlib import Path
 
 import pytest
 
-from codeagents.core.modes.prompts import reload_prompts, resolve_prompt
+from codeagents.core.modes.prompts import (
+    MODEL_PROFILE_HEADING,
+    reload_prompts,
+    resolve_prompt,
+    system_prompt_addendum,
+)
+
+_SHIPPED_FAMILIES = ("qwen3.6", "qwen3.8", "qwen2.5-coder", "gpt-oss", "gemma4")
+# Profiles for families with no configured model were dropped.
+_DROPPED_FAMILIES = (
+    "deepseek-coder", "llama3.1", "mistral", "phi", "granite4", "nemotron3", "qwen3-coder",
+)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_prompt_cache():
+    # The loader caches per mode; don't leak a tmp prompts dir into other tests.
+    reload_prompts()
+    yield
+    reload_prompts()
 
 
 def _write_mode(dir_: Path, mode: str, default: str, models: dict[str, str]) -> None:
@@ -41,7 +60,9 @@ def test_exact_model_wins_over_family(
             "qwen3.6": "FAM-AGENT",
         },
     )
-    assert resolve_prompt("agent", "qwen3.6:27b-coding-nvfp4") == "EXACT-AGENT"
+    assert resolve_prompt("agent", "qwen3.6:27b-coding-nvfp4") == (
+        "DEF-AGENT\n\n## Model profile\nEXACT-AGENT"
+    )
 
 
 def test_family_fallback_then_default(
@@ -55,8 +76,14 @@ def test_family_fallback_then_default(
     )
     _write_mode(tmp_path, "plan", default="DEF-PLAN", models={})
 
-    assert resolve_prompt("agent", "qwen3.6:27b-coding-nvfp4") == "FAM-AGENT"
+    assert resolve_prompt("agent", "qwen3.6:27b-coding-nvfp4") == (
+        "DEF-AGENT\n\n## Model profile\nFAM-AGENT"
+    )
     assert resolve_prompt("plan", "qwen3.6:27b-coding-nvfp4") == "DEF-PLAN"
+    assert system_prompt_addendum("qwen3.6:27b-coding-nvfp4", "agent") == (
+        "## Model profile\nFAM-AGENT"
+    )
+    assert system_prompt_addendum("qwen3.6:27b-coding-nvfp4", "plan") == ""
 
 
 def test_unknown_model_falls_to_default(
@@ -92,10 +119,23 @@ def test_real_registry_has_default_for_every_mode() -> None:
 
 
 def test_real_registry_has_known_model_entries() -> None:
-    """Per-model entries shipped in agent.json/plan.json/ask.json
-    fully replace the default — they must therefore be non-empty."""
-    reload_prompts()
+    """Per-model entries shipped in agent.json/plan.json/ask.json are
+    appended to the default under a ``## Model profile`` heading."""
     for mode in ("agent", "plan", "ask"):
-        for fam in ("qwen3.6", "qwen2.5-coder", "gpt-oss", "gemma4", "granite4"):
+        default = resolve_prompt(mode, "totally-unknown-model:1b")
+        for fam in _SHIPPED_FAMILIES:
             prompt = resolve_prompt(mode, f"{fam}:27b")
-            assert prompt, f"{fam} {mode}: empty"
+            assert prompt.startswith(default + "\n\n" + MODEL_PROFILE_HEADING + "\n"), (fam, mode)
+            assert len(prompt) > len(default) + len(MODEL_PROFILE_HEADING) + 2, (fam, mode)
+        for fam in _DROPPED_FAMILIES:
+            assert resolve_prompt(mode, f"{fam}:7b") == default, (fam, mode)
+
+
+def test_real_registry_entries_are_appendices_not_copies() -> None:
+    root = Path(__file__).resolve().parents[1] / "registry" / "prompts" / "modes"
+    for path in sorted(root.glob("*.json")):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        for name, appendix in (data.get("models") or {}).items():
+            assert MODEL_PROFILE_HEADING not in appendix, (path.name, name)
+            assert "You are CodeAgents" not in appendix, (path.name, name)
+            assert len(appendix) < 600, f"{path.name}:{name} looks like a full prompt copy"

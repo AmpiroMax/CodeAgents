@@ -1,28 +1,9 @@
 from __future__ import annotations
 
-from pathlib import Path
-
 import pytest
 
 from codeagents.core.permissions import Permission
-from codeagents.platform.documents import ExtractedDocument, NoopDocumentExtractor
-from codeagents.platform.indexing import SqliteCodeIndex
 from codeagents.tools import ToolRegistry, ToolSpec
-
-
-def test_sqlite_code_index_workspace_root(tmp_path: Path) -> None:
-    idx = SqliteCodeIndex(tmp_path)
-    assert idx.workspace_root() == tmp_path.resolve()
-
-
-def test_noop_document_extractor_returns_stub(tmp_path: Path) -> None:
-    p = tmp_path / "f.pdf"
-    p.write_bytes(b"%PDF-1.4")
-    ext = NoopDocumentExtractor()
-    doc = ext.extract(p, hint="application/pdf")
-    assert isinstance(doc, ExtractedDocument)
-    assert doc.source_path == str(p)
-    assert doc.meta.get("status") == "not_implemented"
 
 
 def test_tool_registry_unregister() -> None:

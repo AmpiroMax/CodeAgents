@@ -270,7 +270,6 @@ def test_configured_num_ctx_reads_model_params(tmp_path: Path, monkeypatch: pyte
     from codeagents.core.budget import params
 
     monkeypatch.setattr(params, "PARAMS_DIR", tmp_path)
-    monkeypatch.setattr(params, "LEGACY_PARAMS_DIR", tmp_path / "legacy")
     (tmp_path / "small-8b.toml").write_text("[generation]\nnum_ctx = 16384\n", encoding="utf-8")
     assert mm.configured_num_ctx("small:8b") == (16384, "model_params")
     ctx, source = mm.configured_num_ctx("unknown-model:1b")

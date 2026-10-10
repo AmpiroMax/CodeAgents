@@ -74,45 +74,6 @@ def teardown_function(_fn):
 # ── Tests ────────────────────────────────────────────────────────────
 
 
-def test_clarify_creates_report_with_questions(fake_workspace: Workspace) -> None:
-    _set_runtime(
-        [
-            json.dumps({"questions": ["Audience?", "Timeframe?", "Tools?"]}),
-        ]
-    )
-    res = R.clarify_research(fake_workspace, {"query": "Compare FastAPI and Litestar"})
-    assert res["status"] == "awaiting_clarify"
-    assert len(res["questions"]) == 3
-    assert res["report_id"]
-
-
-def test_submit_clarify_answers_advances_status(fake_workspace: Workspace) -> None:
-    _set_runtime([json.dumps({"questions": ["A?", "B?", "C?"]})])
-    rep = R.clarify_research(fake_workspace, {"query": "x"})
-    res = R.submit_clarify_answers(
-        fake_workspace,
-        {
-            "report_id": rep["report_id"],
-            "answers": [
-                {"question": "A?", "answer": "yes"},
-                {"question": "B?", "answer": "1d"},
-            ],
-        },
-    )
-    assert res["status"] == "ready_to_plan"
-    assert len(res["answers"]) == 2
-
-
-def test_submit_clarify_skipped(fake_workspace: Workspace) -> None:
-    _set_runtime([json.dumps({"questions": ["A?", "B?"]})])
-    rep = R.clarify_research(fake_workspace, {"query": "x"})
-    res = R.submit_clarify_answers(
-        fake_workspace, {"report_id": rep["report_id"], "skipped": True}
-    )
-    assert res["status"] == "ready_to_plan"
-    assert res["answers"] == []
-
-
 def test_plan_research_requires_query_or_report_id(fake_workspace: Workspace) -> None:
     # In the chat-first flow plan_research accepts either ``query`` or an
     # existing ``report_id``. With neither, it must error out cleanly.
@@ -139,10 +100,9 @@ def test_plan_research_creates_report_from_query(fake_workspace: Workspace) -> N
     assert [s["title"] for s in res["outline"]] == ["Intro"]
 
 
-def test_plan_research_builds_outline(fake_workspace: Workspace) -> None:
+def test_plan_research_builds_outline_for_existing_report(fake_workspace: Workspace) -> None:
     _set_runtime(
         [
-            json.dumps({"questions": ["A?"]}),
             json.dumps(
                 {
                     "sections": [
@@ -153,9 +113,10 @@ def test_plan_research_builds_outline(fake_workspace: Workspace) -> None:
             ),
         ]
     )
-    rep = R.clarify_research(fake_workspace, {"query": "x"})
-    R.submit_clarify_answers(fake_workspace, {"report_id": rep["report_id"], "skipped": True})
-    res = R.plan_research(fake_workspace, {"report_id": rep["report_id"]})
+    from codeagents.stores.chat import default_chats_dir
+
+    rep = ResearchStore(default_chats_dir()).create(chat_id="chat-1", query="x")
+    res = R.plan_research(fake_workspace, {"report_id": rep.id})
     assert res["status"] == "researching"
     assert [s["title"] for s in res["outline"]] == ["Intro", "Compare"]
 
@@ -167,10 +128,9 @@ def test_expand_query_returns_n_queries(fake_workspace: Workspace) -> None:
 
 
 def test_extract_facts_appends_to_section_and_notes(fake_workspace: Workspace) -> None:
-    # Sequence: clarify (1), plan (1), extract (1)
+    # Sequence: plan (1), extract (1)
     _set_runtime(
         [
-            json.dumps({"questions": ["q1?"]}),
             json.dumps(
                 {"sections": [{"title": "S", "questions": ["x"]}]}
             ),
@@ -184,9 +144,7 @@ def test_extract_facts_appends_to_section_and_notes(fake_workspace: Workspace) -
             ),
         ]
     )
-    rep = R.clarify_research(fake_workspace, {"query": "x"})
-    R.submit_clarify_answers(fake_workspace, {"report_id": rep["report_id"], "skipped": True})
-    R.plan_research(fake_workspace, {"report_id": rep["report_id"]})
+    rep = R.plan_research(fake_workspace, {"query": "x"})
     res = R.extract_facts(
         fake_workspace,
         {
@@ -213,15 +171,12 @@ def test_extract_facts_appends_to_section_and_notes(fake_workspace: Workspace) -
 def test_draft_section_emits_markdown(fake_workspace: Workspace) -> None:
     _set_runtime(
         [
-            json.dumps({"questions": ["q?"]}),
             json.dumps({"sections": [{"title": "S", "questions": ["x"]}]}),
             json.dumps({"facts": [{"claim": "C1", "span": "C1"}]}),
             "Body of section with [1].",  # draft_section LLM response
         ]
     )
-    rep = R.clarify_research(fake_workspace, {"query": "x"})
-    R.submit_clarify_answers(fake_workspace, {"report_id": rep["report_id"], "skipped": True})
-    R.plan_research(fake_workspace, {"report_id": rep["report_id"]})
+    rep = R.plan_research(fake_workspace, {"query": "x"})
     R.extract_facts(
         fake_workspace,
         {
@@ -244,14 +199,11 @@ def test_assemble_report_includes_kg_conflicts(fake_workspace: Workspace) -> Non
 
     _set_runtime(
         [
-            json.dumps({"questions": ["q?"]}),
             json.dumps({"sections": [{"title": "S", "questions": ["x"]}]}),
             "Body",
         ]
     )
-    rep = R.clarify_research(fake_workspace, {"query": "x"})
-    R.submit_clarify_answers(fake_workspace, {"report_id": rep["report_id"], "skipped": True})
-    R.plan_research(fake_workspace, {"report_id": rep["report_id"]})
+    rep = R.plan_research(fake_workspace, {"query": "x"})
     R.draft_section(fake_workspace, {"report_id": rep["report_id"], "section_idx": 0})
 
     # Inject conflicting claims directly via kg_add.
@@ -280,15 +232,12 @@ def test_assemble_report_includes_kg_conflicts(fake_workspace: Workspace) -> Non
 def test_assemble_report_writes_markdown_with_sources(fake_workspace: Workspace) -> None:
     _set_runtime(
         [
-            json.dumps({"questions": ["q?"]}),
             json.dumps({"sections": [{"title": "S", "questions": ["x"]}]}),
             json.dumps({"facts": [{"claim": "C1", "span": "C1"}]}),
             "Body [1].",
         ]
     )
-    rep = R.clarify_research(fake_workspace, {"query": "x"})
-    R.submit_clarify_answers(fake_workspace, {"report_id": rep["report_id"], "skipped": True})
-    R.plan_research(fake_workspace, {"report_id": rep["report_id"]})
+    rep = R.plan_research(fake_workspace, {"query": "x"})
     R.extract_facts(
         fake_workspace,
         {

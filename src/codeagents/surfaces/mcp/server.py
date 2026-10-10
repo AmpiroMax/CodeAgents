@@ -40,8 +40,8 @@ def main() -> None:
 
     @mcp.tool()
     def ca_search(query: str, limit: int = 10) -> str:
-        """Keyword / index search in the workspace."""
-        out = registry.handler("search")({"query": query, "limit": limit})
+        """Keyword search in the workspace (ripgrep; ``limit`` caps matches per file)."""
+        out = registry.handler("grep")({"query": query, "max_count": limit})
         return json.dumps(out, ensure_ascii=False)
 
     @mcp.tool()

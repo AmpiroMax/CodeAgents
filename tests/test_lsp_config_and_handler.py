@@ -43,22 +43,23 @@ args = ["-v"]
     assert rows[1].enabled is False
 
 
-def test_load_lsp_servers_for_project_merges(tmp_path: Path) -> None:
-    """``registry/lsp.toml`` overrides ``config/lsp.toml`` by entry name."""
+def test_load_lsp_servers_for_project_reads_registry_only(tmp_path: Path) -> None:
+    """Only ``registry/lsp.toml`` counts; the legacy ``config/lsp.toml`` is gone."""
     (tmp_path / "config").mkdir()
     (tmp_path / "registry").mkdir()
     (tmp_path / "config" / "lsp.toml").write_text(
-        '[servers.shared]\nenabled = false\ncommand = "old"\nargs = []\n',
+        '[servers.legacy]\nenabled = true\ncommand = "old"\nargs = []\n',
         encoding="utf-8",
     )
     (tmp_path / "registry" / "lsp.toml").write_text(
-        '[servers.shared]\nenabled = true\ncommand = "new"\nargs = ["--stdio"]\n',
+        '[servers.shared]\nenabled = true\ncommand = "pyright-langserver"\nargs = ["--stdio"]\n',
         encoding="utf-8",
     )
     rows = load_lsp_servers_for_project(tmp_path)
-    by_name = {r.name: r for r in rows}
-    assert by_name["shared"].command == "new"
-    assert by_name["shared"].enabled is True
+    assert [r.name for r in rows] == ["shared"]
+    assert rows[0].enabled is True
+    # No ``languages`` given: guessed from the command.
+    assert rows[0].languages == ("python",)
 
 
 _AUTO_TOML = """
@@ -132,12 +133,6 @@ def test_registry_lsp_toml_uses_auto_and_has_gopls(monkeypatch) -> None:
     assert gopls.enabled is True
     assert rows["pyright"].enabled is False
     assert _suffix_lang(".go") == "go"
-
-
-def test_legacy_config_placeholder_stays_disabled(monkeypatch) -> None:
-    monkeypatch.setenv("CODEAGENTS_LSP_AUTO", "1")
-    rows = load_lsp_servers(_ROOT / "config" / "lsp.toml")
-    assert rows and all(r.enabled is False and r.auto is False for r in rows)
 
 
 def test_agent_hides_lsp_tools_when_no_server_is_enabled(tmp_path: Path, monkeypatch) -> None:

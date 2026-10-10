@@ -1,18 +1,16 @@
 """Deep-research tools (Phase 2.B.0–2.B.2).
 
 These are exposed to the model only when ``mode=research`` (see
-``mode_tools.MODE_TOOLS``). They orchestrate a 4-phase pipeline:
+``codeagents.core.modes``). Clarifying questions are asked in plain chat;
+then the tools run a pipeline:
 
-    clarify_research --> submit_clarify_answers --> plan_research
-                                                         |
-                                                         v
-                                              expand_query --> web_search
-                                                         |        |
-                                                         v        v
-                                                 extract_facts <--+
-                                                         |
-                                                         v
-                                                 draft_section -> assemble_report
+    plan_research --> expand_query --> web_search
+                           |               |
+                           v               v
+                    extract_facts <--------+
+                           |
+                           v
+                    draft_section -> assemble_report -> save_report
 
 All persistence goes through :mod:`codeagents.stores.research`. LLM calls
 go through ``RoutedRuntime`` (constructed from ``AppConfig``
@@ -146,77 +144,6 @@ def _extract_json_block(text: str) -> Any | None:
 
 
 # ── Tool handlers ────────────────────────────────────────────────────
-
-
-def clarify_research(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    """Generate 3-4 clarifying questions and create the report record.
-
-    Always called first in research mode. The returned ``report_id`` must
-    be passed to ``submit_clarify_answers``/``plan_research``.
-    """
-    chat_id = _require_chat_id(workspace)
-    query = _require_str(args, "query")
-    store = _store(workspace)
-    rep = store.create(chat_id=chat_id, query=query)
-    rep.status = "awaiting_clarify"
-
-    prompt = (
-        "You are a research assistant. Ask the user 3 to 4 SHORT clarifying "
-        "questions to nail down scope, audience, timeframe, and depth of the "
-        "research below. Do NOT ask yes/no questions. Do NOT add filler. "
-        "Output STRICT JSON: {\"questions\": [\"...\", \"...\", \"...\"]}.\n\n"
-        f"User query: {query}"
-    )
-    raw = _llm_text(
-        [
-            {"role": "system", "content": "Return strict JSON only."},
-            {"role": "user", "content": prompt},
-        ]
-    )
-    data = _extract_json_block(raw) or {}
-    questions: list[str] = []
-    if isinstance(data, dict):
-        for q in data.get("questions") or []:
-            if isinstance(q, str) and q.strip():
-                questions.append(q.strip())
-    if not questions:
-        # Fallback: deterministic generic prompts so the flow doesn't stall.
-        questions = [
-            f"What's the audience and depth you need for: '{query}'?",
-            "What timeframe / publication date range do you care about?",
-            "Are there specific tools, frameworks, or competitors to compare?",
-        ]
-    rep.clarify_questions = questions[:4]
-    store.save(rep)
-    return {"report_id": rep.id, "questions": rep.clarify_questions, "status": rep.status}
-
-
-def submit_clarify_answers(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    """Record answers (or ``skipped=true``) and unblock ``plan_research``."""
-    chat_id = _require_chat_id(workspace)
-    report_id = _require_str(args, "report_id")
-    store = _store(workspace)
-    rep = store.load(chat_id, report_id)
-
-    if bool(args.get("skipped", False)):
-        rep.clarify_skipped = True
-        rep.clarify_answers = []
-    else:
-        raw_answers = args.get("answers") or []
-        if not isinstance(raw_answers, list):
-            raise ValueError("answers must be a list of {question, answer} objects")
-        normalised: list[dict[str, str]] = []
-        for item in raw_answers:
-            if isinstance(item, dict):
-                q = str(item.get("question", "")).strip()
-                a = str(item.get("answer", "")).strip()
-                if q and a:
-                    normalised.append({"question": q, "answer": a})
-        rep.clarify_answers = normalised
-        rep.clarify_skipped = False
-    rep.status = "ready_to_plan"
-    store.save(rep)
-    return {"report_id": rep.id, "status": rep.status, "answers": rep.clarify_answers}
 
 
 def plan_research(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
@@ -552,42 +479,11 @@ def save_report(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def register_research_tools(registry: ToolRegistry, workspace: Workspace) -> None:
-    """Register all 7 research tools (visible only via mode=research)."""
+    """Register the research tools (visible only via mode=research)."""
 
     def _wrap(fn):
         return lambda args: fn(workspace, args)
 
-    registry.register(
-        ToolSpec(
-            name="clarify_research",
-            kind="native",
-            permission=Permission.READ_ONLY,
-            description=(
-                "Start a deep-research report. Generates 3-4 clarifying "
-                "questions for the user. Always call this FIRST in research mode. "
-                "Params: query (required)."
-            ),
-            params=(ParamSpec(name="query", description="Research question", required=True),),
-        ),
-        handler=_wrap(clarify_research),
-    )
-    registry.register(
-        ToolSpec(
-            name="submit_clarify_answers",
-            kind="native",
-            permission=Permission.READ_ONLY,
-            description=(
-                "Record user answers to clarifying questions, OR mark them as "
-                "skipped. Params: report_id, answers=[{question,answer}], skipped=false."
-            ),
-            params=(
-                ParamSpec(name="report_id", description="Report id from clarify_research", required=True),
-                ParamSpec(name="answers", type="array", description="[{question,answer}]", required=False),
-                ParamSpec(name="skipped", type="boolean", description="True if user skipped", required=False),
-            ),
-        ),
-        handler=_wrap(submit_clarify_answers),
-    )
     registry.register(
         ToolSpec(
             name="plan_research",
@@ -711,7 +607,6 @@ def register_research_tools(registry: ToolRegistry, workspace: Workspace) -> Non
 
 __all__ = [
     "assemble_report",
-    "clarify_research",
     "draft_section",
     "expand_query",
     "extract_facts",
@@ -720,5 +615,4 @@ __all__ = [
     "reset_runtime_factory",
     "save_report",
     "set_runtime_factory",
-    "submit_clarify_answers",
 ]

@@ -195,10 +195,11 @@ fn sanitize_model(name: &str) -> String {
 }
 
 fn locate_params_dir() -> std::path::PathBuf {
-    // Search upwards from cwd for config/model_params/, fallback to repo default.
+    // Search upwards from cwd for registry/model_params/ (where the backend
+    // writes them), fallback to repo default.
     let mut cur = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     for _ in 0..6 {
-        let candidate = cur.join("config").join("model_params");
+        let candidate = cur.join("registry").join("model_params");
         if candidate.exists() {
             return candidate;
         }
@@ -206,7 +207,7 @@ fn locate_params_dir() -> std::path::PathBuf {
             break;
         }
     }
-    std::path::PathBuf::from("config/model_params")
+    std::path::PathBuf::from("registry/model_params")
 }
 
 fn find_chat_by_name(client: &ApiClient, name: &str) -> Result<String> {

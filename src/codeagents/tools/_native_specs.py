@@ -2,7 +2,9 @@
 
 Single source of truth for what the model sees. Lives in code so the
 description that appears in the OpenAI ``tools`` payload is exactly
-what the file says — no TOML side-loading.
+what the file says — no TOML side-loading. The permission set here is
+the one the tool runs with: :mod:`codeagents.tools.native_code` attaches
+handlers to these specs by name and carries no descriptions of its own.
 
 Generated once during the Stage-2 refactor from the legacy
 ``config/tools.toml``. Edit this file directly going forward.
@@ -12,6 +14,26 @@ from __future__ import annotations
 
 from codeagents.core.permissions import Permission
 from codeagents.tools._registry import ParamSpec, ToolSpec
+
+# Plan tools nest objects/arrays, so they declare a full JSON schema
+# (``mcp_input_schema``) instead of flat ParamSpecs. Without it the agent's
+# argument validator derives the allowed set from ``params`` (empty) and
+# rejects every call as "extra args".
+_PLAN_STEP_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'title': {
+            'type': 'string',
+            'description': 'Short verb-led step title (≤ 8 words).',
+        },
+        'detail': {
+            'type': 'string',
+            'description': "What to do, files involved, what 'done' looks like.",
+        },
+    },
+    'required': ['title', 'detail'],
+    'additionalProperties': False,
+}
 
 
 NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
@@ -108,32 +130,6 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         ),
     ),
     ToolSpec(
-        name='cat',
-        kind='native',
-        permission=Permission('read_only'),
-        description='Read a UTF-8 text file like `cat`, safely scoped to the workspace. Prefer `read_file` when numbered lines are useful for editing; use `cat` when raw text is easier.\n\nExample: cat {"path":"pyproject.toml"}\nExample: cat {"path":"src/codeagents/runtime.py","offset":40,"limit":60}',
-        params=(
-            ParamSpec(
-                name='path',
-                type='string',
-                description='Relative path to the file',
-                required=True,
-            ),
-            ParamSpec(
-                name='offset',
-                type='integer',
-                description='Starting line number (1-based). Default: 1',
-                required=False,
-            ),
-            ParamSpec(
-                name='limit',
-                type='integer',
-                description='Maximum lines to return. Default: 400',
-                required=False,
-            ),
-        ),
-    ),
-    ToolSpec(
         name='grep',
         kind='native',
         permission=Permission('read_only'),
@@ -166,120 +162,9 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         ),
     ),
     ToolSpec(
-        name='head',
-        kind='native',
-        permission=Permission('read_only'),
-        description='Read the first lines of a UTF-8 text file. Use it for quick file previews.\n\nExample: head {"path":"README.md","lines":30}',
-        params=(
-            ParamSpec(
-                name='path',
-                type='string',
-                description='Relative path to the file',
-                required=True,
-            ),
-            ParamSpec(
-                name='lines',
-                type='integer',
-                description='Number of lines. Default: 20',
-                required=False,
-            ),
-        ),
-    ),
-    ToolSpec(
-        name='tail',
-        kind='native',
-        permission=Permission('read_only'),
-        description='Read the last lines of a UTF-8 text file. Use it for logs, generated output, and recent append-only files.\n\nExample: tail {"path":".codeagents/audit.jsonl","lines":20}',
-        params=(
-            ParamSpec(
-                name='path',
-                type='string',
-                description='Relative path to the file',
-                required=True,
-            ),
-            ParamSpec(
-                name='lines',
-                type='integer',
-                description='Number of lines. Default: 20',
-                required=False,
-            ),
-        ),
-    ),
-    ToolSpec(
-        name='wc',
-        kind='native',
-        permission=Permission('read_only'),
-        description='Count lines, words, and bytes for a UTF-8 text file, like `wc`.\n\nExample: wc {"path":"src/codeagents/tools_native/code.py"}',
-        params=(
-            ParamSpec(
-                name='path',
-                type='string',
-                description='Relative path to the file',
-                required=True,
-            ),
-        ),
-    ),
-    ToolSpec(
-        name='curl',
-        kind='native',
-        permission=Permission('network'),
-        description='Make a raw HTTP request similar to curl. Use this when the agent needs direct internet access, custom headers, POST/PUT/PATCH/DELETE requests, API calls, or downloading a response to a workspace file. Network permission is required; output files are restricted to the current workspace and cannot be written into `.codeagents`.\n\nParams: `url` (required), `method`, `headers`, `data`, `json`, `output_path`, `timeout`, and `max_chars`. Do not pass both `data` and `json`.\n\nIf `output_path` is omitted, the response body is returned as text and HTML is cleaned into readable text. If `output_path` is provided, the response bytes are saved to that path inside the workspace. `max_chars` only applies when returning text.\n\nExample: curl {"url":"https://api.github.com/repos/python/cpython","headers":{"Accept":"application/json"},"max_chars":12000}\nExample: curl {"url":"https://example.com/archive.zip","output_path":"downloads/archive.zip","timeout":60}\nExample: curl {"url":"https://httpbin.org/post","method":"POST","json":{"hello":"world"}}\nExample: curl {"url":"https://httpbin.org/post","method":"POST","data":"name=agent","headers":{"Content-Type":"application/x-www-form-urlencoded"}}',
-        params=(
-            ParamSpec(
-                name='url',
-                type='string',
-                description='HTTP or HTTPS URL to request. Only http(s) URLs are accepted.',
-                required=True,
-            ),
-            ParamSpec(
-                name='method',
-                type='string',
-                description='HTTP method. Default: GET',
-                required=False,
-                enum=('GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'),
-            ),
-            ParamSpec(
-                name='headers',
-                type='object',
-                description='Optional request headers as a JSON object of string keys and values',
-                required=False,
-            ),
-            ParamSpec(
-                name='data',
-                type='string',
-                description='Optional request body. Use for raw text/form payloads. Do not combine with json.',
-                required=False,
-            ),
-            ParamSpec(
-                name='json',
-                type='object',
-                description='Optional JSON request body. Automatically sets Content-Type: application/json unless provided in headers. Do not combine with data.',
-                required=False,
-            ),
-            ParamSpec(
-                name='output_path',
-                type='string',
-                description='Optional workspace-relative file path where response bytes should be saved',
-                required=False,
-            ),
-            ParamSpec(
-                name='timeout',
-                type='integer',
-                description='Request timeout in seconds. Default: 30',
-                required=False,
-            ),
-            ParamSpec(
-                name='max_chars',
-                type='integer',
-                description='Maximum returned text characters when output_path is omitted. Default: 12000',
-                required=False,
-            ),
-        ),
-    ),
-    ToolSpec(
         name='web_search',
         kind='native',
-        permission=Permission('network'),
+        permission=Permission('read_only'),
         description='Web search. Returns {provider, results: [{title, url, snippet}]} (snippets <= 300 chars; answer-style providers add a short `answer`). provider=auto rotates the configured providers (Ollama/Yandex first, then SearXNG/Jina/Brave) with retries and caching. Then web_fetch the 2-3 best URLs. For scientific papers use paper_search instead.\n\nExample: web_search {"query":"FastAPI dependency injection docs","limit":5}\nExample: web_search {"query":"новости робототехники","provider":"yandex","language":"ru","time_range":"month"}',
         params=(
             ParamSpec(
@@ -314,6 +199,36 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
                 required=False,
             ),
         ),
+    ),
+    ToolSpec(
+        name='web_fetch',
+        kind='native',
+        permission=Permission('read_only'),
+        description='Fetch a web page as cleaned markdown. Returns {title, markdown, truncated, links (<= 10)}; markdown is capped by max_chars (default 8000). Use for docs, GitHub pages, articles; follow links[].url to navigate. PDF URLs are routed through read_pdf (for papers prefer read_pdf with find). Example: web_fetch {"url": "https://docs.python.org/3/library/venv.html", "max_chars": 4000}',
+        mcp_input_schema={
+            'type': 'object',
+            'properties': {
+                'url': {
+                    'type': 'string',
+                    'description': 'Absolute URL (https:// or http://) of the page to fetch.',
+                },
+                'max_chars': {
+                    'type': 'integer',
+                    'description': 'Cap on returned markdown length (default 8000).',
+                },
+                'provider': {
+                    'type': 'string',
+                    'enum': ['auto', 'jina', 'direct', 'ollama'],
+                    'description': 'Fetch backend; ``auto`` picks the best available.',
+                },
+                'include_html': {
+                    'type': 'boolean',
+                    'description': 'Also return raw_html (capped by max_chars). Default false.',
+                },
+            },
+            'required': ['url'],
+            'additionalProperties': False,
+        },
     ),
     ToolSpec(
         name='paper_search',
@@ -352,69 +267,6 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
                 description='relevance (default) or date (newest first)',
                 required=False,
                 enum=('relevance', 'date'),
-            ),
-        ),
-    ),
-    ToolSpec(
-        name='docs_search',
-        kind='native',
-        permission=Permission('network'),
-        description='Search documentation-oriented web results. If `domain` is set, the tool searches with `site:<domain>`. If `fetch_results=true`, it internally fetches the top result pages and returns readable snippets. Results use the same cheap/free provider stack and cache as `web_search`.\n\nUse this for agent coding tasks like "read the latest docs for FastAPI dependency injection" or "find the official pytest tmp_path docs". Prefer `domain` when you know the official docs site.\n\nParams: `query` (required), `domain`, `limit`, `fetch_results`, `max_fetch`, `retry_attempts`, `retry_delay_seconds`, `max_chars`, and `provider`.\n\nExample: docs_search {"query":"venv create environment","domain":"docs.python.org","limit":5,"fetch_results":true,"max_fetch":2,"max_chars":6000,"retry_attempts":5,"retry_delay_seconds":0.25}\nExample: docs_search {"query":"pytest tmp_path fixture","domain":"docs.pytest.org","limit":3}\nExample: docs_search {"query":"ruff configuration pyproject","provider":"brave","limit":5}',
-        params=(
-            ParamSpec(
-                name='query',
-                type='string',
-                description='Documentation search query',
-                required=True,
-            ),
-            ParamSpec(
-                name='domain',
-                type='string',
-                description='Optional domain to restrict with site:, e.g. docs.python.org',
-                required=False,
-            ),
-            ParamSpec(
-                name='limit',
-                type='integer',
-                description='Maximum search results. Default: 5, max: 10',
-                required=False,
-            ),
-            ParamSpec(
-                name='fetch_results',
-                type='boolean',
-                description='Fetch top result pages internally and include readable snippets. Default: false',
-                required=False,
-            ),
-            ParamSpec(
-                name='max_fetch',
-                type='integer',
-                description='How many result URLs to fetch when fetch_results=true. Default: 2, max: 5',
-                required=False,
-            ),
-            ParamSpec(
-                name='retry_attempts',
-                type='integer',
-                description='Retry attempts per provider for transient network failures in search and fetch phases. Default: 5, max: 15',
-                required=False,
-            ),
-            ParamSpec(
-                name='retry_delay_seconds',
-                type='number',
-                description='Delay between retry attempts in seconds. Default: 0.25, max: 5.0',
-                required=False,
-            ),
-            ParamSpec(
-                name='max_chars',
-                type='integer',
-                description='Max chars per fetched page. Default: 6000',
-                required=False,
-            ),
-            ParamSpec(
-                name='provider',
-                type='string',
-                description='Search provider: auto, searxng, jina, or brave. Default: auto',
-                required=False,
-                enum=('auto', 'searxng', 'jina', 'brave'),
             ),
         ),
     ),
@@ -465,26 +317,6 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         ),
     ),
     ToolSpec(
-        name='create_file',
-        kind='native',
-        permission=Permission('workspace_write'),
-        description='Create a new file in the workspace. Fails if the file already exists. Use `write_file` only when overwriting is intentional.\n\nParams: `path` (required) and `content` (required).\n\nExample: create_file {"path":"tests/test_new_feature.py","content":"def test_smoke():\\n    assert True\\n"}',
-        params=(
-            ParamSpec(
-                name='path',
-                type='string',
-                description='Relative path for the new file',
-                required=True,
-            ),
-            ParamSpec(
-                name='content',
-                type='string',
-                description='File content',
-                required=True,
-            ),
-        ),
-    ),
-    ToolSpec(
         name='edit_file',
         kind='native',
         permission=Permission('workspace_write'),
@@ -517,27 +349,33 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         ),
     ),
     ToolSpec(
-        name='list_directory',
+        name='bash',
         kind='native',
-        permission=Permission('read_only'),
-        description='List files and directories with type, size, and name. Use this for project exploration and broad structure; use `ls` for a shell-like listing.\n\nExample: list_directory {"path":".","recursive":false,"max_depth":2}\nExample: list_directory {"path":"src","recursive":true,"max_depth":3}',
+        permission=Permission('shell_dangerous'),
+        description='Run a bash command in the current directory and return exit_code, stdout, stderr and the resulting cwd. `cd` inside the command persists for later calls, like a terminal. Use it to build, run tests, run scripts, check syntax (node --check, python -m py_compile), git, etc. Foreground commands are killed at the timeout: start servers and watchers with background=true (returns a process id; manage it with the process tool). Commands containing `rm` are refused — use the rm tool. Example: bash {"command": "node --check game.js && ls -la"}\nExample: bash {"command": "python3 -m http.server 8000", "background": true}',
         params=(
             ParamSpec(
-                name='path',
+                name='command',
                 type='string',
-                description='Relative directory path. Default: current directory',
-                required=False,
+                description='Bash command line to execute.',
+                required=True,
             ),
             ParamSpec(
-                name='recursive',
-                type='boolean',
-                description='List subdirectories recursively. Default: false',
-                required=False,
-            ),
-            ParamSpec(
-                name='max_depth',
+                name='timeout',
                 type='integer',
-                description='Maximum depth for recursive listing. Default: 2',
+                description='Seconds before the command is killed (default 120, max 1800).',
+                required=False,
+            ),
+            ParamSpec(
+                name='cwd',
+                type='string',
+                description='Directory to run in (default: current directory).',
+                required=False,
+            ),
+            ParamSpec(
+                name='background',
+                type='boolean',
+                description='Run in the background (dev servers); output goes to a log file.',
                 required=False,
             ),
         ),
@@ -563,387 +401,198 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         ),
     ),
     ToolSpec(
-        name='search',
+        name='search_code',
         kind='native',
         permission=Permission('read_only'),
-        description='Search for text or regex in the workspace using ripgrep when available. Returns file:line:match. Use for definitions, usages, error strings, imports, and config keys.\n\nExample: search {"query":"def run_python","max_count":20}\nExample: search {"query":"SHELL_DANGEROUS","max_count":50}',
+        description="Semantic+lexical code search over the indexed workspace. Use for plain-English queries ('where do we encrypt passwords'); for exact strings prefer grep. Params: query (required), k=8, scope='workspace'|'current_dir'.",
+        mcp_input_schema={
+            'type': 'object',
+            'properties': {
+                'query': {
+                    'type': 'string',
+                    'description': 'Plain-language description or symbol name to search for.',
+                },
+                'k': {
+                    'type': 'integer',
+                    'description': 'Maximum number of results (default 8, capped at 50).',
+                },
+                'scope': {
+                    'type': 'string',
+                    'enum': ['workspace', 'current_dir'],
+                    'description': "Restrict search to the agent's cwd subtree.",
+                },
+            },
+            'required': ['query'],
+            'additionalProperties': False,
+        },
+    ),
+    ToolSpec(
+        name='recall_chat',
+        kind='native',
+        permission=Permission('read_only'),
+        description='Semantic recall of earlier messages from the *current* chat. Use when the user references something you no longer have in context. Per-chat only. Returns hits sorted by relevance. Params: query (required), k=5.',
+        mcp_input_schema={
+            'type': 'object',
+            'properties': {
+                'query': {
+                    'type': 'string',
+                    'description': 'What you want to remember (plain English).',
+                },
+                'k': {
+                    'type': 'integer',
+                    'description': 'Number of recall hits (default 5, max 20).',
+                },
+            },
+            'required': ['query'],
+            'additionalProperties': False,
+        },
+    ),
+    # Plans: visible in every mode that whitelists them (READ_ONLY) so the
+    # agent can author plans in plan mode and execute them in agent mode.
+    ToolSpec(
+        name='create_plan',
+        kind='native',
+        permission=Permission('read_only'),
+        description='Create a plan pinned to the chat banner. Use in plan mode. Limit: 3 active per chat. Returns: id, status, markdown.',
+        mcp_input_schema={
+            'type': 'object',
+            'properties': {
+                'title': {
+                    'type': 'string',
+                    'description': "Plan title, ≤ 60 chars (e.g. 'Add SQLite audit log').",
+                },
+                'summary': {
+                    'type': 'string',
+                    'description': (
+                        '1–3 short paragraphs explaining context, key tradeoffs, '
+                        'and the final shape of the change. NO numbered list here.'
+                    ),
+                },
+                'steps': {
+                    'type': 'array',
+                    'description': 'Ordered list of {title, detail} objects (≥ 1 step).',
+                    'items': _PLAN_STEP_SCHEMA,
+                    'minItems': 1,
+                },
+            },
+            'required': ['title', 'summary', 'steps'],
+            'additionalProperties': False,
+        },
+    ),
+    ToolSpec(
+        name='patch_plan',
+        kind='native',
+        permission=Permission('read_only'),
+        description='Edit a plan (title / summary / steps). Step status preserved by title match. At least one of title|summary|steps must be set.',
+        mcp_input_schema={
+            'type': 'object',
+            'properties': {
+                'plan_id': {'type': 'string', 'description': 'Plan id to edit.'},
+                'title': {'type': 'string', 'description': 'New plan title.'},
+                'summary': {'type': 'string', 'description': 'New plan summary.'},
+                'steps': {
+                    'type': 'array',
+                    'description': 'Replacement step list; preserves status by title match.',
+                    'items': _PLAN_STEP_SCHEMA,
+                },
+            },
+            'required': ['plan_id'],
+            'additionalProperties': False,
+        },
+    ),
+    ToolSpec(
+        name='mark_step',
+        kind='native',
+        permission=Permission('read_only'),
+        description="Update one plan step's status (pending|in_progress|done|skipped). Call before and after each step when executing a plan.",
+        mcp_input_schema={
+            'type': 'object',
+            'properties': {
+                'plan_id': {'type': 'string', 'description': 'Plan id.'},
+                'step_n': {'type': 'integer', 'description': '1-based step index.'},
+                'status': {
+                    'type': 'string',
+                    'enum': ['pending', 'in_progress', 'done', 'skipped'],
+                    'description': 'New step status.',
+                },
+                'note': {
+                    'type': 'string',
+                    'description': 'Optional short freeform note shown under the step.',
+                },
+            },
+            'required': ['plan_id', 'step_n', 'status'],
+            'additionalProperties': False,
+        },
+    ),
+    ToolSpec(
+        name='list_plans',
+        kind='native',
+        permission=Permission('read_only'),
+        description='List plans (id/title/status/done count). Use to find a plan_id.',
+        mcp_input_schema={
+            'type': 'object',
+            'properties': {
+                'status': {
+                    'type': 'string',
+                    'enum': ['active', 'draft', 'building', 'completed', 'rejected', 'all'],
+                    'description': "Optional status filter (default 'all').",
+                },
+            },
+            'additionalProperties': False,
+        },
+    ),
+    # Inter-session tools (Sessions API v2): see/message the other chats of
+    # this project. send_to_session is PROPOSE (never needs confirmation)
+    # and therefore hidden in read-only ask mode.
+    ToolSpec(
+        name='list_sessions',
+        kind='native',
+        permission=Permission('read_only'),
+        description='List the other chat sessions (agents) of this project: chat_id, title, status (idle/running/awaiting_approval/error), mode and a preview of the last message. Params: none.',
+    ),
+    ToolSpec(
+        name='read_session',
+        kind='native',
+        permission=Permission('read_only'),
+        description='Read the last messages (text only) of another session of this project, e.g. to see what it found or decided. Params: chat_id (required, from list_sessions), last_n=6.',
         params=(
             ParamSpec(
-                name='query',
+                name='chat_id',
                 type='string',
-                description='Search string or regex pattern',
+                description='Target session id (from list_sessions).',
                 required=True,
             ),
             ParamSpec(
-                name='max_count',
+                name='last_n',
                 type='integer',
-                description='Maximum number of matches. Default: 50',
+                description='How many of the latest messages to return (default 6, max 30).',
                 required=False,
             ),
         ),
     ),
     ToolSpec(
-        name='propose_patch',
+        name='send_to_session',
         kind='native',
         permission=Permission('propose'),
-        description='Generate a unified diff showing proposed changes without applying them. Use when you want to show a full-file proposal before writing.\n\nParams: `path` (required) and `new_text` (required).\n\nExample: propose_patch {"path":"README.md","new_text":"# New README\\n"}',
+        description="Send a message to another session of this project. It lands in that session's inbox and is shown to its agent as a user message at the start of its next run. start=true also starts that run right away when the session is idle and its mode allows no more than yours. Params: chat_id (required), message (required), start=false.",
         params=(
             ParamSpec(
-                name='path',
+                name='chat_id',
                 type='string',
-                description='Relative path to the file',
+                description='Target session id (from list_sessions).',
                 required=True,
             ),
             ParamSpec(
-                name='new_text',
+                name='message',
                 type='string',
-                description='Full new file content',
-                required=True,
-            ),
-        ),
-    ),
-    ToolSpec(
-        name='mkdir',
-        kind='native',
-        permission=Permission('workspace_write'),
-        description='Create a directory inside the current workspace. Use this before writing files into a new folder, creating project structure, or preparing a download directory. This tool never creates directories outside the workspace and refuses to write inside `.codeagents`.\n\nExample: mkdir {"path":"src/components"}\nExample: mkdir {"path":"downloads/assets","parents":true,"exist_ok":true}',
-        params=(
-            ParamSpec(
-                name='path',
-                type='string',
-                description='Workspace-relative directory path to create',
+                description='What to tell the other session.',
                 required=True,
             ),
             ParamSpec(
-                name='parents',
+                name='start',
                 type='boolean',
-                description='Create missing parent directories. Default: true',
+                description='Start a run in the target now if it is idle (default false).',
                 required=False,
-            ),
-            ParamSpec(
-                name='exist_ok',
-                type='boolean',
-                description='Return success if the directory already exists. Default: true',
-                required=False,
-            ),
-        ),
-    ),
-    ToolSpec(
-        name='mv',
-        kind='native',
-        permission=Permission('workspace_write'),
-        description='Move or rename a file or directory inside the current workspace. Use this for renaming files, moving generated assets into place, reorganizing folders, or moving downloaded files. This tool never moves paths outside the workspace and refuses to move anything into or out of `.codeagents`.\n\nBy default, it refuses to overwrite an existing destination. Pass `overwrite=true` only when replacing the destination is intended.\n\nExample: mv {"source":"old_name.py","destination":"src/new_name.py"}\nExample: mv {"source":"downloads/archive.zip","destination":"assets/archive.zip","overwrite":true}\nExample: mv {"source":"tmp/generated","destination":"src/generated"}',
-        params=(
-            ParamSpec(
-                name='source',
-                type='string',
-                description='Workspace-relative source file or directory path',
-                required=True,
-            ),
-            ParamSpec(
-                name='destination',
-                type='string',
-                description='Workspace-relative destination file or directory path',
-                required=True,
-            ),
-            ParamSpec(
-                name='overwrite',
-                type='boolean',
-                description='Replace existing destination file or directory. Default: false',
-                required=False,
-            ),
-        ),
-    ),
-    ToolSpec(
-        name='safe_shell',
-        kind='native',
-        permission=Permission('shell_safe'),
-        description='Run an allowlisted shell command in the workspace. Prefer dedicated tools (`run_python`, `python_module`, `flake8`, `grep`, `git_status`, `git_diff`) when possible. This is for safe checks only, not destructive operations.\n\nParams: `command`, `argv`, `cwd`, and `timeout`. Pass either `command` (string) or `argv` (array of strings). `cwd` is an optional workspace-relative directory. `timeout` defaults to 60 seconds.\n\nThe command executable must be allowlisted. Limited shell syntax is supported for allowlisted commands: `cd <workspace path> && ...`, `&&`, `||`, pipes, and `2>&1`, so checks like `cargo check 2>&1 | head -50` work. Unsafe shell features such as variables, command substitution, semicolons, and multiline commands are rejected. Use confirmation-gated `shell` for arbitrary commands.\n\nExample: safe_shell {"command":"cargo check"}\nExample: safe_shell {"command":"cargo check 2>&1 | head -50","cwd":"crates/terminal-agent","timeout":120}\nExample: safe_shell {"argv":["python","-m","compileall","src"],"timeout":120}',
-        params=(
-            ParamSpec(
-                name='command',
-                type='string',
-                description='Command string to run. The executable must be allowlisted. May use limited shell syntax for allowlisted commands.',
-                required=False,
-            ),
-            ParamSpec(
-                name='argv',
-                type='array',
-                description='Command argv array. Use this when no shell syntax is needed, e.g. ["python", "-m", "compileall", "src"].',
-                required=False,
-            ),
-            ParamSpec(
-                name='cwd',
-                type='string',
-                description='Workspace-relative directory to run from. Default: workspace root.',
-                required=False,
-            ),
-            ParamSpec(
-                name='timeout',
-                type='integer',
-                description='Timeout in seconds. Default: 60',
-                required=False,
-            ),
-        ),
-    ),
-    ToolSpec(
-        name='run_python',
-        kind='native',
-        permission=Permission('shell_safe'),
-        description='Run a Python file inside the workspace. If `conda_activate` selected an environment, this uses `conda run -n <env> python ...`; otherwise it uses `python3`. Use this to execute code the agent wrote.\n\nParams: `path` (required), `args`, `module`, and `timeout`. If `module=true`, the path is converted to a module name and run with `python -m`.\n\nExample: run_python {"path":"tetris.py"}\nExample: run_python {"path":"scripts/check.py","args":["--verbose"],"timeout":120}\nExample: run_python {"path":"src/package/cli.py","module":true,"args":["--help"]}',
-        params=(
-            ParamSpec(
-                name='path',
-                type='string',
-                description='Relative path to the Python file',
-                required=True,
-            ),
-            ParamSpec(
-                name='args',
-                type='array',
-                description='Arguments passed to the script',
-                required=False,
-            ),
-            ParamSpec(
-                name='module',
-                type='boolean',
-                description='Run the path as a module name derived from the path. Default: false',
-                required=False,
-            ),
-            ParamSpec(
-                name='timeout',
-                type='integer',
-                description='Timeout in seconds. Default: 60',
-                required=False,
-            ),
-        ),
-    ),
-    ToolSpec(
-        name='python_module',
-        kind='native',
-        permission=Permission('shell_safe'),
-        description='Run `python -m <module>` inside the workspace. If a conda env is active for this workspace, it runs inside that env. Use for pytest, compileall, package entrypoints, and modules like `tetris`.\n\nExample: python_module {"module":"pytest","args":["-q"],"timeout":120}\nExample: python_module {"module":"compileall","args":["src"]}',
-        params=(
-            ParamSpec(
-                name='module',
-                type='string',
-                description='Python module name, e.g. pytest or tetris',
-                required=True,
-            ),
-            ParamSpec(
-                name='args',
-                type='array',
-                description='Arguments passed after the module name',
-                required=False,
-            ),
-            ParamSpec(
-                name='timeout',
-                type='integer',
-                description='Timeout in seconds. Default: 60',
-                required=False,
-            ),
-        ),
-    ),
-    ToolSpec(
-        name='flake8',
-        kind='native',
-        permission=Permission('shell_safe'),
-        description='Run `python -m flake8` on a workspace file or directory. If flake8 is missing, the result includes a hint to install it with `pip_install` or conda. Use after edits to catch style and syntax issues.\n\nExample: flake8 {"path":"src","args":["--max-line-length=100"],"timeout":120}\nExample: flake8 {"path":"tests"}',
-        params=(
-            ParamSpec(
-                name='path',
-                type='string',
-                description='Relative file or directory to lint. Default: current directory',
-                required=False,
-            ),
-            ParamSpec(
-                name='args',
-                type='array',
-                description='Extra flake8 arguments',
-                required=False,
-            ),
-            ParamSpec(
-                name='timeout',
-                type='integer',
-                description='Timeout in seconds. Default: 60',
-                required=False,
-            ),
-        ),
-    ),
-    ToolSpec(
-        name='pip_install',
-        kind='native',
-        permission=Permission('network'),
-        description='Install Python dependencies with `python -m pip install` in the active interpreter or selected conda env. This may access the network and therefore can require user approval depending on policy.\n\nExample: pip_install {"packages":["pytest","flake8"]}\nExample: pip_install {"requirements":"requirements.txt","upgrade":true,"timeout":600}',
-        params=(
-            ParamSpec(
-                name='packages',
-                type='array',
-                description='Packages to install',
-                required=False,
-            ),
-            ParamSpec(
-                name='requirements',
-                type='string',
-                description='Relative requirements file path',
-                required=False,
-            ),
-            ParamSpec(
-                name='upgrade',
-                type='boolean',
-                description='Pass --upgrade. Default: false',
-                required=False,
-            ),
-            ParamSpec(
-                name='timeout',
-                type='integer',
-                description='Timeout in seconds. Default: 600',
-                required=False,
-            ),
-        ),
-    ),
-    ToolSpec(
-        name='shell',
-        kind='native',
-        permission=Permission('shell_dangerous'),
-        description='Run an arbitrary installed shell command in the workspace, including commands that do not have a dedicated tool such as `ollama list`. This is dangerous and requires explicit user confirmation in the TUI. Prefer dedicated tools when they exist.\n\nParams: `command` (required), `cwd`, and `timeout`. `cwd` is an optional workspace-relative directory. `timeout` defaults to 60 seconds.\n\nPersistent approval is scoped to the first executable name for simple commands. For example, approving `ollama list` with "always" allows future `ollama ...` commands in this workspace, but does not approve all shell commands. Compound shell syntax such as `;`, `&&`, pipes, redirects, variables, and subcommands can only be approved once and will not be remembered.\n\nDo not use this for file deletion; use `rm`, which is workspace-scoped and has extra safety checks.\n\nExample: shell {"command":"ollama list"}\nExample: shell {"command":"brew --version"}\nExample: shell {"command":"python scripts/local_tool.py --check","cwd":"tools","timeout":120}',
-        params=(
-            ParamSpec(
-                name='command',
-                type='string',
-                description='Shell command to run from the workspace root. Simple commands can be remembered per executable name; compound shell syntax requires one-time approval.',
-                required=True,
-            ),
-            ParamSpec(
-                name='timeout',
-                type='integer',
-                description='Timeout in seconds. Default: 60',
-                required=False,
-            ),
-            ParamSpec(
-                name='cwd',
-                type='string',
-                description='Workspace-relative directory to run from. Default: workspace root.',
-                required=False,
-            ),
-        ),
-    ),
-    ToolSpec(
-        name='conda_env_list',
-        kind='native',
-        permission=Permission('read_only'),
-        description='List conda environments using `conda env list --json`. Use before selecting or creating an environment.\n\nExample: conda_env_list {}',
-    ),
-    ToolSpec(
-        name='conda_create',
-        kind='native',
-        permission=Permission('network'),
-        description='Create a conda environment with `conda create -y -n <name> ...`. This may download packages and can require user approval depending on network policy.\n\nExample: conda_create {"name":"codeagents-test","python":"3.11","packages":["pytest","flake8"],"timeout":1200}',
-        params=(
-            ParamSpec(
-                name='name',
-                type='string',
-                description='Conda environment name',
-                required=True,
-            ),
-            ParamSpec(
-                name='python',
-                type='string',
-                description='Python version, e.g. 3.11. Default: conda default',
-                required=False,
-            ),
-            ParamSpec(
-                name='packages',
-                type='array',
-                description='Packages to install while creating the environment',
-                required=False,
-            ),
-            ParamSpec(
-                name='timeout',
-                type='integer',
-                description='Timeout in seconds. Default: 1200',
-                required=False,
-            ),
-        ),
-    ),
-    ToolSpec(
-        name='conda_activate',
-        kind='native',
-        permission=Permission('shell_safe'),
-        description='Select a conda environment for future Python tools in this workspace. This is not shell `source activate`; it stores the selected env in `.codeagents/active_conda_env.json`, and `run_python`, `python_module`, `flake8`, and `pip_install` then use `conda run -n <name>`.\n\nExample: conda_activate {"name":"agents"}',
-        params=(
-            ParamSpec(
-                name='name',
-                type='string',
-                description='Conda environment name',
-                required=True,
-            ),
-        ),
-    ),
-    ToolSpec(
-        name='conda_deactivate',
-        kind='native',
-        permission=Permission('shell_safe'),
-        description='Clear the active conda environment for this workspace. Future Python tools go back to default `python3`.\n\nExample: conda_deactivate {}',
-    ),
-    ToolSpec(
-        name='conda_run',
-        kind='native',
-        permission=Permission('shell_safe'),
-        description='Run an allowlisted command inside a conda environment using `conda run -n <name> ...`. Use this when a dedicated tool is not enough. The command must be allowlisted.\n\nExample: conda_run {"name":"agents","command":"python -m pytest -q","timeout":120}\nExample: conda_run {"command":"python -m flake8 src","timeout":120}',
-        params=(
-            ParamSpec(
-                name='command',
-                type='string',
-                description="Command to run, e.g. 'python -m pytest'",
-                required=True,
-            ),
-            ParamSpec(
-                name='name',
-                type='string',
-                description='Conda environment name. Defaults to active env',
-                required=False,
-            ),
-            ParamSpec(
-                name='timeout',
-                type='integer',
-                description='Timeout in seconds. Default: 60',
-                required=False,
-            ),
-        ),
-    ),
-    ToolSpec(
-        name='git_diff',
-        kind='native',
-        permission=Permission('read_only'),
-        description='Show git diff for the workspace. Use to review pending changes before summarizing or committing.\n\nExample: git_diff {}\nExample: git_diff {"staged":true}',
-        params=(
-            ParamSpec(
-                name='staged',
-                type='boolean',
-                description='Show staged changes instead of unstaged. Default: false',
-                required=False,
-            ),
-        ),
-    ),
-    ToolSpec(
-        name='git_status',
-        kind='native',
-        permission=Permission('read_only'),
-        description='Show git status: modified, added, deleted, and untracked files.\n\nExample: git_status {}',
-    ),
-    ToolSpec(
-        name='run_tests',
-        kind='native',
-        permission=Permission('shell_safe'),
-        description='Run a common test or check suite. `python` runs compileall, `pytest` runs pytest through Python, `flake8` runs the flake8 tool, `rust` runs cargo test, and `cargo-check` runs cargo check.\n\nExample: run_tests {"suite":"python"}\nExample: run_tests {"suite":"pytest"}\nExample: run_tests {"suite":"flake8"}',
-        params=(
-            ParamSpec(
-                name='suite',
-                type='string',
-                description='Test suite to run',
-                required=False,
-                enum=('python', 'pytest', 'flake8', 'rust', 'cargo-check'),
             ),
         ),
     ),

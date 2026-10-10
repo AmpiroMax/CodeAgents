@@ -82,12 +82,9 @@ def test_agent_visible_tools_per_mode(tmp_path: Path) -> None:
 
 def test_research_mode_excludes_destructive_tools(tmp_path: Path) -> None:
     agent = AgentCore.from_workspace(tmp_path)
-    # Research tools (clarify_research/...) are not registered yet at this
-    # point in the migration, but the mode whitelist for read tools must
-    # already drop bash/write/edit.
     specs = agent._agent_tools_as_specs(mode="research")
     names = _names(specs)
-    for forbidden in {"bash", "shell", "write_file", "edit_file", "rm"}:
+    for forbidden in {"bash", "write_file", "edit_file", "rm"}:
         assert forbidden not in names, f"{forbidden} must not be visible in research"
 
 

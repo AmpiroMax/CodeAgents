@@ -26,7 +26,7 @@ from typing import Any
 
 from bs4 import BeautifulSoup
 
-from codeagents.core.workspace import Workspace, WorkspaceError
+from codeagents.core.workspace import Workspace
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -140,61 +140,6 @@ def _http_error_text(exc: urllib.error.HTTPError) -> str:
     except Exception:
         body = ""
     return f"HTTP {exc.code} {exc.reason}: {body[:1000]}"
-
-
-# ── curl helpers ──────────────────────────────────────────────────────
-
-
-def _curl_body(args: dict[str, Any]) -> bytes | None:
-    has_data = args.get("data") is not None
-    has_json = args.get("json") is not None
-    if has_data and has_json:
-        raise ValueError("Pass either data or json, not both")
-    if has_json:
-        return json.dumps(args["json"], ensure_ascii=False).encode("utf-8")
-    if has_data:
-        value = args["data"]
-        if isinstance(value, str):
-            return value.encode("utf-8")
-        if isinstance(value, (dict, list)):
-            return json.dumps(value, ensure_ascii=False).encode("utf-8")
-        raise ValueError("data must be a string, object, or array")
-    return None
-
-
-def _string_dict(value: Any, name: str) -> dict[str, str]:
-    if value is None or value == "":
-        return {}
-    if not isinstance(value, dict):
-        raise ValueError(f"{name} must be an object")
-    return {str(k): str(v) for k, v in value.items()}
-
-
-def _curl_output_path(workspace: Workspace, output_path: str) -> Path:
-    try:
-        # Also refuses .codeagents/ and .git/ at any depth, case-insensitively.
-        path = workspace.resolve_writable(output_path)
-    except WorkspaceError as exc:
-        raise ValueError(str(exc)) from exc
-    if path == workspace.root:
-        raise ValueError("output_path must be a file path, not the workspace root")
-    return path
-
-
-def _public_response_headers(headers: Any) -> dict[str, str]:
-    keep = {
-        "content-type",
-        "content-length",
-        "content-encoding",
-        "etag",
-        "last-modified",
-        "location",
-    }
-    result: dict[str, str] = {}
-    for key in headers.keys():
-        if str(key).lower() in keep:
-            result[str(key)] = str(headers.get(key, ""))
-    return result
 
 
 # ── Local config / retries ────────────────────────────────────────────
@@ -1287,60 +1232,6 @@ def web_fetch(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     return _web_fetch_view(page, max_chars=max_chars, include_html=include_html, cached=False)
 
 
-def curl(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    url = _require_url(args, "url")
-    method = str(args.get("method", "GET")).upper()
-    if method not in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"}:
-        raise ValueError("method must be GET, POST, PUT, PATCH, DELETE, or HEAD")
-
-    timeout = int(args.get("timeout", 30))
-    max_chars = int(args.get("max_chars", 12000))
-    headers = _string_dict(args.get("headers", {}), "headers")
-    data = _curl_body(args)
-    if args.get("json") is not None and not any(k.lower() == "content-type" for k in headers):
-        headers["Content-Type"] = "application/json"
-    output_path = args.get("output_path")
-    output_file = _curl_output_path(workspace, str(output_path)) if output_path else None
-
-    status, response_headers, body = _http_request_bytes(
-        url,
-        method=method,
-        headers=headers,
-        data=data,
-        timeout=timeout,
-    )
-    content_type = response_headers.get("Content-Type", "")
-    if output_file is not None:
-        body = _decode_http_bytes(body, headers=response_headers)
-        output_file.parent.mkdir(parents=True, exist_ok=True)
-        output_file.write_bytes(body)
-        return {
-            "url": url,
-            "method": method,
-            "status": status,
-            "content_type": content_type,
-            "bytes": len(body),
-            "output_path": str(output_file.relative_to(workspace.root)),
-            "headers": _public_response_headers(response_headers),
-        }
-
-    text = _decode_http_body(body, headers=response_headers)
-    cleaned = _clean_html_content(text)
-    content = cleaned["text"] if cleaned["is_html"] else text
-    return {
-        "url": url,
-        "method": method,
-        "status": status,
-        "content_type": content_type,
-        "bytes": len(body),
-        "content": content[:max_chars],
-        "content_chars": len(content),
-        "cleaned": cleaned["is_html"],
-        "links": cleaned["links"],
-        "headers": _public_response_headers(response_headers),
-    }
-
-
 SEARCH_SNIPPET_CHARS = 300
 SEARCH_ANSWER_CHARS = 2000
 
@@ -1493,47 +1384,3 @@ def web_search(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def docs_search(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    query = _require_str(args, "query")
-    domain = str(args.get("domain", "")).strip()
-    limit = max(1, min(int(args.get("limit", 5)), 10))
-    docs_query = f"site:{domain} {query}" if domain else f"{query} documentation docs"
-    search_result = web_search(
-        workspace,
-        {
-            "query": docs_query,
-            "limit": limit,
-            "provider": args.get("provider", "auto"),
-            "language": args.get("language"),
-            "time_range": args.get("time_range"),
-            "timeout": args.get("timeout", 30),
-            "ttl_seconds": args.get("ttl_seconds", 3600),
-            "retry_attempts": args.get("retry_attempts", 5),
-            "retry_delay_seconds": args.get("retry_delay_seconds", 0.25),
-        },
-    )
-    fetched: list[dict[str, Any]] = []
-    if bool(args.get("fetch_results", False)):
-        max_fetch = max(1, min(int(args.get("max_fetch", 2)), 5))
-        for item in search_result.get("results", [])[:max_fetch]:
-            url = item.get("url")
-            if isinstance(url, str) and url.startswith(("http://", "https://")):
-                fetched.append(
-                    web_fetch(
-                        workspace,
-                        {
-                            "url": url,
-                            "max_chars": args.get("max_chars", 6000),
-                            "timeout": args.get("timeout", 30),
-                            "retry_attempts": args.get("retry_attempts", 5),
-                            "retry_delay_seconds": args.get("retry_delay_seconds", 0.25),
-                        },
-                    )
-                )
-    return {
-        "query": query,
-        "docs_query": docs_query,
-        "domain": domain,
-        "search": search_result,
-        "fetched": fetched,
-    }

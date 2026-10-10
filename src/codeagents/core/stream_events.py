@@ -106,15 +106,14 @@ class StreamResearchProgressEvent(BaseModel):
     """Side-channel update from deep-research tools (Phase 2.B.3-4).
 
     Emitted whenever a research tool finishes successfully, so the GUI's
-    ResearchViewer can render live progress (clarify questions ready, plan
-    drafted, section drafted, report assembled, ...) without parsing tool
-    JSON results in two places.
+    ResearchViewer can render live progress (plan drafted, section drafted,
+    report assembled, ...) without parsing tool JSON results in two places.
     """
 
     type: Literal["research_progress"] = "research_progress"
     chat_id: str = ""
     report_id: str = ""
-    stage: str = ""  # clarify_ready | plan_ready | section_drafted | assembled | ...
+    stage: str = ""  # plan_ready | queries_ready | section_drafted | assembled | ...
     section_idx: int | None = None
     detail: dict[str, Any] = {}
 

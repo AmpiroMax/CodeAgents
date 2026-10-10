@@ -5,10 +5,10 @@ from pathlib import Path
 import pytest
 
 from codeagents.tools.native_code import (
-    cat,
     cd,
     change_workspace,
     pwd,
+    read_file,
     register_code_tools,
     write_file,
 )
@@ -32,7 +32,7 @@ def test_cd_inside_workspace_keeps_full_access(tmp_path: Path) -> None:
     assert ws.cwd == sub.resolve()
 
     # relative reads now resolve against cwd
-    assert cat(ws, {"path": "a.txt"})["content"] == "hi"
+    assert read_file(ws, {"path": "a.txt"})["content"] == "1|hi"
     # writes still allowed inside workspace
     res = write_file(ws, {"path": "b.txt", "content": "x"})
     assert "error" not in res
@@ -53,7 +53,7 @@ def test_cd_outside_workspace_enters_read_only(tmp_path: Path) -> None:
     assert ws.read_only is True
 
     # reads outside the workspace work in read-only mode
-    assert cat(ws, {"path": "note.txt"})["content"] == "hello"
+    assert read_file(ws, {"path": "note.txt"})["content"] == "1|hello"
 
     # writes refuse because resolve_inside still enforces the boundary
     with pytest.raises(WorkspaceError):
@@ -102,4 +102,3 @@ def test_web_search_registered_as_read_only(tmp_path: Path) -> None:
     from codeagents.core.permissions import Permission
 
     assert registry.get("web_search").permission == Permission.READ_ONLY
-    assert registry.get("docs_search").permission == Permission.READ_ONLY
