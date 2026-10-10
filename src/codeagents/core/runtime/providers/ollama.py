@@ -278,7 +278,9 @@ class OllamaNativeProvider(BaseProvider):
     def embed(self, texts: list[str], *, model: str | None = None) -> list[list[float]]:
         if not texts:
             return []
-        selected = model or self.config.embedding_model
+        # The provider's own embedding model wins: callers pass
+        # [runtime].embedding_model, which may name another runtime's model.
+        selected = self.config.embedding_model or model
         if not selected:
             raise RuntimeErrorWithHint(
                 f"No embedding model configured for provider '{self.id}'."

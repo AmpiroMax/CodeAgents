@@ -128,6 +128,11 @@ class RoutedRuntime:
     # Embeddings / discovery ────────────────────────────────────────────
 
     def embed(self, texts: list[str], *, model: str | None = None) -> list[list[float]]:
+        """Embed on ``[runtime].embedding_provider``.
+
+        That provider's own ``embedding_model`` wins over ``model`` (call
+        sites pass ``[runtime].embedding_model``); ``model`` is the fallback.
+        """
         return self.providers.embedding_provider().embed(texts, model=model)
 
     def list_models(self) -> list[str]:
