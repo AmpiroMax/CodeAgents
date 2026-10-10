@@ -68,6 +68,7 @@ from codeagents.core.conversation.auto_recall import maybe_recall
 from codeagents.surfaces.mcp.bridge import register_mcp_tools
 from codeagents.core.modes import filter_for_mode
 from codeagents.core.conversation.summarisation import collapse_messages, needs_summary
+from codeagents.core.budget.params import configured_output_cap, output_room, prompt_budget
 from codeagents.core.budget.token_counter import TokenBudget
 from codeagents.tools import (
     NATIVE_TOOL_SPECS,
@@ -91,11 +92,14 @@ from codeagents.core.conversation.policies import EXECUTE_PLAN_SYSTEM_ADDENDUM
 # ─── Context hygiene ─────────────────────────────────────────────────
 # Every tool result is appended to the prompt of every later request, so
 # one unbounded result (a 2k-line file, a raw web page) can eat the whole
-# 32k window of a local model.
+# window of a local model. 12k chars (~3.5k tokens) is ~10% of a 32k
+# window; bigger windows get proportionally more (tool_result_max_chars).
 TOOL_RESULT_MAX_CHARS = 12_000
+_TOOL_RESULT_CHARS_PER_CTX_TOKEN = 0.375
+_TOOL_RESULT_MAX_CHARS_CEILING = 48_000
 # Start eliding old tool output / big tool-call arguments above this share
-# of the context window; the LLM summary (needs_summary, 0.85) is the
-# second, more expensive line of defence.
+# of the prompt budget (window minus the output reserve); the LLM summary
+# (needs_summary, 0.85) is the second, more expensive line of defence.
 ELIDE_FRACTION = 0.65
 ELIDE_KEEP_LAST_TOOL_RESULTS = 4
 _ELIDE_MIN_CHARS = 600
@@ -117,6 +121,12 @@ _LSP_TOOL_NAMES = frozenset(
         "code_context",
     }
 )
+
+
+def tool_result_max_chars(ctx_window: int) -> int:
+    """Per-result cap for a model with ``ctx_window`` tokens (~10% of it)."""
+    scaled = int(max(0, ctx_window) * _TOOL_RESULT_CHARS_PER_CTX_TOKEN)
+    return max(TOOL_RESULT_MAX_CHARS, min(_TOOL_RESULT_MAX_CHARS_CEILING, scaled))
 
 
 def _cap_tool_text(text: str, limit: int = TOOL_RESULT_MAX_CHARS) -> str:
@@ -350,6 +360,9 @@ class AgentCore:
         self._last_estimate: int = 0
         self._last_raw_estimate: int = 0
         self._last_model: str = ""
+        # max_tokens for the next request when the window is tighter than
+        # the per-turn output cap (set by _fit_context).
+        self._turn_max_tokens: int | None = None
         # Set by whoever drives a turn (the server's run: its Stop button) so
         # work that streams nothing to the caller for a long time — a ``task``
         # sub-agent generating — can still stop early. None = never asked.
@@ -523,6 +536,7 @@ class AgentCore:
                 model=model,
                 messages=messages,
                 tool_schemas=tool_schemas,
+                **self._turn_limits(),
             ):
                 etype = event.get("type")
                 if etype == "delta":
@@ -868,7 +882,9 @@ class AgentCore:
                     result_text = _json.dumps({"error": str(exc)}, ensure_ascii=False)
                 # The client sees exactly what the model sees, so a replayed
                 # history is byte-identical to the in-flight one.
-                result_text = _cap_tool_text(result_text)
+                result_text = _cap_tool_text(
+                    result_text, tool_result_max_chars(self.token_budget.context_window(model_name))
+                )
 
                 yield StreamToolResultEvent(
                     name=name,
@@ -1076,15 +1092,21 @@ class AgentCore:
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """Keep the next request inside the real context window.
 
-        Cheap first: stub out stale tool output and big tool-call arguments.
-        Only if that is not enough, fall back to an LLM summary.
+        The prompt is budgeted against the window minus an output reserve
+        (:func:`~codeagents.core.budget.params.output_reserve`), so prompt +
+        reply always fit. Cheap first: stub out stale tool output and big
+        tool-call arguments. Only if that is not enough, fall back to an LLM
+        summary.
         """
         notices: list[str] = []
+        self._turn_max_tokens = None
         ctx_window = self.token_budget.context_window(model_name)
+        output_cap = configured_output_cap(model_name)
+        budget = prompt_budget(ctx_window, output_cap)
         estimate = self.token_budget.estimate(
             model=model_name, messages=messages, tools=tool_schemas
         )
-        if ctx_window and estimate > int(ctx_window * ELIDE_FRACTION):
+        if ctx_window and estimate > int(budget * ELIDE_FRACTION):
             saved = _elide_old_context(messages)
             if saved:
                 notices.append(
@@ -1094,7 +1116,7 @@ class AgentCore:
                 estimate = self.token_budget.estimate(
                     model=model_name, messages=messages, tools=tool_schemas
                 )
-        if needs_summary(estimated_tokens=estimate, ctx_window=ctx_window):
+        if needs_summary(estimated_tokens=estimate, ctx_window=budget):
             result = collapse_messages(
                 messages,
                 summarise=lambda corpus: self._summarise_corpus(corpus, model=model),
@@ -1114,7 +1136,19 @@ class AgentCore:
         )
         self._last_context_window = ctx_window
         self._last_model = model_name
+        if ctx_window:
+            room = output_room(ctx_window, estimate, output_cap)
+            # Only override the adapters' default cap when the window, not
+            # the per-turn cap, is what limits this reply.
+            if room < output_cap:
+                self._turn_max_tokens = room
         return messages, notices
+
+    def _turn_limits(self) -> dict[str, Any]:
+        """Extra ``chat_stream`` kwargs for the next request (see _fit_context)."""
+        if self._turn_max_tokens:
+            return {"max_tokens": self._turn_max_tokens}
+        return {}
 
     def _has_active_plan_for_chat(self, chat: Chat) -> bool:
         """Whether the chat has any plan that's still draft/building."""

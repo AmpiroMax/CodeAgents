@@ -106,10 +106,19 @@ def test_outlier_sample_clamped() -> None:
 
 
 def test_context_window_lookup() -> None:
+    from codeagents.core.budget.params import DEFAULT_LOCAL_NUM_CTX
+
     budget = TokenBudget()
-    assert budget.context_window("qwen3:30b") == DEFAULT_CONTEXT_WINDOWS["qwen3:30b"]
-    assert budget.context_window("qwen3:30b-instruct") == DEFAULT_CONTEXT_WINDOWS["qwen3:30b"]
+    # Without a params file: the family's native window, capped at what a
+    # local runtime is asked to allocate (llama3's 8k stays 8k).
+    assert DEFAULT_CONTEXT_WINDOWS["qwen3:30b"] > DEFAULT_LOCAL_NUM_CTX
+    assert budget.context_window("qwen3:30b") == DEFAULT_LOCAL_NUM_CTX
+    assert budget.context_window("qwen3:30b-instruct") == DEFAULT_LOCAL_NUM_CTX
+    assert budget.context_window("llama3:8b") == DEFAULT_CONTEXT_WINDOWS["llama3"]
     assert budget.context_window("totally-unknown-model") == DEFAULT_CONTEXT_WINDOWS["default"]
+    # What the runtime reports wins.
+    budget.observe_context_window("qwen3:30b", 40960)
+    assert budget.context_window("qwen3:30b") == 40960
 
 
 def test_for_workspace_persists_round_trip(tmp_path: Path) -> None:

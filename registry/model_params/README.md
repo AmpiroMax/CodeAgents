@@ -27,11 +27,24 @@ Reload: edits are read on every request — no restart needed.
 | `min_p` | options | prune low-probability tail (Qwen3 recommends 0.0) |
 | `repeat_penalty` | options | **best knob to fix loops**; 1.1 default, push to 1.2-1.3 |
 | `repeat_last_n` | options | window for `repeat_penalty` |
-| `num_ctx` | options | context window in tokens |
+| `num_ctx` | options | context window in tokens — **the** window of a local model (see below) |
 
 `top-level` fields go straight into the OpenAI-compatible payload. `options`
-fields are wrapped in `{"options": {...}}` which Ollama forwards to its native
-runtime.
+fields are wrapped in `{"options": {...}}`.
+
+### Context window (`num_ctx`)
+
+`num_ctx` is the single source of truth for a local model's window: the native
+Ollama adapter (`[runtime] kind = "ollama"` in `config/models.toml`) sends it,
+the agent budgets the prompt against it, and `/models` reports it. Ollama's
+OpenAI-compatible `/v1` endpoint ignores it (the server default applies), which
+is why the default runtime uses the native API.
+
+Ollama allocates the whole window, so keep it within memory: 32768 for the
+27–31B coding models; 65536 for `gemma4:31b`, the long-read model (~24.5 GB with
+weights). New files get the family's native window capped at 32768. A quarter
+of the window (at most 16k) is kept free for the reply; the prompt is compacted
+before it eats into that reserve.
 
 ## Where to find official recommended values
 

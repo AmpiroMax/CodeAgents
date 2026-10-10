@@ -9,7 +9,10 @@
 # Official Google standardized config (use across all use cases):
 #   temperature=1.0, top_p=0.95, top_k=64.
 # Repetition/presence penalty should stay at 1.0 unless you observe looping.
-# Native context: 256K; default to 32K for responsiveness on M3 Max.
+# Native context: 256K. 64K here: it is the research / long-read model, and
+# weights + KV cache take ~24.5 GB at 64K (~22 GB at 32K) of the ~27 GB a
+# 36 GB Mac wires for the GPU. Drop to 32768 if it swaps; OLLAMA_KV_CACHE_TYPE=q8_0
+# (with OLLAMA_FLASH_ATTENTION=1) halves the KV cache.
 #
 # Thinking is controlled via the system prompt (insert <|think|> at the start
 # to enable; remove to disable). Ollama applies the chat template for you.
@@ -23,7 +26,7 @@ repeat_penalty = 1.0
 repeat_last_n = 256
 presence_penalty = 0.0
 frequency_penalty = 0.0
-num_ctx = 32768
+num_ctx = 65536
 num_predict = -1
 seed = 0
 stop = []

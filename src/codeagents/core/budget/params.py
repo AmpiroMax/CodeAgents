@@ -11,6 +11,7 @@ Existing files are never overwritten.
 
 from __future__ import annotations
 
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,9 +30,11 @@ class ModelParams:
     OpenAI-compatible: temperature, top_p, presence_penalty, frequency_penalty,
     seed, stop, max_tokens.
 
-    Ollama-specific (passed via the `options` block, supported by Ollama's
-    OpenAI-compatible endpoint): top_k, repeat_penalty, repeat_last_n,
-    num_ctx, num_predict, mirostat, mirostat_eta, mirostat_tau, tfs_z.
+    Ollama-specific (the `options` block): top_k, repeat_penalty,
+    repeat_last_n, num_ctx, num_predict, mirostat, mirostat_eta,
+    mirostat_tau, tfs_z. Only the native ``/api/chat`` adapter
+    (``kind = "ollama"``) gets ``num_ctx`` honoured; Ollama's ``/v1``
+    silently ignores it and uses the server default.
     """
 
     temperature: float = 0.2
@@ -59,8 +62,8 @@ class ModelParams:
     def openai_payload(self) -> dict[str, Any]:
         """Build the JSON payload fragment to merge into a chat/completions request.
 
-        Standard OpenAI fields go top-level; Ollama-specific fields go into `options`,
-        which Ollama's OpenAI-compatible endpoint forwards to the native runtime.
+        Standard OpenAI fields go top-level; Ollama-specific fields go into
+        `options` (Ollama's /v1 accepts the block but ignores ``num_ctx``).
         """
         payload: dict[str, Any] = {
             "temperature": self.temperature,
@@ -98,6 +101,43 @@ class ModelParams:
 
 # Room for a long reasoning pass plus a whole source file in one tool call.
 DEFAULT_MAX_OUTPUT_TOKENS = 16_384
+
+# Window for a local model nobody configured. The native Ollama API really
+# allocates ``num_ctx``, so a model card's 128k–256k would not fit next to
+# 20–30 GB of weights on a 36 GB Mac; raise it per model in its TOML.
+DEFAULT_LOCAL_NUM_CTX = 32_768
+
+# Share of the window kept free for the reply: the prompt may only grow to
+# ``window - output_reserve`` so prompt + max output always fit.
+OUTPUT_RESERVE_FRACTION = 0.25
+# Never ask for less than this, even when the prompt is already too big.
+MIN_OUTPUT_TOKENS = 1_024
+
+
+def output_reserve(ctx_window: int, output_cap: int = DEFAULT_MAX_OUTPUT_TOKENS) -> int:
+    """Tokens of ``ctx_window`` the prompt must leave for the reply."""
+    if ctx_window <= 0:
+        return 0
+    return max(0, min(int(output_cap), int(ctx_window * OUTPUT_RESERVE_FRACTION)))
+
+
+def prompt_budget(ctx_window: int, output_cap: int = DEFAULT_MAX_OUTPUT_TOKENS) -> int:
+    """How big the prompt may get before it eats into the output reserve."""
+    return ctx_window - output_reserve(ctx_window, output_cap)
+
+
+def output_room(
+    ctx_window: int, prompt_tokens: int, output_cap: int = DEFAULT_MAX_OUTPUT_TOKENS
+) -> int:
+    """``max_tokens`` that still fits after a prompt of ``prompt_tokens``.
+
+    5% of the window is kept back for estimation error (the estimate is a
+    calibrated tiktoken count, not the model's tokenizer).
+    """
+    if ctx_window <= 0:
+        return int(output_cap)
+    room = ctx_window - int(prompt_tokens) - int(ctx_window * 0.05)
+    return max(MIN_OUTPUT_TOKENS, min(int(output_cap), room))
 
 
 def _sanitize(model_name: str) -> str:
@@ -162,39 +202,85 @@ stop = []
 """
 
 
-def _default_num_ctx_for(model_name: str, fallback: int) -> int:
+def _default_num_ctx_for(model_name: str, fallback: int = DEFAULT_LOCAL_NUM_CTX) -> int:
     """Pick a sensible ``num_ctx`` for newly-created TOML files based on
-    the model name. Uses the central context-window table from
-    :mod:`codeagents.token_counter` so we don't duplicate the catalogue.
+    the model name: the family's native window from the central table in
+    :mod:`codeagents.core.budget.token_counter`, capped at
+    :data:`DEFAULT_LOCAL_NUM_CTX` (the runtime allocates all of it).
     """
 
+    native = fallback
     try:
         from codeagents.core.budget.token_counter import DEFAULT_CONTEXT_WINDOWS
 
         m = (model_name or "").lower()
         if m in DEFAULT_CONTEXT_WINDOWS:
-            return DEFAULT_CONTEXT_WINDOWS[m]
-        for key, ctx in DEFAULT_CONTEXT_WINDOWS.items():
-            if key != "default" and m.startswith(key):
-                return ctx
+            native = DEFAULT_CONTEXT_WINDOWS[m]
+        else:
+            for key, ctx in DEFAULT_CONTEXT_WINDOWS.items():
+                if key != "default" and m.startswith(key):
+                    native = ctx
+                    break
     except Exception:
         pass
-    return fallback
+    return min(native, DEFAULT_LOCAL_NUM_CTX)
+
+
+def _read_generation(model_name: str) -> dict[str, Any] | None:
+    """``[generation]`` of the model's params file; never creates the file."""
+    if not model_name:
+        return None
+    try:
+        path = params_path(model_name)
+        if not path.exists():
+            return None
+        with path.open("rb") as fh:
+            raw = tomllib.load(fh)
+    except Exception:
+        return None
+    gen = raw.get("generation", raw) if isinstance(raw, dict) else None
+    return gen if isinstance(gen, dict) else None
+
+
+def configured_num_ctx(model_name: str) -> int | None:
+    """``[generation].num_ctx`` of the model's params file, if it has one.
+
+    Read-only: unlike :func:`load_params` this never creates the file.
+    """
+    gen = _read_generation(model_name)
+    n = gen.get("num_ctx") if gen else None
+    return n if isinstance(n, int) and n > 0 else None
+
+
+def configured_output_cap(model_name: str) -> int:
+    """Per-turn output cap the adapters will use for ``model_name`` (read-only)."""
+    gen = _read_generation(model_name)
+    return ModelParams.from_dict(gen).output_cap() if gen else DEFAULT_MAX_OUTPUT_TOKENS
+
+
+def context_window_for(model_name: str) -> int:
+    """The context window of a local model — the one source of truth.
+
+    It is ``num_ctx`` from ``registry/model_params/<model>.toml`` (exactly
+    what the native Ollama adapter sends), else the capped family default
+    the file would be created with. Cloud models state ``context_tokens``
+    in ``config/models.toml`` instead; a runtime-reported window (Ollama
+    ``/api/ps``) wins over both in :class:`TokenBudget`.
+    """
+    return configured_num_ctx(model_name) or _default_num_ctx_for(model_name)
 
 
 def ensure_params_file(model_name: str, *, temperature: float = 0.2, num_ctx: int | None = None) -> Path:
     """Create a default params file for `model_name` if it doesn't exist. Never overwrites.
 
     When ``num_ctx`` isn't provided, falls back to the family-aware
-    default from :mod:`codeagents.token_counter` (e.g. gemma3 -> 131072,
-    qwen3-coder -> 262144) so freshly-pulled models don't get capped at
-    the legacy 8k.
+    default (capped at :data:`DEFAULT_LOCAL_NUM_CTX`).
     """
     PARAMS_DIR.mkdir(parents=True, exist_ok=True)
     path = params_path(model_name)
     if not path.exists():
         if num_ctx is None:
-            num_ctx = _default_num_ctx_for(model_name, fallback=8192)
+            num_ctx = _default_num_ctx_for(model_name)
         path.write_text(
             _DEFAULT_TEMPLATE.format(model=model_name, temperature=temperature, num_ctx=num_ctx),
             encoding="utf-8",
@@ -246,9 +332,17 @@ def ensure_for_models(model_names: list[str]) -> list[Path]:
     return paths
 
 
+_AUTO_BUMPED_RE = re.compile(r"^num_ctx = (\d+)\s*# auto-bumped from 8192 to family default\s*$", re.M)
+
+
 def _migrate_legacy_num_ctx(model_name: str, path: Path) -> None:
     """Bump ``num_ctx`` from the legacy 8192 default to the family
     default if (and only if) the file still contains the legacy value.
+
+    Earlier versions bumped it to the family's full native window (128k–
+    256k); that was harmless while Ollama's /v1 ignored ``num_ctx``, but the
+    native adapter allocates it. Such auto-bumped values are lowered to
+    :data:`DEFAULT_LOCAL_NUM_CTX`; hand-set values are never touched.
     """
 
     if not path.exists():
@@ -260,12 +354,21 @@ def _migrate_legacy_num_ctx(model_name: str, path: Path) -> None:
         return
     gen = raw.get("generation", raw) if isinstance(raw, dict) else {}
     current = gen.get("num_ctx") if isinstance(gen, dict) else None
+    text = path.read_text(encoding="utf-8")
+    bumped = _AUTO_BUMPED_RE.search(text)
+    if bumped and int(bumped.group(1)) > DEFAULT_LOCAL_NUM_CTX:
+        new_text = _AUTO_BUMPED_RE.sub(
+            f"num_ctx = {DEFAULT_LOCAL_NUM_CTX}  # memory-safe default; raise it if RAM allows",
+            text,
+            count=1,
+        )
+        path.write_text(new_text, encoding="utf-8")
+        return
     if current != 8192:
         return  # custom value or already migrated
     target = _default_num_ctx_for(model_name, fallback=8192)
     if target <= 8192:
         return
-    text = path.read_text(encoding="utf-8")
     new_text = text.replace(
         f"num_ctx = 8192",
         f"num_ctx = {target}  # auto-bumped from 8192 to family default",
@@ -276,11 +379,19 @@ def _migrate_legacy_num_ctx(model_name: str, path: Path) -> None:
 
 
 __all__ = [
+    "DEFAULT_LOCAL_NUM_CTX",
+    "DEFAULT_MAX_OUTPUT_TOKENS",
     "ModelParams",
     "PARAMS_DIR",
+    "configured_num_ctx",
+    "configured_output_cap",
+    "context_window_for",
     "ensure_params_file",
     "ensure_for_models",
     "list_param_files",
     "load_params",
+    "output_reserve",
+    "output_room",
     "params_path",
+    "prompt_budget",
 ]

@@ -106,14 +106,16 @@ def test_post_title_uses_active_model_and_normalizes(
         # to the runtime so we can assert the GUI's chosen model is used.
         captured: dict[str, object] = {}
 
-        from codeagents.core.runtime.openai_client import OpenAICompatibleRuntime
+        # Patched on the base class: the default runtime may be any adapter
+        # (config/models.toml uses native Ollama).
+        from codeagents.core.runtime.providers.base import BaseProvider
 
         def fake_chat(self, *, model, chat, reasoning_effort=None):
             captured["model"] = model.name
             captured["reasoning_effort"] = reasoning_effort
             return '"Refactor The Database Layer Today Please."'
 
-        monkeypatch.setattr(OpenAICompatibleRuntime, "chat", fake_chat)
+        monkeypatch.setattr(BaseProvider, "chat", fake_chat)
 
         _, created = _request(server, "POST", "/chats", {"title": "tmp"})
         chat_id = created["chat"]["id"]
