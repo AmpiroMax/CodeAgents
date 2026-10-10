@@ -10,6 +10,8 @@ from codeagents.core.orchestrator import AgentCore
 from codeagents.observability.audit import AuditLog
 from codeagents.bench.nightly import add_nightly_arguments, run_from_args as run_nightly_from_args
 from codeagents.core.config import PROJECT_ROOT, load_app_config
+from codeagents.jobs.cli import register_jobs_cli
+from codeagents.news.cli import register_news_cli
 from codeagents.rag.workspace_index import build_index, index_summary, search_index
 from codeagents.observability.inference_log import InferenceLogger
 from codeagents.core.runtime.service import LocalModelService, RegisteredModel
@@ -163,6 +165,9 @@ def main() -> None:
         "--service", default="codeagents", help="Keychain service name (default: codeagents)."
     )
 
+    register_news_cli(subparsers)
+    register_jobs_cli(subparsers)
+
     args = parser.parse_args()
 
     if args.command == "models":
@@ -234,6 +239,8 @@ def main() -> None:
         raise SystemExit(run_nightly_from_args(args))
     elif args.command == "secrets" and args.secrets_command == "migrate":
         sys.exit(secrets_migrate(args.config, service=args.service, dry_run=args.dry_run))
+    elif args.command in {"news", "jobs"}:
+        args.run(args)
 
 
 def secrets_migrate(path: Path, *, service: str, dry_run: bool) -> int:

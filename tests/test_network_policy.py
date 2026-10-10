@@ -408,3 +408,30 @@ def test_mcp_run_tool_honours_never_policy(tmp_path: Path, monkeypatch: pytest.M
     assert _network_refusal(registry, "web_fetch", {"url": "https://example.com/"})
     assert _network_refusal(registry, "read_pdf", {"path": "a.pdf"}) is None
     assert _network_refusal(registry, "read_file", {"path": "a"}) is None
+
+
+def test_news_article_fetch_is_ssrf_guarded_on_every_hop() -> None:
+    from codeagents.news.http import PoliteClient, fetch_text
+
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if request.url.host == "feed-news.example":
+            return httpx.Response(302, headers={"Location": "http://10.0.0.5/admin"})
+        if request.url.path == "/old":
+            return httpx.Response(301, headers={"Location": "/new"})
+        return httpx.Response(
+            200, headers={"content-type": "text/html"}, content=b"<html><body><p>ok</p></body></html>"
+        )
+
+    with PoliteClient(host_delay=0, transport=httpx.MockTransport(handler)) as client:
+        # Article URLs come from third-party feeds: a LAN hop is refused…
+        with pytest.raises(netguard.BlockedURLError, match="10.0.0.5"):
+            fetch_text("https://feed-news.example/story", client=client)
+        assert seen == ["https://feed-news.example/story"]
+        with pytest.raises(netguard.BlockedURLError):
+            fetch_text("http://localhost:8765/chats", client=client)
+        # …public redirects are still followed.
+        final, _text = fetch_text("https://pub.example/old", client=client)
+    assert final == "https://pub.example/new"

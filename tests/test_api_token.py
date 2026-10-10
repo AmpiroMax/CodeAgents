@@ -81,6 +81,9 @@ def test_other_endpoints_need_the_token(server) -> None:
         ("POST", "/chat/confirm", {"decision_id": "x", "approved": True}),
         ("POST", "/tool", {"name": "bash", "arguments": {"command": "id"}}),
         ("DELETE", "/chats/abc", None),
+        ("GET", "/news/status", None),
+        ("GET", "/jobs", None),
+        ("POST", "/news/fetch", {}),
         ("GET", "/some/future/endpoint", None),
     ):
         resp, raw = _req(server, method, path, body=body)

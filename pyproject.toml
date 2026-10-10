@@ -46,6 +46,13 @@ research = [
   "rapidfuzz>=3.0",
   "trafilatura>=2.0",
 ]
+news = [
+  "datasketch>=1.6",
+  "feedparser>=6.0",
+  "numpy>=1.24",
+  "scikit-learn>=1.3",
+  "trafilatura>=2.0",
+]
 
 [project.scripts]
 codeagents = "codeagents.cli:main"

@@ -44,7 +44,8 @@ def register_all_native_tools(registry: ToolRegistry, workspace, *, lsp=None) ->
       ``processes.py``);
     * the ranked ``repo_map`` outline (``repo_map.py``);
     * LSP lookup tools and ``code_context`` (``lsp.py`` / ``code_context.py``);
-    * KG tools (``kg.py``) when its optional native deps import cleanly.
+    * KG tools (``kg.py``) when its optional native deps import cleanly;
+    * news tools over the local news store (``news.py``).
 
     ``lsp`` is an optional :class:`codeagents.lsp.LspManager`. When provided,
     ``edit_file``/``write_file`` results gain a ``diagnostics`` field and the
@@ -84,6 +85,12 @@ def register_all_native_tools(registry: ToolRegistry, workspace, *, lsp=None) ->
         from codeagents.tools.kg import register_kg_tools
 
         register_kg_tools(registry, workspace)
+    except Exception:  # pragma: no cover - optional dep failure path
+        pass
+    try:
+        from codeagents.tools.news import register_news_tools
+
+        register_news_tools(registry, workspace)
     except Exception:  # pragma: no cover - optional dep failure path
         pass
     # Keep last: it wraps web_fetch to record opened sources (provenance).

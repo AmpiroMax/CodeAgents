@@ -1,0 +1,52 @@
+# Scheduled jobs for `codeagents jobs run`.
+#
+# launchd calls `codeagents jobs run` every 15 minutes (install it with
+# `codeagents jobs install`); each run starts the jobs that are due. Runs
+# missed while the Mac was asleep happen once on wake; `max_delay` drops a
+# catch-up that would be too late. Wake the Mac for night jobs with
+#   sudo pmset repeat wakeorpoweron MTWRFSU 01:55:00
+#
+# Keys: name, command (shell string or argv list; a leading `codeagents`
+# resolves to this venv), every = "30m" | cron = "m h dom mon dow" (local
+# time), enabled, timeout (default 1h; "0" = none), max_delay, cwd
+# (relative to the repo), env = { KEY = "value" }, description.
+# Logs: .codeagents/jobs/logs/<name>.log · state: .codeagents/jobs/state.json
+
+[[job]]
+name = "news-fetch"
+description = "Fetch news feeds, dedupe, cluster stories, alert on watchlist matches"
+command = "codeagents news fetch"
+every = "30m"
+timeout = "20m"
+
+[[job]]
+name = "news-recluster"
+description = "Re-cluster the last week of stories with HDBSCAN"
+command = "codeagents news recluster --days 7"
+cron = "0 5 * * *"
+timeout = "15m"
+
+[[job]]
+name = "news-digest-daily"
+description = "Daily news digest (Markdown + HTML in .codeagents/news/digests)"
+command = "codeagents news digest --period day"
+cron = "30 7 * * *"
+timeout = "1h"
+max_delay = "12h"
+
+[[job]]
+name = "news-digest-weekly"
+description = "Weekly news digest"
+command = "codeagents news digest --period week"
+cron = "0 8 * * mon"
+timeout = "2h"
+max_delay = "2d"
+
+[[job]]
+name = "nightly-regression"
+description = "Nightly agent regression suite (enable once `codeagents bench nightly` exists)"
+command = "codeagents bench nightly"
+cron = "0 2 * * *"
+timeout = "6h"
+max_delay = "3h"
+enabled = false
