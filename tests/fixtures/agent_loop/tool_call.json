@@ -1,0 +1,192 @@
+{
+ "runs": [
+  {
+   "events": [
+    {
+     "event": "StreamModelInfoEvent",
+     "type": "model_info",
+     "model": "<model>",
+     "profile": null,
+     "reason": null,
+     "auto": null,
+     "route": null
+    },
+    {
+     "event": "StreamToolCallStartEvent",
+     "type": "tool_call_start",
+     "index": 0,
+     "name": "read_file"
+    },
+    {
+     "event": "StreamToolCallDeltaEvent",
+     "type": "tool_call_delta",
+     "index": 0,
+     "delta": "{\"path\": ",
+     "name": "read_file"
+    },
+    {
+     "event": "StreamToolCallDeltaEvent",
+     "type": "tool_call_delta",
+     "index": 0,
+     "delta": "\"a.txt\"}",
+     "name": "read_file"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"a.txt\"}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamContextUsageEvent",
+     "type": "context_usage",
+     "prompt_tokens": 300,
+     "completion_tokens": 12,
+     "total_tokens": 312,
+     "context_window": 32768,
+     "tokens_per_second": 25.0,
+     "prompt_tokens_per_second": 400.0
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "{\"path\": \"a.txt\", \"total_lines\": 1, \"content\": \"1|hello\"}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamDeltaEvent",
+     "type": "delta",
+     "content": "The file says hello."
+    },
+    {
+     "event": "StreamContextUsageEvent",
+     "type": "context_usage",
+     "prompt_tokens": 380,
+     "completion_tokens": 0,
+     "total_tokens": 380,
+     "context_window": 32768,
+     "tokens_per_second": null,
+     "prompt_tokens_per_second": null
+    },
+    {
+     "event": "StreamDoneEvent",
+     "type": "done",
+     "model": "<model>",
+     "stop_reason": "completed"
+    }
+   ],
+   "persisted": [
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#1",
+        "name": "read_file",
+        "arguments": {
+         "path": "a.txt"
+        }
+       }
+      }
+     ],
+     "index": 1,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"path\": \"a.txt\", \"total_lines\": 1, \"content\": \"1|hello\"}"
+      }
+     ],
+     "index": 2,
+     "name": "read_file",
+     "function_call_id": "call_#1"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "text",
+       "text": "The file says hello."
+      }
+     ],
+     "index": 3,
+     "model": "<model>"
+    }
+   ],
+   "context_summary": null
+  }
+ ],
+ "requests": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "what is in a.txt?\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, a.txt\nDate: <today>\n</environment>"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "what is in a.txt?\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, a.txt\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"a.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"path\": \"a.txt\", \"total_lines\": 1, \"content\": \"1|hello\"}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  }
+ ],
+ "reasks": [],
+ "audit": [
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "a.txt"
+   },
+   "result_summary": "content_chars=7",
+   "confirmation_required": false
+  }
+ ],
+ "spilled": []
+}

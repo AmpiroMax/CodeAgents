@@ -1,0 +1,70 @@
+{
+ "runs": [
+  {
+   "events": [
+    {
+     "event": "StreamModelInfoEvent",
+     "type": "model_info",
+     "model": "<model>",
+     "profile": null,
+     "reason": null,
+     "auto": null,
+     "route": null
+    },
+    {
+     "event": "StreamNoticeEvent",
+     "type": "notice",
+     "level": "warn",
+     "message": "Model stalled: no output for 300s (mid-reply); request cancelled. Retrying once."
+    },
+    {
+     "event": "StreamNoticeEvent",
+     "type": "notice",
+     "level": "error",
+     "message": "Model stalled: no output for 300s (mid-reply); request cancelled. The model stalled twice in a row, so the run was stopped. The model server may be overloaded, swapping or hung: check `ollama ps`, memory pressure and the Mac's thermal state, then send the message again. (The silence limit is `stall_timeout` in config/models.toml, or CODEAGENTS_STALL_TIMEOUT.)"
+    },
+    {
+     "event": "StreamDoneEvent",
+     "type": "done",
+     "model": "<model>",
+     "stop_reason": "stalled"
+    }
+   ],
+   "persisted": [],
+   "context_summary": null
+  }
+ ],
+ "requests": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/\nDate: <today>\n</environment>"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/\nDate: <today>\n</environment>"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  }
+ ],
+ "reasks": [],
+ "audit": [],
+ "spilled": []
+}

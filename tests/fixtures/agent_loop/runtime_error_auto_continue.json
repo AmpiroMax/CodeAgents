@@ -1,0 +1,309 @@
+{
+ "runs": [
+  {
+   "events": [
+    {
+     "event": "StreamModelInfoEvent",
+     "type": "model_info",
+     "model": "<model>",
+     "profile": null,
+     "reason": null,
+     "auto": null,
+     "route": null
+    },
+    {
+     "event": "StreamErrorEvent",
+     "type": "error",
+     "message": "HTTP 500: {\"error\":\"model produced invalid JSON in a tool call\"}"
+    },
+    {
+     "event": "StreamNoticeEvent",
+     "type": "notice",
+     "level": "info",
+     "message": "Auto-continue (1/3): tool-call JSON error"
+    },
+    {
+     "event": "StreamErrorEvent",
+     "type": "error",
+     "message": "Runtime stream interrupted: reset by peer"
+    },
+    {
+     "event": "StreamNoticeEvent",
+     "type": "notice",
+     "level": "info",
+     "message": "Auto-continue (2/3): runtime error"
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "read_file",
+     "arguments": "{\"path\": \"a.txt\"}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "read_file",
+     "result": "{\"path\": \"a.txt\", \"total_lines\": 1, \"content\": \"1|hello\"}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamErrorEvent",
+     "type": "error",
+     "message": "HTTP 500: {\"error\":\"model produced invalid JSON in a tool call\"}"
+    },
+    {
+     "event": "StreamNoticeEvent",
+     "type": "notice",
+     "level": "info",
+     "message": "Auto-continue (1/3): tool-call JSON error"
+    },
+    {
+     "event": "StreamDeltaEvent",
+     "type": "delta",
+     "content": "ok"
+    },
+    {
+     "event": "StreamDoneEvent",
+     "type": "done",
+     "model": "<model>",
+     "stop_reason": "completed"
+    }
+   ],
+   "persisted": [
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#1",
+        "name": "read_file",
+        "arguments": {
+         "path": "a.txt"
+        }
+       }
+      }
+     ],
+     "index": 1,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"path\": \"a.txt\", \"total_lines\": 1, \"content\": \"1|hello\"}"
+      }
+     ],
+     "index": 2,
+     "name": "read_file",
+     "function_call_id": "call_#1"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "text",
+       "text": "ok"
+      }
+     ],
+     "index": 3,
+     "model": "<model>"
+    }
+   ],
+   "context_summary": null
+  }
+ ],
+ "requests": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, a.txt\nDate: <today>\n</environment>"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, a.txt\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Your previous tool call failed because its JSON arguments were malformed. Runtime said: HTTP 500: {\"error\":\"model produced invalid JSON in a tool call\"}\n\nRETRY the same tool call, but make sure every string argument is valid JSON:\n  - backslashes must be doubled (\\\\)\n  - double quotes must be escaped (\\\")\n  - newlines must be \\n, tabs \\t.\nDo NOT change the tool name or the intent — just fix the escaping and call it again."
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, a.txt\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Your previous tool call failed because its JSON arguments were malformed. Runtime said: HTTP 500: {\"error\":\"model produced invalid JSON in a tool call\"}\n\nRETRY the same tool call, but make sure every string argument is valid JSON:\n  - backslashes must be doubled (\\\\)\n  - double quotes must be escaped (\\\")\n  - newlines must be \\n, tabs \\t.\nDo NOT change the tool name or the intent — just fix the escaping and call it again."
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Your previous turn errored out at the runtime level: Runtime stream interrupted: reset by peer\n\nRetry the action."
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, a.txt\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Your previous tool call failed because its JSON arguments were malformed. Runtime said: HTTP 500: {\"error\":\"model produced invalid JSON in a tool call\"}\n\nRETRY the same tool call, but make sure every string argument is valid JSON:\n  - backslashes must be doubled (\\\\)\n  - double quotes must be escaped (\\\")\n  - newlines must be \\n, tabs \\t.\nDo NOT change the tool name or the intent — just fix the escaping and call it again."
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Your previous turn errored out at the runtime level: Runtime stream interrupted: reset by peer\n\nRetry the action."
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"a.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"path\": \"a.txt\", \"total_lines\": 1, \"content\": \"1|hello\"}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/, a.txt\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Your previous tool call failed because its JSON arguments were malformed. Runtime said: HTTP 500: {\"error\":\"model produced invalid JSON in a tool call\"}\n\nRETRY the same tool call, but make sure every string argument is valid JSON:\n  - backslashes must be doubled (\\\\)\n  - double quotes must be escaped (\\\")\n  - newlines must be \\n, tabs \\t.\nDo NOT change the tool name or the intent — just fix the escaping and call it again."
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Your previous turn errored out at the runtime level: Runtime stream interrupted: reset by peer\n\nRetry the action."
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "read_file",
+        "arguments": "{\"path\": \"a.txt\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"path\": \"a.txt\", \"total_lines\": 1, \"content\": \"1|hello\"}"
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Your previous tool call failed because its JSON arguments were malformed. Runtime said: HTTP 500: {\"error\":\"model produced invalid JSON in a tool call\"}\n\nRETRY the same tool call, but make sure every string argument is valid JSON:\n  - backslashes must be doubled (\\\\)\n  - double quotes must be escaped (\\\")\n  - newlines must be \\n, tabs \\t.\nDo NOT change the tool name or the intent — just fix the escaping and call it again."
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  }
+ ],
+ "reasks": [],
+ "audit": [
+  {
+   "tool_name": "read_file",
+   "permission": "read_only",
+   "arguments": {
+    "path": "a.txt"
+   },
+   "result_summary": "content_chars=7",
+   "confirmation_required": false
+  }
+ ],
+ "spilled": []
+}

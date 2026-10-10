@@ -1,0 +1,153 @@
+{
+ "runs": [
+  {
+   "events": [
+    {
+     "event": "StreamModelInfoEvent",
+     "type": "model_info",
+     "model": "<model>",
+     "profile": null,
+     "reason": null,
+     "auto": null,
+     "route": null
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "bash",
+     "arguments": "{\"command\": \"find . -name '*.tmp' -delete\"}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamToolPendingEvent",
+     "type": "tool_pending",
+     "decision_id": "decision_#1",
+     "name": "bash",
+     "arguments": "{\"command\": \"find . -name '*.tmp' -delete\"}",
+     "remember_supported": false,
+     "remember_pattern": null,
+     "warning": "BIG WARNING: this command looks destructive (find that deletes files) — it can delete or discard data. Approve only if that is intended; it cannot be remembered.",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "bash",
+     "result": "{\"status\": \"rejected_by_user\", \"tool\": \"bash\"}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamDeltaEvent",
+     "type": "delta",
+     "content": "Left them alone."
+    },
+    {
+     "event": "StreamDoneEvent",
+     "type": "done",
+     "model": "<model>",
+     "stop_reason": "completed"
+    }
+   ],
+   "persisted": [
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#1",
+        "name": "bash",
+        "arguments": {
+         "command": "find . -name '*.tmp' -delete"
+        }
+       }
+      }
+     ],
+     "index": 1,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"status\": \"rejected_by_user\", \"tool\": \"bash\"}"
+      }
+     ],
+     "index": 2,
+     "name": "bash",
+     "function_call_id": "call_#1"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "text",
+       "text": "Left them alone."
+      }
+     ],
+     "index": 3,
+     "model": "<model>"
+    }
+   ],
+   "context_summary": null
+  }
+ ],
+ "requests": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/\nDate: <today>\n</environment>"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "bash",
+        "arguments": "{\"command\": \"find . -name '*.tmp' -delete\"}"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"status\": \"rejected_by_user\", \"tool\": \"bash\"}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  }
+ ],
+ "reasks": [],
+ "audit": [],
+ "spilled": []
+}

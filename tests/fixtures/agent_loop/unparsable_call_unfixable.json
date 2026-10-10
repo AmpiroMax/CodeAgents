@@ -1,0 +1,145 @@
+{
+ "runs": [
+  {
+   "events": [
+    {
+     "event": "StreamModelInfoEvent",
+     "type": "model_info",
+     "model": "<model>",
+     "profile": null,
+     "reason": null,
+     "auto": null,
+     "route": null
+    },
+    {
+     "event": "StreamToolCallEvent",
+     "type": "tool_call",
+     "name": "write_file",
+     "arguments": "{\"path\": \"a.js\", \"content\": \"x",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamToolResultEvent",
+     "type": "tool_result",
+     "name": "write_file",
+     "result": "{\"error\": \"invalid_tool_arguments\", \"status\": \"rejected_invalid_arguments\", \"tool\": \"write_file\", \"reason\": \"The arguments are not valid JSON.\", \"allowed_arguments\": [\"content\", \"path\"], \"example\": \"write_file {\\\"path\\\":\\\"notes.md\\\",\\\"content\\\":\\\"# Notes\\\\n\\\"}\", \"message_to_model\": \"The arguments are not valid JSON. Retry write_file with one JSON object matching the tool schema, for example: write_file {\\\"path\\\":\\\"notes.md\\\",\\\"content\\\":\\\"# Notes\\\\n\\\"}\"}",
+     "_id": "call_#1"
+    },
+    {
+     "event": "StreamDeltaEvent",
+     "type": "delta",
+     "content": "ok"
+    },
+    {
+     "event": "StreamDoneEvent",
+     "type": "done",
+     "model": "<model>",
+     "stop_reason": "completed"
+    }
+   ],
+   "persisted": [
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function_call",
+       "function_call": {
+        "id": "call_#1",
+        "name": "write_file",
+        "arguments": {}
+       }
+      }
+     ],
+     "index": 1,
+     "model": "<model>"
+    },
+    {
+     "role": "function",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "function",
+       "function": "{\"error\": \"invalid_tool_arguments\", \"status\": \"rejected_invalid_arguments\", \"tool\": \"write_file\", \"reason\": \"The arguments are not valid JSON.\", \"allowed_arguments\": [\"content\", \"path\"], \"example\": \"write_file {\\\"path\\\":\\\"notes.md\\\",\\\"content\\\":\\\"# Notes\\\\n\\\"}\", \"message_to_model\": \"The arguments are not valid JSON. Retry write_file with one JSON object matching the tool schema, for example: write_file {\\\"path\\\":\\\"notes.md\\\",\\\"content\\\":\\\"# Notes\\\\n\\\"}\"}"
+      }
+     ],
+     "index": 2,
+     "name": "write_file",
+     "function_call_id": "call_#1"
+    },
+    {
+     "role": "assistant",
+     "content": [
+      {
+       "trainable": false,
+       "meta": null,
+       "type": "text",
+       "text": "ok"
+      }
+     ],
+     "index": 3,
+     "model": "<model>"
+    }
+   ],
+   "context_summary": null
+  }
+ ],
+ "requests": [
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/\nDate: <today>\n</environment>"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  },
+  {
+   "messages": [
+    {
+     "role": "system",
+     "content": "<system prompt for agent mode>"
+    },
+    {
+     "role": "user",
+     "content": "go\n\n<environment>\nCurrent directory: <ws>\nContents of the current directory: .codeagents/\nDate: <today>\n</environment>"
+    },
+    {
+     "role": "assistant",
+     "tool_calls": [
+      {
+       "id": "call_#1",
+       "type": "function",
+       "function": {
+        "name": "write_file",
+        "arguments": "{\"path\": \"a.js\", \"content\": \"x"
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_#1",
+     "content": "{\"error\": \"invalid_tool_arguments\", \"status\": \"rejected_invalid_arguments\", \"tool\": \"write_file\", \"reason\": \"The arguments are not valid JSON.\", \"allowed_arguments\": [\"content\", \"path\"], \"example\": \"write_file {\\\"path\\\":\\\"notes.md\\\",\\\"content\\\":\\\"# Notes\\\\n\\\"}\", \"message_to_model\": \"The arguments are not valid JSON. Retry write_file with one JSON object matching the tool schema, for example: write_file {\\\"path\\\":\\\"notes.md\\\",\\\"content\\\":\\\"# Notes\\\\n\\\"}\"}"
+    }
+   ],
+   "tools": true,
+   "kwargs": {}
+  }
+ ],
+ "reasks": [
+  [
+   "path",
+   "content"
+  ]
+ ],
+ "audit": [],
+ "spilled": []
+}
