@@ -697,6 +697,22 @@ _PLACEHOLDER_RE = re.compile(
 _ET_AL_RE = re.compile(r"\bet\.?\s*al\.?|\bи\s+др\.?|\bи\s+соавт\.?|\band others\b", re.I)
 
 
+# PubMed / Vancouver style: surname, then up to three initials ("Smith AB").
+_PUBMED_NAME_RE = re.compile(
+    r"^(?P<surname>[A-ZА-ЯЁ][\w'’\-]*(?:\s+[A-ZА-ЯЁ][\w'’\-]*)*)\s+(?P<initials>[A-ZА-ЯЁ]{1,3})$"
+)
+_NAME_SUFFIXES = {"II", "III", "IV", "JR", "SR"}
+
+
+def pubmed_name(name: str) -> str:
+    """``"Smith AB"`` → ``"A. B. Smith"``; any other name is returned as is."""
+    m = _PUBMED_NAME_RE.match(" ".join((name or "").split()))
+    if not m or m.group("initials") in _NAME_SUFFIXES or m.group("surname").isupper():
+        return name
+    initials = " ".join(f"{c}." for c in m.group("initials"))
+    return f"{initials} {m.group('surname')}"
+
+
 def parse_author_names(raw: str | None) -> tuple[list[str], bool]:
     """Person names in an author string, and whether it ends in "et al.".
 
@@ -719,15 +735,24 @@ def parse_author_names(raw: str | None) -> tuple[list[str], bool]:
         if not part.strip("."):
             continue
         if re.fullmatch(r"(?:[A-ZА-Я]\.?\s*-?){1,3}", part) and names:
+            if re.fullmatch(r"[A-ZА-ЯЁ]{2,3}", part):  # "Liu, XY"
+                part = " ".join(f"{c}." for c in part)
             names[-1] = f"{part} {names[-1]}"
             continue
         names.append(part.rstrip("."))
     people = []
     affiliations = 0
     for name in names:
-        if _AFFILIATION_RE.search(name) or _ACRONYM_RE.search(name):
+        if _AFFILIATION_RE.search(name):
             affiliations += 1
             continue
+        # Capitals after a surname are initials ("Smith AB"), not an
+        # institution's acronym ("UC Berkeley", "CMU").
+        person = pubmed_name(name)
+        if person == name and _ACRONYM_RE.search(name):
+            affiliations += 1
+            continue
+        name = person
         if not re.search(r"[A-Za-zА-Яа-яЁё]{2,}", name):
             continue
         if len(name.split()) > 5:  # a sentence, not a name
@@ -1252,6 +1277,7 @@ __all__ = [
     "normalize_url",
     "opened_from_events",
     "parse_author_names",
+    "pubmed_name",
     "parse_report",
     "replace_references",
     "source_identities",

@@ -496,11 +496,29 @@ def _europepmc_work(item: Any) -> dict[str, Any] | None:
     title = _strip_tags(str(item.get("title") or "")).rstrip(".")
     if not title:
         return None
-    authors = [
-        _clean_ws(str(a.get("fullName") or ""))
-        for a in ((item.get("authorList") or {}).get("author") or [])
-        if isinstance(a, dict) and a.get("fullName")
-    ] or [a.strip() for a in str(item.get("authorString") or "").rstrip(".").split(",") if a.strip()]
+    from codeagents.tools.citations import pubmed_name
+
+    # fullName is PubMed style ("Smith AB"); first + last name is what the
+    # report cites and what citation checks match against.
+    authors: list[str] = []
+    for a in (item.get("authorList") or {}).get("author") or []:
+        if not isinstance(a, dict):
+            continue
+        first, last = _clean_ws(str(a.get("firstName") or "")), _clean_ws(str(a.get("lastName") or ""))
+        if first and last:
+            name = f"{first} {last}"
+        elif last and a.get("initials"):
+            name = pubmed_name(f"{last} {_clean_ws(str(a['initials']))}")
+        else:
+            name = pubmed_name(_clean_ws(str(a.get("fullName") or a.get("collectiveName") or last)))
+        if name:
+            authors.append(name)
+    if not authors:
+        authors = [
+            pubmed_name(a.strip())
+            for a in str(item.get("authorString") or "").rstrip(".").split(",")
+            if a.strip()
+        ]
     pmcid = str(item.get("pmcid") or "") or None
     pdf_url = ""
     for full in ((item.get("fullTextUrlList") or {}).get("fullTextUrl") or []):

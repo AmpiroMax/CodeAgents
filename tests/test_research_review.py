@@ -338,3 +338,55 @@ def test_opened_from_events_accepts_parsed_rows() -> None:
         {"type": "tool_result", "name": "read_pdf", "result": 42},
     ]
     assert C.opened_from_events(rows) == {"arxiv:2401.12345", "url:a.org/x"}
+
+
+# ── 15. PubMed-style author names ─────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "raw, people",
+    [
+        ("Smith AB, Jones CD and Lee EF", ["A. B. Smith", "C. D. Jones", "E. F. Lee"]),
+        ("Smith AB, Jones CD", ["A. B. Smith", "C. D. Jones"]),
+        ("Garcia Lopez M, Doe J", ["M. Garcia Lopez", "J. Doe"]),
+        ("Liu, XY; Chen, Y.", ["X. Y. Liu", "Y. Chen"]),
+        ("Smith III, Jones CD", ["Smith III", "C. D. Jones"]),
+        ("UC Berkeley, CMU", []),
+        ("Stanford AI Lab, Toyota TRI", []),
+    ],
+)
+def test_pubmed_initials_are_people_not_institutions(raw: str, people: list[str]) -> None:
+    assert C.parse_author_names(raw)[0] == people
+
+
+def test_pubmed_style_reference_matches_the_real_authors() -> None:
+    actual = ["Alice B. Smith", "Carl D. Jones", "Eve F. Lee"]
+    assert C.compare_authors("Smith AB, Jones CD, Lee EF", actual) is None
+    assert C.compare_authors("Smith AB, Jones CD", ["Tianhao Wu", "Hao Dong"])[0] == "authors"
+    report = (
+        "# R\n\nSmith AB, Jones CD and Lee EF found a 40% improvement [S2].\n\n## References\n\n"
+        '[S2] Smith AB, Jones CD, Lee EF (2020). "A study of things in the world". '
+        "doi:10.1016/S0140-6736(20)30183-5\n"
+    )
+    sources = {"S2": {"key": "S2", "url": "https://doi.org/10.1016/S0140-6736(20)30183-5",
+                      "doi": "10.1016/s0140-6736(20)30183-5", "opened": True}}
+    meta = {"title": "A study of things in the world", "authors": actual, "year": 2020}
+    res = C.verify_report(report, sources=sources, lookup=lambda refs: {r["ref"]: meta for r in refs})
+    assert res.ok and not res.mismatches, res.to_dict()
+
+
+def test_europepmc_builds_names_from_first_and_last_name() -> None:
+    from codeagents.tools import papers
+
+    item = {
+        "title": "Gene editing in mice.",
+        "authorList": {"author": [
+            {"fullName": "Smith AB", "firstName": "Alice B", "lastName": "Smith", "initials": "AB"},
+            {"fullName": "Jones CD", "lastName": "Jones", "initials": "CD"},
+            {"collectiveName": "The Mouse Consortium"},
+        ]},
+    }
+    assert papers._europepmc_work(item)["authors"] == ["Alice B Smith", "C. D. Jones",
+                                                       "The Mouse Consortium"]
+    fallback = papers._europepmc_work({"title": "T", "authorString": "Doe J, Roe RA."})
+    assert fallback["authors"] == ["J. Doe", "R. A. Roe"]
