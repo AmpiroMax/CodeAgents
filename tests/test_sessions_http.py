@@ -353,3 +353,47 @@ def test_legacy_chat_stream_conflicts_with_active_run(tmp_path: Path) -> None:
     finally:
         gate.release.set()
         h.close()
+
+
+def test_upload_with_chat_id_lands_in_that_chats_workspace(harness: Harness, tmp_path: Path) -> None:
+    import base64
+
+    project_root = tmp_path / "projB"
+    project_root.mkdir()
+    _, project = harness.request("POST", "/projects", {"root": str(project_root)})
+    _, chat = harness.request("POST", f"/projects/{project['id']}/chats", {"title": "x"})
+    content = base64.b64encode(b"hello").decode()
+
+    status, up = harness.request(
+        "POST",
+        "/chat/upload",
+        {"filename": "notes.txt", "content_base64": content, "subdir": "uploads", "chat_id": chat["id"]},
+    )
+    assert status == 200, up
+    assert up == {"saved": ".codeagents/uploads/notes.txt", "bytes": 5}
+    assert (project_root / up["saved"]).read_bytes() == b"hello"
+    assert not (harness.ws / up["saved"]).exists()
+
+    # The agent of that chat runs in the same root, so the path resolves.
+    status, _ = harness.request(
+        "POST", f"/chats/{chat['id']}/messages", {"text": f"read {up['saved']}"}
+    )
+    assert status == 202
+    assert harness.runs.wait_idle(chat["id"])
+    agent = harness.factory.agents[-1]
+    assert (agent.workspace.root / up["saved"]).is_file()
+
+    # Without chat_id: the server's pinned workspace, as before.
+    status, legacy = harness.request(
+        "POST", "/chat/upload", {"filename": "old.txt", "content_base64": content}
+    )
+    assert status == 200 and (harness.ws / legacy["saved"]).read_bytes() == b"hello"
+
+    # Unknown / malformed chat ids are errors, never a fallback location.
+    assert harness.request(
+        "POST", "/chat/upload", {"filename": "x.txt", "content_base64": content, "chat_id": "nochat"}
+    )[0] == 404
+    assert harness.request(
+        "POST", "/chat/upload", {"filename": "x.txt", "content_base64": content, "chat_id": "../x"}
+    )[0] == 400
+    assert not (harness.ws / ".codeagents" / "uploads" / "x.txt").exists()

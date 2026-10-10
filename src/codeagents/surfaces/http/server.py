@@ -1138,12 +1138,21 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 self._log_request("POST", payload, 200, started)
                 return
             if self.path == "/chat/upload":
+                raw_b64 = _take_base64(payload)
                 filename = _require_str(payload, "filename")
-                raw_b64 = payload.get("content_base64")
                 if not isinstance(raw_b64, str):
                     raise ValueError("content_base64 must be a string")
                 sub = str(payload.get("subdir", "uploads"))
-                ws = self.agent.workspace.root
+                chat_id = payload.get("chat_id")
+                if chat_id is not None and not isinstance(chat_id, str):
+                    raise ValueError("chat_id must be a string")
+                # With a chat id the file lands where that chat's runs work
+                # (its project's root), not in the server's pinned workspace.
+                ws = (
+                    self._runs().workspace_for_chat(chat_id)
+                    if chat_id
+                    else self.agent.workspace.root
+                )
                 out = save_chat_base64_upload(
                     ws,
                     filename=filename,

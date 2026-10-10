@@ -602,6 +602,11 @@ class RunManager:
         )
         return chat, run
 
+    def workspace_for_chat(self, chat_id: str) -> Path:
+        """Workspace a run of ``chat_id`` would use (raises ChatNotFoundError)."""
+        chat = self.chat_store.load(validate_chat_id(chat_id))
+        return Path(self._workspace_for(dict(chat.meta or {}))).expanduser().resolve()
+
     def _workspace_for(self, meta: dict[str, Any]) -> Path:
         """Chat's own workspace → its project's root → the server's pinned root."""
         raw = meta.get("workspace")
