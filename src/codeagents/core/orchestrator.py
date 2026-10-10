@@ -376,9 +376,12 @@ class AgentCore:
         """Construct an :class:`LspManager` for ``workspace`` (None on failure)."""
         try:
             from codeagents.lsp import LspManager, load_lsp_servers_for_project
+            from codeagents.lsp.config import filter_enabled
 
             entries = load_lsp_servers_for_project(PROJECT_ROOT)
-            if not entries:
+            # No server enabled (none on PATH for "auto"): no manager, so the
+            # LSP tools aren't advertised just to fail.
+            if not filter_enabled(entries):
                 return None
             return LspManager(workspace.root, entries)
         except Exception:

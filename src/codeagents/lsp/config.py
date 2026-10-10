@@ -11,6 +11,10 @@ or the legacy ``config/lsp.toml``. Each entry now describes:
   contains one of these markers, falling back to the workspace root.
 * ``idle_timeout_seconds`` — shutdown the subprocess after this many
   seconds without requests (0 disables the watcher).
+* ``enabled`` — ``true``/``false``, or ``"auto"``: enabled iff ``command``
+  is found on ``PATH`` (resolved once, at load time). Setting
+  ``CODEAGENTS_LSP_AUTO=0`` turns every ``"auto"`` entry off, so tests and
+  CI never spawn real language servers.
 
 The legacy single-field shape (``command`` only) keeps working through
 :data:`_LEGACY_LANGUAGES` heuristics so existing ``config/lsp.toml``
@@ -19,20 +23,27 @@ files don't break on upgrade.
 
 from __future__ import annotations
 
+import os
+import shutil
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
+
+# ``CODEAGENTS_LSP_AUTO=0`` (or false/no/off) disables ``enabled = "auto"``.
+LSP_AUTO_ENV = "CODEAGENTS_LSP_AUTO"
 
 # Heuristic mapping for legacy config files that only specify ``command``.
 # Pyright/pylsp/jedi-language-server are all Python; rust-analyzer is Rust;
-# typescript-language-server / tsserver / vscode-* speak TS/JS/JSX/TSX.
+# gopls is Go; typescript-language-server / tsserver / vscode-* speak
+# TS/JS/JSX/TSX.
 _LEGACY_LANGUAGES: dict[str, tuple[str, ...]] = {
     "pyright": ("python",),
     "pyright-langserver": ("python",),
     "pylsp": ("python",),
     "jedi-language-server": ("python",),
     "rust-analyzer": ("rust",),
+    "gopls": ("go",),
     "typescript-language-server": (
         "typescript",
         "typescriptreact",
@@ -51,6 +62,23 @@ class LspServerEntry:
     languages: tuple[str, ...] = ()
     root_markers: tuple[str, ...] = ()
     idle_timeout_seconds: int = 600
+    # True when the TOML said ``enabled = "auto"``; ``enabled`` then holds
+    # the resolved value (command found on PATH and auto not switched off).
+    auto: bool = False
+
+
+def _auto_allowed() -> bool:
+    raw = os.environ.get(LSP_AUTO_ENV, "1").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _resolve_enabled(raw: Any, command: str) -> tuple[bool, bool]:
+    """Return ``(enabled, auto)`` for a TOML ``enabled`` value."""
+    if isinstance(raw, str) and raw.strip().lower() == "auto":
+        if not _auto_allowed():
+            return False, True
+        return shutil.which(command) is not None, True
+    return bool(raw), False
 
 
 def _legacy_languages_for(command: str) -> tuple[str, ...]:
@@ -85,15 +113,17 @@ def load_lsp_servers(path: Path) -> list[LspServerEntry]:
             idle = int(value.get("idle_timeout_seconds", 600))
         except (TypeError, ValueError):
             idle = 600
+        enabled, auto = _resolve_enabled(value.get("enabled", False), str(value["command"]))
         out.append(
             LspServerEntry(
                 name=str(name),
-                enabled=bool(value.get("enabled", False)),
+                enabled=enabled,
                 command=str(value["command"]),
                 args=list(value.get("args") or []),
                 languages=languages,
                 root_markers=markers,
                 idle_timeout_seconds=idle,
+                auto=auto,
             )
         )
     return out
@@ -120,6 +150,7 @@ def filter_enabled(entries: Iterable[LspServerEntry]) -> list[LspServerEntry]:
 
 
 __all__ = [
+    "LSP_AUTO_ENV",
     "LspServerEntry",
     "filter_enabled",
     "load_lsp_servers",
