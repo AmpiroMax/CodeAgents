@@ -32,6 +32,9 @@ from codeagents.stores.research import ResearchReport, ResearchSection, Research
 from codeagents.tools import ParamSpec, ToolRegistry, ToolSpec
 from codeagents.core.workspace import Workspace
 
+# File names coding agents read as project instructions (casefolded).
+_INSTRUCTION_FILENAMES = frozenset({"agents.md", "claude.md"})
+
 
 # ── Runtime factory (overridable from tests) ─────────────────────────
 
@@ -503,9 +506,11 @@ def save_report(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     """Write a markdown report into the workspace.
 
     Research mode deliberately has no ``write_file``; this is the narrow
-    replacement: ``.md`` files only, never inside ``.codeagents``, no
-    silent overwrite. Content is either passed in (model-written report)
-    or loaded from an assembled pipeline report via ``report_id``.
+    replacement: ``.md`` files only, never inside ``.codeagents``/``.git``
+    and never a file agents load as instructions (``AGENTS.md``,
+    ``CLAUDE.md``, ``.claude/``), no silent overwrite. Content is either
+    passed in (model-written report) or loaded from an assembled pipeline
+    report via ``report_id``.
     """
     from codeagents.core.workspace import WorkspaceError
 
@@ -513,12 +518,17 @@ def save_report(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     if not rel.lower().endswith(".md"):
         return {"error": "path must end with .md"}
     try:
-        path = workspace.resolve_inside(rel)
+        path = workspace.resolve_writable(rel)
     except WorkspaceError as exc:
         return {"error": str(exc)}
-    parts = path.relative_to(workspace.root).parts
-    if parts and parts[0] == ".codeagents":
-        return {"error": "refusing to write into .codeagents"}
+    # A report must not become instructions or a skill that later sessions
+    # (or other agents in this repo) follow — research reads untrusted pages.
+    parts = [part.casefold() for part in path.relative_to(workspace.root).parts]
+    if ".claude" in parts or (parts and parts[-1] in _INSTRUCTION_FILENAMES):
+        return {
+            "error": f"refusing to write agent instructions ({rel}); save the report "
+            "under another name, e.g. reports/<topic>.md"
+        }
     content = args.get("content")
     if not isinstance(content, str) or not content.strip():
         report_id = str(args.get("report_id") or "").strip()

@@ -361,7 +361,9 @@ class OpenAICompatProvider(BaseProvider):
     def embed(self, texts: list[str], *, model: str | None = None) -> list[list[float]]:
         if not texts:
             return []
-        selected_model = model or self.config.embedding_model
+        # The provider's own embedding model wins: callers pass
+        # [runtime].embedding_model, which may name another runtime's model.
+        selected_model = self.config.embedding_model or model
         if not selected_model:
             raise RuntimeErrorWithHint(
                 "No embedding model configured. Set [runtime].embedding_model in config/models.toml."

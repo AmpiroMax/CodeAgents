@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import queue
+import threading
 from pathlib import Path
 
 import pytest
@@ -211,6 +212,102 @@ def test_approval_answered_returns_to_running(tmp_path: Path) -> None:
     assert manager.status(chat.id) == "idle"
 
 
+def test_submit_confirmation_never_blocks_on_an_answered_decision() -> None:
+    from codeagents.core.routing import _PENDING_DECISIONS, submit_confirmation
+
+    q: queue.Queue = queue.Queue(maxsize=1)
+    _PENDING_DECISIONS["already-answered"] = q
+    try:
+        assert submit_confirmation("already-answered", False) is True
+        second: list[bool] = []
+        t = threading.Thread(
+            target=lambda: second.append(submit_confirmation("already-answered", True)),
+            daemon=True,
+        )
+        t.start()
+        t.join(2)
+        assert not t.is_alive(), "a second answer blocked the caller"
+        assert second == [False]
+        assert q.get_nowait().approved is False  # the first answer wins
+    finally:
+        _PENDING_DECISIONS.pop("already-answered", None)
+
+
+def test_cancel_racing_an_approval_prompt_does_not_deadlock(tmp_path: Path) -> None:
+    approval = Approval()
+    manager = make_manager(tmp_path, FakeFactory(approval.script))
+    chat = manager.chat_store.create(title="t")
+    original_emit = manager._emit
+    raced: list[bool] = []
+
+    def emit(state, run, row):
+        if row.get("type") != "tool_pending" or raced:
+            return original_emit(state, run, row)
+        raced.append(True)
+        cond = state.cond
+
+        class StopRightAfterUnlock:
+            # The user presses Stop the moment _emit releases the chat lock
+            # after recording the approval prompt.
+            def __enter__(self):
+                return cond.__enter__()
+
+            def __exit__(self, *exc):
+                released = cond.__exit__(*exc)
+                state.cond = cond
+                stopper = threading.Thread(target=manager.cancel, args=(run.chat_id,))
+                stopper.start()
+                stopper.join(5)
+                return released
+
+            def __getattr__(self, name):
+                return getattr(cond, name)
+
+        state.cond = StopRightAfterUnlock()
+        return original_emit(state, run, row)
+
+    manager._emit = emit
+    manager.start_run(chat.id, text="go")
+    assert manager.wait_idle(chat.id, timeout=5), "run thread deadlocked answering twice"
+    assert raced
+    events = collect(manager, chat.id)
+    assert events[-1]["type"] == "run_end" and events[-1]["status"] == "cancelled"
+    assert manager.status(chat.id) == "idle"
+    manager.start_run(chat.id, text="again")  # the chat is not stuck busy
+    wait_for(lambda: manager.status(chat.id) == "awaiting_approval")
+    assert manager.cancel(chat.id) is True
+    assert manager.wait_idle(chat.id, timeout=5)
+
+
+def test_cancel_before_the_approval_prompt_is_answered_by_the_run(tmp_path: Path) -> None:
+    # Stop lands after the agent decided to ask but before _emit recorded
+    # the prompt: cancel() can't see it, so _emit rejects it itself.
+    from codeagents.core.routing import _PENDING_DECISIONS
+    from codeagents.core.stream_events import StreamModelInfoEvent, StreamToolPendingEvent
+
+    answered: list[bool] = []
+    manager_ref: list = []
+
+    def script(agent, chat, task):
+        yield StreamModelInfoEvent(model="fake-model")
+        manager_ref[0].cancel(chat.id)
+        q: queue.Queue = queue.Queue(maxsize=1)
+        _PENDING_DECISIONS["early-stop"] = q
+        try:
+            yield StreamToolPendingEvent(decision_id="early-stop", name="bash", arguments="{}")
+        finally:
+            answered.append(not q.empty() and q.get_nowait().approved is False)
+            _PENDING_DECISIONS.pop("early-stop", None)
+
+    manager = make_manager(tmp_path, FakeFactory(script))
+    manager_ref.append(manager)
+    chat = manager.chat_store.create(title="t")
+    manager.start_run(chat.id, text="go")
+    assert manager.wait_idle(chat.id, timeout=5)
+    assert answered == [True]
+    assert collect(manager, chat.id)[-1]["status"] == "cancelled"
+
+
 def collect_until(manager, chat_id: str, etype: str) -> list[dict]:
     out: list[dict] = []
     for event in manager.iter_events(chat_id, 0, poll=0.05):
@@ -379,6 +476,76 @@ def test_event_cap_keeps_run_start(tmp_path: Path) -> None:
     # Persistence is independent of the replay buffer.
     saved = manager.chat_store.load(chat.id)
     assert len(saved.messages[-1].text()) == 500
+
+
+def _deltas(count: int):
+    def script(agent, chat, task):
+        from codeagents.core.stream_events import StreamDeltaEvent, StreamDoneEvent
+
+        for _ in range(count):
+            yield StreamDeltaEvent(content="x")
+        yield StreamDoneEvent(model="fake-model")
+
+    return script
+
+
+def test_cursor_in_a_trimmed_previous_run_continues_with_the_latest(tmp_path: Path) -> None:
+    # A client disconnected inside run one; run two was long enough to push
+    # the rest of run one out of the buffer. The replay used to be empty —
+    # no run_end, no idle — and clients reconnected with the same cursor
+    # forever.
+    factory = FakeFactory(_deltas(10))
+    manager = make_manager(tmp_path, factory, max_events=100)
+    chat = manager.chat_store.create(title="t")
+    manager.start_run(chat.id, text="one")
+    assert manager.wait_idle(chat.id)
+    factory.script = _deltas(150)
+    second = manager.start_run(chat.id, text="two")
+    assert manager.wait_idle(chat.id)
+
+    for _ in range(2):  # stable across reconnects
+        events = collect(manager, chat.id, after=3)
+        assert events[0]["type"] == "run_start" and events[0]["user_text"] == "two"
+        assert events[-1]["type"] == "run_end" and events[-1]["status"] == "completed"
+        assert {e["run_id"] for e in events} == {second["run_id"]}
+        assert collect(manager, chat.id, after=events[-1]["seq"]) == [
+            {"type": "idle", "seq": events[-1]["seq"]}
+        ]
+
+
+def test_cursor_in_a_trimmed_previous_run_follows_a_live_latest_run(tmp_path: Path) -> None:
+    gate = Gate()
+    factory = FakeFactory(_deltas(10))
+    manager = make_manager(tmp_path, factory, max_events=100)
+    chat = manager.chat_store.create(title="t")
+    manager.start_run(chat.id, text="one")
+    assert manager.wait_idle(chat.id)
+
+    def chatty_then_wait(agent, chat, task):
+        from codeagents.core.stream_events import StreamDeltaEvent
+
+        for _ in range(150):
+            yield StreamDeltaEvent(content="x")
+        yield from gate.script(agent, chat, task)
+
+    factory.script = chatty_then_wait
+    manager.start_run(chat.id, text="two")
+    assert gate.reached.wait(5)
+    received: list[dict] = []
+    done = threading.Event()
+
+    def _watch() -> None:
+        for event in manager.iter_events(chat.id, 3, poll=0.05):
+            received.append(event)
+        done.set()
+
+    threading.Thread(target=_watch, daemon=True).start()
+    wait_for(lambda: any(e.get("content") == "working" for e in received))
+    assert not done.is_set()  # following run two live, not idle
+    gate.release.set()
+    assert done.wait(5)
+    assert received[0]["type"] == "run_start" and received[0]["user_text"] == "two"
+    assert received[-1]["type"] == "run_end"
 
 
 def test_old_idle_buffers_are_retired(tmp_path: Path) -> None:

@@ -191,6 +191,18 @@ class EventBus:
 # ── run manager ────────────────────────────────────────────────────────
 
 
+def _set_should_stop(agent: Any, check: Callable[[], bool] | None) -> None:
+    """Hand the run's cancel flag to the agent (``AgentCore.should_stop``).
+
+    The run thread only sees Stop between the events the agent yields; the
+    agent polls this where it can go quiet for long (``task`` sub-agents).
+    """
+    try:
+        agent.should_stop = check
+    except Exception:
+        pass
+
+
 @dataclass
 class _Run:
     run_id: str
@@ -457,7 +469,8 @@ class RunManager:
         """Replay events with ``seq > after``, then follow the run live.
 
         * Cursor inside the previous run (client missed its end): replay
-          that run's tail and stop after its ``run_end``.
+          that run's tail and stop after its ``run_end``. If that tail was
+          trimmed from the buffer, continue with the latest run instead.
         * Otherwise follow the current (or most recent) run and stop after
           its ``run_end``.
         * Nothing to replay and nothing running: a single ``idle`` event.
@@ -495,8 +508,19 @@ class RunManager:
                         return
                     state.cond.wait(poll)
                     batch = self._slice_locked(state, target, cursor)
+                if not batch:
+                    # The rest of an ended run was trimmed away (a long newer
+                    # run pushed it out, or the idle buffer was retired). Go on
+                    # with the latest run; with nothing left, say idle — a
+                    # stream without run_end/idle makes clients retry forever.
+                    latest = state.runs[-1] if state.runs else None
+                    idle_seq = state.seq
             if not batch:
-                return  # ended and fully delivered (or trimmed away)
+                if latest is not None and latest is not target:
+                    target = latest
+                    continue
+                yield {"type": "idle", "seq": idle_seq}
+                return
             for event in batch:
                 yield event
                 cursor = event["seq"]
@@ -602,6 +626,11 @@ class RunManager:
         )
         return chat, run
 
+    def workspace_for_chat(self, chat_id: str) -> Path:
+        """Workspace a run of ``chat_id`` would use (raises ChatNotFoundError)."""
+        chat = self.chat_store.load(validate_chat_id(chat_id))
+        return Path(self._workspace_for(dict(chat.meta or {}))).expanduser().resolve()
+
     def _workspace_for(self, meta: dict[str, Any]) -> Path:
         """Chat's own workspace → its project's root → the server's pinned root."""
         raw = meta.get("workspace")
@@ -619,6 +648,7 @@ class RunManager:
         log: list[dict[str, Any]] = []  # compacted events for persistence
         last_flush = time.monotonic()
         gen = None
+        _set_should_stop(agent, run.cancel.is_set)
         try:
             if run.cancel.is_set():
                 status = "cancelled"
@@ -649,6 +679,7 @@ class RunManager:
                     gen.close()  # GeneratorExit inside the agent loop
                 except Exception:
                     pass
+            _set_should_stop(agent, None)
             saved = self._persist(run, chat, log, agent, final=True)
             try:
                 self.agent_pool.release(run.workspace, run.chat_id)
@@ -715,23 +746,29 @@ class RunManager:
 
     def _emit(self, state: _ChatState, run: _Run, row: dict[str, Any]) -> None:
         etype = row.get("type")
+        reject = ""
         with state.cond:
             self._append_locked(state, run, row)
             previous = state.status
             if etype == "tool_pending":
                 state.status = "awaiting_approval"
-                decision_id = row.get("decision_id")
-                if decision_id:
-                    run.pending_decisions.add(str(decision_id))
+                decision_id = str(row.get("decision_id") or "")
+                if run.cancel.is_set():
+                    # cancel() already ran and could not see this prompt:
+                    # answer it ourselves. Decided under the same lock as
+                    # cancel() snapshots pending_decisions, so exactly one
+                    # of the two answers it.
+                    reject = decision_id
+                elif decision_id:
+                    run.pending_decisions.add(decision_id)
             elif previous == "awaiting_approval":
                 state.status = "running"
                 run.pending_decisions.clear()
             current = state.status
             self._trim_locked(state)
             state.cond.notify_all()
-        if run.cancel.is_set() and etype == "tool_pending":
-            # Cancel raced with a new approval prompt: answer it ourselves.
-            submit_confirmation(str(row.get("decision_id", "")), False)
+        if reject:
+            submit_confirmation(reject, False)
         if current != previous:
             self._publish_status(run.chat_id, run.project_id, current)
 

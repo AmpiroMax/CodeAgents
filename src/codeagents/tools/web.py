@@ -172,17 +172,12 @@ def _string_dict(value: Any, name: str) -> dict[str, str]:
 
 def _curl_output_path(workspace: Workspace, output_path: str) -> Path:
     try:
-        path = workspace.resolve_inside(output_path)
+        # Also refuses .codeagents/ and .git/ at any depth, case-insensitively.
+        path = workspace.resolve_writable(output_path)
     except WorkspaceError as exc:
         raise ValueError(str(exc)) from exc
-    try:
-        rel_path = path.relative_to(workspace.root)
-    except ValueError as exc:
-        raise ValueError(f"Path escapes workspace: {output_path}") from exc
     if path == workspace.root:
         raise ValueError("output_path must be a file path, not the workspace root")
-    if rel_path.parts and rel_path.parts[0] == ".codeagents":
-        raise ValueError("Refusing to write curl output into CodeAgents internal state")
     return path
 
 

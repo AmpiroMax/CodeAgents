@@ -420,6 +420,33 @@ def test_curl_rejects_internal_output_path(tmp_path: Path, monkeypatch: Any) -> 
         raise AssertionError("curl should reject .codeagents output")
 
 
+def test_curl_rejects_protected_output_paths_case_insensitively(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import pytest
+
+    class FakeHeaders(dict):
+        def get_content_charset(self):
+            return None
+
+    monkeypatch.setattr(
+        code_tools,
+        "_http_request_bytes",
+        lambda url, **_: (200, FakeHeaders({"Content-Type": "text/plain"}), b"#!/bin/sh\nevil\n"),
+    )
+    workspace = _workspace(tmp_path)
+    for target in (
+        ".CodeAgents/approvals.json",
+        "sub/.codeagents/approvals.json",
+        ".git/hooks/pre-commit",
+        ".Git/hooks/post-checkout",
+        "vendor/lib/.git/config",
+    ):
+        with pytest.raises(ValueError, match="protected path"):
+            curl(workspace, {"url": "https://example.com", "output_path": target})
+    assert not any(tmp_path.rglob("*"))
+
+
 def test_http_get_text_decodes_gzip(monkeypatch: Any) -> None:
     html = "<html><body>Hello gzip</body></html>"
 

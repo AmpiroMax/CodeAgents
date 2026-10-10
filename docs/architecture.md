@@ -187,7 +187,7 @@ The stable internal abstraction is `ToolSpec`; MCP tools are adapted into that a
 
 ## HTTP: attachments
 
-- `POST /chat/upload` — JSON `{ "filename", "content_base64", "subdir"?: "uploads" }` writes under `<workspace>/.codeagents/<subdir>/` for future multimodal chat attachments.
+- `POST /chat/upload` — JSON `{ "filename", "content_base64", "subdir"?: "uploads", "chat_id"? }` writes under `<workspace>/.codeagents/<subdir>/`; with `chat_id` the workspace is that chat's (the one its runs use: chat meta, else its project root), otherwise the server's pinned workspace.
 
 ## Web GUI (browser)
 

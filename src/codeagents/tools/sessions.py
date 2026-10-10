@@ -22,6 +22,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from codeagents.core.modes import MODE_REGISTRY, allowed_permissions_for
 from codeagents.core.schemas import (
     AssistantMessage,
     Chat,
@@ -72,6 +73,26 @@ def _resolve_root(raw: Any) -> str:
         return ""
 
 
+def _run_mode(meta: dict[str, Any]) -> str:
+    """The mode a run of this chat uses (same fallback as the run manager)."""
+    mode = str(meta.get("mode") or "agent")
+    return mode if mode in MODE_REGISTRY else "agent"
+
+
+def _may_start_run_in(caller_mode: str, target_mode: str) -> bool:
+    """A session may only start runs that can do no more than it can itself.
+
+    Otherwise a plan/research session (e.g. steered by a prompt injection in
+    a web page it read) could make an ``agent`` session write files or run
+    shell commands on its behalf.
+    """
+    mine = allowed_permissions_for(caller_mode)
+    if mine is None:
+        return True
+    theirs = allowed_permissions_for(target_mode)
+    return theirs is not None and theirs <= mine
+
+
 class _Scope:
     """Which chats the calling session may see."""
 
@@ -79,6 +100,7 @@ class _Scope:
         meta = caller.meta or {}
         self.caller_id = caller.id
         self.caller_title = str(meta.get("title") or "")
+        self.caller_mode = _run_mode(meta)
         self.project_id = meta.get("project_id") or None
         self.root = _resolve_root(meta.get("workspace")) or str(workspace.root)
 
@@ -267,6 +289,14 @@ def send_to_session(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any
     result: dict[str, Any] = {"chat_id": target.id, "status": "queued", "started": False}
     if not start:
         result["note"] = "Delivered to the inbox; the session reads it at the start of its next run."
+        return result
+    target_mode = _run_mode(target.meta or {})
+    if not _may_start_run_in(scope.caller_mode, target_mode):
+        result["note"] = (
+            f"Delivered to the inbox, but not started: a {scope.caller_mode}-mode session "
+            f"cannot start a run in a more privileged session ({target_mode} mode). The "
+            "session reads the message at the start of its next run, when the user starts it."
+        )
         return result
     try:
         started = host.start_inbox_run(target.id)  # type: ignore[union-attr]

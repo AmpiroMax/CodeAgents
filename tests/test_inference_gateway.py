@@ -315,6 +315,46 @@ def test_default_provider_and_embedding_provider(tmp_path: Path) -> None:
     assert runtime.providers.embedding_provider().config.id == "default"
 
 
+@pytest.mark.parametrize("kind", ["openai_compat", "ollama"])
+def test_embedding_provider_uses_its_own_embedding_model(tmp_path: Path, kind: str) -> None:
+    from codeagents.core.runtime.providers import embedding_runtime
+
+    cfg = _write_config(
+        tmp_path,
+        BASE_TOML.replace(
+            'embedding_model = "embeddinggemma:300m"',
+            'embedding_model = "embeddinggemma:300m"\nembedding_provider = "cloud"',
+        )
+        + textwrap.dedent(
+            f"""
+            [providers.cloud]
+            kind = "{kind}"
+            base_url = "https://embeddings.example/v1"
+            embedding_model = "text-embedding-004"
+            """
+        ),
+    )
+    body = {"data": [{"embedding": [0.5]}], "embeddings": [[0.5]]}
+    opener = FakeOpener({"/embeddings": FakeResponse(body=body), "/api/embed": FakeResponse(body=body)})
+
+    # Every call site passes [runtime].embedding_model, the local model.
+    routed = RoutedRuntime(cfg)
+    provider = routed.providers.embedding_provider()
+    provider.opener, provider.logger = opener, _NullLogger()
+    assert routed.embed(["q"], model=cfg.runtime.embedding_model) == [[0.5]]
+    direct = embedding_runtime(cfg)
+    direct.opener, direct.logger = opener, _NullLogger()
+    assert direct.embed(["q"], model=cfg.runtime.embedding_model) == [[0.5]]
+    assert [r["body"]["model"] for r in opener.requests] == ["text-embedding-004"] * 2
+
+    # Without its own model the provider falls back to the one passed in.
+    import dataclasses
+
+    provider.config = dataclasses.replace(provider.config, embedding_model=None)
+    routed.embed(["q"], model=cfg.runtime.embedding_model)
+    assert opener.requests[-1]["body"]["model"] == "embeddinggemma:300m"
+
+
 def test_routed_stream_reports_bad_provider_as_error(tmp_path: Path) -> None:
     cfg = _write_config(tmp_path, BASE_TOML)
     events = list(RoutedRuntime(cfg).chat_stream(model=_profile(provider="nope"), messages=[]))

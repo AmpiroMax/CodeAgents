@@ -8,7 +8,7 @@ import shlex
 import shutil
 import subprocess
 import uuid
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -169,10 +169,17 @@ def _elide_old_context(
 
     Old tool results become a short stub, and long string arguments of old
     tool calls (e.g. the full body passed to write_file) are cut — the
-    model can always re-read a file it needs again.
+    model can always re-read a file it needs again. Results after the last
+    assistant message are never stubbed: the model has not seen them yet
+    (one turn may make more than ``keep_last`` parallel calls).
     """
+    last_assistant = max(
+        (i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=-1
+    )
     tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
-    stale = set(tool_idx[:-keep_last] if keep_last else tool_idx)
+    stale = {
+        i for i in (tool_idx[:-keep_last] if keep_last else tool_idx) if i < last_assistant
+    }
     saved = 0
     for i in stale:
         content = messages[i].get("content")
@@ -217,6 +224,21 @@ def _elide_old_context(
             new_calls.append({**call, "function": {**fn, "arguments": new_raw}})
         messages[i] = {**m, "tool_calls": new_calls}
     return saved
+
+
+def _replay_arguments(raw: Any) -> str:
+    """Tool-call arguments serialized the way a replay of the saved chat
+    renders them (``AssistantMessage.to_openai``), so the next request's
+    history is a byte-for-byte prefix extension of this one."""
+    if isinstance(raw, dict):
+        return json.dumps(raw, ensure_ascii=False)
+    if not isinstance(raw, str):
+        return str(raw)
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError):
+        return raw
+    return json.dumps(value, ensure_ascii=False) if isinstance(value, dict) else raw
 
 
 def _parse_text_tool_calls(text: str, allowed: set[str]) -> list[dict[str, str]]:
@@ -328,6 +350,10 @@ class AgentCore:
         self._last_estimate: int = 0
         self._last_raw_estimate: int = 0
         self._last_model: str = ""
+        # Set by whoever drives a turn (the server's run: its Stop button) so
+        # work that streams nothing to the caller for a long time — a ``task``
+        # sub-agent generating — can still stop early. None = never asked.
+        self.should_stop: Callable[[], bool] | None = None
         # React to change_workspace tool calls: refresh per-workspace state.
         workspace.on_root_change.append(self._on_workspace_root_change)
 
@@ -449,6 +475,8 @@ class AgentCore:
             self._inject_auto_recall(messages)
         except Exception:
             pass
+        # After recall, which searches with the user's own words.
+        self._append_environment_note(messages)
 
         yield StreamModelInfoEvent(model=model_name)
 
@@ -671,7 +699,7 @@ class AgentCore:
                         "type": "function",
                         "function": {
                             "name": tc["name"],
-                            "arguments": tc["arguments"],
+                            "arguments": _replay_arguments(tc["arguments"]),
                         },
                     }
                 )
@@ -940,9 +968,11 @@ class AgentCore:
         situational = ""
         if mode != "plan" and self._has_active_plan_for_chat(chat):
             situational += EXECUTE_PLAN_SYSTEM_ADDENDUM
-        # Skills and AGENTS.md change only when files on disk do, so they go
-        # before the environment block (whose directory listing changes as
-        # the agent creates files) to keep more of the prefix cacheable.
+        # Everything here must stay byte-identical between the turns of a
+        # session (it is the cached prompt prefix): skills and AGENTS.md
+        # change only when files on disk do, the environment block is
+        # static; the current directory, its listing and the date go into
+        # the latest user message instead (``_append_environment_note``).
         capabilities = capability_prompt_sections(self.workspace)
         # The mode prompt is always first; a client-supplied system message
         # (if any) stays right after it instead of replacing it.
@@ -965,19 +995,19 @@ class AgentCore:
         )
 
     def _environment_block(self) -> str:
-        """Where the agent is and what it has — stable within a session so
-        the prompt prefix stays cacheable."""
+        """What the agent has — static for a session, because it sits in
+        system message 0: any byte that changes there invalidates the whole
+        cached prompt on every turn. The volatile part (current directory,
+        its listing, the date) travels in :meth:`_environment_note`."""
         ws = self.workspace
-        cwd_note = " (outside the workspace: read-only)" if ws.read_only else ""
         lines = [
             "## Environment",
             f"- Workspace root: {ws.root} — files you create or edit must stay inside it.",
-            f"- Current directory: {ws.cwd}{cwd_note}. Relative paths in every tool "
-            "resolve against it; change it with the cd tool or `cd` in bash.",
-            f"- Contents of the current directory: {_directory_listing(ws.cwd)}",
+            "- Relative paths in every tool resolve against the current directory; change "
+            "it with the cd tool or `cd` in bash. The current directory, its contents and "
+            "today's date are in the <environment> note at the end of the latest user message.",
             f"- OS: {platform.system()} {platform.release()} ({platform.machine()}); "
             "the bash tool runs /bin/bash.",
-            f"- Date: {date.today().isoformat()}",
         ]
         toolchain = _toolchain_summary()
         if toolchain:
@@ -990,6 +1020,42 @@ class AgentCore:
             except OSError:
                 pass
         return "\n".join(lines)
+
+    def _environment_note(self) -> str:
+        """Where the agent is right now (changes between turns)."""
+        ws = self.workspace
+        cwd_note = " (outside the workspace: read-only)" if ws.read_only else ""
+        return "\n".join(
+            [
+                "<environment>",
+                f"Current directory: {ws.cwd}{cwd_note}",
+                f"Contents of the current directory: {_directory_listing(ws.cwd)}",
+                f"Date: {date.today().isoformat()}",
+                "</environment>",
+            ]
+        )
+
+    def _append_environment_note(self, messages: list[dict[str, Any]]) -> None:
+        """Attach :meth:`_environment_note` to the latest user message.
+
+        For this request only — never persisted, so a replay of the history
+        is byte-identical to what earlier requests sent and the next turn
+        re-prefills only from the previous turn's user message on.
+        """
+        for i in range(len(messages) - 1, -1, -1):
+            message = messages[i]
+            if message.get("role") != "user":
+                continue
+            note = self._environment_note()
+            content = message.get("content")
+            if isinstance(content, list):
+                content = [*content, {"type": "text", "text": note}]
+            elif isinstance(content, str) and content:
+                content = f"{content}\n\n{note}"
+            else:
+                content = note
+            messages[i] = {**message, "content": content}
+            return
 
     def _restore_cwd(self, chat: Chat) -> None:
         """Resume the directory this chat was in at the end of its last turn."""

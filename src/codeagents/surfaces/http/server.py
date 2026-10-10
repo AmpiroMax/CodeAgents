@@ -97,6 +97,13 @@ _LAZY_LOCK = threading.RLock()
 # preflight, and DNS rebinding makes a hostile page same-origin with
 # 127.0.0.1. The agent behind this API can write files and run commands.
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+# Bind addresses that are not a name clients can use in ``Host``.
+_WILDCARD_HOSTS = frozenset({"0.0.0.0", "::", "[::]"})
+# Who may frame the web UI (``/ui/``): the GUI itself and VS Code webviews
+# (desktop: vscode-webview:// inside vscode-file://; web: *.vscode-cdn.net).
+GUI_FRAME_ANCESTORS = (
+    "frame-ancestors 'self' vscode-webview: vscode-file: https://*.vscode-cdn.net"
+)
 _SIMPLE_BODY_TYPES = frozenset(
     {"text/plain", "application/x-www-form-urlencoded", "multipart/form-data"}
 )
@@ -213,6 +220,9 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Content-Type-Options", "nosniff")
+        # No clickjacking: only our own pages and the VS Code webview (the
+        # extension's session panel iframes the GUI) may frame the GUI.
+        self.send_header("Content-Security-Policy", GUI_FRAME_ANCESTORS)
         self.end_headers()
         self.wfile.write(data)
         self._log_request("GET", {}, 200, started)
@@ -238,6 +248,15 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.NO_CONTENT)
         self.end_headers()
 
+    def _trusted_hosts(self) -> frozenset[str]:
+        """Names this server may be addressed by: loopback, the bound address
+        (unless it is a wildcard) and ``CODEAGENTS_ALLOWED_HOSTS``."""
+        hosts = set(_LOOPBACK_HOSTS) | _extra_allowed_hosts()
+        bound = str(self.server.server_address[0]).strip().lower()
+        if bound and bound not in _WILDCARD_HOSTS:
+            hosts.add(f"[{bound}]" if ":" in bound else bound)
+        return frozenset(hosts)
+
     def _origin_allowed(self, origin: str) -> bool:
         if origin in self.allowed_cors_origins:
             return True
@@ -246,24 +265,30 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             port = parts.port
         except ValueError:
             return False
+        if parts.scheme not in ("http", "https"):
+            return False
+        host = _host_only(parts.netloc)
+        if host in _LOOPBACK_HOSTS and port == self.server.server_address[1]:
+            return True
+        # Same origin through a forwarded port (VS Code Remote-SSH
+        # ``asExternalUri`` serves us as localhost:<other port>): the page's
+        # origin is exactly the Host it talks to. Host was already checked
+        # against the trusted names, so DNS rebinding stays refused.
+        request_host = (self.headers.get("Host") or "").strip().lower()
         return (
-            parts.scheme in ("http", "https")
-            and _host_only(parts.netloc) in _LOOPBACK_HOSTS
-            and port == self.server.server_address[1]
+            bool(request_host)
+            and parts.netloc.lower() == request_host
+            and host in self._trusted_hosts()
         )
 
     def _reject_untrusted_request(self) -> bool:
         """Refuse cross-site / rebinding requests; True when a response was sent."""
         self._req_started = getattr(self, "_req_started", time.perf_counter())
         self._payload = {}
-        bound = str(self.server.server_address[0])
         host = _host_only(self.headers.get("Host", ""))
-        if (
-            bound in _LOOPBACK_HOSTS
-            and host
-            and host not in _LOOPBACK_HOSTS
-            and host not in _extra_allowed_hosts()
-        ):
+        # Checked whatever the bind address: on 0.0.0.0 a rebinding page is
+        # just as able to reach the API through localhost.
+        if host and host not in self._trusted_hosts():
             self._respond_error(HTTPStatus.FORBIDDEN, "host_not_allowed")
             return True
         origin = self.headers.get("Origin")
@@ -738,11 +763,12 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
     # ── audio: attachments, transcription, capabilities ───────────────
 
     def _post_chat_attachments(self, chat_id: str) -> None:
+        # First, so the 400/404 below don't log the whole recording.
+        payload = self._payload
+        content = _take_base64(payload)
         validate_chat_id(chat_id)
         if not self.chat_store.exists(chat_id):
             raise ChatNotFoundError(chat_id)
-        payload = self._payload
-        content = _take_base64(payload)
         filename, mime = payload.get("filename"), payload.get("mime")
         if filename is not None and not isinstance(filename, str):
             raise ValueError("filename must be a string")
@@ -1138,12 +1164,21 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
                 self._log_request("POST", payload, 200, started)
                 return
             if self.path == "/chat/upload":
+                raw_b64 = _take_base64(payload)
                 filename = _require_str(payload, "filename")
-                raw_b64 = payload.get("content_base64")
                 if not isinstance(raw_b64, str):
                     raise ValueError("content_base64 must be a string")
                 sub = str(payload.get("subdir", "uploads"))
-                ws = self.agent.workspace.root
+                chat_id = payload.get("chat_id")
+                if chat_id is not None and not isinstance(chat_id, str):
+                    raise ValueError("chat_id must be a string")
+                # With a chat id the file lands where that chat's runs work
+                # (its project's root), not in the server's pinned workspace.
+                ws = (
+                    self._runs().workspace_for_chat(chat_id)
+                    if chat_id
+                    else self.agent.workspace.root
+                )
                 out = save_chat_base64_upload(
                     ws,
                     filename=filename,
@@ -1502,6 +1537,11 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         *,
         error: str | None = None,
     ) -> None:
+        raw = payload.get("content_base64") if isinstance(payload, dict) else None
+        if isinstance(raw, str) and not raw.startswith("<"):
+            # Never log an uploaded file (base64 has no "<"; a stub from
+            # _take_base64 does), whichever path logs the request.
+            payload = {**payload, "content_base64": f"<{len(raw)} chars>"}
         self.request_logger.record(
             ServiceRequestLogEntry(
                 service="codeagents-api",
@@ -1650,6 +1690,11 @@ def serve(
         print(f"Warning: background indexer did not start: {exc}")
     server = ReusableThreadingHTTPServer((host, port), Handler)
     print(f"CodeAgents API listening on http://{host}:{port}")
+    if host.strip().lower() in _WILDCARD_HOSTS:
+        print(
+            "Note: requests are accepted only for Host localhost/127.0.0.1/[::1]; add the "
+            "LAN names or IPs clients use to CODEAGENTS_ALLOWED_HOSTS (comma-separated)."
+        )
     print(f"Workspace: {agent.workspace.root}")
     if gui_path is not None:
         print(f"Web UI: http://{host}:{port}/ui/")

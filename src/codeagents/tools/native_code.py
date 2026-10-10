@@ -588,7 +588,8 @@ def register_code_tools(
                 "Send a message to another session of this project. It lands in that "
                 "session's inbox and is shown to its agent as a user message at the start "
                 "of its next run. start=true also starts that run right away when the "
-                "session is idle. Params: chat_id (required), message (required), start=false."
+                "session is idle and its mode allows no more than yours. Params: chat_id "
+                "(required), message (required), start=false."
             ),
             params=(
                 ParamSpec(name="chat_id", description="Target session id (from list_sessions)."),

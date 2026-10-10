@@ -47,12 +47,18 @@ def submit_confirmation(
 ) -> bool:
     """Deliver a decision for a pending tool confirmation.
 
-    Returns ``True`` if a waiter was registered for ``decision_id``.
+    Returns ``True`` if the decision was delivered to a waiter. Never
+    blocks: a decision that was already answered (e.g. by another window,
+    or by a cancel racing the approval prompt) is ignored and ``False``
+    returned — the waiter may be the calling thread itself.
     """
     q = _PENDING_DECISIONS.get(decision_id)
     if q is None:
         return False
-    q.put(ConfirmationDecision(approved=approved, remember=remember))
+    try:
+        q.put_nowait(ConfirmationDecision(approved=approved, remember=remember))
+    except queue.Full:
+        return False
     return True
 
 

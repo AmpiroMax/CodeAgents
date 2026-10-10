@@ -137,3 +137,89 @@ def test_rejects_dns_rebinding_host_and_simple_csrf_bodies(tmp_path: Path) -> No
     finally:
         server.shutdown()
         server.server_close()
+
+
+def _start_light_server(tmp_path: Path, bind: str) -> ReusableThreadingHTTPServer:
+    from types import SimpleNamespace
+
+    from codeagents.core.workspace import Workspace
+
+    class H(AgentRequestHandler):
+        pass
+
+    H.agent = SimpleNamespace(workspace=Workspace.from_path(tmp_path))  # type: ignore[assignment]
+    H.chat_store = ChatStore(root=tmp_path / "chats")
+    H.request_logger = ServiceRequestLogger(tmp_path / "requests.jsonl")
+    H.allowed_cors_origins = frozenset()
+    server = ReusableThreadingHTTPServer((bind, 0), H)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def _status(
+    port: int, method: str, path: str, headers: dict[str, str], body: str | None = None
+) -> int:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+    for key, value in headers.items():
+        conn.putheader(key, value)
+    data = body.encode() if body is not None else None
+    if data is not None:
+        conn.putheader("Content-Length", str(len(data)))
+    conn.endheaders(data)
+    resp = conn.getresponse()
+    resp.read()
+    conn.close()
+    return resp.status
+
+
+def test_same_origin_through_a_forwarded_port_is_allowed(tmp_path: Path) -> None:
+    # VS Code Remote-SSH asExternalUri: the GUI iframe is served (and talks
+    # to us) as http://localhost:<forwarded port>, not our own port.
+    server = _start_light_server(tmp_path, "127.0.0.1")
+    try:
+        port = server.server_address[1]
+        fwd = port + 7
+        body = json.dumps({"title": "t"})
+
+        def post(host: str, origin: str) -> int:
+            headers = {"Host": host, "Origin": origin, "Content-Type": "application/json"}
+            return _status(port, "POST", "/chats", headers, body)
+
+        assert post(f"localhost:{fwd}", f"http://localhost:{fwd}") == 200
+        assert post(f"127.0.0.1:{fwd}", f"http://127.0.0.1:{fwd}") == 200
+        # Still refused: another local port's page, foreign or rebinding origins.
+        assert post(f"localhost:{fwd}", f"http://localhost:{fwd + 1}") == 403
+        assert post(f"localhost:{fwd}", "https://evil.example") == 403
+        assert post(f"evil.example:{port}", f"http://evil.example:{port}") == 403
+        assert post(f"localhost:{fwd}", f"ftp://localhost:{fwd}") == 403
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_wildcard_bind_still_refuses_rebinding_hosts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CODEAGENTS_ALLOWED_HOSTS", raising=False)
+    server = _start_light_server(tmp_path, "0.0.0.0")
+    try:
+        port = server.server_address[1]
+        assert _status(port, "GET", "/chats", {"Host": f"evil.example:{port}"}) == 403
+        assert _status(port, "GET", "/chats", {"Host": f"192.168.1.5:{port}"}) == 403
+        assert _status(port, "GET", "/chats", {"Host": f"127.0.0.1:{port}"}) == 200
+        assert _status(port, "GET", "/chats", {"Host": f"localhost:{port}"}) == 200
+
+        # LAN access is opt-in, and then the GUI's same-origin POSTs work.
+        monkeypatch.setenv("CODEAGENTS_ALLOWED_HOSTS", "192.168.1.5")
+        lan = {
+            "Host": f"192.168.1.5:{port}",
+            "Origin": f"http://192.168.1.5:{port}",
+            "Content-Type": "application/json",
+        }
+        assert _status(port, "GET", "/chats", {"Host": f"192.168.1.5:{port}"}) == 200
+        assert _status(port, "POST", "/chats", lan, json.dumps({"title": "t"})) == 200
+        assert _status(port, "GET", "/chats", {"Host": f"evil.example:{port}"}) == 403
+    finally:
+        server.shutdown()
+        server.server_close()
