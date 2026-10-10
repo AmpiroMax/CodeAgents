@@ -389,6 +389,7 @@ export async function confirmTool(
   decisionId: string,
   approved: boolean,
   remember: boolean,
+  rememberPattern?: string | null,
 ): Promise<void> {
   const r = await fetch(`${base}/chat/confirm`, {
     method: "POST",
@@ -397,6 +398,7 @@ export async function confirmTool(
       decision_id: decisionId,
       approved,
       remember,
+      ...(remember && rememberPattern ? { remember_pattern: rememberPattern } : {}),
     }),
   });
   if (!r.ok) {

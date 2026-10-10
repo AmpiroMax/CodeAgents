@@ -14,7 +14,7 @@ import { NewsFeed } from "./components/NewsFeed";
 import { ModeStyles } from "./components/ModeStyles";
 import { EmptyState } from "./components/EmptyState";
 import { buildPaletteCommands } from "./components/paletteMenus";
-import { PermissionDialog } from "./components/PermissionDialog";
+import { PermissionDialog, type RememberChoice } from "./components/PermissionDialog";
 import { PlanBanner } from "./components/PlanBanner";
 import { PlanDismissConfirm } from "./components/PlanDismissConfirm";
 import { PlanViewer } from "./components/PlanViewer";
@@ -737,14 +737,14 @@ function AppInner() {
   }, [api, setErrorFor]);
 
   const answerTool = useCallback(
-    async (decisionId: string, approved: boolean) => {
+    async (decisionId: string, approved: boolean, remember?: RememberChoice) => {
       const chatId = activeChatRef.current;
       if (!chatId) return;
       // Optimistic: the card goes back to "running" and receives the
       // result (or the rejection) from the stream.
       store.resolvePending(chatId, decisionId, true);
       try {
-        await api.confirmTool(decisionId, approved, false);
+        await api.confirmTool(decisionId, approved, remember?.remember ?? false, remember?.pattern);
       } catch (e) {
         setErrorFor(chatId, `Couldn't deliver the decision: ${errorText(e)}`);
       }
@@ -1179,7 +1179,7 @@ function AppInner() {
       {permissionVisible && pendingTool ? (
         <PermissionDialog
           chatTitle={title}
-          onApprove={() => answerTool(pendingTool.decision_id, true)}
+          onApprove={(choice) => answerTool(pendingTool.decision_id, true, choice)}
           onLater={() => setDismissedDecision(pendingTool.decision_id)}
           onReject={() => answerTool(pendingTool.decision_id, false)}
           pending={pendingTool}

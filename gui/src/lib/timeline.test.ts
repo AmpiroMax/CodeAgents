@@ -5,6 +5,7 @@ import {
   blockPreview,
   contextUsageFromRow,
   extractDiffSummary,
+  pendingToolFromItem,
   summarizeToolArgs,
   wireMessagesToTimeline,
 } from "./timeline";
@@ -387,6 +388,29 @@ describe("tool_pending", () => {
     );
     expect(items).toHaveLength(1);
     expect(items[0]).toMatchObject({ kind: "tool", status: "pending", decisionId: "d1", warning: "w" });
+  });
+
+  it("keeps the server's remember offer for the permission dialog", () => {
+    let items = appendStreamRow([], { type: "tool_call", name: "bash", arguments: '{"command":"ls"}' }, 1);
+    items = appendStreamRow(
+      items,
+      {
+        type: "tool_pending",
+        name: "bash",
+        arguments: '{"command":"ls"}',
+        decision_id: "d3",
+        remember_supported: true,
+        remember_pattern: "ls *",
+      },
+      2,
+    );
+    expect(pendingToolFromItem(items[0]!)).toMatchObject({
+      decision_id: "d3",
+      remember_supported: true,
+      remember_pattern: "ls *",
+    });
+    const plain = appendStreamRow([], { type: "tool_pending", name: "x", arguments: "{}", decision_id: "d4" }, 1);
+    expect(pendingToolFromItem(plain[0]!)).toMatchObject({ remember_supported: false, remember_pattern: null });
   });
 
   it("adds a standalone pending card when no call was announced", () => {
