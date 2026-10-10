@@ -4,6 +4,7 @@
  */
 import * as http from "http";
 import * as https from "https";
+import { authHeaders, readApiToken } from "./auth";
 import { NdjsonReader, NdjsonParseError } from "./ndjson";
 
 // ── Data shapes (contract) ──────────────────────────────────────────────
@@ -264,7 +265,9 @@ export interface StreamHandle {
 export class CodeAgentsClient {
     constructor(
         private readonly getBaseUrl: () => string,
-        private readonly defaultTimeoutMs = 15_000
+        private readonly defaultTimeoutMs = 15_000,
+        /** API token for every request (`~/.codeagents/api_token`, see auth.ts). */
+        private readonly getToken: () => string | undefined = () => readApiToken()
     ) {}
 
     get baseUrl(): string {
@@ -394,7 +397,10 @@ export class CodeAgentsClient {
     ): Promise<T> {
         const url = this.url(apiPath);
         const data = payload === undefined ? undefined : Buffer.from(JSON.stringify(payload), "utf8");
-        const headers: Record<string, string | number> = { Accept: "application/json" };
+        const headers: Record<string, string | number> = {
+            Accept: "application/json",
+            ...authHeaders(this.getToken()),
+        };
         if (data) {
             headers["Content-Type"] = "application/json";
             headers["Content-Length"] = data.length;
@@ -451,7 +457,7 @@ export class CodeAgentsClient {
         };
         const req = transport(url).request(
             url,
-            { method: "GET", headers: { Accept: "application/x-ndjson" } },
+            { method: "GET", headers: { Accept: "application/x-ndjson", ...authHeaders(this.getToken()) } },
             (res) => {
                 const status = res.statusCode ?? 0;
                 if (status !== 200) {
