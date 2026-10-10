@@ -109,7 +109,13 @@ Single sources of truth:
 * **MCP server registry** —
   [`registry/mcp.toml`](../registry/mcp.toml) (was inside ``config/tools.toml``).
 * **Default permission policy** —
-  [`registry/permissions.toml`](../registry/permissions.toml).
+  [`registry/permissions.toml`](../registry/permissions.toml): approvals for
+  writes and bash, the `[network]` policy for the web tools
+  (`always` | `ask` | `never`, `allow_domains`, SSRF guard in
+  `tools/netguard.py`) and the `[sandbox]` for agent bash (macOS
+  `sandbox-exec`, writes only in the workspace, temp dirs and package
+  caches; `tools/sandbox.py`). Remembered approvals are per exact command or
+  user-approved pattern (`core/command_policy.py`).
 
 ## Components
 

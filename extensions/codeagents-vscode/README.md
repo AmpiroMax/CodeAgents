@@ -88,6 +88,13 @@ You can start the backend in either of two ways:
 `.vscode/settings.json` can't set them. Starting the backend is also disabled
 in untrusted workspaces.
 
+**API token.** The backend wants a token on every endpoint except `/health`
+and `/ui/`. The extension reads it from `~/.codeagents/api_token` (written by
+the backend on first start) or from `CODEAGENTS_API_TOKEN` /
+`CODEAGENTS_API_TOKEN_FILE` in VS Code's environment; the embedded GUI gets it
+from the backend itself. A backend on another machine needs the same token in
+one of those places.
+
 **Proxies.** Requests to `127.0.0.1` or `localhost` go direct; VS Code doesn't
 proxy loopback. When the extension starts the backend itself, it adds
 loopback hosts to the backend's `NO_PROXY`.
