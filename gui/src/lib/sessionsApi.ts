@@ -8,6 +8,7 @@
  * tests and for ``npm run dev`` without a backend.
  */
 import { confirmTool as confirmToolHttp, uploadBase64, type WireChat } from "./api";
+import { withTokenParam } from "./auth";
 import type { Attachment, AudioModelsResult } from "./audio";
 import {
   normalizeAudioModels,
@@ -428,7 +429,8 @@ export function createHttpSessionsApi(base: string): SessionsApi {
     },
     attachmentUrl(chatId, attachmentId, opts = {}) {
       const url = `${b}/chats/${enc(chatId)}/attachments/${enc(attachmentId)}`;
-      return opts.wav ? `${url}?format=wav` : url;
+      // <audio src> cannot send the Authorization header.
+      return withTokenParam(opts.wav ? `${url}?format=wav` : url);
     },
     async transcribe(body) {
       const r = await fetch(`${b}/audio/transcribe`, {
