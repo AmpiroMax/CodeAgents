@@ -83,19 +83,33 @@ export async function createChat(
   return j.chat;
 }
 
+/** Body of the legacy ``POST /chat/upload``. With ``chat_id`` the file
+ *  lands in that chat's project (``<root>/.codeagents/uploads/``); without
+ *  it, in the server's pinned workspace. */
+export function uploadRequestBody(
+  filename: string,
+  contentBase64: string,
+  chatId?: string,
+): Record<string, string> {
+  return {
+    filename,
+    content_base64: contentBase64,
+    subdir: "uploads",
+    ...(chatId ? { chat_id: chatId } : {}),
+  };
+}
+
+/** Save a file for the agent; returns the path relative to the workspace. */
 export async function uploadBase64(
   base: string,
   filename: string,
   contentBase64: string,
+  chatId?: string,
 ): Promise<string> {
   const r = await fetch(`${base}/chat/upload`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      filename,
-      content_base64: contentBase64,
-      subdir: "uploads",
-    }),
+    body: JSON.stringify(uploadRequestBody(filename, contentBase64, chatId)),
   });
   if (!r.ok) {
     throw new Error(await r.text());

@@ -3,7 +3,7 @@ import type { WireChat } from "../lib/api";
 import { followChat } from "../lib/chatSubscription";
 import type { ChatRunState } from "../lib/runState";
 import type { ConnectionState, RunStore } from "../lib/runStore";
-import type { RunEvent, SessionsApi } from "../lib/sessionsApi";
+import { isChatNotFound, type RunEvent, type SessionsApi } from "../lib/sessionsApi";
 
 export type SessionStreamHandlers = {
   /** Every applied-or-not event of the followed chat (keyed by chat id). */
@@ -12,6 +12,9 @@ export type SessionStreamHandlers = {
   onSettled?: (chatId: string, chat: WireChat | null, run: ChatRunState) => void;
   /** Nothing is running in the followed chat (corrects stale statuses). */
   onIdle?: (chatId: string) => void;
+  /** ``GET /chats/{id}`` (or its event stream) answered 404: the chat was
+   *  deleted, e.g. in another window (deletes are not broadcast). */
+  onChatMissing?: (chatId: string) => void;
 };
 
 type LoopEntry = {
@@ -74,6 +77,7 @@ export function useSessionStream(
         onEvent: (cid, ev) => handlersRef.current.onEvent?.(cid, ev),
         onSettled: (cid, chat, run) => handlersRef.current.onSettled?.(cid, chat, run),
         onIdle: (cid) => handlersRef.current.onIdle?.(cid),
+        onMissing: (cid) => handlersRef.current.onChatMissing?.(cid),
       }).finally(() => {
         entry.active = false;
         if (entry.rewake && loopRef.current === entry && !controller.signal.aborted) {
@@ -93,6 +97,7 @@ export function useSessionStream(
         store.setChat(id, await api.loadChat(id), token);
       } catch (e) {
         store.setChatError(id, e instanceof Error ? e.message : String(e));
+        if (isChatNotFound(e)) handlersRef.current.onChatMissing?.(id);
       }
     },
     [api, store],

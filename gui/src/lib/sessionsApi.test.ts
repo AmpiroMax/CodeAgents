@@ -3,10 +3,12 @@ import {
   ApiError,
   BusyError,
   createHttpSessionsApi,
+  isChatNotFound,
   normalizeProject,
   normalizeSummary,
   parseSessionsEvent,
 } from "./sessionsApi";
+import { MockSessionsApi } from "./sessionsMock";
 
 function ndjson(rows: unknown[]): Response {
   const body = rows.map((r) => JSON.stringify(r)).join("\n") + "\n";
@@ -128,6 +130,34 @@ describe("HTTP client", () => {
     expect((await api.listUnassignedChats()).map((c) => c.id)).toEqual(["x"]);
     expect(fetchMock.mock.calls[0]![0]).toBe("/chats?project_id=none");
     await expect(api.createProject("/nope")).rejects.toThrow("root does not exist");
+  });
+});
+
+describe("HTTP client — deleted chats", () => {
+  it("keeps the 404 of GET /chats/{id} and of its event stream recognisable", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation(async () => new Response(JSON.stringify({ error: "chat_not_found" }), { status: 404 })),
+    );
+    const api = createHttpSessionsApi("");
+    const load = await api.loadChat("gone").catch((e: unknown) => e);
+    expect(load).toBeInstanceOf(ApiError);
+    expect(isChatNotFound(load)).toBe(true);
+    expect((load as ApiError).message).toBe("chat_not_found");
+    const stream = (async () => {
+      for await (const ev of api.events("gone", 0, new AbortController().signal)) void ev;
+    })().catch((e: unknown) => e);
+    expect(isChatNotFound(await stream)).toBe(true);
+    expect(isChatNotFound(new Error("chat_not_found"))).toBe(false);
+    expect(isChatNotFound(new ApiError(500, "", "boom"))).toBe(false);
+  });
+
+  it("reports chats deleted in the mock as not found too", async () => {
+    const mock = new MockSessionsApi();
+    const project = await mock.createProject("/p");
+    const id = (await mock.createChat(project.id)).id;
+    await mock.deleteChat(id);
+    expect(isChatNotFound(await mock.loadChat(id).catch((e: unknown) => e))).toBe(true);
   });
 });
 

@@ -35,7 +35,6 @@ import { useShortcuts } from "./hooks/useShortcuts";
 import { probeAudioDuration, useVoiceRecorder, type RecordedClip } from "./hooks/useVoiceRecorder";
 import {
   appendDictation,
-  audioMimeOf,
   blobToDataUrl,
   isCapturing,
   transcribeErrorMessage,
@@ -48,7 +47,6 @@ import {
   listResearchReports,
   refreshIndex,
   rejectPlan,
-  uploadBase64,
   type Plan,
   type ResearchReport,
 } from "./lib/api";
@@ -61,6 +59,7 @@ import {
   type ChatRunState,
 } from "./lib/runState";
 import { RunStore } from "./lib/runStore";
+import { submitMessage } from "./lib/sendMessage";
 import {
   ApiError,
   BusyError,
@@ -91,19 +90,6 @@ const PLAN_TOOLS = new Set(["create_plan", "patch_plan", "mark_step"]);
 const PLACEHOLDER_TITLES = new Set(["", "New chat", "Untitled chat"]);
 
 type DialogState = ChatDialog | null;
-
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result ?? "");
-      const comma = result.indexOf(",");
-      resolve(comma >= 0 ? result.slice(comma + 1) : result);
-    };
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(file);
-  });
-}
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -220,6 +206,7 @@ function AppInner() {
     createChat,
     renameChat,
     deleteChat,
+    dropChat,
     renameProject,
     deleteProject,
   } = projects;
@@ -242,7 +229,16 @@ function AppInner() {
     [refreshGroup],
   );
 
-  const { run, chat, chatError, connection, wake } = useSessionStream(api, store, activeChatId, {
+  // Set below, once ``startDraft`` exists.
+  const chatMissingRef = useRef<(chatId: string) => void>(() => undefined);
+  const {
+    run,
+    chat,
+    chatError,
+    connection,
+    wake,
+    reload: reloadActiveChat,
+  } = useSessionStream(api, store, activeChatId, {
     onEvent: (chatId: string, ev: RunEvent) => {
       if (
         chatId === activeChatRef.current &&
@@ -281,6 +277,7 @@ function AppInner() {
         patchChat(chatId, { status: "idle" });
       }
     },
+    onChatMissing: (chatId: string) => chatMissingRef.current(chatId),
   });
 
   const onSessionsEvent = useCallback(
@@ -498,51 +495,33 @@ function AppInner() {
       setErrorFor(key, null);
       let chatId = activeChatId;
       try {
-        const saved: string[] = [];
-        for (const file of attach) {
-          saved.push(mock ? file.name : await uploadBase64(base, file.name, await fileToBase64(file)));
-        }
-        const fullText = saved.length
-          ? `${trimmed}\n\nAttached files:\n${saved.map((p) => `- ${p}`).join("\n")}`.trim()
-          : trimmed;
-        if (!chatId) {
-          const projectId = draftProjectId;
-          if (!projectId) throw new Error("Create a project first (New project in the sidebar).");
-          const created = await createChat(projectId, {
-            title: "New chat",
-            mode: sendMode,
-            ...(sendModel ? { model: sendModel } : {}),
-          });
-          chatId = created.id;
-          pendingTitles.current.set(chatId, {
-            prompt: trimmed || fullText || "Voice message",
-            model: sendModel,
-          });
-          setModeByKey((cur) => ({ ...cur, [created.id]: sendMode }));
-          if (sendModel) setModelByKey((cur) => ({ ...cur, [created.id]: sendModel }));
-          setActiveChatId(created.id);
-        }
-        // Recordings belong to the chat, so they are uploaded once it exists.
-        const attachmentIds: string[] = [];
-        for (const clip of clips) {
-          const mime = audioMimeOf(clip.file);
-          try {
-            const att = await api.uploadAttachment(chatId, {
-              content_base64: await blobToDataUrl(clip.file, mime),
-              filename: clip.file.name,
-              mime,
-            });
-            attachmentIds.push(att.attachment_id);
-          } catch (e) {
-            throw new Error(`Couldn't attach ${clip.file.name}: ${errorText(e)}`);
-          }
-        }
-        await api.sendMessage(chatId, {
-          text: fullText,
-          mode: sendMode,
-          ...(sendModel ? { model: sendModel } : {}),
-          ...(attachmentIds.length ? { attachments: attachmentIds } : {}),
-        });
+        // The chat is created first: files and recordings belong to it (and
+        // files must land in its project, not the server's workspace).
+        const sent = await submitMessage(
+          {
+            api,
+            createChat: async () => {
+              const projectId = draftProjectId;
+              if (!projectId) throw new Error("Create a project first (New project in the sidebar).");
+              const created = await createChat(projectId, {
+                title: "New chat",
+                mode: sendMode,
+                ...(sendModel ? { model: sendModel } : {}),
+              });
+              chatId = created.id;
+              pendingTitles.current.set(created.id, {
+                prompt: trimmed || attach.map((f) => f.name).join(", ") || "Voice message",
+                model: sendModel,
+              });
+              setModeByKey((cur) => ({ ...cur, [created.id]: sendMode }));
+              if (sendModel) setModelByKey((cur) => ({ ...cur, [created.id]: sendModel }));
+              setActiveChatId(created.id);
+              return created.id;
+            },
+          },
+          { chatId, text: trimmed, files: attach, clips, mode: sendMode, model: sendModel },
+        );
+        chatId = sent.chatId;
         patchChat(chatId, {
           status: "running",
           mode: sendMode,
@@ -563,12 +542,10 @@ function AppInner() {
     [
       activeChatId,
       api,
-      base,
       createChat,
       draftKey,
       draftProjectId,
       files,
-      mock,
       mode,
       model,
       patchChat,
@@ -797,6 +774,45 @@ function AppInner() {
     },
     [startDraft, store],
   );
+  // ``DELETE /chats/{id}`` is not broadcast, so a chat deleted in another
+  // window shows up here as a 404: drop it from the list and close it.
+  chatMissingRef.current = (chatId: string) => {
+    const hit = findChat(dataRef.current, chatId);
+    dropChat(chatId);
+    onChatDeleted(chatId, hit?.chat.project_id ?? draftProjectId);
+  };
+
+  // …and re-list the open project's chats whenever the window comes back
+  // (cheap; throttled). If the open chat vanished from the list, confirm
+  // with ``GET /chats/{id}`` — its 404 closes it.
+  const focusRefresh = useRef({ at: 0, groupKey: "", chatId: "" });
+  const reloadActiveRef = useRef(reloadActiveChat);
+  reloadActiveRef.current = reloadActiveChat;
+  focusRefresh.current.groupKey =
+    (activeHit ? activeHit.groupKey : activeChatId ? null : draftProjectId) ?? "";
+  focusRefresh.current.chatId = activeHit ? activeHit.chat.id : "";
+  useEffect(() => {
+    const onFocus = () => {
+      if (document.visibilityState === "hidden") return;
+      const cur = focusRefresh.current;
+      const now = Date.now();
+      if (!cur.groupKey || now - cur.at < 2000) return;
+      cur.at = now;
+      const { groupKey, chatId } = cur;
+      void refreshGroup(groupKey).then((list) => {
+        if (list && chatId && activeChatRef.current === chatId && !list.some((c) => c.id === chatId)) {
+          void reloadActiveRef.current();
+        }
+      });
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onFocus);
+    };
+  }, [refreshGroup]);
+
   const onProjectDeleted = useCallback((projectId: string) => {
     setDraftProjectId((cur) => (cur === projectId ? null : cur));
   }, []);

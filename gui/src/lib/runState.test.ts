@@ -113,6 +113,77 @@ describe("applyRunEvent — seq bookkeeping", () => {
   });
 });
 
+describe("applyRunEvent — server restart (seq starts again at 0)", () => {
+  /** A tab that followed one run to seq 40 on the old server process. */
+  function afterOldRun(): ChatRunState {
+    const events: RunEvent[] = [{ type: "run_start", seq: 1, run_id: "r_old", user_text: "hi" }];
+    for (let i = 2; i < 40; i += 1) events.push({ type: "delta", seq: i, run_id: "r_old", content: "x" });
+    events.push({ type: "run_end", seq: 40, run_id: "r_old", status: "completed" });
+    return settleRun(feed(initialRunState("c1"), events));
+  }
+
+  it("follows the new server's run although its seq is below the cursor (repro r4)", () => {
+    let s = afterOldRun();
+    expect(s.lastSeq).toBe(40);
+    // The client reconnects with after=40; the restarted server sees a stale
+    // cursor and replays the new run from seq 1.
+    s = feed(s, [
+      { seq: 1, run_id: "r_new", type: "run_start", user_text: "please run tests" },
+      { seq: 2, run_id: "r_new", type: "model_info", model: "m" },
+      { seq: 3, run_id: "r_new", type: "delta", content: "Running tests" },
+      {
+        seq: 4,
+        run_id: "r_new",
+        type: "tool_pending",
+        decision_id: "d1",
+        name: "bash",
+        arguments: '{"command":"pytest"}',
+      },
+    ]);
+    expect(s.runId).toBe("r_new");
+    expect(s.lastSeq).toBe(4);
+    expect(s.userText).toBe("please run tests");
+    expect(isRunActive(s)).toBe(true); // Stop button
+    expect(pendingToolOf(s)?.decision_id).toBe("d1"); // approval card
+    const live = s.items.find((i) => i.kind === "assistant-live");
+    expect(live && live.kind === "assistant-live" ? live.content : "").toBe("Running tests");
+  });
+
+  it("rewinds the cursor to an unseen run's event even without its run_start", () => {
+    const s = applyRunEvent(afterOldRun(), { type: "delta", seq: 3, run_id: "r_new", content: "y" });
+    expect(s.runId).toBe("r_new");
+    expect(s.lastSeq).toBe(3);
+    expect(isRunActive(s)).toBe(true);
+  });
+
+  it("idle carries the server's latest seq and rewinds a stale cursor", () => {
+    let s = applyRunEvent(afterOldRun(), { type: "idle", seq: 0 });
+    expect(s.lastSeq).toBe(0);
+    expect(s.runId).toBe("r_old"); // nothing else changes
+    // The next run on the new server starts at seq 1 and is applied normally.
+    s = feed(s, [start(1, "r_new", "next"), { type: "delta", seq: 2, run_id: "r_new", content: "ok" }]);
+    expect(s.runId).toBe("r_new");
+    expect(s.lastSeq).toBe(2);
+    expect(isRunActive(s)).toBe(true);
+  });
+
+  it("still drops replays of the current run and of runs it has seen before", () => {
+    let s = feed(initialRunState("c1"), [
+      start(1, "r1"),
+      { type: "run_end", seq: 2, run_id: "r1", status: "completed" },
+      start(3, "r2"),
+      { type: "delta", seq: 4, run_id: "r2", content: "a" },
+    ]);
+    const before = s;
+    s = applyRunEvent(s, { type: "delta", seq: 4, run_id: "r2", content: "a" });
+    expect(s).toBe(before);
+    s = applyRunEvent(s, { type: "run_end", seq: 2, run_id: "r1", status: "completed" });
+    expect(s).toBe(before);
+    s = applyRunEvent(s, { type: "idle", seq: 4 });
+    expect(s).toBe(before);
+  });
+});
+
 describe("applyRunEvent — run_end", () => {
   it("settles running/pending tools and freezes the run", () => {
     const s = feed(initialRunState("c1"), [

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef } from "react";
-import { parseHostMessage, postToHost, type EmbedParams, type GuiMessage } from "../lib/embed";
+import { hostMessageFrom, postToHost, type EmbedParams, type GuiMessage } from "../lib/embed";
 
 let readySent = false;
 
@@ -28,9 +28,13 @@ export function useEmbedHost(
     const root = document.documentElement;
     root.dataset.embed = params.embed ?? "";
     const onMessage = (event: MessageEvent) => {
-      // Only our host frame may drive the composer.
-      if (event.source !== window.parent) return;
-      const msg = parseHostMessage(event.data);
+      // Only our host frame (the VS Code webview) may drive the composer.
+      const msg = hostMessageFrom(event, {
+        embedded: params.embed === "vscode",
+        self: window,
+        parent: window.parent,
+        ownOrigin: window.location.origin,
+      });
       if (!msg) return;
       if (msg.type === "insertText") {
         handlersRef.current.onInsertText(msg.text);

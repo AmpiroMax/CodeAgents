@@ -206,7 +206,9 @@ sidebar, the given chat open. Inside an iframe the GUI talks to its host with
 `window.parent.postMessage`:
 
 - GUI → host: `{type: "openFile", path, line?}`, `{type: "ready"}`.
-- Host → GUI: `{type: "insertText", text}` (append to the composer).
+- Host → GUI: `{type: "insertText", text}` (append to the composer). The GUI
+  only accepts host messages in embed mode, from `window.parent`, with a
+  `vscode-webview://…` origin (or its own origin).
 
 ## Backend implementation notes
 

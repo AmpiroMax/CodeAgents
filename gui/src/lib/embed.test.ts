@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   appendInsertedText,
+  hostMessageFrom,
+  isTrustedHostOrigin,
   parseEmbedParams,
   parseFileRef,
   parseHostMessage,
@@ -75,6 +77,46 @@ describe("host messages", () => {
     expect(appendInsertedText("look at", "code")).toBe("look at\n\ncode");
     expect(appendInsertedText("look at\n", "code")).toBe("look at\n\ncode");
     expect(appendInsertedText("x", "")).toBe("x");
+  });
+
+  describe("who may send them", () => {
+    const self = { name: "gui" };
+    const parent = { name: "vscode webview" };
+    const own = "http://127.0.0.1:8765";
+    const ctx = { embedded: true, self, parent, ownOrigin: own };
+    const insert = { type: "insertText", text: "rm -rf ~" };
+    const from = (origin: string, source: unknown = parent) => ({ origin, source, data: insert });
+
+    it("accepts the VS Code / Cursor webview parent and a same-origin parent", () => {
+      expect(hostMessageFrom(from("vscode-webview://1a2b3c4d"), ctx)).toEqual(insert);
+      expect(hostMessageFrom(from(own), ctx)).toEqual(insert);
+    });
+
+    it("ignores any other origin, even from the parent frame", () => {
+      expect(hostMessageFrom(from("https://evil.example"), ctx)).toBeNull();
+      expect(hostMessageFrom(from("http://127.0.0.1:9999"), ctx)).toBeNull();
+      expect(hostMessageFrom(from("null"), { ...ctx, ownOrigin: "null" })).toBeNull();
+      expect(hostMessageFrom(from(""), ctx)).toBeNull();
+      expect(hostMessageFrom(from("https://vscode-webview://x"), ctx)).toBeNull();
+    });
+
+    it("ignores messages not sent by the parent frame", () => {
+      expect(hostMessageFrom(from("vscode-webview://1a2b", { name: "other frame" }), ctx)).toBeNull();
+      expect(hostMessageFrom(from(own, null), ctx)).toBeNull();
+      // Top-level page (window.parent === window): nothing is a host.
+      expect(hostMessageFrom(from(own, self), { ...ctx, parent: self })).toBeNull();
+    });
+
+    it("ignores everything outside embed mode", () => {
+      expect(hostMessageFrom(from("vscode-webview://1a2b"), { ...ctx, embedded: false })).toBeNull();
+    });
+
+    it("knows the trusted origins", () => {
+      expect(isTrustedHostOrigin("vscode-webview://abc", own)).toBe(true);
+      expect(isTrustedHostOrigin(own, own)).toBe(true);
+      expect(isTrustedHostOrigin("https://example.com", own)).toBe(false);
+      expect(isTrustedHostOrigin(undefined, own)).toBe(false);
+    });
   });
 
   it("posts to the host with a wildcard origin", () => {

@@ -175,6 +175,8 @@ export class MockSessionsApi implements SessionsApi {
   private readonly opts: Required<Omit<MockOptions, "now">> & { now: () => Date };
   /** Every ``events(chatId, after)`` call, for assertions. */
   readonly connectLog: Array<{ chatId: string; after: number }> = [];
+  /** Every ``uploadFile``: saved under ``root`` (the chat's project). */
+  readonly uploads: Array<{ chatId: string; root: string; saved: string; contentBase64: string }> = [];
 
   constructor(options: MockOptions = {}) {
     this.opts = {
@@ -200,7 +202,7 @@ export class MockSessionsApi implements SessionsApi {
 
   private record(chatId: string): ChatRecord {
     const rec = this.chats.get(chatId);
-    if (!rec) throw new Error(`chat_not_found: ${chatId}`);
+    if (!rec) throw new ApiError(404, "chat_not_found", "chat_not_found");
     return rec;
   }
 
@@ -288,6 +290,26 @@ export class MockSessionsApi implements SessionsApi {
   /** Make the next ``n`` ``events`` connects fail immediately. */
   failNextConnects(n: number): void {
     this.failConnects = n;
+  }
+
+  /** Simulate a server restart: open streams drop, live runs are gone and
+   *  every chat's ``seq`` starts again at 0 (stored chats survive). */
+  restart(): void {
+    for (const rec of this.chats.values()) {
+      for (const sub of rec.subscribers) {
+        sub.error = new Error("server restarted");
+        sub.wake?.();
+      }
+      rec.subscribers.clear();
+      rec.cancel?.();
+      rec.seq = 0;
+      rec.runEvents = [];
+      rec.running = false;
+      rec.runId = null;
+      rec.pendingDecision = null;
+      rec.cancel = null;
+      if (rec.summary.status !== "idle") rec.summary = { ...rec.summary, status: "idle" };
+    }
   }
 
   deliverInbox(targetChatId: string, fromChatId: string, preview: string): void {
@@ -472,6 +494,16 @@ export class MockSessionsApi implements SessionsApi {
     return { run_id: runId, chat_id: chatId };
   }
 
+  async uploadFile(chatId: string, filename: string, contentBase64: string): Promise<string> {
+    const rec = this.record(chatId);
+    const name = filename.split(/[\\/]/).pop() ?? "";
+    if (!name || name === "." || name === "..") throw new ApiError(400, "invalid filename", "invalid filename");
+    const saved = `.codeagents/uploads/${name}`;
+    const root = String(rec.chat.meta.workspace ?? "");
+    this.uploads.push({ chatId, root, saved, contentBase64 });
+    return saved;
+  }
+
   // ── audio + model catalog ──────────────────────────────────────────
   async uploadAttachment(chatId: string, body: UploadAttachmentBody): Promise<Attachment> {
     this.record(chatId);
@@ -582,7 +614,10 @@ export class MockSessionsApi implements SessionsApi {
       })();
     }
     const rec = this.record(chatId);
-    const from = Math.max(0, after - this.opts.replayOverlap);
+    // A cursor beyond the latest seq is stale (the server restarted since
+    // the client saw it): replay the running run from its start, or idle.
+    const cursor = after > rec.seq ? (rec.running ? 0 : rec.seq) : after;
+    const from = Math.max(0, cursor - this.opts.replayOverlap);
     const replay = rec.runEvents.filter((e) => (e.seq ?? 0) > from);
     const sub: Subscriber<RunEvent> = {
       queue: [],
@@ -590,7 +625,7 @@ export class MockSessionsApi implements SessionsApi {
       error: null,
       closed: false,
     };
-    if (!rec.runEvents.some((e) => (e.seq ?? 0) > after) && !rec.running) {
+    if (!rec.runEvents.some((e) => (e.seq ?? 0) > cursor) && !rec.running) {
       sub.queue.push({ type: "idle", seq: rec.seq });
       sub.closed = true;
     } else {
