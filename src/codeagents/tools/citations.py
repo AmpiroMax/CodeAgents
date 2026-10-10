@@ -819,6 +819,9 @@ def verify_report(
     the metadata check. ``seen_text(key)`` — the source text the model
     read, used only to make number mismatches more actionable.
     """
+    # An empty ledger is still a ledger: its keys are all unknown and
+    # nothing in it was opened.
+    have_ledger = sources is not None
     sources = dict(sources or {})
     alias: dict[str, str] = {}
     for key, src in sources.items():
@@ -827,7 +830,7 @@ def verify_report(
     parsed = parse_report(text, canonical=lambda ident: alias.get(ident, ident))
 
     opened_set: set[str] | None = None
-    if opened is not None or sources:
+    if opened is not None or have_ledger:
         opened_set = set()
         for raw in opened or ():
             ident = identity(str(raw)) or str(raw)
@@ -854,7 +857,7 @@ def verify_report(
 
     # Unknown keys and provenance.
     for ref in parsed.refs:
-        if re.fullmatch(r"S\d+", ref) and sources and ref not in sources:
+        if re.fullmatch(r"S\d+", ref) and have_ledger and ref not in sources:
             add("unknown_key", ref, f"[{ref}] is not a source in the evidence ledger", first_line(ref))
             continue
         if opened_set is not None and ref not in opened_set:
@@ -950,10 +953,18 @@ def verify_report(
         check_numbers = notes is not None
     if check_numbers:
         quotes: dict[str, list[Number]] = {}
+        # Quotes ``note`` could not find in the source text (verified is
+        # False) are no evidence: their numbers only sharpen the hint.
+        flagged: dict[str, list[Number]] = {}
         for row in notes or ():
             key = str(row.get("source_id") or "")
             quote = str(row.get("verbatim_quote") or row.get("quote") or "")
-            quotes.setdefault(key, []).extend(extract_numbers(quote))
+            bucket = flagged if row.get("verified") is False else quotes
+            bucket.setdefault(key, []).extend(extract_numbers(quote))
+        flagged_hint = (
+            "is only in a note whose quote was not found in the text you read - copy the "
+            "exact wording from the source and note it again"
+        )
         for unit in parsed.units:
             numbers = extract_numbers(unit.text, for_report=True)
             if not numbers:
@@ -961,8 +972,17 @@ def verify_report(
             noted = [r for r in unit.refs if quotes.get(r)]
             if not noted:
                 for ref in unit.refs:
-                    add("no_notes", ref, "numbers are cited from this source but none of its "
-                        "notes has a quote - note the supporting quotes first", unit.line)
+                    if flagged.get(ref):
+                        detail = (
+                            "numbers are cited from this source but its notes' quotes were not "
+                            "found in the text you read - copy the exact wording and note it again"
+                        )
+                    else:
+                        detail = (
+                            "numbers are cited from this source but none of its notes has a "
+                            "quote - note the supporting quotes first"
+                        )
+                    add("no_notes", ref, detail, unit.line)
                 continue
             pool = [n for r in noted for n in quotes[r]]
             for number in numbers:
@@ -971,7 +991,9 @@ def verify_report(
                     continue
                 refs = ", ".join(unit.refs)
                 hint = "not in any note for it - correct or remove the number"
-                if seen_text is not None and any(
+                if any(number_supported(number, flagged.get(r, [])) for r in unit.refs):
+                    hint = flagged_hint
+                elif seen_text is not None and any(
                     number_supported(number, extract_numbers(seen_text(r) or "")) for r in noted
                 ):
                     hint = "it is in the text you read but not in your notes - note the quote"
