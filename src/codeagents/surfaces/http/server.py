@@ -763,11 +763,12 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
     # ── audio: attachments, transcription, capabilities ───────────────
 
     def _post_chat_attachments(self, chat_id: str) -> None:
+        # First, so the 400/404 below don't log the whole recording.
+        payload = self._payload
+        content = _take_base64(payload)
         validate_chat_id(chat_id)
         if not self.chat_store.exists(chat_id):
             raise ChatNotFoundError(chat_id)
-        payload = self._payload
-        content = _take_base64(payload)
         filename, mime = payload.get("filename"), payload.get("mime")
         if filename is not None and not isinstance(filename, str):
             raise ValueError("filename must be a string")
@@ -1536,6 +1537,11 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         *,
         error: str | None = None,
     ) -> None:
+        raw = payload.get("content_base64") if isinstance(payload, dict) else None
+        if isinstance(raw, str) and not raw.startswith("<"):
+            # Never log an uploaded file (base64 has no "<"; a stub from
+            # _take_base64 does), whichever path logs the request.
+            payload = {**payload, "content_base64": f"<{len(raw)} chars>"}
         self.request_logger.record(
             ServiceRequestLogEntry(
                 service="codeagents-api",

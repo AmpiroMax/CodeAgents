@@ -932,6 +932,24 @@ def test_voice_only_message_and_errors(audio_harness: AudioHarness) -> None:
     assert h.request("POST", f"/chats/{chat.id}/attachments", {})[0] == 400
 
 
+def test_rejected_uploads_never_log_the_file(audio_harness: AudioHarness) -> None:
+    h = audio_harness
+    recording = _b64(wav_bytes([(1.0, True)]))
+    for path, expected in (
+        ("/chats/deadbeef0000/attachments", 404),  # no such chat
+        ("/chats/bad..id/attachments", 400),  # malformed id
+        ("/chat/upload", 400),  # legacy upload without a filename
+    ):
+        status, _ = h.request("POST", path, {"content_base64": recording, "filename": None})
+        assert status == expected, path
+    wait_for(lambda: h.log_path.is_file() and h.log_path.read_text().count("\n") >= 3)
+    log = h.log_path.read_text()
+    assert recording not in log and recording[:200] not in log
+    entries = [json.loads(line) for line in log.splitlines()]
+    assert [e["status"] for e in entries] == [404, 400, 400]
+    assert all(e["payload"]["content_base64"] == f"<{len(recording)} chars>" for e in entries)
+
+
 def test_attachment_download_with_ranges(audio_harness: AudioHarness) -> None:
     h = audio_harness
     chat = h.store.create(title="voice")
