@@ -1,0 +1,36 @@
+# Generation parameters for qwen3.8:27b-mlx (profiles code, reasoning, vision).
+#
+# Sources (official Qwen team, October 2026):
+#   - https://huggingface.co/Qwen/Qwen3.8-27B  (Best Practices)
+#   - https://unsloth.ai/docs/models/qwen3.8
+#   - https://ollama.com/library/qwen3.8
+#
+# Recommended profiles (Qwen3.8):
+#   Thinking, general:      temperature=1.0, top_p=0.95, top_k=20, min_p=0.0,
+#                           presence_penalty=0.0, repetition_penalty=1.0
+#   Thinking, precise coding (Qwen3.6+ coding profile, used here):
+#                           temperature=0.6, top_p=0.95, top_k=20, min_p=0.0
+#   Instruct (thinking off): temperature=0.7, top_p=0.80, top_k=20, min_p=0.0,
+#                           presence_penalty=1.5
+#
+# Reasoning effort: low | medium | xhigh (default xhigh, ~67k output tokens per
+# task in Artificial Analysis runs). The level comes from the profile's
+# `reasoning_effort` in config/models.toml (code = medium, reasoning = high →
+# mapped to the nearest level the model reports, vision = low).
+#
+# Native context 262,144 (1M with YaRN); 32k keeps ~21 GB on a 36 GB M3 Max.
+# Vision: text + images.
+
+[generation]
+temperature = 0.6
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+repeat_penalty = 1.0
+repeat_last_n = 256
+presence_penalty = 0.0
+frequency_penalty = 0.0
+num_ctx = 32768
+num_predict = -1
+seed = 0
+stop = []

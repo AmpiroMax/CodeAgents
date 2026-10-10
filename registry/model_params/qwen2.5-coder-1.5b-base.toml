@@ -1,0 +1,28 @@
+# Generation parameters for qwen2.5-coder:1.5b-base (profile fim — editor
+# autocomplete).
+#
+# Sources (October 2026):
+#   - https://huggingface.co/Qwen/Qwen2.5-Coder-1.5B  (generation_config.json:
+#     no sampling recommendation, max_new_tokens 2048)
+#   - https://ollama.com/library/qwen2.5-coder:1.5b-base  (FIM template:
+#     <|fim_prefix|>{prefix}<|fim_suffix|>{suffix}<|fim_middle|> — send
+#     `suffix` to /api/generate and Ollama applies it)
+#
+# Base model: completions only, no chat template. Qwen3.x models are not
+# trained for fill-in-the-middle, so this stays the FIM model.
+# Low temperature for stable completions; short outputs keep latency < 0.3 s.
+# Stop on the repo/file separators the base model emits after a completion.
+
+[generation]
+temperature = 0.2
+top_p = 0.95
+top_k = 20
+min_p = 0.0
+repeat_penalty = 1.0
+repeat_last_n = 64
+presence_penalty = 0.0
+frequency_penalty = 0.0
+num_ctx = 8192
+num_predict = 256
+seed = 0
+stop = ["<|endoftext|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>"]

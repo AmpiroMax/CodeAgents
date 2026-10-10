@@ -39,6 +39,7 @@ from codeagents.core.runtime.providers.base import (
     emit_tool_calls,
     humanize_runtime_error,
     iter_lines,
+    map_think_level,
     parse_embedding_response,
     pop_reasoning,
     rechunk_for_animation,
@@ -139,7 +140,7 @@ class OpenAICompatProvider(BaseProvider):
         if reasoning_effort and self.quirks.get("supports_reasoning_effort", True):
             # Thinking models accept "none" / "low" / "medium" / "high";
             # non-thinking models ignore it.
-            payload["reasoning_effort"] = reasoning_effort
+            payload["reasoning_effort"] = self._effort_for(model.name, reasoning_effort)
         if audio_sent and self.is_ollama and self.quirks.get("supports_reasoning_effort", True):
             # Gemma + audio + thinking produces garbage on Ollama (#16584).
             payload["reasoning_effort"] = "none"
@@ -152,6 +153,15 @@ class OpenAICompatProvider(BaseProvider):
         if isinstance(extra, dict):
             payload.update(extra)
         return payload, params
+
+    def _effort_for(self, model_name: str, effort: str) -> str:
+        """On Ollama, a level the model lacks becomes its nearest level
+        (Ollama would use the model default instead, see map_think_level)."""
+        level = effort.strip().lower()
+        if not self.is_ollama or level in {"none", "off"}:
+            return effort
+        mapped = map_think_level(level, self._ollama_think_values(self._root, model_name))
+        return mapped if isinstance(mapped, str) else effort
 
     # Chat ──────────────────────────────────────────────────────────────
 

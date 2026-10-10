@@ -102,15 +102,18 @@ class RoutedRuntime:
         return self.providers.get(None)
 
     # Chat ──────────────────────────────────────────────────────────────
+    # A profile's ``reasoning_effort`` applies when the caller passes none
+    # (titles and transcription pass "none" explicitly).
 
     def chat(
         self, *, model: ModelProfile, chat: Chat, reasoning_effort: str | None = None
     ) -> str:
         return self.provider_for(model).chat(
-            model=model, chat=chat, reasoning_effort=reasoning_effort
+            model=model, chat=chat, reasoning_effort=_effort(model, reasoning_effort)
         )
 
     def chat_with_metrics(self, *, model: ModelProfile, chat: Chat, **kwargs: Any) -> ChatResult:
+        _apply_effort(model, kwargs)
         return self.provider_for(model).chat_with_metrics(model=model, chat=chat, **kwargs)
 
     def chat_stream(self, *, model: ModelProfile, **kwargs: Any) -> Generator[dict[str, Any], None, None]:
@@ -120,6 +123,7 @@ class RoutedRuntime:
             yield {"type": "error", "message": str(exc)}
             yield {"type": "done"}
             return
+        _apply_effort(model, kwargs)
         yield from provider.chat_stream(model=model, **kwargs)
 
     def infer(self, *, model: ModelProfile, chat: Chat, **kwargs: Any) -> InferenceResponse:
@@ -161,6 +165,16 @@ class RoutedRuntime:
 
     def health(self) -> dict[str, Any]:
         return self.providers.get(None).health()
+
+
+def _effort(model: ModelProfile, given: str | None) -> str | None:
+    return given if given is not None else getattr(model, "reasoning_effort", None)
+
+
+def _apply_effort(model: ModelProfile, kwargs: dict[str, Any]) -> None:
+    effort = _effort(model, kwargs.get("reasoning_effort"))
+    if effort is not None:
+        kwargs["reasoning_effort"] = effort
 
 
 def embedding_runtime(config: AppConfig) -> BaseProvider:

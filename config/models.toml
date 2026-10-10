@@ -3,37 +3,105 @@
 # mlx_lm, OpenRouter, Meta Muse, Groq, DeepSeek, Gemini, Yandex, Anthropic —
 # add a [providers.<id>] table and set `provider = "<id>"` on the model.
 # Presets: config/providers.example.toml.
+#
+# Profile keys besides name/role/context_tokens/temperature:
+#   reasoning_effort  thinking level when the caller asks for none:
+#                     "none" | "low" | "medium" | "high" | "xhigh" (also `think = false`);
+#                     mapped to the levels the model reports in Ollama /api/show
+#   fallback          profile keys or model names tried in order when this
+#                     model is not installed (ollama list)
+#
+# Sampling lives in registry/model_params/<model>.toml.
 
 [runtime]
 base_url = "http://localhost:11434/v1"
 api_key_env = "CODEAGENTS_API_KEY"
 default_model = "general"
-embedding_model = "embeddinggemma:300m"
+# 1024-dim vectors (embeddinggemma had 768): indexes re-embed on first use.
+embedding_model = "qwen3-embedding:0.6b"
+
+# "Авто" in the model picker (task "auto"): mode + attachments + keywords pick
+# a profile below; the classifier only breaks ties the rules can't.
+[routing]
+classifier = "fast"
+classifier_timeout = 2.5
+# Plan mode on a stronger model (imp-architect), e.g. a cloud profile such as
+# "deepseek" from config/providers.example.toml. Used for plan turns that did
+# not name a model explicitly; Build runs on the local code model.
+# plan_model = "general"
+
+# Voice messages: speech-to-text first, then the chosen (or auto) model.
+# engine: "auto" (Qwen3-ASR → GigaAM → native) | "qwen3-asr" | "gigaam" |
+#         "native" (an audio-capable chat model, e.g. gemma4:e4b) | "off"
+[stt]
+engine = "auto"
+qwen3_asr_model = "Qwen/Qwen3-ASR-1.7B"
+language = ""
 
 [models.general]
 name = "gemma4:31b"
 role = "general"
 context_tokens = 32768
 temperature = 0.4
-notes = "General-purpose knowledge and conversation."
+notes = "General knowledge, Russian, world questions and fact checking."
 
 [models.code]
+name = "qwen3.8:27b-mlx"
+role = "coding"
+context_tokens = 32768
+temperature = 0.6
+# Qwen3.8 thinks very long by default (~67k tokens per task at xhigh).
+reasoning_effort = "medium"
+fallback = ["code_prev"]
+notes = "Primary coding agent — Qwen 3.8 27B (MLX), medium reasoning."
+
+# Keep until the nightly suite confirms qwen3.8 (then `ollama rm` it).
+[models.code_prev]
 name = "qwen3.6:27b-coding-nvfp4"
 role = "coding"
 context_tokens = 32768
-temperature = 0.15
-notes = "Primary coding model — Qwen 3.6 27B coding variant."
-
-[models.code_fast]
-name = "qwen2.5-coder:7b"
-role = "coding-fast"
-context_tokens = 16384
-temperature = 0.1
-notes = "Fast 7B model for quick edits and small tasks."
+temperature = 0.6
+notes = "Previous coding model — fallback for `code`."
 
 [models.reasoning]
-name = "gpt-oss:20b"
+name = "qwen3.8:27b-mlx"
 role = "reasoning"
 context_tokens = 32768
+temperature = 0.6
+reasoning_effort = "high"
+fallback = ["code_prev"]
+notes = "Hard questions: Qwen 3.8 with high reasoning effort."
+
+[models.vision]
+name = "qwen3.8:27b-mlx"
+role = "vision"
+context_tokens = 32768
+temperature = 0.6
+reasoning_effort = "low"
+fallback = ["general"]
+notes = "Screenshots, mockups, charts (Qwen 3.8 sees images; so does Gemma 4)."
+
+[models.fast]
+name = "qwen3.5:2b-q4_K_M"
+role = "fast"
+context_tokens = 32768
+temperature = 0.7
+reasoning_effort = "none"
+fallback = ["general"]
+notes = "Small talk and quick answers; also the auto-router's classifier."
+
+[models.titles]
+name = "qwen3.5:2b-q4_K_M"
+role = "titles"
+context_tokens = 8192
+temperature = 0.7
+reasoning_effort = "none"
+fallback = ["general"]
+notes = "Chat titles."
+
+[models.fim]
+name = "qwen2.5-coder:1.5b-base"
+role = "fim"
+context_tokens = 8192
 temperature = 0.2
-notes = "GPT-OSS 20B for reasoning and hard questions."
+notes = "Fill-in-the-middle autocomplete (base model: no chat template)."

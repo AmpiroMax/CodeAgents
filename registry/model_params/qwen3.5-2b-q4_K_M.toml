@@ -1,0 +1,31 @@
+# Generation parameters for qwen3.5:2b-q4_K_M (profiles fast, titles; the
+# auto-router's classifier).
+#
+# Sources (October 2026):
+#   - https://huggingface.co/Qwen/Qwen3.5-2B  (Best Practices)
+#       non-thinking, text:   temperature=1.0, top_p=1.00, top_k=20, presence_penalty=2.0
+#       non-thinking, vision: temperature=0.7, top_p=0.80, top_k=20, presence_penalty=1.5
+#       thinking, text:       temperature=1.0, top_p=0.95, top_k=20, presence_penalty=1.5
+#       thinking, coding/VL:  temperature=0.6, top_p=0.95, top_k=20, presence_penalty=0.0
+#   - https://ollama.com/library/qwen3.5  (Ollama ships the thinking-text values
+#     and turns thinking on by default for this tag)
+#
+# These profiles run with thinking off (reasoning_effort = "none") and want
+# short, stable answers (a title, one routing label), so the cooler
+# non-thinking recipe is used: 0.7 / 0.8 / top_k 20 / presence 1.5.
+#
+# Native context 262,144; 32k is plenty for chat titles and quick answers.
+
+[generation]
+temperature = 0.7
+top_p = 0.8
+top_k = 20
+min_p = 0.0
+repeat_penalty = 1.0
+repeat_last_n = 256
+presence_penalty = 1.5
+frequency_penalty = 0.0
+num_ctx = 32768
+num_predict = -1
+seed = 0
+stop = []

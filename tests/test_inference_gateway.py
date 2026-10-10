@@ -612,7 +612,8 @@ def test_ollama_native_payload_mapping(fixed_params: ModelParams) -> None:
     tools = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]
     list(provider.chat_stream(model=_profile(), messages=messages, tool_schemas=tools,
                               reasoning_effort="high", max_tokens=256))
-    body = opener.requests[0]["body"]
+    # /api/show (thinking levels) is probed first; it has no route here.
+    body = next(r for r in opener.requests if r["url"].endswith("/api/chat"))["body"]
     assert body["think"] is True
     assert body["tools"] == tools
     assert body["options"]["num_ctx"] == 8192  # capped

@@ -137,7 +137,7 @@ def main() -> None:
     benchmark_parser.add_argument(
         "--models",
         nargs="+",
-        default=["general", "code", "code_fast", "reasoning"],
+        default=["general", "code", "fast", "reasoning"],
         help="Model profile keys to benchmark.",
     )
 

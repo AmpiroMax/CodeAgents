@@ -115,6 +115,48 @@ class ModelProfile:
     # Declared capabilities that override runtime detection, e.g.
     # ``caps = ["audio_in"]`` for a model that accepts audio input.
     caps: tuple[str, ...] = ()
+    # Thinking level sent when the caller asks for none: "none" | "low" |
+    # "medium" | "high" | "xhigh" (mapped to what the model supports).
+    reasoning_effort: str | None = None
+    # Profile keys or model names tried in order when this model is not
+    # installed (see ModelRouter).
+    fallback: tuple[str, ...] = ()
+
+
+# Thinking levels a profile may ask for (``reasoning_effort``).
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+
+
+@dataclass(frozen=True)
+class RoutingConfig:
+    """``[routing]``: the "Auto" model choice (``ModelRouter.route``)."""
+
+    # Profile that classifies requests the rules can't place; "" = rules only.
+    classifier: str = ""
+    classifier_timeout: float = 2.5
+    # imp-architect: profile (or model) for plan-mode turns that did not name
+    # a model explicitly; "" = plan with the same models as everything else.
+    plan_model: str = ""
+
+
+@dataclass(frozen=True)
+class SttConfig:
+    """``[stt]``: speech-to-text front end for voice messages (``core.stt``)."""
+
+    # "auto" (Qwen3-ASR → GigaAM → native), "qwen3-asr", "gigaam", "native"
+    # (an audio-capable chat model such as gemma4:e4b) or "off".
+    engine: str = "auto"
+    qwen3_asr_model: str = "Qwen/Qwen3-ASR-1.7B"
+    gigaam_model: str = "v3_e2e_rnnt"
+    # Spoken language hint ("" = detect).
+    language: str = ""
+    # Profile/model for the native engine ("" = first model that can listen).
+    native_model: str = ""
+    # Seconds an idle in-process ASR model stays loaded.
+    keep_loaded_s: float = 300.0
+
+
+STT_ENGINES = ("auto", "qwen3-asr", "gigaam", "native", "off")
 
 
 @dataclass(frozen=True)
@@ -123,6 +165,8 @@ class AppConfig:
     models: dict[str, ModelProfile]
     # Configured ``[providers.*]`` (without the implicit ``default``).
     providers: dict[str, ProviderConfig] = field(default_factory=dict)
+    routing: RoutingConfig = field(default_factory=RoutingConfig)
+    stt: SttConfig = field(default_factory=SttConfig)
 
     def model(self, key: str | None = None) -> ModelProfile:
         selected = key or self.runtime.default_model
@@ -196,12 +240,78 @@ def load_app_config(path: Path | None = None) -> AppConfig:
             notes=value.get("notes", ""),
             provider=provider,
             caps=_parse_caps(value.get("caps"), f"[models.{key}].caps"),
+            reasoning_effort=_parse_effort(
+                value.get("reasoning_effort", value.get("think")),
+                f"[models.{key}].reasoning_effort",
+            ),
+            fallback=_parse_names(value.get("fallback"), f"[models.{key}].fallback"),
         )
 
     if not models:
         raise ValueError(f"No model profiles configured in {config_path}")
 
-    return AppConfig(runtime=runtime, models=models, providers=providers)
+    return AppConfig(
+        runtime=runtime,
+        models=models,
+        providers=providers,
+        routing=_parse_routing(raw.get("routing", {}), config_path),
+        stt=_parse_stt(raw.get("stt", {}), config_path),
+    )
+
+
+def _parse_effort(raw: Any, where: str) -> str | None:
+    """``reasoning_effort`` (alias ``think``): a level; ``false`` = "none",
+    ``true`` = the model's default."""
+    if raw is None or raw == "" or raw is True:
+        return None
+    if raw is False:
+        return "none"
+    level = str(raw).strip().lower()
+    if level in {"off", "false", "disabled"}:
+        level = "none"
+    if level not in REASONING_EFFORTS:
+        raise ValueError(f"{where} must be one of {', '.join(REASONING_EFFORTS)}")
+    return level
+
+
+def _parse_names(raw: Any, where: str) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
+        raise ValueError(f"{where} must be a list of strings")
+    return tuple(item.strip() for item in raw if item.strip())
+
+
+def _parse_routing(raw: Any, config_path: Path) -> RoutingConfig:
+    if not isinstance(raw, dict):
+        raise ValueError(f"[routing] must be a table in {config_path}")
+    timeout = float(raw.get("classifier_timeout", RoutingConfig.classifier_timeout))
+    if timeout <= 0:
+        raise ValueError("[routing].classifier_timeout must be positive")
+    return RoutingConfig(
+        classifier=str(raw.get("classifier") or "").strip(),
+        classifier_timeout=timeout,
+        plan_model=str(raw.get("plan_model") or "").strip(),
+    )
+
+
+def _parse_stt(raw: Any, config_path: Path) -> SttConfig:
+    if not isinstance(raw, dict):
+        raise ValueError(f"[stt] must be a table in {config_path}")
+    engine = str(raw.get("engine") or SttConfig.engine).strip().lower()
+    if engine not in STT_ENGINES:
+        raise ValueError(f"[stt].engine must be one of {', '.join(STT_ENGINES)}")
+    defaults = SttConfig()
+    return SttConfig(
+        engine=engine,
+        qwen3_asr_model=str(raw.get("qwen3_asr_model") or defaults.qwen3_asr_model),
+        gigaam_model=str(raw.get("gigaam_model") or defaults.gigaam_model),
+        language=str(raw.get("language") or "").strip(),
+        native_model=str(raw.get("native_model") or "").strip(),
+        keep_loaded_s=float(raw.get("keep_loaded_s", defaults.keep_loaded_s)),
+    )
 
 
 def _parse_caps(raw: Any, where: str) -> tuple[str, ...]:
