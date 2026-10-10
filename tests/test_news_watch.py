@@ -14,7 +14,8 @@ from codeagents.news.config import (
     parse_keywords,
     save_watchlists,
 )
-from codeagents.news.watch import build_notifier, keyword_hits
+from codeagents.news.store import NewsStore
+from codeagents.news.watch import Match, build_notifier, keyword_hits, send_alerts
 
 
 def test_keyword_hits_respect_word_starts() -> None:
@@ -95,3 +96,33 @@ def test_notifier_uses_argv_for_osascript_and_json_for_ntfy(monkeypatch) -> None
         "topic": "ca-test", "title": 'Topic "x"',
         "message": "Title with \"quotes\" and 'apostrophes'", "tags": ["newspaper"],
         "click": "https://a.example/1"})]
+
+
+def test_alerts_once_per_story(tmp_path) -> None:
+    store = NewsStore(tmp_path / "n.sqlite3")
+    topic = [WatchTopic(name="Robots", keywords=("robot",))]
+    ids = []
+    for n, story in enumerate(["a", "a", "a", "b"]):
+        aid = store.add_article(url=f"https://x/{n}", title=f"robot {story}{n}", source="S",
+                                fetched=0, ts=0)
+        ids.append(aid)
+    first = store.create_cluster(title="a", centroid=None, model=None, ts=0)
+    second = store.create_cluster(title="b", centroid=None, model=None, ts=0)
+    store.set_cluster(ids[:3], first)
+    store.set_cluster(ids[3:], second)
+    notes = []
+
+    def note(title, message, url=None):
+        notes.append((title, message, url))
+
+    sent = send_alerts(store, [Match("Robots", ids[0], "k"), Match("Robots", ids[1], "k")],
+                       topic, note)
+    assert sent == 1 and notes == [("CodeAgents · Robots", "robot a0", "https://x/0")]
+    # A later article of the same story stays quiet; a new story notifies.
+    sent = send_alerts(store, [Match("Robots", ids[2], "k"), Match("Robots", ids[3], "k")],
+                       topic, note)
+    assert sent == 1 and notes[-1][1] == "robot b3"
+    # Topics with notify = false never alert.
+    quiet = [WatchTopic(name="Quiet", keywords=("robot",), notify=False)]
+    assert send_alerts(store, [Match("Quiet", ids[3], "k")], quiet, note) == 0
+    store.close()

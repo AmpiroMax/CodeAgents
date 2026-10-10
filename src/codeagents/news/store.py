@@ -740,6 +740,16 @@ class NewsStore:
         )
         return cur.rowcount > 0
 
+    def story_alerted(self, article_id: int, topic: str) -> bool:
+        """True when another article of this one's story was already notified."""
+        rows = self._q(
+            "SELECT 1 FROM alerts JOIN articles a ON a.id = alerts.article_id "
+            "WHERE alerts.topic = ? AND alerts.article_id != ? AND a.cluster_id = "
+            "(SELECT cluster_id FROM articles WHERE id = ?) LIMIT 1",
+            (topic, article_id, article_id),
+        )
+        return bool(rows)
+
     def topic_vector(self, name: str, text: str, model: str) -> np.ndarray | None:
         rows = self._q(
             "SELECT vector FROM topic_vectors WHERE name = ? AND text = ? AND model = ?",

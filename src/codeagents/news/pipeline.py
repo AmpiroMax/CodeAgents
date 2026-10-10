@@ -341,7 +341,10 @@ def _run(
 
     # ── watchlist alerts ────────────────────────────────────────────
     if topics and new_ids:
-        recent = [a for a in store.articles(new_ids) if a.ts >= now - ALERT_MAX_AGE]
+        recent = [
+            a for a in store.articles(new_ids)
+            if a.ts >= now - ALERT_MAX_AGE and a.dup_of is None  # copies repeat the original
+        ]
         vectors = topic_vectors(store, topics, embedder) if model else {}
         matches = match_articles(store, recent, topics, vectors=vectors, model=model)
         report["matches"] = len(matches)

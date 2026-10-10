@@ -7,8 +7,9 @@ words), or when the article embedding is at least
 ``topic.threshold`` cosine-similar to the topic embedding (name + keywords,
 cached in the store per model).
 
-Alerts go out once per (article, topic) — the store remembers what was
-sent — and are grouped per topic per run: "Local LLMs: 3 new — <title>".
+Alerts go out once per story and topic — the store remembers what was sent,
+so later articles joining an already announced story stay quiet — and are
+grouped per topic per run: "Local LLMs: 3 новых: <title>".
 """
 
 from __future__ import annotations
@@ -184,7 +185,8 @@ def send_alerts(
     for match in matches:
         if match.topic not in notify_topics:
             continue
-        if store.mark_alerted(match.article_id, match.topic):
+        seen_story = store.story_alerted(match.article_id, match.topic)
+        if store.mark_alerted(match.article_id, match.topic) and not seen_story:
             by_topic.setdefault(match.topic, []).append(match.article_id)
     sent = 0
     for topic, ids in by_topic.items():
