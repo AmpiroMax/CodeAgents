@@ -165,7 +165,7 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         name='web_search',
         kind='native',
         permission=Permission('read_only'),
-        description='Web search. Returns {provider, results: [{title, url, snippet}]} (snippets <= 300 chars; answer-style providers add a short `answer`). provider=auto rotates the configured providers (Ollama/Yandex first, then SearXNG/Jina/Brave) with retries and caching. Then web_fetch the 2-3 best URLs. For scientific papers use paper_search instead.\n\nExample: web_search {"query":"FastAPI dependency injection docs","limit":5}\nExample: web_search {"query":"новости робототехники","provider":"yandex","language":"ru","time_range":"month"}',
+        description='Web search. Returns {provider, results: [{title, url, snippet, published?}]} (snippets <= 300 chars; answer-style providers add a short `answer`). provider=auto uses the local SearXNG when it runs, then keyed providers (Brave, Ollama, Yandex, Tavily), then Jina, with retries and caching. For news, prices, releases and anything recent set time_range (day, week, month, year). Then web_fetch the 2-3 best URLs. For scientific papers use paper_search instead.\n\nExample: web_search {"query":"FastAPI dependency injection docs","limit":5}\nExample: web_search {"query":"новости робототехники","language":"ru","time_range":"week"}',
         params=(
             ParamSpec(
                 name='query',
@@ -184,7 +184,7 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
                 type='string',
                 description='Search provider. Default: auto (uses whatever is configured)',
                 required=False,
-                enum=('auto', 'ollama', 'yandex', 'searxng', 'jina', 'brave', 'rambler_proxy', 'gigachat'),
+                enum=('auto', 'searxng', 'brave', 'ollama', 'yandex', 'tavily', 'jina', 'rambler_proxy', 'gigachat'),
             ),
             ParamSpec(
                 name='language',
@@ -195,8 +195,9 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
             ParamSpec(
                 name='time_range',
                 type='string',
-                description='SearXNG time filter when supported: day, month, or year',
+                description='Only results from the last day, week, month or year',
                 required=False,
+                enum=('day', 'week', 'month', 'year'),
             ),
         ),
     ),
@@ -204,7 +205,7 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         name='web_fetch',
         kind='native',
         permission=Permission('read_only'),
-        description='Fetch a web page as cleaned markdown. Returns {title, markdown, truncated, links (<= 10)}; markdown is capped by max_chars (default 8000). Use for docs, GitHub pages, articles; follow links[].url to navigate. PDF URLs are routed through read_pdf (for papers prefer read_pdf with find). Example: web_fetch {"url": "https://docs.python.org/3/library/venv.html", "max_chars": 4000}',
+        description='Fetch a web page as markdown of its main content. Returns {title, markdown, truncated, links (<= 10), published?}; markdown is capped by max_chars (default 8000). Use for docs, GitHub pages, articles; follow links[].url to navigate. PDF URLs are routed through read_pdf (for papers prefer read_pdf with find). Example: web_fetch {"url": "https://docs.python.org/3/library/venv.html", "max_chars": 4000}',
         mcp_input_schema={
             'type': 'object',
             'properties': {
@@ -219,7 +220,7 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
                 'provider': {
                     'type': 'string',
                     'enum': ['auto', 'jina', 'direct', 'ollama'],
-                    'description': 'Fetch backend; ``auto`` picks the best available.',
+                    'description': 'auto (default): download on this machine; a cloud reader only for pages that need JavaScript. direct: never use the cloud.',
                 },
                 'include_html': {
                     'type': 'boolean',

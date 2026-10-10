@@ -30,6 +30,10 @@ bench = [
   "rapidfuzz>=3",
   "pymupdf>=1.24",
 ]
+# Main-content extraction for web_fetch (markdownify is the fallback).
+web = [
+  "trafilatura>=2.0",
+]
 
 [project.scripts]
 codeagents = "codeagents.cli:main"

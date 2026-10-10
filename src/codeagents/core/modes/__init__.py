@@ -208,13 +208,29 @@ def whitelist_for(mode: str) -> set[str] | None:
     return set(spec.tool_whitelist)
 
 
+# Tools registered at runtime outside the static whitelists (MCP servers):
+# name -> modes that show it, from ``modes = [...]`` in registry/mcp.toml.
+_RUNTIME_TOOL_MODES: dict[str, frozenset[str]] = {}
+
+
+def allow_tool_in_modes(name: str, modes: Iterable[str]) -> None:
+    """Show the runtime-registered tool ``name`` in ``modes``."""
+    _RUNTIME_TOOL_MODES[name] = frozenset(m.lower() for m in modes)
+
+
 def filter_for_mode(mode: str, specs: Iterable[Any]) -> list[Any]:
     """Drop specs whose ``.name`` is not in the whitelist for ``mode``."""
     wl = whitelist_for(mode)
     out = list(specs)
     if wl is None:
         return out
-    return [s for s in out if getattr(s, "name", None) in wl]
+    mode = (mode or "").lower()
+    return [
+        s
+        for s in out
+        if getattr(s, "name", None) in wl
+        or mode in _RUNTIME_TOOL_MODES.get(getattr(s, "name", None), ())
+    ]
 
 
 def allowed_permissions_for(mode: str) -> set[Permission] | None:
@@ -253,6 +269,7 @@ __all__ = [
     "MODE_REGISTRY",
     "MODE_TOOLS",
     "ModeSpec",
+    "allow_tool_in_modes",
     "allowed_permissions_for",
     "filter_for_mode",
     "list_modes",

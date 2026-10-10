@@ -1,14 +1,25 @@
 """Web fetching, search, and HTML→Markdown helpers.
 
-All providers (Jina, SearxNG, Brave, GigaChat, Yandex, Ollama Cloud,
+All providers (SearXNG, Brave, Ollama Cloud, Yandex, Tavily, Jina, GigaChat,
 Rambler proxy), the SQLite-backed cache, and HTTP utilities live here.
+
+Local first: ``web_fetch`` downloads pages itself and extracts the main text
+with trafilatura; cloud readers (Jina, Ollama) only see a URL when the page
+needs JavaScript or the download fails (``[web] cloud_fetch = false`` turns
+that off). ``web_search`` prefers a local SearXNG (deploy/searxng/).
+
+Python API for other tools: :func:`fetch_text`, :func:`extract_text`,
+:func:`search`.
 """
 
 from __future__ import annotations
 
 import base64
+import datetime
+import email.utils
 import gzip
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -22,20 +33,18 @@ import uuid
 import xml.etree.ElementTree as ET
 import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from bs4 import BeautifulSoup
 
 from codeagents.core.workspace import Workspace
 
 
+logger = logging.getLogger(__name__)
+
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 _LOCAL_CONFIG_CACHE: dict[str, Any] | None = None
 _GIGACHAT_TOKEN_CACHE: dict[str, Any] = {}
-
-# Mutable index that flips between [ollama, yandex] across consecutive ``auto``
-# calls so neither cloud provider gets all the traffic.
-_AUTO_SEARCH_RR_INDEX = {"i": 0}
 
 
 def _require_str(args: dict[str, Any], key: str) -> str:
@@ -211,6 +220,8 @@ def _call_with_retries(func: Any, *, attempts: int, delay_seconds: float) -> Any
 
 
 def _is_retryable_web_error(exc: Exception) -> bool:
+    if isinstance(exc, WebFetchError):
+        return exc.retryable
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code in {408, 409, 425, 429} or exc.code >= 500
     if isinstance(exc, urllib.error.URLError):
@@ -218,13 +229,46 @@ def _is_retryable_web_error(exc: Exception) -> bool:
     return isinstance(exc, (TimeoutError, OSError))
 
 
-def _round_robin_pick(candidates: list[str]) -> list[str]:
-    if not candidates:
-        return candidates
-    state = _AUTO_SEARCH_RR_INDEX
-    head = state["i"] % len(candidates)
-    state["i"] = (head + 1) % max(1, len(candidates))
-    return candidates[head:] + candidates[:head]
+# ── Freshness ─────────────────────────────────────────────────────────
+
+
+TIME_RANGES = ("day", "week", "month", "year")
+_TIME_RANGE_ALIASES = {
+    "d": "day", "24h": "day", "today": "day",
+    "w": "week", "7d": "week",
+    "m": "month", "30d": "month",
+    "y": "year", "365d": "year",
+}
+_TIME_RANGE_DAYS = {"day": 1, "week": 7, "month": 31, "year": 366}
+SEARCH_CACHE_TTL = 3600
+# News, prices and weather go stale fast: shorter cache for those queries.
+FRESH_SEARCH_CACHE_TTL = 600
+_NEWSY_QUERY_RE = re.compile(
+    r"\b(news|latest|today|tonight|yesterday|breaking|this week|right now|live|"
+    r"weather|forecast|stock price|exchange rate)\b"
+    r"|новост|сегодня|вчера|сейчас|последн|свеж|погод|курс[ауе]?\b|котировк",
+    re.IGNORECASE,
+)
+
+
+def _normalize_time_range(value: Any) -> str | None:
+    if value is None or value == "":
+        return None
+    key = str(value).strip().lower()
+    key = _TIME_RANGE_ALIASES.get(key, key)
+    if key not in TIME_RANGES:
+        raise ValueError("time_range must be one of: day, week, month, year")
+    return key
+
+
+def _time_range_since(time_range: str) -> datetime.date:
+    return datetime.date.today() - datetime.timedelta(days=_TIME_RANGE_DAYS[time_range])
+
+
+def _search_cache_ttl(query: str, time_range: str | None) -> int:
+    if time_range or _NEWSY_QUERY_RE.search(query):
+        return FRESH_SEARCH_CACHE_TTL
+    return SEARCH_CACHE_TTL
 
 
 # ── Jina ──────────────────────────────────────────────────────────────
@@ -254,8 +298,14 @@ def _jina_get_text_with_auth_retry(url: str, *, timeout: int) -> tuple[int, str]
         return _http_get_text(url, headers={"Accept": "text/plain"}, timeout=timeout)
 
 
-def _jina_search(*, query: str, limit: int, timeout: int) -> dict[str, Any]:
-    encoded = urllib.parse.quote(query)
+def _jina_search(
+    *, query: str, limit: int, timeout: int, time_range: str | None = None
+) -> dict[str, Any]:
+    search_query = query
+    if time_range:
+        # s.jina.ai reads Google-style SERPs: the after: operator filters by date.
+        search_query = f"{query} after:{_time_range_since(time_range).isoformat()}"
+    encoded = urllib.parse.quote(search_query)
     url = f"https://s.jina.ai/{encoded}"
     status, text = _jina_get_text_with_auth_retry(url, timeout=timeout)
     results = _parse_jina_search(text, limit=limit)
@@ -293,21 +343,51 @@ def _parse_jina_search(text: str, *, limit: int) -> list[dict[str, Any]]:
     return results
 
 
-# ── SearxNG / Brave ───────────────────────────────────────────────────
+# ── SearxNG / Brave / Tavily ──────────────────────────────────────────
 
 
-def _searxng_search(args: dict[str, Any], *, query: str, limit: int) -> dict[str, Any]:
+# base_url -> (answering, checked_at): the health probe runs at most once a
+# minute, so a stopped SearXNG costs nothing per search.
+_SEARXNG_HEALTH: dict[str, tuple[bool, float]] = {}
+_SEARXNG_HEALTH_TTL = 60.0
+
+
+def _searxng_base_url() -> str:
     # Endpoint URLs come from config/env only — never from tool arguments, so
     # a model cannot redirect requests (or API keys) to arbitrary hosts.
-    base_url = str(
+    return str(
         _config_value("web", "searxng_url", "CODEAGENTS_SEARXNG_URL")
         or "http://127.0.0.1:8080"
     ).rstrip("/")
-    params: dict[str, Any] = {
-        "q": query,
-        "format": "json",
-        "language": args.get("language", "en"),
-    }
+
+
+def _searxng_available() -> bool:
+    """Is the local SearXNG answering? The answer is cached for a minute."""
+    base_url = _searxng_base_url()
+    now = time.monotonic()
+    cached = _SEARXNG_HEALTH.get(base_url)
+    if cached is not None and now - cached[1] < _SEARXNG_HEALTH_TTL:
+        return cached[0]
+    try:
+        status, _body = _http_get_text(f"{base_url}/healthz", timeout=2)
+        ok = status == 200
+    except Exception:
+        ok = False
+    _SEARXNG_HEALTH[base_url] = (ok, now)
+    return ok
+
+
+def _mark_searxng_down() -> None:
+    _SEARXNG_HEALTH[_searxng_base_url()] = (False, time.monotonic())
+
+
+def _searxng_search(args: dict[str, Any], *, query: str, limit: int) -> dict[str, Any]:
+    base_url = _searxng_base_url()
+    params: dict[str, Any] = {"q": query, "format": "json"}
+    # Without a language SearXNG uses its default_lang ("auto": detected from
+    # the query), so Russian queries get Russian results.
+    if args.get("language"):
+        params["language"] = args["language"]
     if args.get("time_range"):
         params["time_range"] = args["time_range"]
     if args.get("categories"):
@@ -325,6 +405,7 @@ def _searxng_search(args: dict[str, Any], *, query: str, limit: int) -> dict[str
             "url": item.get("url", ""),
             "snippet": item.get("content", ""),
             "engine": item.get("engine", ""),
+            "published": item.get("publishedDate") or "",
         })
     return {
         "query": query,
@@ -347,6 +428,8 @@ def _brave_search(args: dict[str, Any], *, query: str, limit: int) -> dict[str, 
         params["search_lang"] = str(args["language"])
     if args.get("country"):
         params["country"] = str(args["country"])
+    if args.get("time_range"):
+        params["freshness"] = _BRAVE_FRESHNESS[args["time_range"]]
     url = "https://api.search.brave.com/res/v1/web/search?" + urllib.parse.urlencode(params)
     status, text = _http_get_text(
         url,
@@ -366,12 +449,58 @@ def _brave_search(args: dict[str, Any], *, query: str, limit: int) -> dict[str, 
             "url": item.get("url", ""),
             "snippet": item.get("description", ""),
             "engine": "brave",
+            "published": item.get("page_age") or item.get("age") or "",
         })
     return {"query": query, "provider": "brave", "status": status, "results": results}
 
 
+_BRAVE_FRESHNESS = {"day": "pd", "week": "pw", "month": "pm", "year": "py"}
+
+
 def _brave_api_key() -> str | None:
     return _config_value("web", "brave_api_key", "BRAVE_API_KEY", "CODEAGENTS_BRAVE_API_KEY")
+
+
+def _tavily_api_key() -> str | None:
+    return _config_value("web", "tavily_api_key", "TAVILY_API_KEY", "CODEAGENTS_TAVILY_API_KEY")
+
+
+def _tavily_search(args: dict[str, Any], *, query: str, limit: int) -> dict[str, Any]:
+    """Tavily Search (https://docs.tavily.com): 1 credit per basic search."""
+    api_key = _tavily_api_key()
+    if not api_key:
+        raise ValueError("TAVILY_API_KEY or web.tavily_api_key is not set")
+    payload: dict[str, Any] = {
+        "query": query,
+        "max_results": max(1, min(limit, 20)),
+        "search_depth": "basic",
+    }
+    if args.get("time_range"):
+        payload["time_range"] = args["time_range"]
+        payload["include_published_date"] = True
+    status, text = _http_post_text(
+        "https://api.tavily.com/search",
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        timeout=int(args.get("timeout", 30)),
+    )
+    raw = json.loads(text)
+    results = []
+    for item in raw.get("results", [])[:limit]:
+        if not isinstance(item, dict):
+            continue
+        results.append({
+            "title": item.get("title", ""),
+            "url": item.get("url", ""),
+            "snippet": item.get("content", ""),
+            "engine": "tavily",
+            "published": item.get("published_date") or "",
+        })
+    return {"query": query, "provider": "tavily", "status": status, "results": results}
 
 
 # ── GigaChat ──────────────────────────────────────────────────────────
@@ -659,10 +788,14 @@ def _yandex_search(args: dict[str, Any], *, query: str, limit: int) -> dict[str,
         _config_value("yandex_search", "response_format", "YANDEX_SEARCH_RESPONSE_FORMAT")
         or "FORMAT_HTML"
     )
+    query_text = query
+    if args.get("time_range"):
+        # Yandex query language: date:>YYYYMMDD keeps documents newer than that.
+        query_text = f"{query} date:>{_time_range_since(args['time_range']):%Y%m%d}"
     payload = {
         "query": {
             "searchType": search_type,
-            "queryText": query,
+            "queryText": query_text,
         },
         "folderId": folder_id,
         "responseFormat": response_format,
@@ -1031,6 +1164,372 @@ def _is_low_value_search_url(url: str) -> bool:
     )
 
 
+def _title_from_markdown(markdown: str) -> str:
+    heading = re.search(r"^#{1,2} +(.+)$", markdown, re.MULTILINE)
+    return heading.group(1).strip() if heading else ""
+
+
+# ── Main-content extraction ───────────────────────────────────────────
+
+
+# Less extracted text than this from an HTML page that has scripts means a
+# JavaScript app shell: only then is the URL handed to a cloud reader.
+_MIN_LOCAL_TEXT_CHARS = 200
+
+
+def extract_text(html: str, *, url: str | None = None) -> dict[str, Any]:
+    """Main content of an HTML page: ``{title, text, published, links, extractor}``.
+
+    ``text`` is markdown from trafilatura (drops menus, ads, footers, keeps
+    headings, lists and tables); markdownify over the cleaned page is the
+    fallback when trafilatura is missing or finds too little. ``published``
+    is the page's date (YYYY-MM-DD) or None.
+    """
+    cleaned = _clean_html_content(html)
+    title = str(cleaned.get("title") or "")
+    published: str | None = None
+    text = ""
+    extractor = "markdownify"
+    try:
+        import trafilatura
+        from trafilatura.utils import load_html
+    except ImportError:
+        trafilatura = None  # type: ignore[assignment]
+    if trafilatura is not None and cleaned["is_html"]:
+        try:
+            tree = load_html(html)
+            if tree is not None:
+                meta = trafilatura.extract_metadata(tree, default_url=url)
+                title = title or str(getattr(meta, "title", "") or "")
+                published = getattr(meta, "date", None) or None
+                text = trafilatura.extract(
+                    tree,
+                    url=url,
+                    output_format="markdown",
+                    include_tables=True,
+                    include_formatting=True,
+                    include_links=False,
+                    include_images=False,
+                    include_comments=False,
+                    favor_recall=True,
+                ) or ""
+                extractor = "trafilatura"
+        except Exception as exc:  # a parser bug must not lose the page
+            logger.debug("trafilatura failed on %s: %s", url, exc)
+            text = ""
+    fallback = str(cleaned.get("markdown") or "")
+    if len(text.strip()) < _MIN_LOCAL_TEXT_CHARS and len(fallback.strip()) > len(text.strip()):
+        text, extractor = fallback, "markdownify"
+    return {
+        "title": title[:300],
+        "text": _tidy_markdown(text),
+        "published": published,
+        "links": list(cleaned.get("links") or []),
+        "extractor": extractor,
+    }
+
+
+# ── Local download ────────────────────────────────────────────────────
+
+
+FETCH_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/129.0 Safari/537.36 CodeAgents/0.1"
+)
+FETCH_MAX_BYTES = 5_000_000
+_FETCH_MAX_REDIRECTS = 5
+
+
+class WebFetchError(RuntimeError):
+    """A page could not be fetched. ``status`` is the HTTP code, if any."""
+
+    def __init__(self, message: str, *, status: int | None = None, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.status = status
+        self.retryable = retryable
+
+
+def _fetch_client(timeout: float) -> Any:
+    import httpx
+
+    return httpx.Client(
+        follow_redirects=False,
+        timeout=httpx.Timeout(timeout, connect=min(timeout, 10.0)),
+        headers={
+            "User-Agent": FETCH_USER_AGENT,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5",
+            "Accept-Language": "en,ru;q=0.9",
+        },
+    )
+
+
+def _download(url: str, *, timeout: float = 30) -> dict[str, Any]:
+    """GET ``url`` from this machine: the single entry point for page downloads.
+
+    Redirects are followed here, hop by hop, so every URL that gets requested
+    passes through this loop (the place for an address guard). The body is
+    capped at FETCH_MAX_BYTES. Returns ``{url, status, content_type, body,
+    truncated}`` where ``url`` is the final URL.
+    """
+    import httpx
+
+    current = url
+    try:
+        with _fetch_client(timeout) as client:
+            for _hop in range(_FETCH_MAX_REDIRECTS + 1):
+                with client.stream("GET", current) as response:
+                    location = response.headers.get("location")
+                    if response.is_redirect and location:
+                        current = urllib.parse.urljoin(current, location)
+                        if urllib.parse.urlparse(current).scheme not in {"http", "https"}:
+                            raise WebFetchError(f"redirect to a non-http(s) URL: {current}")
+                        continue
+                    if response.status_code >= 400:
+                        code = response.status_code
+                        raise WebFetchError(
+                            f"HTTP {code} {response.reason_phrase}",
+                            status=code,
+                            retryable=code in {408, 425, 429} or code >= 500,
+                        )
+                    body = bytearray()
+                    truncated = False
+                    for chunk in response.iter_bytes():
+                        body += chunk
+                        if len(body) > FETCH_MAX_BYTES:
+                            del body[FETCH_MAX_BYTES:]
+                            truncated = True
+                            break
+                    return {
+                        "url": str(response.url),
+                        "status": response.status_code,
+                        "content_type": response.headers.get("content-type", ""),
+                        "body": bytes(body),
+                        "truncated": truncated,
+                    }
+    except (httpx.HTTPError, httpx.InvalidURL, httpx.StreamError) as exc:
+        raise WebFetchError(f"{type(exc).__name__}: {exc}", retryable=True) from exc
+    raise WebFetchError(f"more than {_FETCH_MAX_REDIRECTS} redirects")
+
+
+def _decode_page(body: bytes, content_type: str) -> str:
+    match = re.search(r"charset=[\"']?([\w.:-]+)", content_type or "", re.IGNORECASE)
+    if match:
+        try:
+            return body.decode(match.group(1))
+        except (LookupError, UnicodeDecodeError):
+            pass
+    try:
+        from trafilatura.utils import decode_file
+    except ImportError:
+        return body.decode("utf-8", errors="replace")
+    # Sniffs <meta charset> and the bytes: windows-1251 pages stay readable.
+    return decode_file(body)
+
+
+_JS_REQUIRED_RE = re.compile(
+    r"enable javascript|javascript is (?:required|disabled|not available)|requires javascript"
+    r"|включите javascript|<div[^>]*\bid=[\"']?(?:root|app|__next|__nuxt)[\"']?[^>]*>\s*</div>",
+    re.IGNORECASE,
+)
+
+
+def _needs_browser(html: str, text: str) -> bool:
+    """Next to no text, and the page says so or is all scripts: a JavaScript app shell."""
+    if len(text.strip()) >= _MIN_LOCAL_TEXT_CHARS:
+        return False
+    return bool(_JS_REQUIRED_RE.search(html)) or html.lower().count("<script") >= 3
+
+
+def _page_from_download(download: dict[str, Any]) -> dict[str, Any]:
+    content_type = str(download.get("content_type") or "")
+    mime = content_type.split(";", 1)[0].strip().lower()
+    body: bytes = download["body"]
+    page: dict[str, Any] = {
+        "url": download["url"],
+        "title": "",
+        "provider": "direct",
+        "status": download["status"],
+        "markdown": "",
+        "links": [],
+        "raw_html": "",
+        "published": None,
+        "needs_browser": False,
+        "errors": [],
+    }
+    if mime == "application/pdf" or body[:5] == b"%PDF-":
+        page["pdf"] = True
+        return page
+    textual = not mime or mime.startswith("text/") or any(
+        kind in mime for kind in ("json", "xml", "javascript")
+    )
+    if not textual:
+        page["errors"] = [f"unsupported content type: {mime}"]
+        return page
+    text = _decode_page(body, content_type)
+    if "html" in mime or (not mime and _looks_like_html(text)):
+        extracted = extract_text(text, url=download["url"])
+        page.update(
+            title=extracted["title"],
+            markdown=extracted["text"],
+            links=extracted["links"],
+            raw_html=text,
+            published=extracted["published"],
+            needs_browser=_needs_browser(text, extracted["text"]),
+        )
+    else:
+        markdown = _tidy_markdown(text)
+        page.update(
+            title=_title_from_markdown(markdown),
+            markdown=markdown,
+            links=_markdown_links(markdown, limit=WEB_FETCH_MAX_LINKS),
+        )
+    return page
+
+
+def _cloud_page(url: str, provider: str, status: int, text: str) -> dict[str, Any]:
+    """Page from a cloud reader (Jina / Ollama), which already returns markdown."""
+    # Readers return markdown, which may contain "<div" etc. in code samples —
+    # only HTML-clean real HTML.
+    cleaned = _clean_html_content(text) if text.lstrip()[:1] == "<" else {"is_html": False}
+    if cleaned["is_html"]:
+        title, markdown, links = cleaned["title"], cleaned["markdown"], cleaned["links"]
+    else:
+        title, markdown = _split_jina_reader(text) if provider == "jina" else ("", text)
+        markdown = _tidy_markdown(markdown)
+        links = _markdown_links(markdown, limit=WEB_FETCH_MAX_LINKS)
+        title = title or _title_from_markdown(markdown)
+    return {
+        "url": url,
+        "title": title,
+        "provider": provider,
+        "status": status,
+        "markdown": markdown,
+        "links": links,
+        "raw_html": text if cleaned["is_html"] else "",
+        "published": None,
+        "errors": [],
+    }
+
+
+def _cloud_fetch_enabled() -> bool:
+    value = _config_value("web", "cloud_fetch", "CODEAGENTS_WEB_CLOUD_FETCH")
+    return value is None or value.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _fetch_page(
+    url: str,
+    *,
+    provider: str = "auto",
+    timeout: int = 30,
+    retry_attempts: int = 2,
+    retry_delay_seconds: float = 0.25,
+) -> dict[str, Any]:
+    """Fetch ``url`` as a page dict; raises WebFetchError when nothing worked.
+
+    ``auto``: download locally; Jina, then Ollama (when keyed) only for a
+    JavaScript-only page or a failed download. ``direct``: local only.
+    ``jina`` / ``ollama``: that cloud reader only.
+    """
+    errors: list[str] = []
+    local: dict[str, Any] | None = None
+    if provider in {"auto", "direct"}:
+        try:
+            download = _call_with_retries(
+                lambda: _download(url, timeout=timeout),
+                attempts=min(retry_attempts, 2),
+                delay_seconds=retry_delay_seconds,
+            )
+            local = _page_from_download(download)
+        except Exception as exc:
+            if provider == "direct":
+                raise
+            errors.append(f"direct: {exc}")
+        if local is not None:
+            if provider == "direct" or not local["needs_browser"]:
+                return local
+            errors.append("direct: the page shows next to no text without JavaScript")
+
+    readers: list[str] = []
+    if provider in {"auto", "jina"}:
+        readers.append("jina")
+    if provider == "ollama" or (provider == "auto" and _ollama_search_configured()):
+        readers.append("ollama")
+    if provider == "auto" and not _cloud_fetch_enabled():
+        readers = []
+    for reader in readers:
+        try:
+            if reader == "jina":
+                status, text = _call_with_retries(
+                    lambda: _jina_reader_fetch(url, timeout=timeout),
+                    attempts=retry_attempts,
+                    delay_seconds=retry_delay_seconds,
+                )
+            else:
+                status, text = _ollama_fetch_raw(url, timeout=timeout)
+        except Exception as exc:
+            errors.append(f"{reader}: {exc}")
+            continue
+        page = _cloud_page(url, reader, status, text)
+        if page["markdown"].strip():
+            page["errors"] = errors
+            return page
+        errors.append(f"{reader}: empty page")
+    if local is not None:
+        local["errors"] = errors
+        return local
+    raise WebFetchError("; ".join(errors) or "no fetch provider")
+
+
+# Called with (workspace or None, page) for every page web_fetch / fetch_text
+# hands out, cache hits included: the hook for "the agent opened this URL".
+_PAGE_FETCH_LISTENERS: list[Callable[[Workspace | None, dict[str, Any]], None]] = []
+
+
+def add_page_fetch_listener(listener: Callable[[Workspace | None, dict[str, Any]], None]) -> None:
+    if listener not in _PAGE_FETCH_LISTENERS:
+        _PAGE_FETCH_LISTENERS.append(listener)
+
+
+def _page_fetched(workspace: Workspace | None, page: dict[str, Any]) -> None:
+    for listener in list(_PAGE_FETCH_LISTENERS):
+        try:
+            listener(workspace, page)
+        except Exception as exc:
+            logger.debug("page fetch listener failed: %s", exc)
+
+
+def fetch_text(
+    url: str,
+    *,
+    timeout: int = 20,
+    provider: str = "auto",
+    max_chars: int | None = None,
+) -> dict[str, Any]:
+    """Python API: the readable text of a web page.
+
+    Returns ``{url, title, text, published, provider}``: ``text`` is markdown
+    of the main content, ``published`` the page date (YYYY-MM-DD) or None,
+    ``url`` the final URL after redirects. Local download and extraction
+    first; cloud readers only as in :func:`_fetch_page`. Raises
+    :class:`WebFetchError` (also for PDFs: use read_pdf) or ValueError.
+    """
+    url = _require_url({"url": url}, "url")
+    page = _fetch_page(url, provider=provider, timeout=timeout)
+    if page.get("pdf"):
+        raise WebFetchError(f"{url} is a PDF: use codeagents.tools.pdf.read_pdf")
+    text = str(page.get("markdown") or "")
+    if not text.strip():
+        raise WebFetchError("; ".join(page.get("errors") or []) or f"no text at {url}")
+    _page_fetched(None, page)
+    return {
+        "url": page.get("url") or url,
+        "title": page.get("title") or "",
+        "text": text[:max_chars] if max_chars else text,
+        "published": page.get("published"),
+        "provider": page.get("provider", ""),
+    }
+
+
 # ── SQLite-backed cache ───────────────────────────────────────────────
 
 
@@ -1107,6 +1606,8 @@ def _web_fetch_view(page: dict[str, Any], *, max_chars: int, include_html: bool,
     }
     if out["truncated"]:
         out["total_chars"] = len(markdown)
+    if page.get("published"):
+        out["published"] = page["published"]
     if page.get("status") not in (None, 200):
         out["status"] = page.get("status")
     if page.get("errors") and not markdown.strip():
@@ -1116,13 +1617,43 @@ def _web_fetch_view(page: dict[str, Any], *, max_chars: int, include_html: bool,
     return out
 
 
+def _pdf_fetch_view(
+    workspace: Workspace, url: str, *, max_chars: int, timeout: int
+) -> dict[str, Any] | None:
+    """web_fetch of a PDF through ``read_pdf``; None when it is not a PDF after all."""
+    try:
+        from codeagents.tools.pdf import read_pdf
+
+        pdf_res = read_pdf(
+            workspace,
+            {"url": url, "max_chars": max_chars, "timeout": max(timeout, 45)},
+        )
+    except Exception as exc:
+        return {"error": f"web_fetch->read_pdf failed: {exc}", "url": url}
+    if "error" in pdf_res:
+        if "bad signature" in str(pdf_res.get("error", "")):
+            return None
+        return {**pdf_res, "url": url, "provider": "pdf"}
+    out = {
+        "url": url,
+        "title": pdf_res.get("title", ""),
+        "provider": "pdf",
+        "markdown": pdf_res.get("text", ""),
+        "truncated": bool(pdf_res.get("truncated")),
+        "n_pages": pdf_res.get("n_pages"),
+        "pages_read": pdf_res.get("pages_read"),
+        "hint": "Use read_pdf with find='Results' etc. to read other sections.",
+    }
+    if pdf_res.get("next"):
+        out["next"] = pdf_res["next"]
+    return out
+
+
 def web_fetch(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     url = _require_url(args, "url")
     max_chars = max(1, min(int(args.get("max_chars") or WEB_FETCH_MAX_CHARS), 100_000))
     include_html = bool(args.get("include_html", False))
     timeout = int(args.get("timeout", 30))
-    retry_attempts = _retry_attempts(args)
-    retry_delay_seconds = _retry_delay_seconds(args)
     no_cache = bool(args.get("no_cache", False))
     provider = str(args.get("provider", "auto")).lower()
     if provider not in {"auto", "jina", "direct", "ollama"}:
@@ -1132,103 +1663,44 @@ def web_fetch(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     # short-circuit to ``read_pdf`` so the model gets actual text instead
     # of a garbled binary blob from the HTML pipeline.
     if _looks_like_pdf_url(url):
-        try:
-            from codeagents.tools.pdf import read_pdf
+        pdf_view = _pdf_fetch_view(workspace, url, max_chars=max_chars, timeout=timeout)
+        if pdf_view is not None:
+            return pdf_view
 
-            pdf_res = read_pdf(
-                workspace,
-                {"url": url, "max_chars": max_chars, "timeout": max(timeout, 45)},
-            )
-        except Exception as exc:
-            return {"error": f"web_fetch->read_pdf failed: {exc}", "url": url}
-        if "error" in pdf_res:
-            if "bad signature" not in str(pdf_res.get("error", "")):
-                return {**pdf_res, "url": url, "provider": "pdf"}
-        else:
-            out = {
-                "url": url,
-                "title": pdf_res.get("title", ""),
-                "provider": "pdf",
-                "markdown": pdf_res.get("text", ""),
-                "truncated": bool(pdf_res.get("truncated")),
-                "n_pages": pdf_res.get("n_pages"),
-                "pages_read": pdf_res.get("pages_read"),
-                "hint": "Use read_pdf with find='Results' etc. to read other sections.",
-            }
-            if pdf_res.get("next"):
-                out["next"] = pdf_res["next"]
-            return out
-
-    cache_key = f"fetch_v3:{provider}:{url}"
+    cache_key = f"fetch_v4:{provider}:{url}"
     ttl_seconds = int(args.get("ttl_seconds", 86_400))
     if not no_cache:
         cached = _web_cache_get(workspace, cache_key, ttl_seconds=ttl_seconds)
         if cached is not None:
+            _page_fetched(workspace, cached)
             return _web_fetch_view(cached, max_chars=max_chars, include_html=include_html, cached=True)
 
-    errors: list[str] = []
-    status = 0
-    text = ""
-    used_provider = provider
-    if provider == "ollama" or (
-        provider == "auto"
-        and _ollama_search_configured()
-        and bool(args.get("prefer_ollama", False))
-    ):
-        try:
-            status, text = _ollama_fetch_raw(url, timeout=timeout)
-            used_provider = "ollama"
-        except Exception as exc:
-            errors.append(f"ollama: {exc}")
-            if provider == "ollama":
-                return {"error": f"web_fetch failed: {exc}", "url": url, "provider": provider}
-    if not text and provider in {"auto", "jina"}:
-        try:
-            status, text = _call_with_retries(
-                lambda: _jina_reader_fetch(url, timeout=timeout),
-                attempts=retry_attempts,
-                delay_seconds=retry_delay_seconds,
-            )
-            used_provider = "jina"
-        except Exception as exc:
-            errors.append(f"jina: {exc}")
-            if provider == "jina":
-                return {"error": f"web_fetch failed: {exc}", "url": url, "provider": provider}
-    if provider in {"auto", "direct"} and not text:
-        try:
-            status, text = _call_with_retries(
-                lambda: _http_get_text(url, timeout=timeout),
-                attempts=retry_attempts,
-                delay_seconds=retry_delay_seconds,
-            )
-            used_provider = "direct"
-        except Exception as exc:
-            errors.append(f"direct: {exc}")
-            return {"error": "web_fetch failed", "url": url, "provider": provider, "errors": errors}
-    # Jina/Ollama already return markdown, which may contain "<div" etc. in
-    # code samples — only HTML-clean real HTML.
-    is_html = used_provider == "direct" or text.lstrip()[:1] == "<"
-    cleaned = _clean_html_content(text) if is_html else {"is_html": False}
-    if cleaned["is_html"]:
-        title, markdown, links = cleaned["title"], cleaned["markdown"], cleaned["links"]
-    else:
-        title, markdown = _split_jina_reader(text) if used_provider == "jina" else ("", text)
-        markdown = _tidy_markdown(markdown)
-        links = _markdown_links(markdown, limit=WEB_FETCH_MAX_LINKS)
-        if not title:
-            heading = re.search(r"^#{1,2} +(.+)$", markdown, re.MULTILINE)
-            title = heading.group(1).strip() if heading else ""
+    try:
+        fetched = _fetch_page(
+            url,
+            provider=provider,
+            timeout=timeout,
+            retry_attempts=_retry_attempts(args),
+            retry_delay_seconds=_retry_delay_seconds(args),
+        )
+    except Exception as exc:
+        return {"error": f"web_fetch failed: {exc}", "url": url, "provider": provider}
+    if fetched.get("pdf"):
+        pdf_view = _pdf_fetch_view(workspace, url, max_chars=max_chars, timeout=timeout)
+        return pdf_view or {"error": "web_fetch failed: unreadable PDF", "url": url}
     page = {
         "url": url,
-        "title": title[:300],
-        "provider": used_provider,
-        "status": status,
-        "markdown": markdown[:_CACHED_MARKDOWN_CHARS],
-        "links": links[:WEB_FETCH_MAX_LINKS],
-        "raw_html": text[:_CACHED_HTML_CHARS] if cleaned["is_html"] else "",
-        "errors": errors,
+        "title": str(fetched.get("title") or "")[:300],
+        "provider": fetched["provider"],
+        "status": fetched.get("status"),
+        "markdown": str(fetched.get("markdown") or "")[:_CACHED_MARKDOWN_CHARS],
+        "links": list(fetched.get("links") or [])[:WEB_FETCH_MAX_LINKS],
+        "raw_html": str(fetched.get("raw_html") or "")[:_CACHED_HTML_CHARS],
+        "published": fetched.get("published"),
+        "errors": fetched.get("errors") or [],
     }
     _web_cache_put(workspace, cache_key, page)
+    _page_fetched(workspace, page)
     return _web_fetch_view(page, max_chars=max_chars, include_html=include_html, cached=False)
 
 
@@ -1238,6 +1710,20 @@ SEARCH_ANSWER_CHARS = 2000
 
 def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def _short_date(value: Any) -> str:
+    """ISO / RFC 2822 timestamps → YYYY-MM-DD; other text ("2 days ago") is kept."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    iso = re.match(r"\d{4}-\d{2}-\d{2}", text)
+    if iso:
+        return iso.group(0)
+    try:
+        return email.utils.parsedate_to_datetime(text).date().isoformat()
+    except (TypeError, ValueError, IndexError):
+        return text[:40]
 
 
 def _slim_search_result(raw: dict[str, Any], *, limit: int) -> dict[str, Any]:
@@ -1258,13 +1744,15 @@ def _slim_search_result(raw: dict[str, Any], *, limit: int) -> dict[str, Any]:
         snippet = " ".join(str(item.get("snippet") or "").split())
         if snippet == title:
             snippet = ""
-        results.append(
-            {
-                "title": _clip(title, 200),
-                "url": str(item.get("url") or ""),
-                "snippet": _clip(snippet, SEARCH_SNIPPET_CHARS),
-            }
-        )
+        entry = {
+            "title": _clip(title, 200),
+            "url": str(item.get("url") or ""),
+            "snippet": _clip(snippet, SEARCH_SNIPPET_CHARS),
+        }
+        published = _short_date(item.get("published"))
+        if published:
+            entry["published"] = published
+        results.append(entry)
         if len(results) >= limit:
             break
     out: dict[str, Any] = {
@@ -1277,21 +1765,88 @@ def _slim_search_result(raw: dict[str, Any], *, limit: int) -> dict[str, Any]:
     return out
 
 
+# Providers that honour time_range (natively or through a query operator).
+_TIME_RANGE_PROVIDERS = frozenset({"searxng", "brave", "tavily", "yandex", "yandex_search", "jina"})
+
+
+def _auto_search_providers(time_range: str | None) -> list[str]:
+    """``auto`` order: local SearXNG, keyed providers, Jina, then the extras."""
+    providers: list[str] = []
+    if _searxng_available():
+        providers.append("searxng")
+    if _brave_api_key():
+        providers.append("brave")
+    if _ollama_search_configured():
+        providers.append("ollama")
+    if _yandex_search_configured():
+        providers.append("yandex")
+    if _tavily_api_key():
+        providers.append("tavily")
+    providers.append("jina")
+    if _rambler_proxy_configured():
+        providers.append("rambler_proxy")
+    if _gigachat_configured():
+        providers.append("gigachat")
+    if time_range:
+        # Stable sort: providers that can filter by date go first.
+        providers.sort(key=lambda name: name not in _TIME_RANGE_PROVIDERS)
+    return providers
+
+
+def search(
+    query: str,
+    *,
+    limit: int = 5,
+    time_range: str | None = None,
+    language: str | None = None,
+    provider: str = "auto",
+    categories: str | list[str] | None = None,
+    workspace: Workspace | None = None,
+    timeout: int = 30,
+) -> dict[str, Any]:
+    """Python API over web_search for other tools (news, research).
+
+    Returns ``{query, provider, results: [{title, url, snippet, published?}],
+    answer?, time_range?, time_range_applied?, cached}``; when every provider
+    failed, ``{error, errors, results: []}``. ``time_range`` is day, week,
+    month or year; ``categories`` (e.g. "news") reaches SearXNG only. Pass a
+    ``workspace`` to use the on-disk cache.
+    """
+    args: dict[str, Any] = {"query": query, "limit": limit, "provider": provider, "timeout": timeout}
+    if time_range:
+        args["time_range"] = time_range
+    if language:
+        args["language"] = language
+    if categories:
+        args["categories"] = categories
+    return _run_search(workspace, args)
+
+
 def web_search(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
+    return _run_search(workspace, args)
+
+
+def _run_search(workspace: Workspace | None, args: dict[str, Any]) -> dict[str, Any]:
     query = _require_str(args, "query")
     limit = max(1, min(int(args.get("limit", 5)), 20))
     provider = str(args.get("provider", "auto")).lower()
+    time_range = _normalize_time_range(args.get("time_range"))
+    args = {**args, "time_range": time_range}
     retry_attempts = _retry_attempts(args)
     retry_delay_seconds = _retry_delay_seconds(args)
-    no_cache = bool(args.get("no_cache", False))
-    ttl_seconds = int(args.get("ttl_seconds", 3600))
+    no_cache = bool(args.get("no_cache", False)) or workspace is None
+    ttl_seconds = (
+        _search_cache_ttl(query, time_range)
+        if args.get("ttl_seconds") is None
+        else int(args["ttl_seconds"])
+    )
     cache_key = "search_v2:" + json.dumps(
         {
             "provider": provider,
             "query": query,
             "limit": limit,
             "language": args.get("language"),
-            "time_range": args.get("time_range"),
+            "time_range": time_range,
         },
         sort_keys=True,
         ensure_ascii=False,
@@ -1303,25 +1858,9 @@ def web_search(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
             return cached
 
     errors: list[str] = []
-    if provider == "auto":
-        cloud: list[str] = []
-        if _ollama_search_configured():
-            cloud.append("ollama")
-        if _yandex_search_configured():
-            cloud.append("yandex")
-        cloud = _round_robin_pick(cloud)
-        providers = list(cloud)
-        providers.extend(["searxng", "jina"])
-        if _brave_api_key():
-            providers.append("brave")
-        if _rambler_proxy_configured():
-            providers.append("rambler_proxy")
-        if _gigachat_configured():
-            providers.append("gigachat")
-    else:
-        providers = [provider]
+    providers = _auto_search_providers(time_range) if provider == "auto" else [provider]
 
-    for candidate in providers:
+    for index, candidate in enumerate(providers):
         try:
             if candidate == "searxng":
                 result = _call_with_retries(
@@ -1331,7 +1870,18 @@ def web_search(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
                 )
             elif candidate == "jina":
                 result = _call_with_retries(
-                    lambda: _jina_search(query=query, limit=limit, timeout=int(args.get("timeout", 30))),
+                    lambda: _jina_search(
+                        query=query,
+                        limit=limit,
+                        timeout=int(args.get("timeout", 30)),
+                        time_range=time_range,
+                    ),
+                    attempts=retry_attempts,
+                    delay_seconds=retry_delay_seconds,
+                )
+            elif candidate == "tavily":
+                result = _call_with_retries(
+                    lambda: _tavily_search(args, query=query, limit=limit),
                     attempts=retry_attempts,
                     delay_seconds=retry_delay_seconds,
                 )
@@ -1368,11 +1918,24 @@ def web_search(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
             else:
                 raise ValueError(f"Unknown web_search provider: {candidate}")
             result = _slim_search_result(result, limit=limit)
-            _web_cache_put(workspace, cache_key, result)
+            if provider == "auto" and index + 1 < len(providers) and not (
+                result["results"] or result.get("answer")
+            ):
+                # SearXNG answers [] when its engines are blocked: try the next one.
+                errors.append(f"{candidate}: no results")
+                continue
+            if time_range:
+                result["time_range"] = time_range
+                if candidate not in _TIME_RANGE_PROVIDERS:
+                    result["time_range_applied"] = False
+            if workspace is not None:
+                _web_cache_put(workspace, cache_key, result)
             result["cached"] = False
             return result
         except Exception as exc:
             errors.append(f"{candidate}: {exc}")
+            if candidate == "searxng":
+                _mark_searxng_down()
             if provider != "auto":
                 break
     return {

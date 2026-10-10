@@ -7,36 +7,66 @@ import gzip
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from codeagents.core.orchestrator import AgentCore
 from codeagents.tools import web as code_tools
 from codeagents.tools.web import web_fetch, web_search
 from codeagents.core.workspace import Workspace
+
+_REAL_SEARXNG_AVAILABLE = code_tools._searxng_available
+_REAL_DOWNLOAD = code_tools._download
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_web(monkeypatch: Any) -> None:
+    """No local SearXNG and no real page downloads unless a test opts in."""
+
+    def no_network(url: str, **kwargs: Any) -> dict[str, Any]:
+        raise code_tools.WebFetchError("network disabled in tests")
+
+    monkeypatch.setattr(code_tools, "_searxng_available", lambda: False)
+    monkeypatch.setattr(code_tools, "_SEARXNG_HEALTH", {})
+    monkeypatch.setattr(code_tools, "_download", no_network)
 
 
 def _workspace(path: Path) -> Workspace:
     return Workspace.from_path(path)
 
 
-def test_web_fetch_uses_jina_and_cache(tmp_path: Path, monkeypatch: Any) -> None:
-    calls: list[str] = []
+def _fake_download(body: str | bytes, content_type: str = "text/html; charset=utf-8", calls=None):
+    data = body.encode("utf-8") if isinstance(body, str) else body
 
-    def fake_get(url: str, *, headers: dict[str, str] | None = None, timeout: int = 30):
-        calls.append(url)
-        return 200, "# Example\nFetched content"
+    def fake(url: str, *, timeout: float = 30) -> dict[str, Any]:
+        if calls is not None:
+            calls.append(url)
+        return {"url": url, "status": 200, "content_type": content_type, "body": data, "truncated": False}
 
-    monkeypatch.setattr(code_tools, "_http_get_text", fake_get)
+    return fake
+
+
+def test_web_fetch_downloads_locally_and_caches(tmp_path: Path, monkeypatch: Any) -> None:
+    downloads: list[str] = []
+
+    def no_cloud(url: str, **kwargs: Any):
+        raise AssertionError(f"cloud reader called for {url}")
+
+    monkeypatch.setattr(
+        code_tools, "_download", _fake_download("# Example\nFetched content", "text/markdown", downloads)
+    )
+    monkeypatch.setattr(code_tools, "_http_get_text", no_cloud)
     workspace = _workspace(tmp_path)
 
     first = web_fetch(workspace, {"url": "https://example.com/docs", "max_chars": 20})
     second = web_fetch(workspace, {"url": "https://example.com/docs", "max_chars": 20})
 
-    assert first["provider"] == "jina"
+    assert first["provider"] == "direct"
     assert first["cached"] is False
     assert second["cached"] is True
     assert second["markdown"] == "# Example\nFetched co"
     assert second["truncated"] is True
     assert second["title"] == "Example"
-    assert calls == ["https://r.jina.ai/https://example.com/docs"]
+    assert downloads == ["https://example.com/docs"]
     assert (tmp_path / ".codeagents" / "web_cache.sqlite3").exists()
 
 
@@ -113,13 +143,14 @@ api_key = "ollama-key"
     assert result["results"][0]["snippet"].startswith("Cloud models")
 
 
-def test_web_search_auto_round_robin_with_ollama_and_yandex(
-    tmp_path: Path, monkeypatch: Any
-) -> None:
+def test_web_search_auto_order(tmp_path: Path, monkeypatch: Any) -> None:
     config_dir = tmp_path / "config"
     config_dir.mkdir()
     (config_dir / "local.toml").write_text(
         """
+[web]
+brave_api_key = "brave-key"
+tavily_api_key = "tvly-key"
 [ollama_search]
 api_key = "ollama-key"
 [yandex_search]
@@ -128,38 +159,18 @@ folder_id = "folder"
 """,
         encoding="utf-8",
     )
-    posted: list[str] = []
-
-    def fake_post(
-        url: str,
-        *,
-        headers: dict[str, str] | None = None,
-        data: bytes | None = None,
-        timeout: int = 30,
-        verify_ssl_certs: bool = True,
-    ):
-        posted.append(url)
-        if "ollama.com" in url:
-            return 200, json.dumps(
-                {"results": [{"title": "o", "url": "https://o", "content": "ok"}]}
-            )
-        html = '<html><body><a href="https://y.ru/">Yandex</a></body></html>'
-        return 200, json.dumps({"rawData": base64.b64encode(html.encode()).decode()})
-
     monkeypatch.setattr(code_tools, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(code_tools, "_LOCAL_CONFIG_CACHE", None)
-    monkeypatch.setattr(code_tools, "_http_post_text", fake_post)
-    monkeypatch.setattr(code_tools, "_AUTO_SEARCH_RR_INDEX", {"i": 0})
 
-    workspace = _workspace(tmp_path)
-
-    first = web_search(workspace, {"query": "q1", "provider": "auto"})
-    second = web_search(workspace, {"query": "q2", "provider": "auto"})
-
-    assert first["provider"] == "ollama"
-    assert second["provider"] == "yandex"
-    assert posted[0].endswith("/api/web_search")
-    assert "yandex" in posted[1]
+    assert code_tools._auto_search_providers(None) == [
+        "brave", "ollama", "yandex", "tavily", "jina",
+    ]
+    monkeypatch.setattr(code_tools, "_searxng_available", lambda: True)
+    assert code_tools._auto_search_providers(None)[:2] == ["searxng", "brave"]
+    # With a time range, providers that can filter by date go first.
+    assert code_tools._auto_search_providers("day") == [
+        "searxng", "brave", "yandex", "tavily", "jina", "ollama",
+    ]
 
 
 def test_web_search_auto_falls_back_when_ollama_fails(
@@ -194,7 +205,6 @@ folder_id = "folder"
     monkeypatch.setattr(code_tools, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(code_tools, "_LOCAL_CONFIG_CACHE", None)
     monkeypatch.setattr(code_tools, "_http_post_text", fake_post)
-    monkeypatch.setattr(code_tools, "_AUTO_SEARCH_RR_INDEX", {"i": 0})
 
     workspace = _workspace(tmp_path)
     result = web_search(
@@ -249,10 +259,7 @@ def test_web_fetch_returns_markdown_and_optional_raw_html(
         "</body></html>"
     )
 
-    def fake_get(url: str, *, headers: dict[str, str] | None = None, timeout: int = 30):
-        return 200, html
-
-    monkeypatch.setattr(code_tools, "_http_get_text", fake_get)
+    monkeypatch.setattr(code_tools, "_download", _fake_download(html))
     workspace = _workspace(tmp_path)
     out = web_fetch(
         workspace,
@@ -325,10 +332,7 @@ def test_web_fetch_cleans_direct_html(tmp_path: Path, monkeypatch: Any) -> None:
     </html>
     """
 
-    def fake_get(url: str, *, headers: dict[str, str] | None = None, timeout: int = 30):
-        return 200, html
-
-    monkeypatch.setattr(code_tools, "_http_get_text", fake_get)
+    monkeypatch.setattr(code_tools, "_download", _fake_download(html))
     workspace = _workspace(tmp_path)
 
     result = web_fetch(
@@ -373,26 +377,43 @@ def test_http_get_text_decodes_gzip(monkeypatch: Any) -> None:
     assert text == html
 
 
-def test_web_fetch_auto_falls_back_to_direct(tmp_path: Path, monkeypatch: Any) -> None:
+def test_web_fetch_short_plain_text_stays_local(tmp_path: Path, monkeypatch: Any) -> None:
     seen_urls: list[str] = []
 
-    def fake_get(url: str, *, headers: dict[str, str] | None = None, timeout: int = 30):
+    def no_cloud(url: str, **kwargs: Any):
         seen_urls.append(url)
-        if url.startswith("https://r.jina.ai/"):
-            raise urllib.error.URLError("reader unavailable")
-        return 200, "Moscow: +17C"
+        raise AssertionError("cloud reader must not see this URL")
 
-    monkeypatch.setattr(code_tools, "_http_get_text", fake_get)
+    monkeypatch.setattr(
+        code_tools, "_download", _fake_download("Moscow: +17C", "text/plain; charset=utf-8")
+    )
+    monkeypatch.setattr(code_tools, "_http_get_text", no_cloud)
     workspace = _workspace(tmp_path)
 
     result = web_fetch(workspace, {"url": "https://wttr.in/Moscow?format=3", "retry_attempts": 1})
 
     assert result["provider"] == "direct"
     assert result["markdown"] == "Moscow: +17C"
-    assert seen_urls == [
-        "https://r.jina.ai/https://wttr.in/Moscow?format=3",
-        "https://wttr.in/Moscow?format=3",
-    ]
+    assert seen_urls == []
+
+
+def test_web_fetch_falls_back_to_jina_when_download_fails(tmp_path: Path, monkeypatch: Any) -> None:
+    seen_urls: list[str] = []
+
+    def fake_get(url: str, *, headers: dict[str, str] | None = None, timeout: int = 30):
+        seen_urls.append(url)
+        return 200, "Title: Docs\n\nMarkdown Content:\n" + "Reader text. " * 30
+
+    def blocked(url: str, **kwargs: Any):
+        raise code_tools.WebFetchError("HTTP 403 Forbidden", status=403)
+
+    monkeypatch.setattr(code_tools, "_download", blocked)
+    monkeypatch.setattr(code_tools, "_http_get_text", fake_get)
+    result = web_fetch(_workspace(tmp_path), {"url": "https://ex.com/a", "retry_attempts": 1})
+
+    assert result["provider"] == "jina"
+    assert result["title"] == "Docs"
+    assert seen_urls == ["https://r.jina.ai/https://ex.com/a"]
 
 
 def test_web_search_retries_transient_failures(tmp_path: Path, monkeypatch: Any) -> None:
@@ -618,7 +639,7 @@ def test_web_fetch_slim_shape(tmp_path: Path, monkeypatch: Any) -> None:
     body = "<p>" + ("Lorem ipsum dolor sit amet. " * 600) + "</p>"
     html = f"<html><head><title>Big page</title></head><body><ul>{links}</ul>{body}</body></html>"
 
-    monkeypatch.setattr(code_tools, "_http_get_text", lambda url, **kw: (200, html))
+    monkeypatch.setattr(code_tools, "_download", _fake_download(html))
     out = web_fetch(_workspace(tmp_path), {"url": "https://ex.com/", "provider": "direct"})
 
     assert set(out) == {
@@ -644,7 +665,7 @@ def test_web_fetch_strips_jina_reader_header(tmp_path: Path, monkeypatch: Any) -
         "![logo](https://img.example/logo.png)\n\n\n\nMore text."
     )
     monkeypatch.setattr(code_tools, "_http_get_text", lambda url, **kw: (200, text))
-    out = web_fetch(_workspace(tmp_path), {"url": "https://docs.python.org/venv"})
+    out = web_fetch(_workspace(tmp_path), {"url": "https://docs.python.org/venv", "provider": "jina"})
     assert out["provider"] == "jina"
     assert out["title"] == "Venv docs"
     assert out["markdown"].startswith("Create envs with [venv]")
@@ -766,3 +787,351 @@ def test_yandex_xml_results() -> None:
             "engine": "yandex",
         }
     ]
+
+
+# ── Local-first fetch ─────────────────────────────────────────────────
+
+
+_ARTICLE = (
+    "<html><head><title>Robots learn to walk</title>"
+    '<meta property="article:published_time" content="2026-10-09T10:00:00+03:00"></head>'
+    "<body><nav><a href='/a'>Home</a> <a href='/b'>About</a> Navigation noise</nav>"
+    "<article><h1>Robots learn to walk</h1>"
+    "<p>" + "Researchers taught a humanoid robot to walk on ice. " * 12 + "</p>"
+    "<table><tr><th>Robot</th><th>Speed</th></tr><tr><td>R1</td><td>2 m/s</td></tr></table>"
+    "</article><footer>Footer noise</footer></body></html>"
+)
+
+
+def test_extract_text_keeps_main_content_and_date() -> None:
+    out = code_tools.extract_text(_ARTICLE, url="https://news.example/robots")
+    assert out["extractor"] == "trafilatura"
+    assert out["title"] == "Robots learn to walk"
+    assert out["published"] == "2026-10-09"
+    assert "humanoid robot to walk on ice" in out["text"]
+    assert "| Robot | Speed |" in out["text"]
+    assert "Navigation noise" not in out["text"]
+    assert "Footer noise" not in out["text"]
+
+
+def test_extract_text_falls_back_to_markdownify(monkeypatch: Any) -> None:
+    import trafilatura
+
+    html = "<html><body><h1>Install</h1><p>pip install x</p><nav>menu</nav></body></html>"
+    # trafilatura finds no main content (link lists, odd layouts): markdownify.
+    monkeypatch.setattr(trafilatura, "extract", lambda *a, **kw: None)
+    out = code_tools.extract_text(html)
+    assert out["extractor"] == "markdownify"
+    assert out["text"].startswith("# Install") and "menu" not in out["text"]
+
+
+def test_decode_page_sniffs_windows_1251() -> None:
+    html = '<html><head><meta charset="windows-1251"><title>Новости</title></head><body>Привет</body></html>'
+    body = html.encode("cp1251")
+    assert "Новости" in code_tools._decode_page(body, "text/html")
+    assert "Привет" in code_tools._decode_page(body, "text/html; charset=windows-1251")
+
+
+def _mock_client(monkeypatch: Any, handler) -> None:
+    import httpx
+
+    def client(timeout: float) -> httpx.Client:
+        return httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False)
+
+    monkeypatch.setattr(code_tools, "_fetch_client", client)
+    monkeypatch.setattr(code_tools, "_download", _REAL_DOWNLOAD)
+
+
+def test_download_follows_redirects_and_caps_size(monkeypatch: Any) -> None:
+    import httpx
+
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if request.url.path == "/old":
+            return httpx.Response(301, headers={"location": "/new"})
+        return httpx.Response(200, headers={"content-type": "text/plain"}, content=b"x" * 100)
+
+    _mock_client(monkeypatch, handler)
+    monkeypatch.setattr(code_tools, "FETCH_MAX_BYTES", 40)
+    out = code_tools._download("https://ex.com/old", timeout=5)
+
+    assert seen == ["https://ex.com/old", "https://ex.com/new"]
+    assert out["url"] == "https://ex.com/new"
+    assert out["body"] == b"x" * 40 and out["truncated"] is True
+
+
+def test_download_http_errors(monkeypatch: Any) -> None:
+    import httpx
+
+    codes = iter([404, 503])
+    _mock_client(monkeypatch, lambda request: httpx.Response(next(codes)))
+
+    with pytest.raises(code_tools.WebFetchError) as not_found:
+        code_tools._download("https://ex.com/a", timeout=5)
+    assert not_found.value.status == 404 and not not_found.value.retryable
+    with pytest.raises(code_tools.WebFetchError) as unavailable:
+        code_tools._download("https://ex.com/a", timeout=5)
+    assert unavailable.value.retryable
+
+
+def test_web_fetch_extracts_article_locally(tmp_path: Path, monkeypatch: Any) -> None:
+    monkeypatch.setattr(code_tools, "_download", _fake_download(_ARTICLE))
+    out = web_fetch(_workspace(tmp_path), {"url": "https://news.example/robots"})
+    assert out["provider"] == "direct"
+    assert out["published"] == "2026-10-09"
+    assert "Navigation noise" not in out["markdown"]
+    assert "walk on ice" in out["markdown"]
+
+
+_JS_SHELL = (
+    "<html><head><title>App</title><script src='/app.js'></script></head>"
+    "<body><noscript>You need to enable JavaScript to run this app.</noscript>"
+    "<div id='root'></div></body></html>"
+)
+
+
+def test_web_fetch_sends_javascript_pages_to_cloud_reader(tmp_path: Path, monkeypatch: Any) -> None:
+    seen: list[str] = []
+
+    def fake_get(url: str, **kwargs: Any):
+        seen.append(url)
+        return 200, "Title: App\n\nMarkdown Content:\n" + "Rendered content. " * 20
+
+    monkeypatch.setattr(code_tools, "_download", _fake_download(_JS_SHELL))
+    monkeypatch.setattr(code_tools, "_http_get_text", fake_get)
+    out = web_fetch(_workspace(tmp_path), {"url": "https://spa.example/", "retry_attempts": 1})
+
+    assert out["provider"] == "jina"
+    assert "Rendered content." in out["markdown"]
+    assert seen == ["https://r.jina.ai/https://spa.example/"]
+
+
+def test_web_fetch_cloud_fallback_can_be_turned_off(tmp_path: Path, monkeypatch: Any) -> None:
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "local.toml").write_text("[web]\ncloud_fetch = false\n")
+    monkeypatch.setattr(code_tools, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(code_tools, "_LOCAL_CONFIG_CACHE", None)
+
+    def no_cloud(url: str, **kwargs: Any):
+        raise AssertionError("cloud reader called")
+
+    monkeypatch.setattr(code_tools, "_download", _fake_download(_JS_SHELL))
+    monkeypatch.setattr(code_tools, "_http_get_text", no_cloud)
+    out = web_fetch(_workspace(tmp_path), {"url": "https://spa.example/"})
+    assert out["provider"] == "direct"
+
+
+def test_web_fetch_routes_pdf_content_to_read_pdf(tmp_path: Path, monkeypatch: Any) -> None:
+    from codeagents.tools import pdf as pdf_tools
+
+    seen: list[dict[str, Any]] = []
+
+    def fake_read_pdf(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
+        seen.append(args)
+        return {"title": "Paper", "text": "Abstract text", "n_pages": 3}
+
+    monkeypatch.setattr(pdf_tools, "read_pdf", fake_read_pdf)
+    monkeypatch.setattr(code_tools, "_download", _fake_download(b"%PDF-1.7 ...", "application/pdf"))
+    out = web_fetch(_workspace(tmp_path), {"url": "https://ex.com/download?id=1"})
+    assert out["provider"] == "pdf" and out["markdown"] == "Abstract text"
+    assert seen[0]["url"] == "https://ex.com/download?id=1"
+
+
+def test_fetch_text_api_and_listener(monkeypatch: Any) -> None:
+    pages: list[tuple[Any, str]] = []
+    monkeypatch.setattr(code_tools, "_PAGE_FETCH_LISTENERS", [])
+    code_tools.add_page_fetch_listener(lambda ws, page: pages.append((ws, page["url"])))
+
+    def redirected(url: str, *, timeout: float = 30) -> dict[str, Any]:
+        return {
+            "url": "https://news.example/robots-final",
+            "status": 200,
+            "content_type": "text/html",
+            "body": _ARTICLE.encode(),
+            "truncated": False,
+        }
+
+    monkeypatch.setattr(code_tools, "_download", redirected)
+    out = code_tools.fetch_text("https://news.example/robots", max_chars=60)
+
+    assert set(out) == {"url", "title", "text", "published", "provider"}
+    assert out["url"] == "https://news.example/robots-final"
+    assert out["title"] == "Robots learn to walk"
+    assert out["published"] == "2026-10-09"
+    assert out["provider"] == "direct"
+    assert len(out["text"]) == 60
+    assert pages == [(None, "https://news.example/robots-final")]
+
+
+def test_fetch_text_raises_when_nothing_works(monkeypatch: Any) -> None:
+    def down(url: str, **kwargs: Any):
+        raise urllib.error.URLError("offline")
+
+    monkeypatch.setattr(code_tools, "_http_get_text", down)
+    with pytest.raises(code_tools.WebFetchError):
+        code_tools.fetch_text("https://ex.com/", provider="direct")
+    with pytest.raises(code_tools.WebFetchError, match="jina"):
+        code_tools.fetch_text("https://ex.com/")
+
+
+# ── Search: SearXNG health, freshness, Tavily ─────────────────────────
+
+
+def test_searxng_health_check_is_cached(monkeypatch: Any) -> None:
+    probes: list[str] = []
+
+    def fake_get(url: str, **kwargs: Any):
+        probes.append(url)
+        return 200, "OK"
+
+    monkeypatch.setattr(code_tools, "_searxng_available", _REAL_SEARXNG_AVAILABLE)
+    monkeypatch.setattr(code_tools, "_http_get_text", fake_get)
+    monkeypatch.delenv("CODEAGENTS_SEARXNG_URL", raising=False)
+    monkeypatch.setattr(code_tools, "_LOCAL_CONFIG_CACHE", {})
+
+    assert code_tools._searxng_available() is True
+    assert code_tools._searxng_available() is True
+    assert probes == ["http://127.0.0.1:8080/healthz"]
+    code_tools._mark_searxng_down()
+    assert code_tools._searxng_available() is False
+
+
+def test_web_search_auto_uses_searxng_then_moves_on_when_empty(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    seen: list[str] = []
+
+    def fake_get(url: str, **kwargs: Any):
+        seen.append(url)
+        if "/search?" in url:
+            return 200, json.dumps({"results": [], "unresponsive_engines": [["google", "CAPTCHA"]]})
+        return 200, "[1] Title: Jina hit\n[1] URL Source: https://j.example/\n[1] Description: d\n"
+
+    monkeypatch.setattr(code_tools, "_searxng_available", lambda: True)
+    monkeypatch.setattr(code_tools, "_http_get_text", fake_get)
+    monkeypatch.setattr(code_tools, "_LOCAL_CONFIG_CACHE", {})
+    out = web_search(_workspace(tmp_path), {"query": "что нового в python", "retry_attempts": 1})
+
+    assert out["provider"] == "jina"
+    assert "/search?" in seen[0] and "language" not in seen[0]  # SearXNG detects the language
+    assert seen[1].startswith("https://s.jina.ai/")
+
+
+def test_time_range_reaches_every_provider(tmp_path: Path, monkeypatch: Any) -> None:
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "local.toml").write_text(
+        '[web]\nbrave_api_key = "b"\ntavily_api_key = "t"\n'
+        '[yandex_search]\napi_key = "y"\nfolder_id = "f"\n[ollama_search]\napi_key = "o"\n'
+    )
+    monkeypatch.setattr(code_tools, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(code_tools, "_LOCAL_CONFIG_CACHE", None)
+    got: dict[str, Any] = {"get": [], "post": []}
+
+    def fake_get(url: str, **kwargs: Any):
+        got["get"].append(url)
+        if "brave.com" in url:
+            item = {"title": "B", "url": "https://b/", "page_age": "2026-10-09T08:00:00"}
+            return 200, json.dumps({"web": {"results": [item]}})
+        if "s.jina.ai" in url:
+            return 200, "[1] Title: J\n[1] URL Source: https://j/\n"
+        item = {"title": "S", "url": "https://s/", "publishedDate": "2026-10-08T00:00:00"}
+        return 200, json.dumps({"results": [item]})
+
+    def fake_post(url: str, *, data: bytes | None = None, **kwargs: Any):
+        payload = json.loads((data or b"{}").decode())
+        got["post"].append((url, payload))
+        if "tavily" in url:
+            item = {
+                "title": "T",
+                "url": "https://t/",
+                "content": "c",
+                "published_date": "Fri, 09 Oct 2026 17:00:00 GMT",
+            }
+            return 200, json.dumps({"results": [item]})
+        if "ollama" in url:
+            return 200, json.dumps({"results": [{"title": "O", "url": "https://o/", "content": "c"}]})
+        html = '<html><body><a href="https://y/">Y</a></body></html>'
+        return 200, json.dumps({"rawData": base64.b64encode(html.encode()).decode()})
+
+    monkeypatch.setattr(code_tools, "_http_get_text", fake_get)
+    monkeypatch.setattr(code_tools, "_http_post_text", fake_post)
+    ws = _workspace(tmp_path)
+    since = code_tools._time_range_since("week")
+
+    def run(provider: str) -> dict[str, Any]:
+        args = {"query": "robots", "provider": provider, "time_range": "w", "no_cache": True}
+        return web_search(ws, args)
+
+    searx = run("searxng")
+    assert "time_range=week" in got["get"][-1]
+    assert searx["time_range"] == "week" and "time_range_applied" not in searx
+    assert searx["results"][0]["published"] == "2026-10-08"
+    brave = run("brave")
+    assert "freshness=pw" in got["get"][-1]
+    assert brave["results"][0]["published"] == "2026-10-09"
+    run("jina")
+    assert urllib.parse.unquote(got["get"][-1]).endswith(f"robots after:{since.isoformat()}")
+    tavily = run("tavily")
+    assert got["post"][-1][0] == "https://api.tavily.com/search"
+    assert got["post"][-1][1]["time_range"] == "week"
+    assert tavily["results"][0]["published"] == "2026-10-09"
+    run("yandex")
+    assert got["post"][-1][1]["query"]["queryText"] == f"robots date:>{since:%Y%m%d}"
+    ollama = run("ollama")
+    assert ollama["time_range_applied"] is False
+
+
+def test_time_range_is_validated() -> None:
+    assert code_tools._normalize_time_range("Month") == "month"
+    assert code_tools._normalize_time_range("d") == "day"
+    assert code_tools._normalize_time_range("") is None
+    with pytest.raises(ValueError, match="time_range"):
+        code_tools._normalize_time_range("fortnight")
+
+
+def test_search_cache_is_shorter_for_fresh_queries(tmp_path: Path, monkeypatch: Any) -> None:
+    fresh, normal = code_tools.FRESH_SEARCH_CACHE_TTL, code_tools.SEARCH_CACHE_TTL
+    assert code_tools._search_cache_ttl("python venv docs", None) == normal
+    assert code_tools._search_cache_ttl("новости робототехники", None) == fresh
+    assert code_tools._search_cache_ttl("latest rust release", None) == fresh
+    assert code_tools._search_cache_ttl("python venv docs", "year") == fresh
+
+    ttls: list[int] = []
+    real_get = code_tools._web_cache_get
+
+    def spy(workspace: Workspace, key: str, *, ttl_seconds: int):
+        ttls.append(ttl_seconds)
+        return real_get(workspace, key, ttl_seconds=ttl_seconds)
+
+    monkeypatch.setattr(code_tools, "_web_cache_get", spy)
+    monkeypatch.setattr(
+        code_tools, "_http_get_text", lambda url, **kw: (200, json.dumps({"results": []}))
+    )
+    web_search(_workspace(tmp_path), {"query": "погода в Москве", "provider": "searxng"})
+    web_search(_workspace(tmp_path), {"query": "pytest fixtures", "provider": "searxng"})
+    assert ttls == [fresh, normal]
+
+
+def test_search_python_api_without_workspace(monkeypatch: Any) -> None:
+    seen: list[str] = []
+
+    def fake_get(url: str, **kwargs: Any):
+        seen.append(url)
+        return 200, json.dumps({"results": [{"title": "R", "url": "https://r/", "content": "s"}]})
+
+    monkeypatch.setattr(code_tools, "_http_get_text", fake_get)
+    out = code_tools.search(
+        "robotics", provider="searxng", time_range="day", categories="news", language="en"
+    )
+    assert out["provider"] == "searxng" and out["cached"] is False
+    assert out["results"] == [{"title": "R", "url": "https://r/", "snippet": "s"}]
+    assert "categories=news" in seen[0] and "time_range=day" in seen[0] and "language=en" in seen[0]
+
+
+def test_short_date_normalizes_provider_dates() -> None:
+    assert code_tools._short_date("2026-10-09T08:00:00Z") == "2026-10-09"
+    assert code_tools._short_date("Fri, 09 Oct 2026 17:00:00 GMT") == "2026-10-09"
+    assert code_tools._short_date("2 days ago") == "2 days ago"
+    assert code_tools._short_date(None) == ""
