@@ -206,8 +206,14 @@ class ModelRouter:
         verdict = classify_text(turn.text, first_turn=not turn.previous_model)
         if verdict.label is not None:
             return decide(verdict.label, verdict.reason + voice)
-        if turn.previous_model:
-            previous = self.for_task(turn.previous_model)
+        previous = self.for_task(turn.previous_model) if turn.previous_model else None
+        # Small talk and the planner never hold a conversation: re-decide.
+        sticky = (
+            previous is not None
+            and previous.key not in ROUTE_PROFILES["fast"]
+            and not self._is_planner(previous, mode)
+        )
+        if previous is not None and sticky:
             return RouteDecision(
                 profile=previous,
                 requested=requested,
@@ -220,6 +226,15 @@ class ModelRouter:
             return decide(label, f"classified by {self._classifier_profile().name}" + voice)
         label = "code" if mode == "agent" else "general"
         return decide(label, f"no clear signal; {mode} mode default" + voice)
+
+    def _is_planner(self, profile: ModelProfile, mode: str) -> bool:
+        """The plan_model answered the previous (plan) turn: outside plan mode
+        a follow-up must not stay on it — Build runs on the local models."""
+        plan = self.config.routing.plan_model
+        if not plan or mode == "plan":
+            return False
+        planner = self.for_task(plan)
+        return (planner.name, planner.provider) == (profile.name, profile.provider)
 
     def _profile_for_label(self, label: str) -> ModelProfile:
         for key in ROUTE_PROFILES.get(label, (label,)):

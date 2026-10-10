@@ -297,6 +297,13 @@ def test_auto_follow_up_stays_on_the_previous_model(tmp_path: Path) -> None:
     # A clear new topic still switches.
     decision = router.route("auto", chat=_chat(_text("а какая погода завтра?"), history=history))
     assert decision.profile.key == "general"
+    # The small-talk model doesn't hold the conversation.
+    chatty = [
+        UserMessage(index=0, content=[_text("привет")]),
+        AssistantMessage(index=1, content=[_text("Привет!")], model="qwen3.5:2b-q4_K_M"),
+    ]
+    decision = router.route("auto", chat=_chat(_text("расскажи подробнее"), history=chatty))
+    assert decision.route != "follow-up"
 
 
 def test_auto_unclear_text_asks_the_classifier(tmp_path: Path) -> None:
@@ -356,6 +363,14 @@ def test_plan_model_for_auto_and_unnamed_plan_turns(tmp_path: Path) -> None:
     assert router.route("auto", chat=build).profile.key == "code"
     # An explicit model choice wins in plan mode too.
     assert router.route("gemma4:31b", chat=plan).profile.key == "general"
+    # A follow-up after the plan, now in agent mode, leaves the planner.
+    history = [
+        UserMessage(index=0, content=[_text("Plan a refactor of the storage layer")]),
+        AssistantMessage(index=1, content=[_text("1. ... 2. ...")], model="deepseek-flash"),
+    ]
+    go = _chat(_text("давай"), mode="agent", history=history)
+    decision = router.route("auto", chat=go)
+    assert decision.profile.provider is None and decision.route != "follow-up"
 
 
 def test_architect_preset_plans_in_the_cloud() -> None:
