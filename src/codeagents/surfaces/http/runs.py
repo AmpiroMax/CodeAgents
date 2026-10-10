@@ -191,6 +191,18 @@ class EventBus:
 # ── run manager ────────────────────────────────────────────────────────
 
 
+def _set_should_stop(agent: Any, check: Callable[[], bool] | None) -> None:
+    """Hand the run's cancel flag to the agent (``AgentCore.should_stop``).
+
+    The run thread only sees Stop between the events the agent yields; the
+    agent polls this where it can go quiet for long (``task`` sub-agents).
+    """
+    try:
+        agent.should_stop = check
+    except Exception:
+        pass
+
+
 @dataclass
 class _Run:
     run_id: str
@@ -636,6 +648,7 @@ class RunManager:
         log: list[dict[str, Any]] = []  # compacted events for persistence
         last_flush = time.monotonic()
         gen = None
+        _set_should_stop(agent, run.cancel.is_set)
         try:
             if run.cancel.is_set():
                 status = "cancelled"
@@ -666,6 +679,7 @@ class RunManager:
                     gen.close()  # GeneratorExit inside the agent loop
                 except Exception:
                     pass
+            _set_should_stop(agent, None)
             saved = self._persist(run, chat, log, agent, final=True)
             try:
                 self.agent_pool.release(run.workspace, run.chat_id)

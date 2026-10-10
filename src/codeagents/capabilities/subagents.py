@@ -123,6 +123,7 @@ def run_subagent(
     max_answer_chars: int = MAX_ANSWER_CHARS,
     fit_messages: Callable[[list[dict[str, Any]]], None] | None = None,
     recover_text_calls: Callable[[str, set[str]], list[dict[str, str]]] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> Generator[StreamNoticeEvent, None, dict[str, Any]]:
     """Drive one isolated agent loop; yield progress notices, return the result.
 
@@ -130,7 +131,22 @@ def run_subagent(
     ``tool_call``, ``error``, ...). ``execute_tool(name, args)`` returns the
     tool result as text. Calls to tools outside ``tool_schemas`` — including
     ``task`` itself — are answered with an error and never executed.
+
+    ``should_stop()`` (the parent run's Stop button) is polled between the
+    child's stream events and tool calls: the parent only notices a cancel
+    when this generator yields, which a long child generation never does.
     """
+
+    def stopped() -> bool:
+        return should_stop is not None and bool(should_stop())
+
+    def cancelled_result(used: int) -> dict[str, Any]:
+        return {
+            "status": "cancelled",
+            "answer": "(The sub-agent was stopped by the user before it finished.)",
+            "tool_calls": used,
+        }
+
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": prompt},
@@ -146,6 +162,8 @@ def run_subagent(
     max_turns = max_tool_calls + _GRACE_TURNS + _MAX_EMPTY_TURNS + 2
 
     for turn in range(max_turns):
+        if stopped():
+            return cancelled_result(used)
         if fit_messages is not None:
             try:
                 fit_messages(messages)
@@ -156,16 +174,25 @@ def run_subagent(
         error = ""
         # Tools stay declared even after the budget is spent: some providers
         # (Anthropic) reject a history with tool calls but no tool list.
-        for event in chat_stream(messages, tool_schemas or None):
-            etype = event.get("type")
-            if etype == "delta":
-                content += str(event.get("content", ""))
-            elif etype == "tool_call":
-                calls.append(
-                    {"name": str(event.get("name", "")), "arguments": event.get("arguments", "")}
-                )
-            elif etype == "error":
-                error = str(event.get("message", ""))
+        stream = chat_stream(messages, tool_schemas or None)
+        try:
+            for event in stream:
+                if stopped():
+                    return cancelled_result(used)
+                etype = event.get("type")
+                if etype == "delta":
+                    content += str(event.get("content", ""))
+                elif etype == "tool_call":
+                    calls.append(
+                        {"name": str(event.get("name", "")), "arguments": event.get("arguments", "")}
+                    )
+                elif etype == "error":
+                    error = str(event.get("message", ""))
+        finally:
+            # Stopping mid-generation must also end the runtime request.
+            close = getattr(stream, "close", None)
+            if callable(close):
+                close()
         if error:
             last_error = error
             yield _notice(f"[task] model error: {error[:200]}", level="warn")
@@ -208,6 +235,8 @@ def run_subagent(
         messages.append(assistant)
 
         for tc in tool_calls:
+            if stopped():
+                return cancelled_result(used)
             name = tc["function"]["name"]
             result = _refusal(
                 name,
@@ -382,6 +411,7 @@ def run_task(
         max_tool_calls=mode.max_tool_calls,
         fit_messages=fit_messages,
         recover_text_calls=_parse_text_tool_calls,
+        should_stop=getattr(agent, "should_stop", None),
     )
     result: dict[str, Any] = yield from loop
     yield _notice(

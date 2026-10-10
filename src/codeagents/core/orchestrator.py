@@ -8,7 +8,7 @@ import shlex
 import shutil
 import subprocess
 import uuid
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -350,6 +350,10 @@ class AgentCore:
         self._last_estimate: int = 0
         self._last_raw_estimate: int = 0
         self._last_model: str = ""
+        # Set by whoever drives a turn (the server's run: its Stop button) so
+        # work that streams nothing to the caller for a long time — a ``task``
+        # sub-agent generating — can still stop early. None = never asked.
+        self.should_stop: Callable[[], bool] | None = None
         # React to change_workspace tool calls: refresh per-workspace state.
         workspace.on_root_change.append(self._on_workspace_root_change)
 

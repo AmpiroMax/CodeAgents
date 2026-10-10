@@ -276,3 +276,122 @@ def test_progress_notices_name_the_tool_and_target() -> None:
         assert stop.value["status"] == "completed"
     assert [n.message for n in notices] == ["[task] read_file src/x.py @40"]
     assert all(n.type == "notice" for n in notices)
+
+
+def test_stop_breaks_a_child_generation_and_closes_its_stream() -> None:
+    produced: list[int] = []
+    closed: list[bool] = []
+    stop = {"now": False}
+
+    def endless_generation(messages, tool_schemas):
+        try:
+            for i in range(10_000):
+                produced.append(i)
+                if i == 5:
+                    stop["now"] = True  # the user pressed Stop mid-generation
+                yield _say("x")
+        finally:
+            closed.append(True)
+
+    executed: list[str] = []
+    result = drain(
+        run_subagent(
+            chat_stream=endless_generation,
+            system_prompt="sys",
+            prompt="p",
+            tool_schemas=_schemas("ls"),
+            execute_tool=lambda name, args: executed.append(name) or "[]",
+            max_tool_calls=5,
+            should_stop=lambda: stop["now"],
+        )
+    )
+    assert result["status"] == "cancelled" and result["tool_calls"] == 0
+    assert len(produced) == 6  # stopped at the next event, not after 10k
+    assert closed == [True]  # the runtime request is ended too
+    assert executed == []
+
+
+def test_stop_between_child_tool_calls() -> None:
+    executed: list[str] = []
+    stop = {"now": False}
+
+    def execute(name: str, args: dict) -> str:
+        executed.append(args["path"])
+        stop["now"] = True
+        return "[]"
+
+    script = [[_call("ls", path="a"), _call("ls", path="b")], [_say("never")]]
+    result = drain(
+        run_subagent(
+            chat_stream=_loop_stream(script, []),
+            system_prompt="sys",
+            prompt="p",
+            tool_schemas=_schemas("ls"),
+            execute_tool=execute,
+            max_tool_calls=5,
+            should_stop=lambda: stop["now"],
+        )
+    )
+    assert executed == ["a"]
+    assert result["status"] == "cancelled" and result["tool_calls"] == 1
+
+
+def test_stop_reaches_a_task_subagent_of_a_server_run(tmp_path: Path, monkeypatch) -> None:
+    # The run thread sees Stop only between the events the agent yields; a
+    # child generation yields none, so Stop used to wait for the whole
+    # child turn (minutes on a local model).
+    import threading
+    import time
+
+    from codeagents.stores.chat import ChatStore
+    from codeagents.surfaces.http.runs import AgentPool, EventBus, RunManager
+
+    monkeypatch.setenv("CODEAGENTS_USER_SKILLS_DIR", str(tmp_path / "_user_skills"))
+    child_started = threading.Event()
+    child_tokens = {"n": 0}
+
+    def fake_stream(*, model, messages, tool_schemas=None, **_: Any):
+        if str(messages[0].get("content", "")).startswith(EXPLORER_HEAD):
+            child_started.set()
+            for _ in range(200):  # a 10 s child generation, token by token
+                time.sleep(0.05)
+                child_tokens["n"] += 1
+                yield _say("x")
+        elif not any(m.get("role") == "tool" for m in messages):
+            yield _call("task", description="look", prompt="Where is X?")
+        else:
+            yield _say("done")
+        yield {"type": "done"}
+
+    agents: list[AgentCore] = []
+
+    def factory(root: Path) -> AgentCore:
+        agent = AgentCore.from_workspace(root)
+        monkeypatch.setattr(agent.runtime, "chat_stream", fake_stream)
+        monkeypatch.setattr(agent.runtime, "loaded_context_length", lambda _m: None)
+        monkeypatch.setattr(agent.runtime, "context_window_hint", lambda _m: None)
+        agents.append(agent)
+        return agent
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    manager = RunManager(
+        chat_store=ChatStore(root=tmp_path / "chats"),
+        default_workspace=ws,
+        projects=None,
+        agent_pool=AgentPool(factory=factory),
+        bus=EventBus(),
+        indexer=None,
+        flush_interval=0.05,
+    )
+    chat = manager.chat_store.create(title="t")
+    manager.start_run(chat.id, text="go", mode="agent")
+    assert child_started.wait(10)
+    time.sleep(0.2)
+    at_cancel = child_tokens["n"]
+    started = time.monotonic()
+    assert manager.cancel(chat.id)
+    assert manager.wait_idle(chat.id, timeout=5)
+    assert time.monotonic() - started < 2.0
+    assert child_tokens["n"] - at_cancel < 20  # not the remaining ~190
+    assert agents[0].should_stop is None  # not left set for a later turn
