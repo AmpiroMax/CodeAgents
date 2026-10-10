@@ -91,7 +91,11 @@ class StreamErrorEvent(BaseModel):
 class StreamDoneEvent(BaseModel):
     type: Literal["done"] = "done"
     model: str = ""
-    stop_reason: Literal["completed", "empty_turns", "max_turns"] | str = "completed"
+    # ``stalled``: the model went silent twice in a row (stall watchdog);
+    # ``stuck``: the loop guard stopped a repeating tool call.
+    stop_reason: (
+        Literal["completed", "empty_turns", "max_turns", "error", "stalled", "stuck"] | str
+    ) = "completed"
 
 
 class StreamTerminalOutputEvent(BaseModel):
@@ -132,6 +136,10 @@ class StreamContextUsageEvent(BaseModel):
     completion_tokens: int = 0
     total_tokens: int = 0
     context_window: int = 0
+    # Generation (decode) speed of this model turn, and prompt prefill speed
+    # when the runtime reports it; a sudden drop means throttling or swap.
+    tokens_per_second: float | None = None
+    prompt_tokens_per_second: float | None = None
 
 
 AgentStreamEvent = (

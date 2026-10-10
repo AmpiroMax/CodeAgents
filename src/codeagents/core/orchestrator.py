@@ -7,6 +7,7 @@ import queue
 import shlex
 import shutil
 import subprocess
+import time
 import uuid
 from collections.abc import Callable, Generator
 from dataclasses import dataclass
@@ -106,6 +107,37 @@ _ELIDE_MIN_CHARS = 600
 _ELIDE_ARG_MIN_CHARS = 400
 
 _SHELL_TOOL_NAMES = frozenset({"shell", "bash"})
+
+# ─── Stall watchdog / speed ──────────────────────────────────────────
+# A request the provider cancelled for silence is re-sent this many times
+# before the run ends with stop_reason "stalled".
+MAX_STALL_RETRIES = 1
+# Runtime events that mean the model produced a token.
+_TOKEN_EVENT_TYPES = frozenset(
+    {"delta", "thinking", "tool_call_start", "tool_call_delta", "tool_call"}
+)
+# Decode speed below this share of the model's usual speed is reported.
+SPEED_DROP_FRACTION = 0.5
+_SPEED_MIN_TOKENS = 32  # shorter replies time too noisily
+_SPEED_MIN_SAMPLES = 3
+_SPEED_EMA_ALPHA = 0.3
+
+
+def _rate_since(tokens: int, since: float | None) -> float | None:
+    """Tokens per second from ``since`` (monotonic) until now."""
+    if since is None or tokens <= 0:
+        return None
+    elapsed = time.monotonic() - since
+    return round(tokens / elapsed, 2) if elapsed > 0 else None
+
+
+def _stall_stop_notice(last: str) -> str:
+    return (
+        f"{last} The model stalled twice in a row, so the run was stopped. The model "
+        "server may be overloaded, swapping or hung: check `ollama ps`, memory pressure "
+        "and the Mac's thermal state, then send the message again. (The silence limit is "
+        "`stall_timeout` in config/models.toml, or CODEAGENTS_STALL_TIMEOUT.)"
+    )
 
 # Marker in the notice emitted when tool calls are recovered from plain text;
 # persistence uses it to drop that JSON from the saved assistant reply.
@@ -363,6 +395,8 @@ class AgentCore:
         # max_tokens for the next request when the window is tighter than
         # the per-turn output cap (set by _fit_context).
         self._turn_max_tokens: int | None = None
+        # Usual decode speed per model: (EMA tokens/s, samples).
+        self._speed_baseline: dict[str, tuple[float, int]] = {}
         # Set by whoever drives a turn (the server's run: its Stop button) so
         # work that streams nothing to the caller for a long time — a ``task``
         # sub-agent generating — can still stop early. None = never asked.
@@ -510,6 +544,9 @@ class AgentCore:
         # Provider notices (e.g. "audio sent as a placeholder") repeat on
         # every tool turn; surface each one once per request.
         runtime_notices: set[str] = set()
+        # Requests in a row the stall watchdog cancelled (see base.py).
+        stalls_in_row = 0
+        speed_warned = False
         for turn in range(max_turns):
             full_content = ""
             had_thinking = False
@@ -519,6 +556,8 @@ class AgentCore:
             # call"). When set, we feed it back to the model as a
             # corrective nudge instead of stalling the chat.
             stream_error_msg: str | None = None
+            stall_msg: str | None = None
+            first_token_at: float | None = None
 
             # Keep the prompt inside the window the runtime really has —
             # otherwise Ollama silently drops the head (system prompt and
@@ -539,6 +578,8 @@ class AgentCore:
                 **self._turn_limits(),
             ):
                 etype = event.get("type")
+                if first_token_at is None and etype in _TOKEN_EVENT_TYPES:
+                    first_token_at = time.monotonic()
                 if etype == "delta":
                     full_content += event.get("content", "")
                     yield StreamDeltaEvent(content=event.get("content", ""))
@@ -586,12 +627,23 @@ class AgentCore:
                                 predicted=self._last_raw_estimate,
                                 actual=real_pt,
                             )
+                    completion = int(event.get("completion_tokens", 0) or 0)
+                    tps = event.get("tokens_per_second") or _rate_since(completion, first_token_at)
                     yield StreamContextUsageEvent(
                         prompt_tokens=real_pt,
-                        completion_tokens=int(event.get("completion_tokens", 0) or 0),
+                        completion_tokens=completion,
                         total_tokens=int(event.get("total_tokens", 0) or 0),
                         context_window=cw,
+                        tokens_per_second=tps,
+                        prompt_tokens_per_second=event.get("prompt_tokens_per_second"),
                     )
+                    slow = self._speed_drop_notice(model_name, tps, completion)
+                    if slow and not speed_warned:
+                        speed_warned = True
+                        yield StreamNoticeEvent(level="warn", message=slow)
+                elif etype == "error" and event.get("stalled"):
+                    # Not an error yet: the loop below retries once.
+                    stall_msg = str(event.get("message", "")) or "Model stalled."
                 elif etype == "error":
                     msg = str(event.get("message", ""))
                     stream_error_msg = msg
@@ -605,6 +657,18 @@ class AgentCore:
                             level=level if level in {"info", "warn", "error"} else "info",
                             message=msg,
                         )
+
+            # Stall watchdog: the provider closed a request that went silent.
+            # Re-send it once; a second silence in a row ends the run.
+            if stall_msg and not collected_tool_calls:
+                stalls_in_row += 1
+                if stalls_in_row > MAX_STALL_RETRIES:
+                    yield StreamNoticeEvent(level="error", message=_stall_stop_notice(stall_msg))
+                    yield StreamDoneEvent(model=model_name, stop_reason="stalled")
+                    return
+                yield StreamNoticeEvent(level="warn", message=f"{stall_msg} Retrying once.")
+                continue
+            stalls_in_row = 0
 
             if not collected_tool_calls and full_content and '"name"' in full_content:
                 recovered = _parse_text_tool_calls(full_content, allowed_tool_names)
@@ -1143,6 +1207,27 @@ class AgentCore:
             if room < output_cap:
                 self._turn_max_tokens = room
         return messages, notices
+
+    def _speed_drop_notice(self, model_name: str, tps: float | None, tokens: int) -> str:
+        """Track the model's usual decode speed; describe a sharp drop.
+
+        A dense 27–31B model decodes at a steady rate on a given Mac, so a
+        turn at half of it points at thermal throttling, swap, or a second
+        model competing for the GPU.
+        """
+        if not tps or tokens < _SPEED_MIN_TOKENS:
+            return ""
+        baseline, samples = self._speed_baseline.get(model_name, (0.0, 0))
+        slow = samples >= _SPEED_MIN_SAMPLES and tps < baseline * SPEED_DROP_FRACTION
+        ema = tps if not samples else (1 - _SPEED_EMA_ALPHA) * baseline + _SPEED_EMA_ALPHA * tps
+        self._speed_baseline[model_name] = (ema, samples + 1)
+        if not slow:
+            return ""
+        return (
+            f"Generation slowed to {tps:.1f} tok/s (usually ~{baseline:.0f} tok/s for "
+            f"{model_name}). The Mac may be thermally throttling, swapping, or running "
+            "another model at the same time."
+        )
 
     def _turn_limits(self) -> dict[str, Any]:
         """Extra ``chat_stream`` kwargs for the next request (see _fit_context)."""

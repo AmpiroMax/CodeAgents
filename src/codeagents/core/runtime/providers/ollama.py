@@ -39,10 +39,13 @@ from codeagents.core.runtime.providers.base import (
     humanize_runtime_error,
     iter_lines,
     parse_embedding_response,
+    per_second,
     pop_reasoning,
     rechunk_for_animation,
     resolve_messages,
     resolve_tool_schemas,
+    stall_event,
+    stream_timeouts,
     tool_arguments_to_json,
     tool_arguments_to_object,
 )
@@ -223,22 +226,32 @@ class OllamaNativeProvider(BaseProvider):
         )
         yield from self._audio_notice(model, audio)
         request = self._request(f"{self._root}/api/chat", payload)
+        timeouts = stream_timeouts(self.config, request.data)
         started = time.perf_counter()
         try:
-            response = self.opener.open(request, timeout=self.config.timeout)
+            response = self.opener.open(request, timeout=timeouts.first_byte)
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
             yield {"type": "error", "message": humanize_runtime_error(exc.code, detail)}
             return
         except urllib.error.URLError as exc:
-            yield {"type": "error", "message": f"Runtime unavailable ({self.id}): {exc}"}
+            if isinstance(exc.reason, TimeoutError) and timeouts.idle is not None:
+                yield stall_event(timeouts.first_byte, before_first_token=True)
+            else:
+                yield {"type": "error", "message": f"Runtime unavailable ({self.id}): {exc}"}
+            return
+        except TimeoutError:
+            yield stall_event(timeouts.first_byte, before_first_token=True)
             return
 
         content_len = 0
+        received = False
         final: dict[str, Any] | None = None
         accumulated: dict[int, dict[str, Any]] = {}
         try:
-            for event in parse_ollama_stream(iter_lines(response), accumulated):
+            lines = iter_lines(response, idle_timeout=timeouts.idle)
+            for event in parse_ollama_stream(lines, accumulated):
+                received = True
                 if event.get("type") == "_final":
                     final = event["chunk"]
                     continue
@@ -249,7 +262,10 @@ class OllamaNativeProvider(BaseProvider):
                 yield from emit_tool_calls(accumulated)
             if final and final.get("done_reason") == "length":
                 yield {"type": "error", "message": OUTPUT_LIMIT_MESSAGE}
-        except (TimeoutError, OSError) as exc:
+        except TimeoutError:
+            silent_for = timeouts.idle if received and timeouts.idle else timeouts.first_byte
+            yield stall_event(silent_for, before_first_token=not received)
+        except OSError as exc:
             yield {"type": "error", "message": f"Runtime stream interrupted: {exc}"}
         finally:
             response.close()
@@ -263,7 +279,7 @@ class OllamaNativeProvider(BaseProvider):
         if final is not None:
             prompt_tokens = int(final.get("prompt_eval_count", 0) or 0)
             completion_tokens = int(final.get("eval_count", 0) or 0)
-            yield {
+            usage: dict[str, Any] = {
                 "type": "context_usage",
                 "prompt_tokens": prompt_tokens,
                 "completion_tokens": completion_tokens,
@@ -271,6 +287,16 @@ class OllamaNativeProvider(BaseProvider):
                 "context_window": self.loaded_context_length(model.name)
                 or int(payload["options"].get("num_ctx", 0) or 0),
             }
+            # Durations are in nanoseconds; the decode rate is what drops
+            # when the Mac throttles or swaps.
+            for key, count, duration in (
+                ("tokens_per_second", completion_tokens, final.get("eval_duration")),
+                ("prompt_tokens_per_second", prompt_tokens, final.get("prompt_eval_duration")),
+            ):
+                rate = per_second(count, (duration or 0) / 1e9)
+                if rate is not None:
+                    usage[key] = rate
+            yield usage
         yield {"type": "done"}
 
     # Embeddings / discovery ────────────────────────────────────────────
