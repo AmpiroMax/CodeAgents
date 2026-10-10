@@ -222,3 +222,75 @@ def test_heading_byline_is_stripped_and_year_kept() -> None:
     card = "# R\n\n## Paper [S1]\n\n- **Title:** Gene editing in mice\n"
     res = C.verify_report(card, sources=DEXUMI_SOURCES, notes=[], lookup=lambda refs: {})
     assert ("id_mismatch", "S1") in {(m.kind, m.ref) for m in res.errors}
+
+
+# ── 9. arXiv HTML: every author, not just the first ───────────────────
+
+_BODY = "<p>" + ("Body text of the paper. " * 200) + "</p></article></div></body></html>"
+
+
+def test_arxiv_html_reads_all_authors_past_nested_notes() -> None:
+    from codeagents.tools import pdf
+
+    html = (
+        '<html><head><title>DexUMI</title></head><body><div class="ltx_page_main">'
+        '<article class="ltx_document"><h1 class="ltx_title ltx_title_document">DexUMI: Using '
+        "Human Hand as the Universal Manipulation Interface</h1>"
+        '<div class="ltx_authors"><span class="ltx_creator ltx_role_author">'
+        '<span class="ltx_personname">Mengda Xu<span class="ltx_note ltx_role_thanks">'
+        '<sup class="ltx_note_mark">*</sup><span class="ltx_note_outer"><span class="ltx_note_content">'
+        '<sup class="ltx_note_mark">*</sup>Equal contribution</span></span></span>, Han Zhang'
+        '<sup class="ltx_sup">1</sup>, Yifan Hou<sup class="ltx_sup">2</sup>\n</span></span>'
+        '<span class="ltx_creator ltx_role_author"><span class="ltx_personname">Shuran Song'
+        '<br class="ltx_break"/>Stanford University</span>'
+        '<span class="ltx_author_notes">Corresponding author</span></span></div>' + _BODY
+    )
+    doc = pdf._arxiv_html_doc(html)
+    assert doc is not None
+    assert doc.authors == ["Mengda Xu", "Han Zhang", "Yifan Hou", "Shuran Song"]
+
+
+# ── 10. transient HTTP errors are not cached as "no HTML version" ─────
+
+
+@pytest.mark.parametrize("status, missing", [(404, True), (410, True), (429, False), (503, False)])
+def test_fetch_text_only_treats_404_and_410_as_missing(
+    monkeypatch: pytest.MonkeyPatch, status: int, missing: bool
+) -> None:
+    import httpx
+
+    from codeagents.tools import pdf
+
+    real_client = httpx.Client
+
+    def client(**kwargs: Any) -> httpx.Client:
+        return real_client(transport=httpx.MockTransport(lambda req: httpx.Response(status)), **kwargs)
+
+    monkeypatch.setattr(httpx, "Client", client)
+    if missing:
+        assert pdf._fetch_text("https://arxiv.org/html/2501.00001", timeout=5) is None
+    else:
+        with pytest.raises(Exception, match=str(status)):
+            pdf._fetch_text("https://arxiv.org/html/2501.00001", timeout=5)
+
+
+def test_transient_failure_is_retried_next_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from codeagents.tools import pdf
+
+    workspace = Workspace.from_path(tmp_path)
+    calls: list[str] = []
+    answers: list[Any] = [RuntimeError("HTTP 503 from arxiv.org"), None, "never asked"]
+
+    def fake_fetch(url: str, *, timeout: int) -> str | None:
+        calls.append(url)
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(pdf, "_fetch_text", fake_fetch)
+    url = "https://arxiv.org/html/2501.00001"
+    assert pdf._cached_parts_doc(workspace, url, pdf._arxiv_html_doc, timeout=5) is None
+    assert pdf._cached_parts_doc(workspace, url, pdf._arxiv_html_doc, timeout=5) is None  # asked again
+    assert pdf._cached_parts_doc(workspace, url, pdf._arxiv_html_doc, timeout=5) is None  # 404 cached
+    assert len(calls) == 2
