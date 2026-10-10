@@ -44,9 +44,9 @@ max_delay = "2d"
 
 [[job]]
 name = "nightly-regression"
-description = "Nightly agent regression suite (enable once `codeagents bench nightly` exists)"
+description = "Nightly agent regression suite (refuses to run on battery; pauses when hot)"
 command = "codeagents bench nightly"
 cron = "0 2 * * *"
-timeout = "6h"
+timeout = "8h"
 max_delay = "3h"
-enabled = false
+enabled = true

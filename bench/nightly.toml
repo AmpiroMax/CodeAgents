@@ -2,7 +2,7 @@
 # flags override them. Tasks live in bench/tasks/*.toml.
 
 # Ollama models to run every task against (serially, task by task).
-models = ["qwen3.6:27b-coding-nvfp4", "gpt-oss:20b", "gemma4:31b"]
+models = ["qwen3.8:27b-mlx", "gemma4:31b", "qwen3.6:27b-coding-nvfp4"]
 # Task ids to run; empty = every task in bench/tasks.
 tasks = []
 # Attempts per task (best-of-n): >1 samples at `temperature` in separate
