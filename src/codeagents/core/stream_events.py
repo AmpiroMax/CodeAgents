@@ -10,6 +10,25 @@ from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 class StreamModelInfoEvent(BaseModel):
     type: Literal["model_info"] = "model_info"
     model: str
+    # Set when the router chose ("auto") or swapped a missing model:
+    # the profile key, why, and the auto-route label.
+    profile: str | None = None
+    reason: str | None = None
+    auto: bool | None = None
+    route: str | None = None
+
+
+class StreamTranscriptEvent(BaseModel):
+    """Speech-to-text result for a voice message of the user's turn."""
+
+    type: Literal["transcript"] = "transcript"
+    message_index: int = 0
+    attachment_id: str | None = None
+    text: str = ""
+    engine: str = ""
+    model: str = ""
+    language: str | None = None
+    seconds: float | None = None
 
 
 class StreamDeltaEvent(BaseModel):
@@ -149,6 +168,7 @@ AgentStreamEvent = (
     | StreamTerminalOutputEvent
     | StreamContextUsageEvent
     | StreamResearchProgressEvent
+    | StreamTranscriptEvent
 )
 
 
@@ -174,6 +194,7 @@ def parse_stream_event(data: dict[str, Any]) -> AgentStreamEvent:
         "terminal_output": StreamTerminalOutputEvent,
         "context_usage": StreamContextUsageEvent,
         "research_progress": StreamResearchProgressEvent,
+        "transcript": StreamTranscriptEvent,
     }
     cls = mapping.get(str(t))
     if cls is None:

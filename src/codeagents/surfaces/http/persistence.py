@@ -164,7 +164,9 @@ def persist_run(
     chat was deleted meanwhile (it is not resurrected).
     """
     new_messages, model = messages_from_events(events, start_index=len(base_chat.messages))
-    owned = {**(extra_meta or {}), **run_meta(agent, model)}
+    # ``extra_meta`` wins: a run on "auto" keeps ``last_model = "auto"``
+    # although its model_info names the model the router picked.
+    owned = {**run_meta(agent, model), **(extra_meta or {})}
 
     def _apply(disk: Chat) -> Chat:
         return Chat(

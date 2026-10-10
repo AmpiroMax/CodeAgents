@@ -332,9 +332,9 @@ class AgentCore:
             PROJECT_ROOT / "registry" / "permissions.toml"
         )
         self.approvals = WorkspaceApprovalStore(workspace.root)
-        self.router = ModelRouter(self.config)
         # Dispatches every call to the provider of the model it is for.
         self.runtime = RoutedRuntime(self.config)
+        self.router = ModelRouter(self.config, runtime=self.runtime)
         self.audit = AuditLog(workspace.root / ".codeagents" / "audit.jsonl")
         self.lsp = self._build_lsp_manager(workspace)
         self.tools = ToolRegistry()
@@ -446,7 +446,16 @@ class AgentCore:
         """
         import json as _json
 
-        model = self.router.for_task(task)
+        from codeagents.core.stt import transcribe_turn
+
+        # Voice messages become text first, so "auto" routing and the model
+        # see the transcript; an explicit model choice always wins.
+        self.router.runtime = self.runtime
+        yield from transcribe_turn(
+            chat, task=task, config=self.config, runtime=self.runtime, router=self.router
+        )
+        route = self.router.route(task, chat=chat)
+        model = route.profile
         model_name = model.name
         # Pin the active chat id onto the workspace so plan tools (and any
         # future per-chat side-effects) write into <chats_dir>/<chat_id>/plans/
@@ -478,7 +487,7 @@ class AgentCore:
         # After recall, which searches with the user's own words.
         self._append_environment_note(messages)
 
-        yield StreamModelInfoEvent(model=model_name)
+        yield StreamModelInfoEvent(model=model_name, **route.event_fields())
 
         # Cloud / non-Ollama providers cannot be asked what window they
         # allocated; budget with the configured one from the first turn.

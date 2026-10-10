@@ -146,7 +146,7 @@ class SttConfig:
     # "auto" (Qwen3-ASR → GigaAM → native), "qwen3-asr", "gigaam", "native"
     # (an audio-capable chat model such as gemma4:e4b) or "off".
     engine: str = "auto"
-    qwen3_asr_model: str = "Qwen/Qwen3-ASR-1.7B"
+    qwen3_asr_model: str = "mlx-community/Qwen3-ASR-1.7B-8bit"
     gigaam_model: str = "v3_e2e_rnnt"
     # Spoken language hint ("" = detect).
     language: str = ""

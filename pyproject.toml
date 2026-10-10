@@ -25,6 +25,10 @@ kg = [
   "python-igraph>=0.11",
   "leidenalg>=0.10",
 ]
+# Speech-to-text for voice messages (core/stt.py): Qwen3-ASR on MLX, Apple Silicon.
+stt = [
+  "mlx-qwen3-asr>=0.4; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
 
 [project.scripts]
 codeagents = "codeagents.cli:main"
