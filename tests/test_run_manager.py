@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import queue
+import threading
 from pathlib import Path
 
 import pytest
@@ -209,6 +210,102 @@ def test_approval_answered_returns_to_running(tmp_path: Path) -> None:
     events = collect(manager, chat.id)
     assert events[-1]["status"] == "completed"
     assert manager.status(chat.id) == "idle"
+
+
+def test_submit_confirmation_never_blocks_on_an_answered_decision() -> None:
+    from codeagents.core.routing import _PENDING_DECISIONS, submit_confirmation
+
+    q: queue.Queue = queue.Queue(maxsize=1)
+    _PENDING_DECISIONS["already-answered"] = q
+    try:
+        assert submit_confirmation("already-answered", False) is True
+        second: list[bool] = []
+        t = threading.Thread(
+            target=lambda: second.append(submit_confirmation("already-answered", True)),
+            daemon=True,
+        )
+        t.start()
+        t.join(2)
+        assert not t.is_alive(), "a second answer blocked the caller"
+        assert second == [False]
+        assert q.get_nowait().approved is False  # the first answer wins
+    finally:
+        _PENDING_DECISIONS.pop("already-answered", None)
+
+
+def test_cancel_racing_an_approval_prompt_does_not_deadlock(tmp_path: Path) -> None:
+    approval = Approval()
+    manager = make_manager(tmp_path, FakeFactory(approval.script))
+    chat = manager.chat_store.create(title="t")
+    original_emit = manager._emit
+    raced: list[bool] = []
+
+    def emit(state, run, row):
+        if row.get("type") != "tool_pending" or raced:
+            return original_emit(state, run, row)
+        raced.append(True)
+        cond = state.cond
+
+        class StopRightAfterUnlock:
+            # The user presses Stop the moment _emit releases the chat lock
+            # after recording the approval prompt.
+            def __enter__(self):
+                return cond.__enter__()
+
+            def __exit__(self, *exc):
+                released = cond.__exit__(*exc)
+                state.cond = cond
+                stopper = threading.Thread(target=manager.cancel, args=(run.chat_id,))
+                stopper.start()
+                stopper.join(5)
+                return released
+
+            def __getattr__(self, name):
+                return getattr(cond, name)
+
+        state.cond = StopRightAfterUnlock()
+        return original_emit(state, run, row)
+
+    manager._emit = emit
+    manager.start_run(chat.id, text="go")
+    assert manager.wait_idle(chat.id, timeout=5), "run thread deadlocked answering twice"
+    assert raced
+    events = collect(manager, chat.id)
+    assert events[-1]["type"] == "run_end" and events[-1]["status"] == "cancelled"
+    assert manager.status(chat.id) == "idle"
+    manager.start_run(chat.id, text="again")  # the chat is not stuck busy
+    wait_for(lambda: manager.status(chat.id) == "awaiting_approval")
+    assert manager.cancel(chat.id) is True
+    assert manager.wait_idle(chat.id, timeout=5)
+
+
+def test_cancel_before_the_approval_prompt_is_answered_by_the_run(tmp_path: Path) -> None:
+    # Stop lands after the agent decided to ask but before _emit recorded
+    # the prompt: cancel() can't see it, so _emit rejects it itself.
+    from codeagents.core.routing import _PENDING_DECISIONS
+    from codeagents.core.stream_events import StreamModelInfoEvent, StreamToolPendingEvent
+
+    answered: list[bool] = []
+    manager_ref: list = []
+
+    def script(agent, chat, task):
+        yield StreamModelInfoEvent(model="fake-model")
+        manager_ref[0].cancel(chat.id)
+        q: queue.Queue = queue.Queue(maxsize=1)
+        _PENDING_DECISIONS["early-stop"] = q
+        try:
+            yield StreamToolPendingEvent(decision_id="early-stop", name="bash", arguments="{}")
+        finally:
+            answered.append(not q.empty() and q.get_nowait().approved is False)
+            _PENDING_DECISIONS.pop("early-stop", None)
+
+    manager = make_manager(tmp_path, FakeFactory(script))
+    manager_ref.append(manager)
+    chat = manager.chat_store.create(title="t")
+    manager.start_run(chat.id, text="go")
+    assert manager.wait_idle(chat.id, timeout=5)
+    assert answered == [True]
+    assert collect(manager, chat.id)[-1]["status"] == "cancelled"
 
 
 def collect_until(manager, chat_id: str, etype: str) -> list[dict]:

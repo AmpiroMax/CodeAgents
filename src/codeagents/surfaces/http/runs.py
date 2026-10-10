@@ -715,23 +715,29 @@ class RunManager:
 
     def _emit(self, state: _ChatState, run: _Run, row: dict[str, Any]) -> None:
         etype = row.get("type")
+        reject = ""
         with state.cond:
             self._append_locked(state, run, row)
             previous = state.status
             if etype == "tool_pending":
                 state.status = "awaiting_approval"
-                decision_id = row.get("decision_id")
-                if decision_id:
-                    run.pending_decisions.add(str(decision_id))
+                decision_id = str(row.get("decision_id") or "")
+                if run.cancel.is_set():
+                    # cancel() already ran and could not see this prompt:
+                    # answer it ourselves. Decided under the same lock as
+                    # cancel() snapshots pending_decisions, so exactly one
+                    # of the two answers it.
+                    reject = decision_id
+                elif decision_id:
+                    run.pending_decisions.add(decision_id)
             elif previous == "awaiting_approval":
                 state.status = "running"
                 run.pending_decisions.clear()
             current = state.status
             self._trim_locked(state)
             state.cond.notify_all()
-        if run.cancel.is_set() and etype == "tool_pending":
-            # Cancel raced with a new approval prompt: answer it ourselves.
-            submit_confirmation(str(row.get("decision_id", "")), False)
+        if reject:
+            submit_confirmation(reject, False)
         if current != previous:
             self._publish_status(run.chat_id, run.project_id, current)
 
