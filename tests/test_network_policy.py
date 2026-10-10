@@ -347,3 +347,17 @@ def test_guard_threads_do_not_leak_public_only() -> None:
     # Context vars do not cross into new threads: other threads keep their
     # own (unguarded) service calls.
     assert results == [False]
+
+
+def test_mcp_run_tool_honours_never_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from codeagents.surfaces.mcp.server import _network_refusal
+    from codeagents.tools import build_native_registry
+
+    registry = build_native_registry(Workspace.from_path(tmp_path))
+    monkeypatch.setattr(
+        "codeagents.core.permissions.load_default_policy",
+        lambda: PermissionPolicy(network=NetworkPolicy(mode=NetworkMode.NEVER)),
+    )
+    assert _network_refusal(registry, "web_fetch", {"url": "https://example.com/"})
+    assert _network_refusal(registry, "read_pdf", {"path": "a.pdf"}) is None
+    assert _network_refusal(registry, "read_file", {"path": "a"}) is None
