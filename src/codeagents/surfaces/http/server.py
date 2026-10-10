@@ -97,6 +97,8 @@ _LAZY_LOCK = threading.RLock()
 # preflight, and DNS rebinding makes a hostile page same-origin with
 # 127.0.0.1. The agent behind this API can write files and run commands.
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+# Bind addresses that are not a name clients can use in ``Host``.
+_WILDCARD_HOSTS = frozenset({"0.0.0.0", "::", "[::]"})
 _SIMPLE_BODY_TYPES = frozenset(
     {"text/plain", "application/x-www-form-urlencoded", "multipart/form-data"}
 )
@@ -238,6 +240,15 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.NO_CONTENT)
         self.end_headers()
 
+    def _trusted_hosts(self) -> frozenset[str]:
+        """Names this server may be addressed by: loopback, the bound address
+        (unless it is a wildcard) and ``CODEAGENTS_ALLOWED_HOSTS``."""
+        hosts = set(_LOOPBACK_HOSTS) | _extra_allowed_hosts()
+        bound = str(self.server.server_address[0]).strip().lower()
+        if bound and bound not in _WILDCARD_HOSTS:
+            hosts.add(f"[{bound}]" if ":" in bound else bound)
+        return frozenset(hosts)
+
     def _origin_allowed(self, origin: str) -> bool:
         if origin in self.allowed_cors_origins:
             return True
@@ -246,24 +257,30 @@ class AgentRequestHandler(BaseHTTPRequestHandler):
             port = parts.port
         except ValueError:
             return False
+        if parts.scheme not in ("http", "https"):
+            return False
+        host = _host_only(parts.netloc)
+        if host in _LOOPBACK_HOSTS and port == self.server.server_address[1]:
+            return True
+        # Same origin through a forwarded port (VS Code Remote-SSH
+        # ``asExternalUri`` serves us as localhost:<other port>): the page's
+        # origin is exactly the Host it talks to. Host was already checked
+        # against the trusted names, so DNS rebinding stays refused.
+        request_host = (self.headers.get("Host") or "").strip().lower()
         return (
-            parts.scheme in ("http", "https")
-            and _host_only(parts.netloc) in _LOOPBACK_HOSTS
-            and port == self.server.server_address[1]
+            bool(request_host)
+            and parts.netloc.lower() == request_host
+            and host in self._trusted_hosts()
         )
 
     def _reject_untrusted_request(self) -> bool:
         """Refuse cross-site / rebinding requests; True when a response was sent."""
         self._req_started = getattr(self, "_req_started", time.perf_counter())
         self._payload = {}
-        bound = str(self.server.server_address[0])
         host = _host_only(self.headers.get("Host", ""))
-        if (
-            bound in _LOOPBACK_HOSTS
-            and host
-            and host not in _LOOPBACK_HOSTS
-            and host not in _extra_allowed_hosts()
-        ):
+        # Checked whatever the bind address: on 0.0.0.0 a rebinding page is
+        # just as able to reach the API through localhost.
+        if host and host not in self._trusted_hosts():
             self._respond_error(HTTPStatus.FORBIDDEN, "host_not_allowed")
             return True
         origin = self.headers.get("Origin")
@@ -1659,6 +1676,11 @@ def serve(
         print(f"Warning: background indexer did not start: {exc}")
     server = ReusableThreadingHTTPServer((host, port), Handler)
     print(f"CodeAgents API listening on http://{host}:{port}")
+    if host.strip().lower() in _WILDCARD_HOSTS:
+        print(
+            "Note: requests are accepted only for Host localhost/127.0.0.1/[::1]; add the "
+            "LAN names or IPs clients use to CODEAGENTS_ALLOWED_HOSTS (comma-separated)."
+        )
     print(f"Workspace: {agent.workspace.root}")
     if gui_path is not None:
         print(f"Web UI: http://{host}:{port}/ui/")
