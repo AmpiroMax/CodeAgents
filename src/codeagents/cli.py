@@ -8,8 +8,8 @@ from pathlib import Path
 
 from codeagents.core.orchestrator import AgentCore
 from codeagents.observability.audit import AuditLog
-from codeagents.benchmark import load_eval_cases, run_benchmark, write_benchmark_results
-from codeagents.core.config import PROJECT_ROOT, load_app_config
+from codeagents.bench.nightly import add_nightly_arguments, run_from_args as run_nightly_from_args
+from codeagents.core.config import load_app_config
 from codeagents.rag.workspace_index import build_index, index_summary, search_index
 from codeagents.observability.inference_log import InferenceLogger
 from codeagents.core.runtime.service import LocalModelService, RegisteredModel
@@ -128,18 +128,16 @@ def main() -> None:
     inference_logs_parser = subparsers.add_parser("inference-logs", help="Print inference log tail.")
     inference_logs_parser.add_argument("--limit", type=int, default=20)
 
-    benchmark_parser = subparsers.add_parser("benchmark", help="Run local model eval prompts.")
-    benchmark_parser.add_argument(
-        "--evals",
-        default=str(PROJECT_ROOT / "evals" / "local_agent_eval.jsonl"),
-        help="Path to JSONL eval cases.",
+    bench_parser = subparsers.add_parser("bench", help="Agent regression suite (bench/tasks).")
+    bench_subparsers = bench_parser.add_subparsers(dest="bench_command", required=True)
+    nightly_parser = bench_subparsers.add_parser(
+        "nightly",
+        help="Run every task against local models; report regressions vs the previous night.",
     )
-    benchmark_parser.add_argument(
-        "--models",
-        nargs="+",
-        default=["general", "code", "code_fast", "reasoning"],
-        help="Model profile keys to benchmark.",
-    )
+    add_nightly_arguments(nightly_parser)
+    # The old prompt-only benchmark read evals/local_agent_eval.jsonl, which is gone.
+    benchmark_parser = subparsers.add_parser("benchmark", help="Alias for `bench nightly`.")
+    add_nightly_arguments(benchmark_parser)
 
     args = parser.parse_args()
 
@@ -208,8 +206,8 @@ def main() -> None:
         print(json.dumps(registered.__dict__, ensure_ascii=False, indent=2))
     elif args.command == "inference-logs":
         print(json.dumps(InferenceLogger().tail(args.limit), ensure_ascii=False, indent=2))
-    elif args.command == "benchmark":
-        benchmark(Path(args.evals), model_keys=args.models)
+    elif args.command in {"bench", "benchmark"}:
+        raise SystemExit(run_nightly_from_args(args))
 
 
 def list_models() -> None:
@@ -423,24 +421,6 @@ def search_workspace(
         print(f"{location} [{result.kind}{label}] score={result.score:.3f}")
         if result.preview:
             print(f"  {result.preview}")
-
-
-def benchmark(evals_path: Path, *, model_keys: list[str]) -> None:
-    config = load_app_config()
-    cases = load_eval_cases(evals_path)
-    results = run_benchmark(config=config, eval_cases=cases, model_keys=model_keys)
-    output_path = write_benchmark_results(PROJECT_ROOT, results)
-    ok_count = sum(1 for result in results if result.ok)
-    print(f"Benchmark results: {ok_count}/{len(results)} successful calls")
-    print(f"Wrote: {output_path}")
-    for result in results:
-        status = "ok" if result.ok else "failed"
-        print(
-            f"{result.model_profile}/{result.eval_id}: {status}, "
-            f"{result.elapsed_seconds:.2f}s, {result.chars_per_second:.1f} chars/s"
-        )
-        if result.error:
-            print(f"  {result.error}")
 
 
 def infer(request_ref: str) -> None:

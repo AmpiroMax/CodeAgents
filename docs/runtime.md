@@ -61,7 +61,26 @@ Use MLX when a model has good MLX quantization and the server wrapper exposes an
 ```bash
 PYTHONPATH=src python3 -m codeagents.cli runtime
 PYTHONPATH=src python3 -m codeagents.cli ask "Привет"
-PYTHONPATH=src python3 -m codeagents.cli benchmark --models general code_fast
+PYTHONPATH=src python3 -m codeagents.cli bench nightly --models gpt-oss:20b --tasks bugfix,weather_probe
+```
+
+## Nightly Regression Suite
+
+`codeagents bench nightly` (or `scripts/nightly.py`) runs the tasks in
+`bench/tasks/*.toml` — Pac-Man and Tetris (browser check), the dexterous
+literature review (arXiv citation check), the weather question in every mode
+(must use the web, not refuse), a loop trap and a pytest bug fix — against the
+models in `bench/nightly.toml`, one attempt at a time, each in a fresh
+workspace under `sandbox-exec`. It holds a `caffeinate` assertion, refuses to
+start on battery, pauses while `pmset -g therm` reports throttling and keeps
+to a total budget. Results land in `bench_runs/<date>-nightly/`
+(`results.jsonl`, `summary.md`, `summary.html`) with a diff against the
+previous night; a regression posts a macOS notification.
+
+```bash
+.venv/bin/python scripts/nightly.py --list                    # tasks
+.venv/bin/python scripts/nightly.py --dry-run --tasks bugfix  # fake model, no Ollama
+.venv/bin/python scripts/nightly.py --attempts 3              # best-of-3 at temperature 0.7
 ```
 
 ## Model Profile Rule
