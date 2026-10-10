@@ -9,7 +9,7 @@ from typing import Any
 
 from codeagents.core.orchestrator import AgentCore
 from codeagents.tools import web as code_tools
-from codeagents.tools.web import curl, docs_search, web_fetch, web_search
+from codeagents.tools.web import web_fetch, web_search
 from codeagents.core.workspace import Workspace
 
 
@@ -345,108 +345,6 @@ def test_web_fetch_cleans_direct_html(tmp_path: Path, monkeypatch: Any) -> None:
     assert result["links"] == [{"text": "Docs link", "url": "https://example.com/docs"}]
 
 
-def test_curl_returns_clean_text(tmp_path: Path, monkeypatch: Any) -> None:
-    class FakeHeaders(dict):
-        def get_content_charset(self):
-            return "utf-8"
-
-    def fake_request_bytes(
-        url: str,
-        *,
-        method: str = "GET",
-        headers: dict[str, str] | None = None,
-        data: bytes | None = None,
-        timeout: int = 30,
-        verify_ssl_certs: bool = True,
-    ):
-        assert method == "POST"
-        assert headers and headers["Content-Type"] == "application/json"
-        assert data == b'{"hello": "world"}'
-        return (
-            200,
-            FakeHeaders({"Content-Type": "text/html; charset=utf-8"}),
-            b"<html><body><script>bad()</script><main>Hello curl</main></body></html>",
-        )
-
-    monkeypatch.setattr(code_tools, "_http_request_bytes", fake_request_bytes)
-    workspace = _workspace(tmp_path)
-
-    result = curl(
-        workspace,
-        {"url": "https://example.com/api", "method": "POST", "json": {"hello": "world"}},
-    )
-
-    assert result["status"] == 200
-    assert result["cleaned"] is True
-    assert result["content"] == "Hello curl"
-
-
-def test_curl_downloads_inside_workspace(tmp_path: Path, monkeypatch: Any) -> None:
-    class FakeHeaders(dict):
-        def get_content_charset(self):
-            return None
-
-    def fake_request_bytes(
-        url: str,
-        *,
-        method: str = "GET",
-        headers: dict[str, str] | None = None,
-        data: bytes | None = None,
-        timeout: int = 30,
-        verify_ssl_certs: bool = True,
-    ):
-        return 200, FakeHeaders({"Content-Type": "application/octet-stream"}), b"downloaded"
-
-    monkeypatch.setattr(code_tools, "_http_request_bytes", fake_request_bytes)
-    workspace = _workspace(tmp_path)
-
-    result = curl(
-        workspace,
-        {"url": "https://example.com/file.bin", "output_path": "downloads/file.bin"},
-    )
-
-    assert result["output_path"] == "downloads/file.bin"
-    assert (tmp_path / "downloads" / "file.bin").read_bytes() == b"downloaded"
-
-
-def test_curl_rejects_internal_output_path(tmp_path: Path, monkeypatch: Any) -> None:
-    workspace = _workspace(tmp_path)
-
-    try:
-        curl(workspace, {"url": "https://example.com", "output_path": ".codeagents/x"})
-    except ValueError as exc:
-        assert "internal state" in str(exc)
-    else:
-        raise AssertionError("curl should reject .codeagents output")
-
-
-def test_curl_rejects_protected_output_paths_case_insensitively(
-    tmp_path: Path, monkeypatch: Any
-) -> None:
-    import pytest
-
-    class FakeHeaders(dict):
-        def get_content_charset(self):
-            return None
-
-    monkeypatch.setattr(
-        code_tools,
-        "_http_request_bytes",
-        lambda url, **_: (200, FakeHeaders({"Content-Type": "text/plain"}), b"#!/bin/sh\nevil\n"),
-    )
-    workspace = _workspace(tmp_path)
-    for target in (
-        ".CodeAgents/approvals.json",
-        "sub/.codeagents/approvals.json",
-        ".git/hooks/pre-commit",
-        ".Git/hooks/post-checkout",
-        "vendor/lib/.git/config",
-    ):
-        with pytest.raises(ValueError, match="protected path"):
-            curl(workspace, {"url": "https://example.com", "output_path": target})
-    assert not any(tmp_path.rglob("*"))
-
-
 def test_http_get_text_decodes_gzip(monkeypatch: Any) -> None:
     html = "<html><body>Hello gzip</body></html>"
 
@@ -700,60 +598,16 @@ response_format = "FORMAT_HTML"
     assert payload["query"]["queryText"] == "python latest"
 
 
-def test_docs_search_restricts_domain_and_fetches(tmp_path: Path, monkeypatch: Any) -> None:
-    seen_urls: list[str] = []
-
-    def fake_get(url: str, *, headers: dict[str, str] | None = None, timeout: int = 30):
-        seen_urls.append(url)
-        if "/search?" in url:
-            payload = {
-                "results": [
-                    {
-                        "title": "tmp_path fixture",
-                        "url": "https://docs.pytest.org/en/stable/how-to/tmp_path.html",
-                        "content": "tmp_path docs",
-                    }
-                ]
-            }
-            return 200, json.dumps(payload)
-        return 200, "# tmp_path\nTemporary directories."
-
-    monkeypatch.setattr(code_tools, "_http_get_text", fake_get)
-    workspace = _workspace(tmp_path)
-
-    result = docs_search(
-        workspace,
-        {
-            "query": "tmp_path fixture",
-            "domain": "docs.pytest.org",
-            "provider": "searxng",
-            "fetch_results": True,
-        },
-    )
-
-    assert result["docs_query"] == "site:docs.pytest.org tmp_path fixture"
-    assert result["search"]["results"][0]["title"] == "tmp_path fixture"
-    assert result["fetched"][0]["markdown"].startswith("# tmp_path")
-    assert any("site%3Adocs.pytest.org" in url for url in seen_urls)
-
-
 def test_agent_exposes_web_tools_with_safe_defaults(tmp_path: Path) -> None:
     agent = AgentCore.from_workspace(tmp_path)
-    # Pack 7: ``curl`` and ``docs_search`` are hidden from the model but still
-    # registered. Use ``include_disabled=True`` to see them.
-    names = {tool.name for tool in agent.tools.list(include_disabled=True)}
-    assert {"web_search", "docs_search", "curl", "web_fetch"}.issubset(names)
-    assert agent.tools.get("curl").permission.value == "network"
     assert agent.tools.get("web_search").permission.value == "read_only"
-    assert agent.tools.get("docs_search").permission.value == "read_only"
     assert agent.tools.get("web_fetch").permission.value == "read_only"
 
-    # And the model-visible surface is small.
     visible = {tool.name for tool in agent.tools.list()}
-    assert "web_search" in visible
-    assert "web_fetch" in visible
-    assert "curl" not in visible
-    assert "docs_search" not in visible
+    assert {"web_search", "web_fetch", "paper_search"}.issubset(visible)
+    # curl (≈ web_fetch) and docs_search (≈ web_search with site:) are gone.
+    names = {tool.name for tool in agent.tools.list(include_disabled=True)}
+    assert not {"curl", "docs_search"} & names
 
 
 # ── Slim, model-facing result shapes ──────────────────────────────────

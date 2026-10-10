@@ -101,7 +101,7 @@ ELIDE_KEEP_LAST_TOOL_RESULTS = 4
 _ELIDE_MIN_CHARS = 600
 _ELIDE_ARG_MIN_CHARS = 400
 
-_SHELL_TOOL_NAMES = frozenset({"shell", "bash"})
+_SHELL_TOOL_NAMES = frozenset({"bash"})
 
 # Marker in the notice emitted when tool calls are recovered from plain text;
 # persistence uses it to drop that JSON from the saved assistant reply.
