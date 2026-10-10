@@ -452,6 +452,7 @@ class AgentCore:
         # future per-chat side-effects) write into <chats_dir>/<chat_id>/plans/
         # without forcing the model to thread chat_id through every call.
         self.workspace.chat_id = chat.id or ""
+        self.workspace.chat_model = model  # research sub-calls reuse it
         self._restore_cwd(chat)
         meta = merge_chat_meta(chat.meta)
         mode = meta.mode

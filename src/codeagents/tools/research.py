@@ -85,24 +85,38 @@ def _require_str(args: dict[str, Any], key: str) -> str:
     return v.strip()
 
 
-def _llm_text(messages: list[dict[str, Any]]) -> str:
-    """Call the runtime once and return concatenated assistant text."""
-    runtime, cfg = _runtime_factory()
-    profile_name = getattr(cfg.runtime, "model", None) or "qwen3:30b"
+def _sub_call_model(cfg: Any, workspace: Workspace | None) -> Any:
+    """The model for a research sub-call: the chat's own model.
+
+    Loading another profile (e.g. ``general``) next to the chat model would
+    evict it from memory on a local runtime, so the chat model wins; the
+    configured default is only used outside a chat turn (CLI, tests).
+    """
+    chat_model = getattr(workspace, "chat_model", None) if workspace is not None else None
+    if chat_model is not None:
+        return chat_model
     try:
         from codeagents.core.runtime.router import ModelRouter
 
-        model = ModelRouter(cfg).for_task("general")
+        return ModelRouter(cfg).for_task(None)
     except Exception:
         from codeagents.core.config import ModelProfile
 
-        model = ModelProfile(
-            key="general",
-            name=profile_name,
-            role="general",
-            context_tokens=8192,
-            temperature=0.2,
+        runtime = getattr(cfg, "runtime", None)
+        name = getattr(runtime, "default_model", None) or getattr(runtime, "model", None)
+        if not name:
+            return None
+        return ModelProfile(
+            key="general", name=str(name), role="general", context_tokens=8192, temperature=0.2
         )
+
+
+def _llm_text(messages: list[dict[str, Any]], workspace: Workspace | None = None) -> str:
+    """Call the runtime once and return concatenated assistant text."""
+    runtime, cfg = _runtime_factory()
+    model = _sub_call_model(cfg, workspace)
+    if model is None:
+        return "[llm-error] no model configured"
     buf: list[str] = []
     try:
         for ev in runtime.chat_stream(model=model, messages=messages):
@@ -267,7 +281,8 @@ def plan_research(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         [
             {"role": "system", "content": "Return strict JSON only."},
             {"role": "user", "content": prompt},
-        ]
+        ],
+        workspace=workspace,
     )
     data = _extract_json_block(raw) or {}
     sections_raw = (data.get("sections") if isinstance(data, dict) else None) or []
@@ -308,7 +323,8 @@ def expand_query(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         [
             {"role": "system", "content": "Return strict JSON only."},
             {"role": "user", "content": prompt},
-        ]
+        ],
+        workspace=workspace,
     )
     data = _extract_json_block(raw) or {}
     queries = []
@@ -344,7 +360,8 @@ def extract_facts(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         [
             {"role": "system", "content": "Return strict JSON only."},
             {"role": "user", "content": prompt},
-        ]
+        ],
+        workspace=workspace,
     )
     data = _extract_json_block(raw) or {}
     facts_raw = data.get("facts") if isinstance(data, dict) else None
@@ -431,7 +448,8 @@ def draft_section(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         [
             {"role": "system", "content": "Return markdown only. No preamble."},
             {"role": "user", "content": prompt},
-        ]
+        ],
+        workspace=workspace,
     )
     if not body or body.startswith("[llm-error]"):
         # Lossy fallback: assemble bullets directly.
