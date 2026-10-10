@@ -159,15 +159,39 @@ def html_candidates(root: Path, limit: int = _MAX_CANDIDATES) -> list[str]:
 
 
 def pick_page(root: Path, requested: str | None, cwd: Path | None = None) -> str | None:
-    """Relative path of the page to show (``None`` when there is none)."""
+    """Relative path of the page to show (``None`` when there is none).
+
+    ``requested`` may be relative to the workspace root, relative to the
+    chat's directory (the agent's tool arguments are), or absolute inside
+    the workspace.
+    """
     base = Path(root).resolve()
     if requested:
-        target = resolve_in_root(base, requested)
-        if target.is_dir():
-            target = target / "index.html"
-        if not target.is_file():
-            raise PreviewPathError(f"{safe_relpath(requested)} is not a file in the workspace")
-        return target.relative_to(base).as_posix()
+        options: list[str] = []
+        raw = Path(requested)
+        if raw.is_absolute():
+            try:
+                options.append(raw.resolve().relative_to(base).as_posix())
+            except ValueError as exc:
+                raise PreviewPathError("path is outside the workspace") from exc
+        else:
+            options.append(requested)
+            if cwd is not None:
+                joined = Path(os.path.normpath(Path(cwd).resolve() / requested))
+                try:
+                    options.append(joined.relative_to(base).as_posix())
+                except ValueError:
+                    pass
+        for rel in options:
+            try:
+                target = resolve_in_root(base, rel)
+            except PreviewPathError:
+                continue
+            if target.is_dir():
+                target = target / "index.html"
+            if target.is_file():
+                return target.relative_to(base).as_posix()
+        raise PreviewPathError(f"{requested} is not a file in the workspace")
     if cwd is not None:
         try:
             index = Path(cwd).resolve() / "index.html"

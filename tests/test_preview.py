@@ -64,6 +64,16 @@ def test_pick_page_order(tmp_path: Path) -> None:
     assert pick_page(tmp_path, "game") == "game/index.html"
     with pytest.raises(PreviewPathError):
         pick_page(tmp_path, "missing.html")
+    # The agent's paths: relative to its directory, or absolute in the workspace.
+    assert pick_page(tmp_path, "report.html", cwd=tmp_path / "docs") == "docs/report.html"
+    assert pick_page(tmp_path, str(tmp_path / "game" / "index.html")) == "game/index.html"
+    with pytest.raises(PreviewPathError):
+        pick_page(tmp_path, str(tmp_path.parent))
+    assert pick_page(tmp_path, "../game/index.html", cwd=tmp_path / "docs") == "game/index.html"
+    with pytest.raises(PreviewPathError):
+        pick_page(tmp_path, "../../x.html", cwd=tmp_path / "docs")
+    with pytest.raises(PreviewPathError):
+        pick_page(tmp_path, "../.env", cwd=tmp_path / "docs")
     assert "node_modules/junk.html" not in html_candidates(tmp_path)
 
 
