@@ -14,13 +14,23 @@ import {
     formatSelectionMessage,
     lastAssistantText,
     MODE_DESCRIPTIONS,
+    selectionLineRange,
     sessionDescription,
     statusPresentation,
     truncate,
 } from "./format";
+import { toggleCompletions } from "./inline";
 import { ChatRef, ProjectGroup, SessionsModel } from "./model";
 import { GuiOpenFileMessage, SessionPanelManager } from "./panels";
 import { displayPath, resolveOpenFileRequest } from "./paths";
+import {
+    DiagnosticInfo,
+    DiagnosticSeverityName,
+    formatSelectionActionPrompt,
+    problemsInSpan,
+    SELECTION_ACTIONS,
+    SelectionActionId,
+} from "./selectionActions";
 import { isGroupNode, isSessionNode } from "./tree";
 
 export interface Services {
@@ -64,6 +74,10 @@ export function registerCommands(context: vscode.ExtensionContext, s: Services):
     register("codeagents.refresh", () => refresh(s));
     register("codeagents.sendSelection", () => sendSelection(s));
     register("codeagents.insertSelection", () => insertSelection(s));
+    register(SELECTION_ACTIONS.explain.command, (...args) => selectionAction(s, "explain", args));
+    register(SELECTION_ACTIONS.fix.command, (...args) => selectionAction(s, "fix", args));
+    register(SELECTION_ACTIONS.tests.command, (...args) => selectionAction(s, "tests", args));
+    register("codeagents.toggleCompletions", () => toggleCompletions());
     register("codeagents.askAboutFile", (arg) => askAboutFile(s, arg));
     register("codeagents.forwardMessage", (arg) => forwardMessage(s, arg));
     register("codeagents.startBackend", async () => {
@@ -148,6 +162,10 @@ interface PickSessionOptions {
     excludeChatId?: string;
     filter?: (chat: ChatSummary) => boolean;
     allowNew?: boolean;
+    /** Label of the "New session…" item. */
+    newLabel?: string;
+    /** pickTarget: create the new session in this mode right away (no mode/title prompts). */
+    newMode?: ChatMode;
 }
 
 async function pickSession(s: Services, opts: PickSessionOptions): Promise<ChatRef | "new" | undefined> {
@@ -178,7 +196,7 @@ async function pickSession(s: Services, opts: PickSessionOptions): Promise<ChatR
         };
     });
     if (opts.allowNew) {
-        items.push({ label: "$(add) New session…", alwaysShow: true, isNew: true });
+        items.push({ label: `$(add) ${opts.newLabel ?? "New session…"}`, alwaysShow: true, isNew: true });
     }
     if (items.length === 0) {
         void vscode.window.showInformationMessage("CodeAgents: no matching sessions.");
@@ -199,14 +217,29 @@ async function pickSession(s: Services, opts: PickSessionOptions): Promise<ChatR
     return pick.isNew ? "new" : pick.ref;
 }
 
-/** pickSession + "New session…" handled (creates and opens it). */
+/**
+ * pickSession + "New session…" handled: with `newMode` the session is created
+ * in that mode (opened later by `deliver`), otherwise via New Session (asks
+ * mode and title, opens it).
+ */
 async function pickTarget(s: Services, opts: PickSessionOptions): Promise<ChatRef | undefined> {
     const picked = await pickSession(s, { ...opts, allowNew: true });
     if (picked === "new") {
-        const created = await newSession(s, opts.preferUri ? s.model.groupForUri(opts.preferUri) : undefined);
+        const preferGroup = opts.preferUri ? s.model.groupForUri(opts.preferUri) : undefined;
+        if (opts.newMode) {
+            const group = preferGroup?.project.id ? preferGroup : await pickProject(s, opts.preferUri);
+            return group ? createSession(s, group, opts.newMode) : undefined;
+        }
+        const created = await newSession(s, preferGroup);
         return created ? s.model.findChat(created.id) : undefined;
     }
     return picked;
+}
+
+async function createSession(s: Services, group: ProjectGroup, mode: ChatMode, title = ""): Promise<ChatRef> {
+    const chat = await s.client.createChat(group.project.id, { mode, ...(title ? { title } : {}) });
+    s.model.upsertChat(chat);
+    return s.model.findChat(chat.id) ?? { chat, group };
 }
 
 async function pickProject(s: Services, preferUri?: vscode.Uri): Promise<ProjectGroup | undefined> {
@@ -282,24 +315,64 @@ async function deliver(s: Services, ref: ChatRef, text: string, opts: { focus: b
     return true;
 }
 
+/** Project-relative path of a document, or its URI when it is not a file. */
+function documentLabel(doc: vscode.TextDocument, root: string | undefined): string {
+    return doc.uri.scheme === "file" ? displayPath(doc.uri.fsPath, root) : doc.uri.toString(true);
+}
+
 function selectionText(
     doc: vscode.TextDocument,
-    sel: vscode.Selection,
+    sel: vscode.Range,
     root: string | undefined,
     note?: string
 ): string {
-    const startLine = sel.start.line + 1;
-    // A selection ending at column 0 of the next line covers whole lines only.
-    const endLine = sel.end.character === 0 && sel.end.line > sel.start.line ? sel.end.line : sel.end.line + 1;
-    const where = doc.uri.scheme === "file" ? displayPath(doc.uri.fsPath, root) : doc.uri.toString(true);
     return formatSelectionMessage({
-        displayPath: where,
-        startLine,
-        endLine,
+        displayPath: documentLabel(doc, root),
+        ...selectionLineRange(sel.start, sel.end),
         languageId: doc.languageId,
         code: doc.getText(sel),
         ...(note !== undefined ? { note } : {}),
     });
+}
+
+const SEVERITY_NAMES: Record<vscode.DiagnosticSeverity, DiagnosticSeverityName> = {
+    [vscode.DiagnosticSeverity.Error]: "error",
+    [vscode.DiagnosticSeverity.Warning]: "warning",
+    [vscode.DiagnosticSeverity.Information]: "information",
+    [vscode.DiagnosticSeverity.Hint]: "hint",
+};
+
+function diagnosticInfo(d: vscode.Diagnostic): DiagnosticInfo {
+    const code = typeof d.code === "object" ? d.code.value : d.code;
+    return {
+        severity: SEVERITY_NAMES[d.severity],
+        message: d.message,
+        startLine: d.range.start.line,
+        startCharacter: d.range.start.character,
+        endLine: d.range.end.line,
+        endCharacter: d.range.end.character,
+        ...(d.source ? { source: d.source } : {}),
+        ...(code !== undefined ? { code } : {}),
+    };
+}
+
+/**
+ * The selection a selection action works on: `(uri, range)` from a code
+ * action, otherwise the active editor's selection (context menu, palette).
+ */
+async function actionSelection(args: unknown[]): Promise<{ doc: vscode.TextDocument; range: vscode.Range } | undefined> {
+    const [uri, range] = args;
+    if (uri instanceof vscode.Uri && range instanceof vscode.Range && !range.isEmpty) {
+        const doc =
+            vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString()) ??
+            (await vscode.workspace.openTextDocument(uri));
+        return { doc, range };
+    }
+    const editor = vscode.window.activeTextEditor;
+    if (!editor || editor.selection.isEmpty) {
+        return undefined;
+    }
+    return { doc: editor.document, range: editor.selection };
 }
 
 // ── commands ────────────────────────────────────────────────────────────
@@ -330,11 +403,7 @@ export async function newSession(s: Services, arg?: unknown): Promise<ChatSummar
     if (title === undefined) {
         return undefined;
     }
-    const chat = await s.client.createChat(group.project.id, {
-        mode,
-        ...(title.trim() ? { title: title.trim() } : {}),
-    });
-    s.model.upsertChat(chat);
+    const { chat } = await createSession(s, group, mode, title.trim());
     await s.panels.open(chat, { column: vscode.ViewColumn.Active });
     return chat;
 }
@@ -520,6 +589,53 @@ async function insertSelection(s: Services): Promise<void> {
         column: s.panels.has(ref.chat.id) ? undefined : vscode.ViewColumn.Beside,
     });
     s.panels.insertText(ref.chat.id, text + "\n\n");
+}
+
+/**
+ * Explain (ask session) / Fix / Write tests (agent session): send the
+ * selection with an instruction; Fix adds the diagnostics in the selection.
+ */
+async function selectionAction(s: Services, id: SelectionActionId, args: unknown[]): Promise<void> {
+    const target = await actionSelection(args);
+    if (!target) {
+        void vscode.window.showWarningMessage("CodeAgents: select some code first.");
+        return;
+    }
+    if (!(await ensureBackend(s))) {
+        return;
+    }
+    const action = SELECTION_ACTIONS[id];
+    const { doc, range } = target;
+    const ref = await pickTarget(s, {
+        title: `${action.title} — send to which ${action.mode} session?`,
+        preferUri: doc.uri,
+        ...(s.panels.lastActiveChatId ? { preferChatId: s.panels.lastActiveChatId } : {}),
+        filter: (c) => c.mode === action.mode,
+        newLabel: `New ${action.mode} session…`,
+        newMode: action.mode,
+    });
+    if (!ref) {
+        return;
+    }
+    const diagnostics =
+        id === "fix"
+            ? problemsInSpan(vscode.languages.getDiagnostics(doc.uri).map(diagnosticInfo), {
+                  startLine: range.start.line,
+                  startCharacter: range.start.character,
+                  endLine: range.end.line,
+                  endCharacter: range.end.character,
+              })
+            : undefined;
+    const text = formatSelectionActionPrompt({
+        action: id,
+        displayPath: documentLabel(doc, ref.group.project.root),
+        ...selectionLineRange(range.start, range.end),
+        languageId: doc.languageId,
+        code: doc.getText(range),
+        ...(diagnostics ? { diagnostics } : {}),
+        unsaved: doc.isDirty && doc.uri.scheme === "file",
+    });
+    await deliver(s, ref, text, { focus: true });
 }
 
 async function askAboutFile(s: Services, arg: unknown): Promise<void> {

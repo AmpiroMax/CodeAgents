@@ -12,6 +12,9 @@ Use CodeAgents agents inside the editor, the way Claude Code works:
   forward text between sessions yourself.
 - Editor integration: send the selection to a session, ask about a file, and
   click file links in the chat to jump to the right line.
+- **Code actions** on a selection: *Explain*, *Fix* and *Write tests*.
+- **Inline completions** (ghost text) from a small local fill-in-the-middle
+  model, served by Ollama directly.
 
 The extension is a thin client for the CodeAgents backend
 (`codeagents serve`). It follows the contract in
@@ -119,6 +122,8 @@ Click a session to open it. Hover or right-click for more actions:
 | CodeAgents: Open Session… / Open Session to the Side | palette, tree |
 | CodeAgents: Send Selection to Session… | editor context menu, **⌘⌥J** / **Ctrl+Alt+J** |
 | CodeAgents: Add Selection to Session Composer… | editor context menu. Puts the selection in the composer without sending it |
+| CodeAgents: Explain Selection / Fix Selection / Write Tests for Selection | lightbulb (**⌘.** / **Ctrl+.**), editor context menu, palette. See [Code actions](#code-actions) |
+| CodeAgents: Toggle Inline Completions | palette. See [Inline completions](#inline-completions) |
 | CodeAgents: Ask About This File… | editor and explorer context menus |
 | CodeAgents: Send Message to Session… | palette, tree. Type a message, forward another session's last reply, or send the clipboard |
 | CodeAgents: Start Backend / Stop Backend / Configure Backend… / Show Backend Log | palette, status bar |
@@ -137,6 +142,67 @@ From src/api/routes.py:40-58:
 
 If the session is busy (HTTP 409), you can add the text to its composer
 instead.
+
+### Code actions
+
+Select some code and open the lightbulb (**⌘.** / **Ctrl+.**) or the editor
+context menu:
+
+| Action | Session mode | Message |
+|---|---|---|
+| **CodeAgents: Explain** | `ask` | Explain what the code does, step by step, with edge cases and possible bugs |
+| **CodeAgents: Fix** | `agent` | Find and fix the bug(s), edit the file in place, check the fix. Lists the errors and warnings VS Code reports inside the selection |
+| **CodeAgents: Write tests** | `agent` | Write unit tests with the project's existing test framework, where the project keeps its tests, and run them |
+
+The picker lists only sessions in the right mode, the last focused one
+first, plus **New ask/agent session…**, which creates a session in that mode
+without further questions. When there's no such session yet, one is
+created right away. Each message has the instruction, the project-relative
+path and line range, the language id and the code in a fenced block. If the
+file has unsaved changes, the message says so, because the agent reads the
+file from disk. The session panel opens after sending, as with **Send
+Selection**.
+
+### Inline completions
+
+The extension shows ghost-text completions as you type. They come from a
+small base coder model that fills in the middle: it gets the text before
+*and* after the cursor. The extension calls Ollama's `POST /api/generate`
+directly, with `prompt` set to the text before the cursor and `suffix` set to
+the text after it. It doesn't go through the CodeAgents backend, so
+completions work even when the backend is stopped. Install the default
+model once:
+
+```bash
+ollama pull qwen2.5-coder:1.5b-base
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `codeagents.completion.enabled` | `true` | Turn completions on or off. **CodeAgents: Toggle Inline Completions** flips it |
+| `codeagents.completion.model` | `qwen2.5-coder:1.5b-base` | Ollama model. It must support fill-in-the-middle: use a *base* coder model, not an instruct or chat one |
+| `codeagents.completion.ollamaUrl` | `http://127.0.0.1:11434` | Ollama server (machine-scoped) |
+| `codeagents.completion.maxTokens` | `128` | Output cap per completion (`num_predict`) |
+| `codeagents.completion.debounceMs` | `250` | Pause after the last keystroke before asking |
+| `codeagents.completion.prefixLines` / `suffixLines` | `300` / `100` | Context lines above and below the cursor, also capped at 12,000 and 4,000 characters |
+
+How it behaves:
+
+- Each keystroke cancels the pending request and aborts the HTTP call in
+  flight. A newer request always replaces an older one.
+- With code after the cursor on the same line, it completes only that line.
+  At the end of a line it can suggest several lines, and it stops at two blank
+  lines or where the model starts retyping the code below the cursor.
+- It skips files over 1 MB, non-empty selections, the open suggest widget, and
+  anything that isn't a `file` or `untitled` document.
+- If the model isn't installed, one warning per session offers to run
+  `ollama pull` in a terminal. If Ollama isn't running, completions pause
+  quietly for 30 seconds before trying again. **Trigger Inline Suggestion**
+  (**⌥\\** / **Alt+\\**) retries right away. Failures are logged in the
+  **CodeAgents** output channel.
+- Requests use `keep_alive: 30m` and a fixed `num_ctx` of 8192, so the model
+  stays loaded. The window's first line moves in steps of 32 lines, so
+  Ollama can reuse its prompt cache while you type.
 
 **Several windows at once.** Use *Open to the Side* to view sessions next to
 each other or next to your code. *Open in New Window*, or right-clicking a tab
@@ -160,6 +226,9 @@ VS Code extension ──HTTP/NDJSON──▶ codeagents serve (127.0.0.1:8765)
         └─ <iframe src="<server>/ui/?embed=vscode&project=<pid>&chat=<cid>">
               GUI → host: {type:"ready"}, {type:"openFile", path, line?}
               host → GUI: {type:"insertText", text}
+
+VS Code extension ──HTTP──▶ ollama (127.0.0.1:11434)
+  └─ Inline completions  POST /api/generate {model, prompt, suffix} (fill-in-the-middle)
 ```
 
 - The status stream reconnects with exponential backoff (1 s up to 30 s). A
@@ -183,7 +252,7 @@ VS Code extension ──HTTP/NDJSON──▶ codeagents serve (127.0.0.1:8765)
 ```bash
 npm install
 npm run compile      # tsc → out/
-npm test             # compile + node --test on out/test/*.test.js (no network, no VS Code)
+npm test             # compile + node --test on out/test/*.test.js (loopback only, no VS Code)
 ```
 
 | File | Role |
@@ -192,6 +261,9 @@ npm test             # compile + node --test on out/test/*.test.js (no network, 
 | `src/ndjson.ts` | streaming NDJSON reader (handles split lines and split UTF-8) |
 | `src/stream.ts` | `/sessions/stream` subscription with backoff and a watchdog |
 | `src/paths.ts`, `src/format.ts`, `src/embed.ts`, `src/launch.ts` | pure helpers (unit-tested) |
+| `src/completion.ts`, `src/ollama.ts` | completion window, FIM request, output clean-up, back-off; Ollama HTTP client (unit-tested) |
+| `src/inline.ts` | inline completion provider and the toggle command |
+| `src/selectionActions.ts`, `src/codeActions.ts` | Explain/Fix/Write tests messages (unit-tested) and the code action provider |
 | `src/model.ts`, `src/tree.ts` | sessions model and TreeView |
 | `src/panels.ts` | session WebviewPanels and their serializer |
 | `src/backend.ts`, `src/statusBar.ts` | health, start/stop, status bar |

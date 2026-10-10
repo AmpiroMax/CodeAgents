@@ -137,6 +137,29 @@
         "category": "CodeAgents"
       },
       {
+        "command": "codeagents.explainSelection",
+        "title": "Explain Selection",
+        "category": "CodeAgents",
+        "icon": "$(lightbulb)"
+      },
+      {
+        "command": "codeagents.fixSelection",
+        "title": "Fix Selection",
+        "category": "CodeAgents",
+        "icon": "$(wrench)"
+      },
+      {
+        "command": "codeagents.writeTestsForSelection",
+        "title": "Write Tests for Selection",
+        "category": "CodeAgents",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "codeagents.toggleCompletions",
+        "title": "Toggle Inline Completions",
+        "category": "CodeAgents"
+      },
+      {
         "command": "codeagents.askAboutFile",
         "title": "Ask About This File…",
         "category": "CodeAgents",
@@ -196,6 +219,18 @@
         },
         {
           "command": "codeagents.insertSelection",
+          "when": "editorHasSelection"
+        },
+        {
+          "command": "codeagents.explainSelection",
+          "when": "editorHasSelection"
+        },
+        {
+          "command": "codeagents.fixSelection",
+          "when": "editorHasSelection"
+        },
+        {
+          "command": "codeagents.writeTestsForSelection",
           "when": "editorHasSelection"
         }
       ],
@@ -305,9 +340,24 @@
           "group": "codeagents@2"
         },
         {
+          "command": "codeagents.explainSelection",
+          "when": "editorHasSelection",
+          "group": "codeagents@3"
+        },
+        {
+          "command": "codeagents.fixSelection",
+          "when": "editorHasSelection",
+          "group": "codeagents@4"
+        },
+        {
+          "command": "codeagents.writeTestsForSelection",
+          "when": "editorHasSelection",
+          "group": "codeagents@5"
+        },
+        {
           "command": "codeagents.askAboutFile",
           "when": "resourceScheme == file",
-          "group": "codeagents@3"
+          "group": "codeagents@6"
         }
       ],
       "explorer/context": [
@@ -360,6 +410,57 @@
           "default": true,
           "description": "Show a notification when a session that is not currently visible starts waiting for a tool approval.",
           "order": 4
+        },
+        "codeagents.completion.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Inline completions (ghost text) from a local fill-in-the-middle model served by Ollama — directly, not through the CodeAgents backend. Toggle with **CodeAgents: Toggle Inline Completions**.",
+          "order": 5
+        },
+        "codeagents.completion.model": {
+          "type": "string",
+          "default": "qwen2.5-coder:1.5b-base",
+          "markdownDescription": "Ollama model for inline completions. It must support fill-in-the-middle (a *base* coder model, not an instruct/chat one). Install the default with `ollama pull qwen2.5-coder:1.5b-base`.",
+          "order": 6
+        },
+        "codeagents.completion.ollamaUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:11434",
+          "scope": "machine",
+          "markdownDescription": "Base URL of the Ollama server used for inline completions (`POST <ollamaUrl>/api/generate`).",
+          "order": 7
+        },
+        "codeagents.completion.maxTokens": {
+          "type": "number",
+          "default": 128,
+          "minimum": 1,
+          "maximum": 2048,
+          "markdownDescription": "Maximum tokens per completion (`num_predict`).",
+          "order": 8
+        },
+        "codeagents.completion.debounceMs": {
+          "type": "number",
+          "default": 250,
+          "minimum": 0,
+          "maximum": 5000,
+          "markdownDescription": "Wait this long after the last keystroke before asking the model. Typing again cancels the pending request.",
+          "order": 9
+        },
+        "codeagents.completion.prefixLines": {
+          "type": "number",
+          "default": 300,
+          "minimum": 0,
+          "maximum": 5000,
+          "markdownDescription": "Lines above the cursor sent as context (also capped at 12,000 characters).",
+          "order": 10
+        },
+        "codeagents.completion.suffixLines": {
+          "type": "number",
+          "default": 100,
+          "minimum": 0,
+          "maximum": 5000,
+          "markdownDescription": "Lines below the cursor sent as context (also capped at 4,000 characters).",
+          "order": 11
         }
       }
     }

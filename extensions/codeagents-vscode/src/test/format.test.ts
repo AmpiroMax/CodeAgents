@@ -8,6 +8,7 @@ import {
     formatRelativeTime,
     formatSelectionMessage,
     lastAssistantText,
+    selectionLineRange,
     sessionContextValue,
     sessionDescription,
     sortChats,
@@ -65,6 +66,13 @@ test("formatSelectionMessage: single line, no note, plaintext", () => {
         code: "hello",
     });
     assert.equal(text, "From notes.txt:3:\n```\nhello\n```");
+});
+
+test("selectionLineRange is 1-based and ignores a trailing column-0 line", () => {
+    assert.deepEqual(selectionLineRange({ line: 9 }, { line: 11, character: 4 }), { startLine: 10, endLine: 12 });
+    // Whole lines 10-11 selected with the cursor at the start of line 12.
+    assert.deepEqual(selectionLineRange({ line: 9 }, { line: 11, character: 0 }), { startLine: 10, endLine: 11 });
+    assert.deepEqual(selectionLineRange({ line: 4 }, { line: 4, character: 0 }), { startLine: 5, endLine: 5 });
 });
 
 test("fences grow past backtick runs inside the code", () => {

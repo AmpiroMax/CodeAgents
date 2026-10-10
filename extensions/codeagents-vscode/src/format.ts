@@ -163,6 +163,20 @@ export function lineRange(startLine: number, endLine: number): string {
 }
 
 /**
+ * 1-based, inclusive lines of a selection given 0-based positions. A
+ * selection ending at column 0 of a later line covers whole lines only.
+ */
+export function selectionLineRange(
+    start: { line: number },
+    end: { line: number; character: number }
+): { startLine: number; endLine: number } {
+    return {
+        startLine: start.line + 1,
+        endLine: end.character === 0 && end.line > start.line ? end.line : end.line + 1,
+    };
+}
+
+/**
  * Message for "Send Selection to Session":
  *
  *     From src/a.ts:10-20:
