@@ -518,3 +518,12 @@ def test_elided_stub_keeps_paper_identity() -> None:
     stub = json.loads(_stub_head(search))
     assert stub["results"] == [{"title": "T", "authors": "A et al.", "arxiv_id": "1"}]
     assert _stub_head("plain text " * 100).startswith("plain text")
+
+
+def test_output_is_capped_per_turn_by_default() -> None:
+    from codeagents.core.budget.params import DEFAULT_MAX_OUTPUT_TOKENS, ModelParams
+
+    payload = ModelParams(num_predict=-1).openai_payload()
+    assert payload["max_tokens"] == DEFAULT_MAX_OUTPUT_TOKENS
+    assert payload["options"]["num_predict"] == DEFAULT_MAX_OUTPUT_TOKENS
+    assert ModelParams(num_predict=2048).openai_payload()["max_tokens"] == 2048

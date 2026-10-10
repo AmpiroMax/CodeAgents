@@ -32,6 +32,7 @@ from typing import Any
 from codeagents.core.budget.params import load_params
 from codeagents.core.config import ModelProfile
 from codeagents.core.runtime.providers.base import (
+    OUTPUT_LIMIT_MESSAGE,
     BaseProvider,
     RuntimeErrorWithHint,
     emit_tool_calls,
@@ -84,10 +85,7 @@ class OllamaNativeProvider(BaseProvider):
         num_ctx = self._num_ctx(params)
         if num_ctx > 0:
             options["num_ctx"] = num_ctx
-        if max_tokens is not None:
-            options["num_predict"] = max_tokens
-        elif params.num_predict:
-            options["num_predict"] = params.num_predict
+        options["num_predict"] = max_tokens if max_tokens is not None else params.output_cap()
         if params.presence_penalty:
             options["presence_penalty"] = params.presence_penalty
         if params.frequency_penalty:
@@ -249,6 +247,8 @@ class OllamaNativeProvider(BaseProvider):
                 yield event
             if accumulated:
                 yield from emit_tool_calls(accumulated)
+            if final and final.get("done_reason") == "length":
+                yield {"type": "error", "message": OUTPUT_LIMIT_MESSAGE}
         except (TimeoutError, OSError) as exc:
             yield {"type": "error", "message": f"Runtime stream interrupted: {exc}"}
         finally:

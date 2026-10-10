@@ -151,6 +151,15 @@ def resolve_tool_schemas(
     return None
 
 
+# Sent as an ``error`` event when a reply stopped at the per-turn output cap,
+# so the agent loop can tell the model why instead of silently accepting a
+# truncated turn.
+OUTPUT_LIMIT_MESSAGE = (
+    "Your previous reply hit the per-turn output limit and was cut off. Keep "
+    "reasoning short, and write large files in several smaller edits."
+)
+
+
 def emit_tool_calls(
     accumulated: dict[int, dict[str, Any]],
 ) -> Generator[dict[str, Any], None, None]:

@@ -32,6 +32,7 @@ from urllib.parse import urlparse
 from codeagents.core.budget.params import load_params
 from codeagents.core.config import ModelProfile, ProviderConfig, RuntimeConfig
 from codeagents.core.runtime.providers.base import (
+    OUTPUT_LIMIT_MESSAGE,
     BaseProvider,
     ChatResult,
     RuntimeErrorWithHint,
@@ -247,6 +248,7 @@ class OpenAICompatProvider(BaseProvider):
 
         reasoning_field = self.quirks.get("reasoning_field")
         accumulated_tool_calls: dict[int, dict[str, Any]] = {}
+        last_finish: str | None = None
         full_content = ""
         usage_block: dict[str, Any] | None = None
 
@@ -275,6 +277,8 @@ class OpenAICompatProvider(BaseProvider):
                 choice = (chunk.get("choices") or [{}])[0]
                 delta = choice.get("delta") or {}
                 finish = choice.get("finish_reason")
+                if finish:
+                    last_finish = finish
 
                 reasoning = ""
                 if reasoning_field:
@@ -332,6 +336,8 @@ class OpenAICompatProvider(BaseProvider):
             # ...and on streams that end without any finish_reason at all.
             if accumulated_tool_calls:
                 yield from emit_tool_calls(accumulated_tool_calls)
+            if last_finish == "length":
+                yield {"type": "error", "message": OUTPUT_LIMIT_MESSAGE}
         except (TimeoutError, OSError) as exc:
             yield {"type": "error", "message": f"Runtime stream interrupted: {exc}"}
         finally:

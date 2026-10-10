@@ -74,8 +74,7 @@ class ModelParams:
             payload["seed"] = self.seed
         if self.stop:
             payload["stop"] = self.stop
-        if self.num_predict and self.num_predict > 0:
-            payload["max_tokens"] = self.num_predict
+        payload["max_tokens"] = self.output_cap()
 
         options: dict[str, Any] = {
             "top_k": self.top_k,
@@ -84,10 +83,21 @@ class ModelParams:
             "repeat_last_n": self.repeat_last_n,
             "num_ctx": self.num_ctx,
         }
-        if self.num_predict:
-            options["num_predict"] = self.num_predict
+        options["num_predict"] = self.output_cap()
         payload["options"] = options
         return payload
+
+    def output_cap(self) -> int:
+        """Per-turn output limit; ``num_predict <= 0`` means "unlimited" in
+        Ollama, which lets one degenerate generation (a thinking loop) burn a
+        whole agent session — cap it instead."""
+        if self.num_predict and self.num_predict > 0:
+            return self.num_predict
+        return DEFAULT_MAX_OUTPUT_TOKENS
+
+
+# Room for a long reasoning pass plus a whole source file in one tool call.
+DEFAULT_MAX_OUTPUT_TOKENS = 16_384
 
 
 def _sanitize(model_name: str) -> str:
