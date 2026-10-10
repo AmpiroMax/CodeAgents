@@ -1,0 +1,618 @@
+<?xml version='1.0' encoding='UTF-8'?>
+<feed xmlns:opensearch="http://a9.com/-/spec/opensearch/1.1/" xmlns:arxiv="http://arxiv.org/schemas/atom" xmlns="http://www.w3.org/2005/Atom">
+  <id>https://arxiv.org/api/MtNPNHm8rB0sfvm8RIgmpGznSOc</id>
+  <title>arXiv Query: search_query=&amp;id_list=2403.12421,2403.12861,2411.04005,2502.00396,2505.11709,2505.21864,2602.21811,2605.05241,2605.21330,2605.30350,2606.08828,2606.19340,2610.03861,2610.10283,2610.12046,2610.12470,2411.18562,2305.05706&amp;start=0&amp;max_results=50</title>
+  <updated>2026-10-10T20:36:56Z</updated>
+  <link href="https://arxiv.org/api/query?search_query=&amp;start=0&amp;max_results=50&amp;id_list=2403.12421,2403.12861,2411.04005,2502.00396,2505.11709,2505.21864,2602.21811,2605.05241,2605.21330,2605.30350,2606.08828,2606.19340,2610.03861,2610.10283,2610.12046,2610.12470,2411.18562,2305.05706" type="application/atom+xml"/>
+  <opensearch:itemsPerPage>50</opensearch:itemsPerPage>
+  <opensearch:totalResults>18</opensearch:totalResults>
+  <opensearch:startIndex>0</opensearch:startIndex>
+  <entry>
+    <id>http://arxiv.org/abs/2403.12861v1</id>
+    <title>D-Cubed: Latent Diffusion Trajectory Optimisation for Dexterous Deformable Manipulation</title>
+    <updated>2024-03-19T16:05:51Z</updated>
+    <link href="https://arxiv.org/abs/2403.12861v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2403.12861v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Mastering dexterous robotic manipulation of deformable objects is vital for overcoming the limitations of parallel grippers in real-world applications. Current trajectory optimisation approaches often struggle to solve such tasks due to the large search space and the limited task information available from a cost function. In this work, we propose D-Cubed, a novel trajectory optimisation method using a latent diffusion model (LDM) trained from a task-agnostic play dataset to solve dexterous deformable object manipulation tasks. D-Cubed learns a skill-latent space that encodes short-horizon actions in the play dataset using a VAE and trains a LDM to compose the skill latents into a skill trajectory, representing a long-horizon action trajectory in the dataset. To optimise a trajectory for a target task, we introduce a novel gradient-free guided sampling method that employs the Cross-Entropy method within the reverse diffusion process. In particular, D-Cubed samples a small number of noisy skill trajectories using the LDM for exploration and evaluates the trajectories in simulation. Then, D-Cubed selects the trajectory with the lowest cost for the subsequent reverse process. This effectively explores promising solution areas and optimises the sampled trajectories towards a target task throughout the reverse diffusion process. Through empirical evaluation on a public benchmark of dexterous deformable object manipulation tasks, we demonstrate that D-Cubed outperforms traditional trajectory optimisation and competitive baseline approaches by a significant margin. We further demonstrate that trajectories found by D-Cubed readily transfer to a real-world LEAP hand on a folding task.</summary>
+    <category term="cs.RO" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.LG" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2024-03-19T16:05:51Z</published>
+    <arxiv:comment>https://applied-ai-lab.github.io/D-cubed/</arxiv:comment>
+    <arxiv:primary_category term="cs.RO"/>
+    <author>
+      <name>Jun Yamada</name>
+    </author>
+    <author>
+      <name>Shaohong Zhong</name>
+    </author>
+    <author>
+      <name>Jack Collins</name>
+    </author>
+    <author>
+      <name>Ingmar Posner</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2605.30350v1</id>
+    <title>DynaFLIP: Rethinking Robotics Perception via Tri-Modal-Dynamics Guided Representation</title>
+    <updated>2026-05-28T17:59:53Z</updated>
+    <link href="https://arxiv.org/abs/2605.30350v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2605.30350v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Robot manipulation critically depends on perception that preserves the action-relevant aspects of a scene. Yet most robot learning pipelines are built upon visual encoders pre-trained for static recognition or vision-language alignment, leaving motion understanding to downstream policies. We introduce DynaFLIP, a dynamics-aware multimodal pre-training framework that pushes motion understanding upstream into perception. We construct image-language-3D flow triplets from heterogeneous human and robot videos, and use these triplets as training-time supervision to shape an image-only encoder. Our key idea is to encourage the three modalities to span a small simplex volume in the shared hyperspherical space -- a smaller simplex volume indicating stronger alignment. To avoid the geometric ambiguity and trivial collapse of naive volume minimization, we combine simplex-volume minimization with a cosine regularizer and a contrastive objective. Our analyses show that DynaFLIP focuses on control-relevant regions critical for manipulation. The resulting dynamics-aware representations serve as reusable visual backbones and consistently outperform baselines across diverse downstream policies, including VLAs. We validate this across diverse simulation and real-world setups, with gains reaching +22.5% under out-of-distribution scenarios. Our results suggest that robot generalization improves when visual representations are trained to encode not just what is present, but how the world changes under action.</summary>
+    <category term="cs.RO" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.LG" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-05-28T17:59:53Z</published>
+    <arxiv:comment>Project website: https://dynaflip-robotics.github.io</arxiv:comment>
+    <arxiv:primary_category term="cs.RO"/>
+    <author>
+      <name>Jusuk Lee</name>
+    </author>
+    <author>
+      <name>Seungjae Lee</name>
+    </author>
+    <author>
+      <name>Jonghun Shin</name>
+    </author>
+    <author>
+      <name>Hoseong Jung</name>
+    </author>
+    <author>
+      <name>Sungha Kim</name>
+    </author>
+    <author>
+      <name>Daesol Cho</name>
+    </author>
+    <author>
+      <name>H. Jin Kim</name>
+    </author>
+    <author>
+      <name>Jia-Bin Huang</name>
+    </author>
+    <author>
+      <name>Furong Huang</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2610.10283v1</id>
+    <title>Temporal Visuo-Tactile Learning for Dexterous Grasp Stability</title>
+    <updated>2026-10-07T15:48:19Z</updated>
+    <link href="https://arxiv.org/abs/2610.10283v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2610.10283v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Humans can grasp everyday objects with almost perfect success rates using fingertip tactile feedback, yet much of the robotic grasping literature emphasizes vision-based grasp selection with parallel grippers. In this work, we systematically investigate how high-resolution, dynamic tactile sensing contributes to grasp stability prediction and model-guided grasping in dexterous robotic hands. To this end, we collected a dataset of 10,000 grasp trials across 200 objects using a multi-fingered robotic hand equipped with four Digit 360 tactile sensors, recording external vision, proprioception, and tactile streams throughout each grasp. With this dataset, we trained end-to-end temporal multimodal models to predict post-lift stability from pre-lift grasp observations and compared sensing modalities and encoding backbones. Experimental results and controlled input ablations show that incorporating touch, and particularly high-resolution, dynamic touch, improves grasp stability prediction. Finally, we deployed the learned predictor as an online stability gate on the real robot, where visuo-tactile model-guided regrasping improved the success rate among executed lifts by 10.5 percentage points over a non-tactile gate. These results show how rich fingertip sensing and expressive temporal models that capture the dynamics of touch can support learned grasping with multi-fingered hands without explicit contact or force modeling, providing a scalable data-driven path from tactile experience toward stable dexterous manipulation. The dataset is publicly available at https://lasr-lab.github.io/dexterous-grasp-stability/.</summary>
+    <category term="cs.RO" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.CV" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.LG" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-10-07T15:48:19Z</published>
+    <arxiv:comment>12 Pages. Website: https://lasr-lab.github.io/dexterous-grasp-stability/</arxiv:comment>
+    <arxiv:primary_category term="cs.RO"/>
+    <author>
+      <name>Ken Nakahara</name>
+    </author>
+    <author>
+      <name>Aleksei Buvailik</name>
+    </author>
+    <author>
+      <name>Prokhor Kotov</name>
+    </author>
+    <author>
+      <name>Roberto Calandra</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2610.12470v1</id>
+    <title>Dex-One2Many: Learning Dexterous Manipulation from a Single Human Demonstration</title>
+    <updated>2026-10-08T17:59:58Z</updated>
+    <link href="https://arxiv.org/abs/2610.12470v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2610.12470v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>While learning dexterous manipulation from a single human video offers a promising alternative to costly robot demonstrations, many recent methods predominantly imitate demonstrated motions. Such strict motion matching often limits generalization to initial object poses, goal poses, and grasps not shown in the video. Alternatively, discovering a policy via reinforcement learning (RL) allows for broad generalization, but without prior guidance, it struggles with high-dimensional exploration in complex, multi-stage tasks. To address these coupled generalization and exploration challenges, we present Dex-One2Many, a real-to-sim-to-real framework that learns a generalizable dexterous manipulation policy from a single human video. Our key insight is to abstract the video into sequential scene graphs that guide RL, enabling efficient exploration while preserving broad generalizability. The graphs serve as generative constraints for sampling diverse reset states and provide dense rewards for each stage. Because the graphs constrain relations rather than exact poses, these reset states cover object poses and grasps beyond the video, while initializing each stage from them with dense rewards keeps exploration short and guided. Trained entirely in simulation, Dex-One2Many transfers zero-shot to a real multi-fingered hand. Across five tool-use and manipulation tasks, Dex-One2Many exceeds baselines by 6.5% in seen configurations, while its robust generalization widens this gap to 71% in unseen scenarios.</summary>
+    <category term="cs.RO" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.CV" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-10-08T17:59:58Z</published>
+    <arxiv:comment>Project page: https://dex-one2many.github.io/</arxiv:comment>
+    <arxiv:primary_category term="cs.RO"/>
+    <author>
+      <name>Jusuk Lee</name>
+    </author>
+    <author>
+      <name>Sungha Kim</name>
+    </author>
+    <author>
+      <name>Yeonsoo Park</name>
+    </author>
+    <author>
+      <name>Jonguk Cheon</name>
+    </author>
+    <author>
+      <name>Yoonkyo Jung</name>
+    </author>
+    <author>
+      <name>Yongjun You</name>
+    </author>
+    <author>
+      <name>H. Jin Kim</name>
+    </author>
+    <author>
+      <name>Jia-Bin Huang</name>
+    </author>
+    <author>
+      <name>Furong Huang</name>
+    </author>
+    <author>
+      <name>Youngseok Jang</name>
+    </author>
+    <author>
+      <name>Seungjae Lee</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2305.05706v1</id>
+    <title>DexArt: Benchmarking Generalizable Dexterous Manipulation with Articulated Objects</title>
+    <updated>2023-05-09T18:30:58Z</updated>
+    <link href="https://arxiv.org/abs/2305.05706v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2305.05706v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>To enable general-purpose robots, we will require the robot to operate daily articulated objects as humans do. Current robot manipulation has heavily relied on using a parallel gripper, which restricts the robot to a limited set of objects. On the other hand, operating with a multi-finger robot hand will allow better approximation to human behavior and enable the robot to operate on diverse articulated objects. To this end, we propose a new benchmark called DexArt, which involves Dexterous manipulation with Articulated objects in a physical simulator. In our benchmark, we define multiple complex manipulation tasks, and the robot hand will need to manipulate diverse articulated objects within each task. Our main focus is to evaluate the generalizability of the learned policy on unseen articulated objects. This is very challenging given the high degrees of freedom of both hands and objects. We use Reinforcement Learning with 3D representation learning to achieve generalization. Through extensive studies, we provide new insights into how 3D representation learning affects decision making in RL with 3D point cloud inputs. More details can be found at https://www.chenbao.tech/dexart/.</summary>
+    <category term="cs.RO" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.CV" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.LG" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2023-05-09T18:30:58Z</published>
+    <arxiv:comment>Accepted to CVPR 2023. Project page: https://www.chenbao.tech/dexart/ Equal contributors: Chen Bao, Helin Xu</arxiv:comment>
+    <arxiv:primary_category term="cs.RO"/>
+    <author>
+      <name>Chen Bao</name>
+    </author>
+    <author>
+      <name>Helin Xu</name>
+    </author>
+    <author>
+      <name>Yuzhe Qin</name>
+    </author>
+    <author>
+      <name>Xiaolong Wang</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2605.21330v1</id>
+    <title>Learning Robust Dexterous In-Hand Manipulation from Joint Sensors with Proprioceptive Transformer</title>
+    <updated>2026-05-20T15:57:27Z</updated>
+    <link href="https://arxiv.org/abs/2605.21330v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2605.21330v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>In-hand object manipulation is a fundamental yet challenging capability for dexterous robots. Despite significant progress in dexterous manipulation, existing approaches rely heavily on vision or tactile sensing to track object states, while joint sensing -- the most readily available modality on any robotic hand -- remains largely overlooked, particularly for tendon-driven hands. In this paper, we study how far joint sensing alone can go by asking: (i) whether motor encoders or direct joint sensing provides better proprioceptive feedback, (ii) how to extract environment information from joint measurements, and (iii) whether joint-only control can achieve competitive real-world performance without external perception. We present the Proprioceptive Transformer (PT), an exteroceptive-free approach for continuous cube rotation on a tendon-driven dexterous hand that uses only joint sensing feedback. A teacher policy is first trained via reinforcement learning with privileged object information, then distilled into PT, which operates solely on joint position and velocity histories. The Transformer architecture effectively extracts implicit object state information from temporal patterns in joint sensor readings. Experiments on the real ORCA hand show that our approach achieves 3.1x higher rotation speed than baselines. We also demonstrate that our PT achieves a 23.4% lower RMSE for cube position estimation than the MLP baseline, indicating superior extraction of exteroceptive information from proprioceptive sources.</summary>
+    <category term="cs.RO" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-05-20T15:57:27Z</published>
+    <arxiv:comment>8 pages, 6 figures, 3 tables</arxiv:comment>
+    <arxiv:primary_category term="cs.RO"/>
+    <author>
+      <name>Senlan Yao</name>
+    </author>
+    <author>
+      <name>Chenyu Yang</name>
+    </author>
+    <author>
+      <name>Jaehoon Kim</name>
+    </author>
+    <author>
+      <name>Aristotelis Sympetheros</name>
+    </author>
+    <author>
+      <name>Robert K. Katzschmann</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2606.08828v1</id>
+    <title>Video2Sim2Real: Full-Stack Autonomous Dexterous Skill Acquisition from a Single Human Video</title>
+    <updated>2026-06-07T20:45:47Z</updated>
+    <link href="https://arxiv.org/abs/2606.08828v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2606.08828v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Human manipulation videos are a convenient and intuitive source for robot learning. However, directly transferring human dexterity to robots remains challenging due to perception errors and embodiment gap. To address this, we introduce Video2Sim2Real, a full-stack framework for autonomous skill acquisition from a single human manipulation video. Our framework first uses off-the-shelf foundation models to reconstruct a simulator-ready digital twin and extract robot and object motion priors. Rather than treating the extracted robot motion as a reliable reference throughout execution, our key idea is to recover and leverage the most fundamental sources of supervision from the demonstrated skill: We identify object-centric keyframes to optimize the corresponding robot configurations using object information from the simulator, and use these configurations as anchors that refine the robot motion such that it ultimately has the desired impact on the environment. To bridge the remaining sim-to-real gap, we introduce a sim-to-real strategy that decouples robustness to noisy and incomplete perception from variations in hand-object interaction dynamics. Specifically, we learn to recalibrate robot configurations from noisy real-world point clouds via IL, and leverage residual RL to perform local finger-level adaptations to ensure for robust and effective interactions. Finally, a collision-aware motion planning module enables spatial generalization to novel object configurations. Across several everyday manipulation tasks, Video2Sim2Real improves simulated task success, safety, and trajectory coherence over numerous baselines, and achieves better sim-to-real transfer than existing techniques. These results demonstrate a promising path toward autonomous dexterous skill acquisition from human videos.</summary>
+    <category term="cs.RO" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-06-07T20:45:47Z</published>
+    <arxiv:comment>Website: https://video2sim2real.github.io/</arxiv:comment>
+    <arxiv:primary_category term="cs.RO"/>
+    <author>
+      <name>Yunhai Han</name>
+    </author>
+    <author>
+      <name>Jianuo Qiu</name>
+    </author>
+    <author>
+      <name>Linhao Bai</name>
+    </author>
+    <author>
+      <name>Ziyu Xiao</name>
+    </author>
+    <author>
+      <name>Zihang Zeng</name>
+    </author>
+    <author>
+      <name>Yangcen Liu</name>
+    </author>
+    <author>
+      <name>Zhaodong Yang</name>
+    </author>
+    <author>
+      <name>Shalin Jain</name>
+    </author>
+    <author>
+      <name>Wenrui Ma</name>
+    </author>
+    <author>
+      <name>Jiaqi Fu</name>
+    </author>
+    <author>
+      <name>Yuqian Zheng</name>
+    </author>
+    <author>
+      <name>Manisha Natarajan</name>
+    </author>
+    <author>
+      <name>Muhammad Zubair Irshad</name>
+    </author>
+    <author>
+      <name>Kenneth Shaw</name>
+    </author>
+    <author>
+      <name>Matthew Gombolay</name>
+    </author>
+    <author>
+      <name>Zsolt Kira</name>
+    </author>
+    <author>
+      <name>Harish Ravichandar</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2502.00396v2</id>
+    <title>Dexterous Cable Manipulation: Taxonomy, Multi-Fingered Hand Design, and Long-Horizon Manipulation</title>
+    <updated>2025-02-06T00:36:18Z</updated>
+    <link href="https://arxiv.org/abs/2502.00396v2" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2502.00396v2" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Existing research that addressed cable manipulation relied on two-fingered grippers, which make it difficult to perform similar cable manipulation tasks that humans perform. However, unlike dexterous manipulation of rigid objects, the development of dexterous cable manipulation skills in robotics remains underexplored due to the unique challenges posed by a cable's deformability and inherent uncertainty. In addition, using a dexterous hand introduces specific difficulties in tasks, such as cable grasping, pulling, and in-hand bending, for which no dedicated task definitions, benchmarks, or evaluation metrics exist. Furthermore, we observed that most existing dexterous hands are designed with structures identical to humans', typically featuring only one thumb, which often limits their effectiveness during dexterous cable manipulation. Lastly, existing non-task-specific methods did not have enough generalization ability to solve these cable manipulation tasks or are unsuitable due to the designed hardware. We have three contributions in real-world dexterous cable manipulation in the following steps: (1) We first defined and organized a set of dexterous cable manipulation tasks into a comprehensive taxonomy, covering most short-horizon action primitives and long-horizon tasks for one-handed cable manipulation. This taxonomy revealed that coordination between the thumb and the index finger is critical for cable manipulation, which decomposes long-horizon tasks into simpler primitives. (2) We designed a novel five-fingered hand with 25 degrees of freedom (DoF), featuring two symmetric thumb-index configurations and a rotatable joint on each fingertip, which enables dexterous cable manipulation. (3) We developed a demonstration collection pipeline for this non-anthropomorphic hand, which is difficult to operate by previous motion capture methods.</summary>
+    <category term="cs.RO" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2025-02-01T11:01:42Z</published>
+    <arxiv:comment>17 pages, 14 figures, Project Link:https://sites.google.com/view/dexterous-cable-manipulation/home</arxiv:comment>
+    <arxiv:primary_category term="cs.RO"/>
+    <author>
+      <name>Sun Zhaole</name>
+    </author>
+    <author>
+      <name>Xiao Gao</name>
+    </author>
+    <author>
+      <name>Xiaofeng Mao</name>
+    </author>
+    <author>
+      <name>Jihong Zhu</name>
+    </author>
+    <author>
+      <name>Aude Billard</name>
+    </author>
+    <author>
+      <name>Robert B. Fisher</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2411.18562v6</id>
+    <title>DexHandDiff: Interaction-aware Diffusion Planning for Adaptive Dexterous Manipulation</title>
+    <updated>2025-06-17T12:41:10Z</updated>
+    <link href="https://arxiv.org/abs/2411.18562v6" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2411.18562v6" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Dexterous manipulation with contact-rich interactions is crucial for advanced robotics. While recent diffusion-based planning approaches show promise for simple manipulation tasks, they often produce unrealistic ghost states (e.g., the object automatically moves without hand contact) or lack adaptability when handling complex sequential interactions. In this work, we introduce DexHandDiff, an interaction-aware diffusion planning framework for adaptive dexterous manipulation. DexHandDiff models joint state-action dynamics through a dual-phase diffusion process which consists of pre-interaction contact alignment and post-contact goal-directed control, enabling goal-adaptive generalizable dexterous manipulation. Additionally, we incorporate dynamics model-based dual guidance and leverage large language models for automated guidance function generation, enhancing generalizability for physical interactions and facilitating diverse goal adaptation through language cues. Experiments on physical interaction tasks such as door opening, pen and block re-orientation, object relocation, and hammer striking demonstrate DexHandDiff's effectiveness on goals outside training distributions, achieving over twice the average success rate (59.2% vs. 29.5%) compared to existing methods. Our framework achieves an average of 70.7% success rate on goal adaptive dexterous tasks, highlighting its robustness and flexibility in contact-rich manipulation.</summary>
+    <category term="cs.RO" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.CV" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.LG" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2024-11-27T18:03:26Z</published>
+    <arxiv:comment>Accepted by CVPR 2025. Camera ready version. Previous DexDiffuser. Project page: https://dexdiffuser.github.io/</arxiv:comment>
+    <arxiv:primary_category term="cs.RO"/>
+    <author>
+      <name>Zhixuan Liang</name>
+    </author>
+    <author>
+      <name>Yao Mu</name>
+    </author>
+    <author>
+      <name>Yixiao Wang</name>
+    </author>
+    <author>
+      <name>Tianxing Chen</name>
+    </author>
+    <author>
+      <name>Wenqi Shao</name>
+    </author>
+    <author>
+      <name>Wei Zhan</name>
+    </author>
+    <author>
+      <name>Masayoshi Tomizuka</name>
+    </author>
+    <author>
+      <name>Ping Luo</name>
+    </author>
+    <author>
+      <name>Mingyu Ding</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2411.04005v1</id>
+    <title>Object-Centric Dexterous Manipulation from Human Motion Data</title>
+    <updated>2024-11-06T15:44:10Z</updated>
+    <link href="https://arxiv.org/abs/2411.04005v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2411.04005v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Manipulating objects to achieve desired goal states is a basic but important skill for dexterous manipulation. Human hand motions demonstrate proficient manipulation capability, providing valuable data for training robots with multi-finger hands. Despite this potential, substantial challenges arise due to the embodiment gap between human and robot hands. In this work, we introduce a hierarchical policy learning framework that uses human hand motion data for training object-centric dexterous robot manipulation. At the core of our method is a high-level trajectory generative model, learned with a large-scale human hand motion capture dataset, to synthesize human-like wrist motions conditioned on the desired object goal states. Guided by the generated wrist motions, deep reinforcement learning is further used to train a low-level finger controller that is grounded in the robot's embodiment to physically interact with the object to achieve the goal. Through extensive evaluation across 10 household objects, our approach not only demonstrates superior performance but also showcases generalization capability to novel object geometries and goal states. Furthermore, we transfer the learned policies from simulation to a real-world bimanual dexterous robot system, further demonstrating its applicability in real-world scenarios. Project website: https://cypypccpy.github.io/obj-dex.github.io/.</summary>
+    <category term="cs.RO" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2024-11-06T15:44:10Z</published>
+    <arxiv:comment>20 pages, 7 figures</arxiv:comment>
+    <arxiv:primary_category term="cs.RO"/>
+    <author>
+      <name>Yuanpei Chen</name>
+    </author>
+    <author>
+      <name>Chen Wang</name>
+    </author>
+    <author>
+      <name>Yaodong Yang</name>
+    </author>
+    <author>
+      <name>C. Karen Liu</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2602.21811v1</id>
+    <title>DexRepNet++: Learning Dexterous Robotic Manipulation with Geometric and Spatial Hand-Object Representations</title>
+    <updated>2026-02-25T11:38:07Z</updated>
+    <link href="https://arxiv.org/abs/2602.21811v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2602.21811v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Robotic dexterous manipulation is a challenging problem due to high degrees of freedom (DoFs) and complex contacts of multi-fingered robotic hands. Many existing deep reinforcement learning (DRL) based methods aim at improving sample efficiency in high-dimensional output action spaces. However, existing works often overlook the role of representations in achieving generalization of a manipulation policy in the complex input space during the hand-object interaction. In this paper, we propose DexRep, a novel hand-object interaction representation to capture object surface features and spatial relations between hands and objects for dexterous manipulation skill learning. Based on DexRep, policies are learned for three dexterous manipulation tasks, i.e. grasping, in-hand reorientation, bimanual handover, and extensive experiments are conducted to verify the effectiveness. In simulation, for grasping, the policy learned with 40 objects achieves a success rate of 87.9% on more than 5000 unseen objects of diverse categories, significantly surpassing existing work trained with thousands of objects; for the in-hand reorientation and handover tasks, the policies also boost the success rates and other metrics of existing hand-object representations by 20% to 40%. The grasp policies with DexRep are deployed to the real world under multi-camera and single-camera setups and demonstrate a small sim-to-real gap.</summary>
+    <category term="cs.RO" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-02-25T11:38:07Z</published>
+    <arxiv:comment>Accepted by IEEE Transactions on Robotics (T-RO), 2026</arxiv:comment>
+    <arxiv:primary_category term="cs.RO"/>
+    <arxiv:journal_ref>IEEE Transactions on Robotics, vol. 42, pp. 799-818, 2026</arxiv:journal_ref>
+    <author>
+      <name>Qingtao Liu</name>
+    </author>
+    <author>
+      <name>Zhengnan Sun</name>
+    </author>
+    <author>
+      <name>Yu Cui</name>
+    </author>
+    <author>
+      <name>Haoming Li</name>
+    </author>
+    <author>
+      <name>Gaofeng Li</name>
+    </author>
+    <author>
+      <name>Lin Shao</name>
+    </author>
+    <author>
+      <name>Jiming Chen</name>
+    </author>
+    <author>
+      <name>Qi Ye</name>
+    </author>
+    <arxiv:doi>10.1109/TRO.2026.3651669</arxiv:doi>
+    <link rel="related" href="https://doi.org/10.1109/TRO.2026.3651669" title="doi"/>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2605.05241v1</id>
+    <title>DexSim2Real: Foundation Model-Guided Sim-to-Real Transfer for Generalizable Dexterous Manipulation</title>
+    <updated>2026-05-03T17:29:29Z</updated>
+    <link href="https://arxiv.org/abs/2605.05241v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2605.05241v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Sim-to-real transfer remains a critical bottleneck for deploying dexterous manipulation policies learned in simulation to real-world robots. Existing approaches rely on manually designed domain randomization or task-specific adaptation, limiting their generalizability across diverse manipulation scenarios. We present DexSim2Real, an integrated framework that leverages vision-language foundation models to bridge the sim-to-real gap for dexterous manipulation. Our system combines three components: (1) Foundation Model-Guided Domain Randomization (FM-DR), which uses a vision-language model as a visual realism critic to optimize simulation parameters via closed-loop CMA-ES, complementing text-based approaches like DrEureka with direct visual feedback; (2) a Tactile-Visual Cross-Attention Policy (TVCAP) that adapts cross-attention visuo-tactile fusion to zero-shot sim-to-real RL; and (3) a Progressive Skill Curriculum (PSC) that builds on LLM-based task decomposition with a difficulty scheduler tailored to contact-rich dexterous tasks. Extensive experiments on six challenging manipulation tasks with blinded evaluation demonstrate that DexSim2Real achieves a 78.2% average real-world success rate, outperforming DrEureka and DeXtreme while reducing the sim-to-real performance gap to only 8.3%.</summary>
+    <category term="cs.RO" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.LG" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-05-03T17:29:29Z</published>
+    <arxiv:comment>13 pages, 2 figures, 5 tables</arxiv:comment>
+    <arxiv:primary_category term="cs.RO"/>
+    <author>
+      <name>Zijian Zeng</name>
+    </author>
+    <author>
+      <name>Fei Ding</name>
+    </author>
+    <author>
+      <name>Huiming Yang</name>
+    </author>
+    <author>
+      <name>Xianwei Li</name>
+    </author>
+    <author>
+      <name>Yuhao Liao</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2403.12421v2</id>
+    <title>Dexterous Functional Pre-Grasp Manipulation with Diffusion Policy</title>
+    <updated>2024-05-06T03:26:26Z</updated>
+    <link href="https://arxiv.org/abs/2403.12421v2" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2403.12421v2" rel="related" type="application/pdf" title="pdf"/>
+    <summary>In real-world scenarios, objects often require repositioning and reorientation before they can be grasped, a process known as pre-grasp manipulation. Learning universal dexterous functional pre-grasp manipulation requires precise control over the relative position, orientation, and contact between the hand and object while generalizing to diverse dynamic scenarios with varying objects and goal poses. To address this challenge, we propose a teacher-student learning approach that utilizes a novel mutual reward, incentivizing agents to optimize three key criteria jointly. Additionally, we introduce a pipeline that employs a mixture-of-experts strategy to learn diverse manipulation policies, followed by a diffusion policy to capture complex action distributions from these experts. Our method achieves a success rate of 72.6\% across more than 30 object categories by leveraging extrinsic dexterity and adjusting from feedback.</summary>
+    <category term="cs.RO" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2024-03-19T04:08:18Z</published>
+    <arxiv:primary_category term="cs.RO"/>
+    <author>
+      <name>Tianhao Wu</name>
+    </author>
+    <author>
+      <name>Yunchong Gan</name>
+    </author>
+    <author>
+      <name>Mingdong Wu</name>
+    </author>
+    <author>
+      <name>Jingbo Cheng</name>
+    </author>
+    <author>
+      <name>Yaodong Yang</name>
+    </author>
+    <author>
+      <name>Yixin Zhu</name>
+    </author>
+    <author>
+      <name>Hao Dong</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2505.21864v3</id>
+    <title>DexUMI: Using Human Hand as the Universal Manipulation Interface for Dexterous Manipulation</title>
+    <updated>2025-10-02T08:05:35Z</updated>
+    <link href="https://arxiv.org/abs/2505.21864v3" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2505.21864v3" rel="related" type="application/pdf" title="pdf"/>
+    <summary>We present DexUMI - a data collection and policy learning framework that uses the human hand as the natural interface to transfer dexterous manipulation skills to various robot hands. DexUMI includes hardware and software adaptations to minimize the embodiment gap between the human hand and various robot hands. The hardware adaptation bridges the kinematics gap using a wearable hand exoskeleton. It allows direct haptic feedback in manipulation data collection and adapts human motion to feasible robot hand motion. The software adaptation bridges the visual gap by replacing the human hand in video data with high-fidelity robot hand inpainting. We demonstrate DexUMI's capabilities through comprehensive real-world experiments on two different dexterous robot hand hardware platforms, achieving an average task success rate of 86%.</summary>
+    <category term="cs.RO" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2025-05-28T01:25:27Z</published>
+    <arxiv:primary_category term="cs.RO"/>
+    <author>
+      <name>Mengda Xu</name>
+    </author>
+    <author>
+      <name>Han Zhang</name>
+    </author>
+    <author>
+      <name>Yifan Hou</name>
+    </author>
+    <author>
+      <name>Zhenjia Xu</name>
+    </author>
+    <author>
+      <name>Linxi Fan</name>
+    </author>
+    <author>
+      <name>Manuela Veloso</name>
+    </author>
+    <author>
+      <name>Shuran Song</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2505.11709v3</id>
+    <title>EgoDex: Learning Dexterous Manipulation from Large-Scale Egocentric Video</title>
+    <updated>2026-03-09T06:44:42Z</updated>
+    <link href="https://arxiv.org/abs/2505.11709v3" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2505.11709v3" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Imitation learning for manipulation has a well-known data scarcity problem. Unlike natural language and 2D computer vision, there is no Internet-scale corpus of data for dexterous manipulation. One appealing option is egocentric human video, a passively scalable data source. However, existing large-scale datasets such as Ego4D do not have native hand pose annotations and do not focus on object manipulation. To this end, we use Apple Vision Pro to collect EgoDex: the largest and most diverse dataset of dexterous human manipulation to date. EgoDex has 829 hours of egocentric video with paired 3D hand and finger tracking data collected at the time of recording, where multiple calibrated cameras and on-device SLAM can be used to precisely track the pose of every joint of each hand. The dataset covers a wide range of diverse manipulation behaviors with everyday household objects in 194 different tabletop tasks ranging from tying shoelaces to folding laundry. Furthermore, we train and systematically evaluate imitation learning policies for hand trajectory prediction on the dataset, introducing metrics and benchmarks for measuring progress in this increasingly important area. By releasing this large-scale dataset, we hope to push the frontier of robotics, computer vision, and foundation models. EgoDex is publicly available for download at https://github.com/apple/ml-egodex.</summary>
+    <category term="cs.CV" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.LG" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.RO" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2025-05-16T21:34:47Z</published>
+    <arxiv:comment>ICLR 2026</arxiv:comment>
+    <arxiv:primary_category term="cs.CV"/>
+    <author>
+      <name>Ryan Hoque</name>
+    </author>
+    <author>
+      <name>Peide Huang</name>
+    </author>
+    <author>
+      <name>David J. Yoon</name>
+    </author>
+    <author>
+      <name>Mouli Sivapurapu</name>
+    </author>
+    <author>
+      <name>Jian Zhang</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2606.19340v2</id>
+    <title>ZeroDex: Zero-Shot Long-Horizon Dexterous Manipulation via Multi-View 3D-Grounded VLM Reasoning</title>
+    <updated>2026-06-19T13:42:23Z</updated>
+    <link href="https://arxiv.org/abs/2606.19340v2" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2606.19340v2" rel="related" type="application/pdf" title="pdf"/>
+    <summary>We present ZeroDex, a zero-shot framework for long-horizon dexterous manipulation that grounds language instructions into executable 3D task plans from calibrated multi-view RGB images. Rather than training an end-to-end policy, our system uses a vision-language model (VLM) to produce reference-frame task grounding and primitive-level 2D keypoints, then lifts them into 3D via multi-view fusion. This lifting combines triangulation of view-wise VLM groundings with reference-view ray voting, which searches along a semantic camera ray for geometrically consistent candidates across neighboring views. The resulting 3D keypoints support both pick-and-place and tool-use: for tool-use, we retrieve an object-centric atomic action corresponding to the inferred skill category and align its stored 6D tool trajectory to the scene; for dexterous execution, we expand the lifted grasp keypoint into a task-conditioned grasp affordance region and generate feasible grasp-motion pairs with an arm-hand motion generator. Real-world experiments show improved 3D grounding accuracy and execution reliability over single-view RGB-D grounding and fine-tuned VLA baselines. We further demonstrate long-horizon manipulation through closed-loop status verification and replan, enabling zero-shot execution on unseen objects and tool-use tasks in novel scenes.</summary>
+    <category term="cs.RO" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-06-17T17:59:56Z</published>
+    <arxiv:primary_category term="cs.RO"/>
+    <author>
+      <name>Jisoo Kim</name>
+    </author>
+    <author>
+      <name>Sangwon Baik</name>
+    </author>
+    <author>
+      <name>Taeksoo Kim</name>
+    </author>
+    <author>
+      <name>Sungjoo Kim</name>
+    </author>
+    <author>
+      <name>Junyoung Lee</name>
+    </author>
+    <author>
+      <name>Mingi Choi</name>
+    </author>
+    <author>
+      <name>Hanbyul Joo</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2610.03861v1</id>
+    <title>GOTT: Object-centric Dexterous Manipulation with a Reusable Cross-Embodiment Primitive</title>
+    <updated>2026-10-02T17:58:42Z</updated>
+    <link href="https://arxiv.org/abs/2610.03861v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2610.03861v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Foundation models and large-scale human data provide rich sources of manipulation intent, but translating this intent into multi-fingered robot behavior remains difficult. Dexterous hands still lack a reusable low-level primitive that reliably establishes contact across tasks and embodiments. We propose GOTT, a reach-acquire-move framework built around a single cross-embodiment contact-acquisition primitive. Given a robot-agnostic object trajectory and a reach specification, GOTT first brings the hand near a task-relevant contact region. The shared closed-loop primitive then establishes stable contact from this approximate initialization, and a pose-conditioned controller tracks the desired object motion. Reach specifications may come from future-aware planning, external models, or human demonstrations, while the primitive and tracking backend remain unchanged. Simulation and real-world experiments show that GOTT is able to establish robust contact across diverse objects, arm-hand platforms, and seen and unseen hand morphologies. It also consistently improves end-to-end task success over open-loop grasp execution.</summary>
+    <category term="cs.RO" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.AI" scheme="http://arxiv.org/schemas/atom"/>
+    <category term="cs.CV" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-10-02T17:58:42Z</published>
+    <arxiv:comment>Project page: https://dex-gott.github.io/</arxiv:comment>
+    <arxiv:primary_category term="cs.RO"/>
+    <author>
+      <name>Yulin Liu</name>
+    </author>
+    <author>
+      <name>Lai Wei</name>
+    </author>
+    <author>
+      <name>Yen-Jen Wang</name>
+    </author>
+    <author>
+      <name>Akash Sharma</name>
+    </author>
+    <author>
+      <name>Pieter Abbeel</name>
+    </author>
+    <author>
+      <name>Henrik I. Christensen</name>
+    </author>
+    <author>
+      <name>Haozhi Qi</name>
+    </author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2610.12046v1</id>
+    <title>SkillWeave: Weaving Heterogeneous Demonstrations into Long-Horizon Manipulation Skills</title>
+    <updated>2026-10-08T14:33:48Z</updated>
+    <link href="https://arxiv.org/abs/2610.12046v1" rel="alternate" type="text/html"/>
+    <link href="https://arxiv.org/pdf/2610.12046v1" rel="related" type="application/pdf" title="pdf"/>
+    <summary>Dexterous manipulation requires both large-scale task progression and precise contact-rich interaction, making it challenging to collect demonstrations that effectively support both regimes. We present SkillWeave, a heterogeneous demonstration framework for long-horizon dexterous manipulation that combines teleoperation for coarse reaching and transport with kinesthetic teaching for precise, contact-rich skills. To address the visual mismatch introduced by the demonstrator's presence during kinesthetic data collection, we propose an object-mask-conditioned diffusion policy that uses offline object segmentation for training supervision and a lightweight learned mask predictor at deployment, avoiding online segmentation and image inpainting. To mitigate distribution shift between independently trained sub-task policies, we introduce successor-aware terminal steering, which selects among actions sampled from the predecessor policy to guide the system toward states supported by the successor's demonstrated initial-state distribution. Across three real-world long-horizon tasks, SkillWeave achieves 27% average end-to-end success. Mask-conditioned kinesthetic policies improve dexterous sub-task success to an average of 65%, while successor-aware handoffs achieve an average composition efficiency of 87%. These results show that matching demonstration modality to interaction regime, explicitly addressing kinesthetic visual mismatch, and steering policy handoffs toward successor-supported states substantially improves long-horizon dexterous manipulation. Videos and code are available at skillweave-authors.github.io .</summary>
+    <category term="cs.RO" scheme="http://arxiv.org/schemas/atom"/>
+    <published>2026-10-08T14:33:48Z</published>
+    <arxiv:comment>IROS 2026 Workshop on Haptics and Dexterous Manipulation</arxiv:comment>
+    <arxiv:primary_category term="cs.RO"/>
+    <author>
+      <name>Ryosei Tamura</name>
+    </author>
+    <author>
+      <name>Xiaoxiang Dong</name>
+    </author>
+    <author>
+      <name>Uksang Yoo</name>
+    </author>
+    <author>
+      <name>Yuemin Mao</name>
+    </author>
+    <author>
+      <name>Romina Mir</name>
+    </author>
+    <author>
+      <name>Jonathan Francis</name>
+    </author>
+    <author>
+      <name>Jeffrey Ichnowski</name>
+    </author>
+  </entry>
+</feed>

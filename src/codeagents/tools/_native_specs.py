@@ -319,12 +319,12 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         name='paper_search',
         kind='native',
         permission=Permission('read_only'),
-        description='Find scientific papers on arXiv + Semantic Scholar (merged, deduped). Returns compact results: title, authors, year, venue, citations, abstract (<= 600 chars), arxiv_id, pdf_url, url. Use sort="date" for recent work and year_from to filter by year. Then read a paper in pieces: read_pdf {"url": <arxiv_id or pdf_url>, "find": "Conclusion"}.\n\nExample: paper_search {"query":"dexterous manipulation","limit":5,"sort":"date","year_from":2025}\nExample: paper_search {"query":"diffusion policy tactile sensing","source":"arxiv"}',
+        description='Find scientific papers (merged, deduped). Default source=all: arXiv + Semantic Scholar (+ OpenAlex when keyed). Other sources: crossref (journals, DOIs), europepmc (biomedicine; pmcid = open full text), hf_daily (Hugging Face daily AI papers; query optional, date=YYYY-MM-DD). Returns compact results: title, authors, year, venue, citations, abstract (<= 600 chars), arxiv_id or doi, pdf_url, url. Use sort="date" for recent work and year_from to filter by year. Then read a paper in pieces: read_pdf {"url": <arxiv_id, pmcid or pdf_url>, "find": "Results"}.\n\nExample: paper_search {"query":"dexterous manipulation","limit":5,"sort":"date","year_from":2025}\nExample: paper_search {"query":"CRISPR off-target","source":"europepmc"}',
         params=(
             ParamSpec(
                 name='query',
                 type='string',
-                description='Topic keywords, e.g. "dexterous manipulation tactile". arXiv field syntax (ti:, au:, cat:cs.RO) also works.',
+                description='Topic keywords, e.g. "dexterous manipulation tactile". arXiv field syntax (ti:, au:, cat:cs.RO) also works. Optional for source=hf_daily.',
                 required=True,
             ),
             ParamSpec(
@@ -338,7 +338,7 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
                 type='string',
                 description='Where to search. Default: all',
                 required=False,
-                enum=('all', 'arxiv', 'semantic_scholar'),
+                enum=('all', 'arxiv', 'semantic_scholar', 'openalex', 'crossref', 'europepmc', 'hf_daily'),
             ),
             ParamSpec(
                 name='year_from',
@@ -352,6 +352,12 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
                 description='relevance (default) or date (newest first)',
                 required=False,
                 enum=('relevance', 'date'),
+            ),
+            ParamSpec(
+                name='date',
+                type='string',
+                description='Day for source=hf_daily, YYYY-MM-DD (default: today)',
+                required=False,
             ),
         ),
     ),
