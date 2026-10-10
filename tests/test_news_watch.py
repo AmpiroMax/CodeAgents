@@ -126,3 +126,39 @@ def test_alerts_once_per_story(tmp_path) -> None:
     quiet = [WatchTopic(name="Quiet", keywords=("robot",), notify=False)]
     assert send_alerts(store, [Match("Quiet", ids[3], "k")], quiet, note) == 0
     store.close()
+
+
+def test_user_watchlist_is_seeded_once_and_the_default_is_never_rewritten(tmp_path) -> None:
+    from codeagents.news.config import NewsPaths
+    from codeagents.news.service import NewsService
+
+    seed = tmp_path / "registry" / "watchlists.toml"
+    seed.parent.mkdir()
+    # A default the user had edited before watchlists moved: migrated as is.
+    seed.write_text('[[topic]]\nname = "Local LLMs"\nkeywords = ["Ollama"]\n', encoding="utf-8")
+    shipped = seed.read_bytes()
+    user = tmp_path / "data" / "news" / "watchlists.toml"
+    service = NewsService(NewsPaths(sources=tmp_path / "s.toml", watchlists=user,
+                                    db=tmp_path / "data" / "news.sqlite3",
+                                    data_dir=tmp_path / "data" / "news", watchlists_seed=seed))
+    assert [t["name"] for t in service.watch_list()] == ["Local LLMs"]
+    assert user.exists()  # copied on first use
+    service.watch_add("Robotics", "Unitree, humanoid")
+    assert service.watch_remove("Local LLMs")
+    assert [t.name for t in load_watchlists(user)] == ["Robotics"]
+    assert seed.read_bytes() == shipped
+    # An emptied watchlist stays empty: the default is not copied again.
+    assert service.watch_remove("Robotics")
+    assert service.watch_list() == [] and seed.read_bytes() == shipped
+
+
+def test_default_watchlist_paths(monkeypatch) -> None:
+    from codeagents.core.config import PROJECT_ROOT
+    from codeagents.news.config import default_paths
+
+    for var in ("CODEAGENTS_NEWS_WATCHLISTS", "CODEAGENTS_NEWS_WATCHLISTS_SEED", "CODEAGENTS_NEWS_DIR"):
+        monkeypatch.delenv(var, raising=False)
+    paths = default_paths()
+    assert paths.watchlists == PROJECT_ROOT / ".codeagents" / "news" / "watchlists.toml"
+    assert paths.watchlists_seed == PROJECT_ROOT / "registry" / "news" / "watchlists.toml"
+    assert paths.watchlists.parent == paths.data_dir and paths.db.parent == paths.data_dir.parent

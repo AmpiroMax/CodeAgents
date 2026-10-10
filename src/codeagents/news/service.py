@@ -37,7 +37,7 @@ class NewsService:
         return load_news_config(self.paths.sources)
 
     def topics(self) -> list[WatchTopic]:
-        return load_watchlists(self.paths.watchlists)
+        return load_watchlists(self.paths.watchlists, seed=self.paths.watchlists_seed)
 
     @contextmanager
     def store(self) -> Iterator[NewsStore]:
@@ -131,6 +131,7 @@ class NewsService:
         with self.store() as store:
             out = status(store, self.config(), self.paths)
         out["watchlist"] = [t.name for t in self.topics()]
+        out["watchlist_file"] = str(self.paths.watchlists)
         out["background"] = background_state()
         return out
 
@@ -164,11 +165,11 @@ class NewsService:
             else (existing.threshold if existing else 0.6),
             notify=bool(notify) if notify is not None else (existing.notify if existing else True),
         )
-        upsert_topic(topic, self.paths.watchlists)
+        upsert_topic(topic, self.paths.watchlists, seed=self.paths.watchlists_seed)
         return {"topic": topic.to_dict(), "updated": existing is not None}
 
     def watch_remove(self, name: str) -> bool:
-        return remove_topic(name, self.paths.watchlists)
+        return remove_topic(name, self.paths.watchlists, seed=self.paths.watchlists_seed)
 
 
 # ── background runs (GUI buttons) ─────────────────────────────────────

@@ -43,8 +43,13 @@ ARXIV_URL_RE = re.compile(
 _ARXIV_TAG_RE = re.compile(rf"\barxiv\s*[:：]?\s*({_ARXIV_NEW}|{_ARXIV_OLD})(?:v\d+)?", re.I)
 _ARXIV_BARE_RE = re.compile(rf"(?<![\w./-])({_ARXIV_NEW})(?:v\d+)?(?![\w/]|\.\d)")
 _ARXIV_ID_RE = re.compile(rf"^(?:arxiv\s*[:：]?\s*)?({_ARXIV_NEW}|{_ARXIV_OLD})(?:v\d+)?$", re.I)
-_DOI_RE = re.compile(r"\b(10\.\d{4,9}/[^\s\"'<>\]\)\|,;]+)", re.I)
-_URL_RE = re.compile(r"https?://[^\s<>\]\)\|\"'`]+", re.I)
+# Parentheses belong to a DOI or URL only in balanced pairs
+# ("10.1016/S0140-6736(20)30183-5", "wiki/Transformer_(deep_learning)"),
+# so "(doi:10.1/x)" still ends before its closing parenthesis.
+_DOI_RE = re.compile(
+    r"\b(10\.\d{4,9}/(?:[^\s\"'<>\]()|,;]|\([^\s\"'<>\]()|,;]*\))+)", re.I
+)
+_URL_RE = re.compile(r"https?://(?:[^\s<>\]()|\"'`]|\([^\s<>\]()|\"'`]*\))+", re.I)
 _KEY_RE = re.compile(r"\[\s*(S\d+(?:\s*[,;–—-]\s*S?\d+)*)\s*\]")
 _TRACKING_PARAMS = re.compile(r"^(utm_|ref$|ref_src$|fbclid$|gclid$)")
 
@@ -57,7 +62,19 @@ def normalize_arxiv_id(value: str) -> str | None:
 
 def normalize_doi(value: str) -> str:
     doi = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", value.strip(), flags=re.I)
-    return doi.rstrip(".,;:)").lower()
+    return _trim_closing(doi).lower()
+
+
+def _trim_closing(text: str) -> str:
+    """Drop trailing punctuation and closing parentheses that close nothing."""
+    while text:
+        if text[-1] in ".,;:":
+            text = text[:-1]
+        elif text[-1] == ")" and text.count(")") > text.count("("):
+            text = text[:-1]
+        else:
+            break
+    return text
 
 
 def normalize_url(url: str) -> str:
@@ -156,7 +173,7 @@ def _token_set_ratio(a: str, b: str) -> float:
 
 def _strip_md(text: str) -> str:
     text = re.sub(r"<[^>]+>", "", text or "")
-    text = re.sub(r"\[([^\]]*)\]\((?:[^)]*)\)", r"\1", text)  # [text](url) -> text
+    text = re.sub(r"\[([^\]]*)\]\((?:[^()]|\([^()]*\))*\)", r"\1", text)  # [text](url) -> text
     text = re.sub(r"[*_`]+", "", text)
     return " ".join(text.split())
 
@@ -164,16 +181,52 @@ def _strip_md(text: str) -> str:
 # ── Numbers ───────────────────────────────────────────────────────────
 
 _NUM_RE = re.compile(
-    r"(?<![\w.,/:#\-])"
-    r"(\d{1,3}(?:[,  ]\d{3})+(?!\d)|\d+)"
-    r"(?:[.,](\d+))?"
-    r"(?:\s?(%|×|x|k|K|M)(?![A-Za-z]))?"
+    # A range end or a ratio ("30-50%", "2-3x", "85.1/90.2") follows a digit
+    # and a dash or slash. Any other number must not touch a word, dot or
+    # slash ("GPT-4", "v1.2", "arXiv:2403") and may carry a sign ("-3.2%").
+    r"(?:(?<=\d[-/])|(?<![\w.,/:#\-−+])(?P<sign>[-−+](?=\d))?)"
+    r"(?P<whole>\d{1,3}(?:[,  ]\d{3})+(?!\d)|\d+)"
+    r"(?:[.,](?P<frac>\d+))?"
+    r"(?:\s?(?P<unit>%|×|x|k|K|M)(?![A-Za-z]))?"
     r"(?![\w])"
 )
 _NUM_SKIP_WORDS = re.compile(
     r"(?:table|tab\.|fig\.?|figure|eq\.?|equation|section|sec\.|appendix|chapter|page|p\.|"
     r"таблиц\w*|рис\.?|рисун\w*|раздел\w*|стр\.?)\s*$",
     re.I,
+)
+_RANGE_DASHES = "-/–—"
+_MONTHS_EN = (
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|"
+    r"Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?"
+)
+_MONTHS_RU = (
+    r"(?i:январ[яь]|феврал[яь]|марта?|апрел[яь]|ма[яй]|июн[яь]|июл[яь]|августа?|"
+    r"сентябр[яь]|октябр[яь]|ноябр[яь]|декабр[яь])"
+)
+_DAY = r"(?:[12]?\d|3[01])(?:st|nd|rd|th)?"
+# Model and software names whose version is not a result ("Llama 3.1",
+# "Qwen 2.5", "Python 3.11").
+_VERSIONED_NAMES = (
+    r"llama|qwen|gemma|gpt|claude|mistral|mixtral|phi|deepseek|gemini|grok|olmo|falcon|"
+    r"vicuna|internlm|chatglm|glm|baichuan|minicpm|smollm|granite|nemotron|codellama|"
+    r"starcoder|python|cuda|pytorch|tensorflow|ubuntu|ios|android|macos|windows"
+)
+# Spans whose numbers are not claims: numeric reference markers ("[12]",
+# "[3, 5]"), dates ("12 March 2024", "March 12", "2024-03-12"), versions
+# ("Version 2.0", "Llama 3.1").
+_NOT_CLAIM_RE = re.compile(
+    "|".join(
+        [
+            r"\[\s*\d{1,3}(?:\s*[,;–—-]\s*\d{1,3})*\s*\]",
+            rf"\b{_DAY}\s+(?:{_MONTHS_EN}|{_MONTHS_RU})(?!\w)",
+            rf"\b{_MONTHS_EN}\s+{_DAY}\b",
+            r"\b(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b",
+            r"\b\d{1,2}[-/.]\d{1,2}[-/.](?:19|20)\d{2}\b",
+            r"(?i:\b(?:version|ver\.|release|версия|версии|версию)\s*v?\d+(?:\.\d+)*)",
+            rf"(?i:\b(?:{_VERSIONED_NAMES})\s+v?\d+(?:\.\d+)*)",
+        ]
+    )
 )
 
 
@@ -186,10 +239,14 @@ class Number:
 
 def extract_numbers(text: str, *, for_report: bool = False) -> list[Number]:
     """Numbers in ``text``. ``for_report`` drops ones that are not claims
-    (years, single digits, table/figure numbers)."""
+    (years, single digits, table/figure/page numbers, dates, versions,
+    numeric reference markers)."""
+    text = text or ""
     out: list[Number] = []
-    for m in _NUM_RE.finditer(text or ""):
-        whole, frac, unit = m.group(1), m.group(2), m.group(3) or ""
+    not_claims = [m.span() for m in _NOT_CLAIM_RE.finditer(text)] if for_report else []
+    prev_end, prev_labelled = -2, False
+    for m in _NUM_RE.finditer(text):
+        whole, frac, unit = m.group("whole"), m.group("frac"), m.group("unit") or ""
         digits = re.sub(r"[,  ]", "", whole)
         try:
             value = float(f"{digits}.{frac}" if frac else digits)
@@ -199,26 +256,36 @@ def extract_numbers(text: str, *, for_report: bool = False) -> list[Number]:
             value *= 1_000
         elif unit == "M":
             value *= 1_000_000
+        if m.group("sign") in {"-", "−"}:
+            value = -value
         if for_report:
+            # A range end shares the label of its start ("Table 11-12", "pp. 12-20").
+            range_end = m.start() == prev_end + 1 and text[prev_end : m.start()] in _RANGE_DASHES
+            labelled = (range_end and prev_labelled) or bool(
+                _NUM_SKIP_WORDS.search(text[max(0, m.start() - 14) : m.start()])
+            )
+            prev_end, prev_labelled = m.end(), labelled
+            if labelled or any(a <= m.start() < b for a, b in not_claims):
+                continue
             plain_int = not frac and not unit
-            if plain_int and value < 10:
+            if plain_int and abs(value) < 10:
                 continue
             if plain_int and 1900 <= value <= 2099 and len(digits) == 4:
-                continue
-            if _NUM_SKIP_WORDS.search(text[max(0, m.start() - 14) : m.start()]):
                 continue
         out.append(Number(raw=m.group(0).strip(), value=value, decimals=len(frac or "")))
     return out
 
 
 def number_supported(number: Number, candidates: Iterable[Number]) -> bool:
-    """Equal, or equal after rounding the source value (87.9% → "88%")."""
+    """Equal, or equal after rounding the source value (87.9% → "88%",
+    86.5 → "87")."""
     for cand in candidates:
         if abs(cand.value - number.value) < 1e-9:
             return True
-        if cand.decimals > number.decimals and abs(
-            round(cand.value, number.decimals) - number.value
-        ) < 1e-9:
+        if (
+            cand.decimals > number.decimals
+            and abs(cand.value - number.value) <= 0.5 * 10 ** -number.decimals + 1e-9
+        ):
             return True
     return False
 
@@ -264,6 +331,9 @@ class Claim:
     authors: str | None = None  # raw text; None = not given
     year: int | None = None
     authors_labelled: bool = False
+    # The title is a section heading, which may name a topic rather than
+    # the paper ("## Data collection [S1]").
+    title_from_heading: bool = False
 
 
 @dataclass
@@ -343,15 +413,34 @@ def _blank(text: str, occs: list[_Occurrence]) -> str:
     return "".join(chars)
 
 
+_HEADING_YEAR_RE = re.compile(r"(?:\(\s*|,\s*)((?:19|20)\d{2})[a-z]?\s*\)?\s*$")
+_SURNAME = r"[A-ZА-ЯЁ][\w'’\-]+"
+_ET_AL = r"(?:et\.?\s*al\.?|и\s+др\.?)"
+# A byline after the paper's name: "(Xu et al., 2025)", "(Xu and Zhang,
+# 2025)", "— Xu et al. (2025)", ", Xu et al." (the year is cut first).
+_HEADING_BYLINE_RE = re.compile(
+    rf"(?:\(\s*{_SURNAME}(?:\s+{_SURNAME})?(?:\s+{_ET_AL}|\s+(?:and|&|и)\s+{_SURNAME})?"
+    rf"|[—–]\s*{_SURNAME}(?:\s+{_SURNAME})?\s+(?:{_ET_AL}|(?:and|&|и)\s+{_SURNAME})"
+    rf"|,\s*{_SURNAME}\s+{_ET_AL})"
+    rf"(?:,?\s+(?P<year>(?:19|20)\d{{2}})[a-z]?)?[\s,.;]*$"
+)
+
+
 def _clean_heading(text: str) -> tuple[str, int | None]:
+    """A card heading's paper name and year, without numbering or byline."""
     year = None
     text = _strip_md(text)
-    m = re.search(r"\(\s*((?:19|20)\d{2})\s*\)\s*$", text)
+    m = _HEADING_YEAR_RE.search(text)
     if m:
         year = int(m.group(1))
         text = text[: m.start()]
+    m = _HEADING_BYLINE_RE.search(text)
+    if m:
+        if year is None and m.group("year"):
+            year = int(m.group("year"))
+        text = text[: m.start()]
     text = re.sub(r"^\s*(?:\d+(?:\.\d+)*[.)]?|[IVX]+\.)\s+", "", text)
-    return text.strip(" :—–-"), year
+    return text.strip(" :—–-,"), year
 
 
 def _cells(row: str) -> list[str]:
@@ -500,7 +589,8 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
             continue
         card_of_section[hline] = ref
         title, year = _clean_heading(_blank(htext, _line_occurrences(htext)))
-        claim = Claim(ref=ref, line=hline + 1, where="section", title=title or None, year=year)
+        claim = Claim(ref=ref, line=hline + 1, where="section", title=title or None, year=year,
+                      title_from_heading=bool(title))
         for j in range(hline + 1, end):
             fm = _FIELD_RE.match(lines[j])
             if not fm:
@@ -514,6 +604,7 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
                 claim.year = _first_year(value)
             elif label in {"title", "название"} and value:
                 claim.title = value
+                claim.title_from_heading = False
         out.claims.append(claim)
         if not claim.authors_labelled:
             out.cards_without_authors.setdefault(ref, hline + 1)
@@ -606,6 +697,22 @@ _PLACEHOLDER_RE = re.compile(
 _ET_AL_RE = re.compile(r"\bet\.?\s*al\.?|\bи\s+др\.?|\bи\s+соавт\.?|\band others\b", re.I)
 
 
+# PubMed / Vancouver style: surname, then up to three initials ("Smith AB").
+_PUBMED_NAME_RE = re.compile(
+    r"^(?P<surname>[A-ZА-ЯЁ][\w'’\-]*(?:\s+[A-ZА-ЯЁ][\w'’\-]*)*)\s+(?P<initials>[A-ZА-ЯЁ]{1,3})$"
+)
+_NAME_SUFFIXES = {"II", "III", "IV", "JR", "SR"}
+
+
+def pubmed_name(name: str) -> str:
+    """``"Smith AB"`` → ``"A. B. Smith"``; any other name is returned as is."""
+    m = _PUBMED_NAME_RE.match(" ".join((name or "").split()))
+    if not m or m.group("initials") in _NAME_SUFFIXES or m.group("surname").isupper():
+        return name
+    initials = " ".join(f"{c}." for c in m.group("initials"))
+    return f"{initials} {m.group('surname')}"
+
+
 def parse_author_names(raw: str | None) -> tuple[list[str], bool]:
     """Person names in an author string, and whether it ends in "et al.".
 
@@ -628,15 +735,24 @@ def parse_author_names(raw: str | None) -> tuple[list[str], bool]:
         if not part.strip("."):
             continue
         if re.fullmatch(r"(?:[A-ZА-Я]\.?\s*-?){1,3}", part) and names:
+            if re.fullmatch(r"[A-ZА-ЯЁ]{2,3}", part):  # "Liu, XY"
+                part = " ".join(f"{c}." for c in part)
             names[-1] = f"{part} {names[-1]}"
             continue
         names.append(part.rstrip("."))
     people = []
     affiliations = 0
     for name in names:
-        if _AFFILIATION_RE.search(name) or _ACRONYM_RE.search(name):
+        if _AFFILIATION_RE.search(name):
             affiliations += 1
             continue
+        # Capitals after a surname are initials ("Smith AB"), not an
+        # institution's acronym ("UC Berkeley", "CMU").
+        person = pubmed_name(name)
+        if person == name and _ACRONYM_RE.search(name):
+            affiliations += 1
+            continue
+        name = person
         if not re.search(r"[A-Za-zА-Яа-яЁё]{2,}", name):
             continue
         if len(name.split()) > 5:  # a sentence, not a name
@@ -735,6 +851,7 @@ _SEVERITY = {
     "authors_missing": "warning",
     "year": "warning",
     "unverified": "warning",
+    "heading_mismatch": "warning",
 }
 
 
@@ -756,6 +873,8 @@ class VerifyResult:
     mismatches: list[Mismatch]
     refs: list[dict[str, Any]]
     numbers_checked: int = 0
+    # Why metadata lookups were skipped (the [network] policy), if they were.
+    lookups_skipped: str | None = None
 
     @property
     def errors(self) -> list[Mismatch]:
@@ -785,10 +904,37 @@ class VerifyResult:
             "numbers_checked": self.numbers_checked,
             "mismatches": [m.to_dict() for m in ordered[:limit]],
             **({"omitted": len(ordered) - limit} if len(ordered) > limit else {}),
+            **({"network": skipped_lookups_note(self.lookups_skipped)} if self.lookups_skipped else {}),
         }
 
 
+def skipped_lookups_note(reason: str) -> str:
+    return (
+        f"metadata lookups skipped: {reason}. Titles, authors and years were not checked "
+        "against arXiv/Crossref/OpenAlex."
+    )
+
+
 LookupFn = Callable[[list[dict[str, Any]]], Mapping[str, Mapping[str, Any] | None]]
+
+# A lookup answers per ref with metadata, None ("the APIs do not know this
+# id") or a marker {LOOKUP_ERROR: reason} when it could not check the id
+# (network failure, time budget); LOOKUP_SKIPPED marks a lookup the
+# [network] policy kept offline.
+LOOKUP_ERROR = "lookup_error"
+LOOKUP_SKIPPED = "lookup_skipped"
+
+
+def lookup_error(meta: Any) -> str | None:
+    """The reason a lookup result is a failure marker, else None."""
+    if isinstance(meta, Mapping) and meta.get(LOOKUP_ERROR):
+        return str(meta[LOOKUP_ERROR])
+    return None
+
+
+def is_metadata(meta: Any) -> bool:
+    """True for real metadata (not None, not a failure marker)."""
+    return bool(meta) and lookup_error(meta) is None
 
 
 def _short_authors(names: list[str], n: int = 4) -> str:
@@ -819,6 +965,9 @@ def verify_report(
     the metadata check. ``seen_text(key)`` — the source text the model
     read, used only to make number mismatches more actionable.
     """
+    # An empty ledger is still a ledger: its keys are all unknown and
+    # nothing in it was opened.
+    have_ledger = sources is not None
     sources = dict(sources or {})
     alias: dict[str, str] = {}
     for key, src in sources.items():
@@ -827,7 +976,7 @@ def verify_report(
     parsed = parse_report(text, canonical=lambda ident: alias.get(ident, ident))
 
     opened_set: set[str] | None = None
-    if opened is not None or sources:
+    if opened is not None or have_ledger:
         opened_set = set()
         for raw in opened or ():
             ident = identity(str(raw)) or str(raw)
@@ -854,7 +1003,7 @@ def verify_report(
 
     # Unknown keys and provenance.
     for ref in parsed.refs:
-        if re.fullmatch(r"S\d+", ref) and sources and ref not in sources:
+        if re.fullmatch(r"S\d+", ref) and have_ledger and ref not in sources:
             add("unknown_key", ref, f"[{ref}] is not a source in the evidence ledger", first_line(ref))
             continue
         if opened_set is not None and ref not in opened_set:
@@ -873,6 +1022,7 @@ def verify_report(
     for claim in parsed.claims:
         claims_by_ref.setdefault(claim.ref, []).append(claim)
     metas: dict[str, Mapping[str, Any] | None] = {}
+    lookups_skipped: str | None = None
     if lookup is not None:
         wanted: list[dict[str, Any]] = []
         for ref in parsed.refs:
@@ -897,11 +1047,25 @@ def verify_report(
         if wanted:
             try:
                 metas.update(lookup(wanted))
-            except Exception:
-                pass
+            except Exception as exc:
+                failed = {LOOKUP_ERROR: f"metadata lookup failed: {exc or type(exc).__name__}"}
+                metas.update({item["ref"]: failed for item in wanted})
         for item in wanted:
             ref = item["ref"]
-            if metas.get(ref) is None and ("arxiv_id" in item or "doi" in item):
+            meta = metas.get(ref)
+            error = lookup_error(meta)
+            if error is not None:
+                metas[ref] = None
+                if isinstance(meta, Mapping) and meta.get(LOOKUP_SKIPPED):
+                    lookups_skipped = lookups_skipped or error
+                else:
+                    add(
+                        "unverified",
+                        ref,
+                        f"metadata could not be checked ({error}) - run the check again later",
+                        first_line(ref),
+                    )
+            elif meta is None and ("arxiv_id" in item or "doi" in item):
                 add(
                     "unverified",
                     ref,
@@ -918,7 +1082,11 @@ def verify_report(
             for claim in claims:
                 if claim.title and actual_title:
                     res = compare_title(claim.title, actual_title)
-                    if res:
+                    if res and res[0] == "id_mismatch" and claim.title_from_heading:
+                        add("heading_mismatch", ref, f'the heading "{claim.title}" does not name '
+                            f'this paper ("{actual_title}") - fine for a topic heading; if it is '
+                            "meant as the paper's title, the id is wrong", claim.line)
+                    elif res:
                         add(res[0], ref, f'{res[1]}: report has "{claim.title}"; the paper is '
                             f'"{actual_title}"', claim.line)
                 if claim.authors and actual_authors:
@@ -950,10 +1118,18 @@ def verify_report(
         check_numbers = notes is not None
     if check_numbers:
         quotes: dict[str, list[Number]] = {}
+        # Quotes ``note`` could not find in the source text (verified is
+        # False) are no evidence: their numbers only sharpen the hint.
+        flagged: dict[str, list[Number]] = {}
         for row in notes or ():
             key = str(row.get("source_id") or "")
             quote = str(row.get("verbatim_quote") or row.get("quote") or "")
-            quotes.setdefault(key, []).extend(extract_numbers(quote))
+            bucket = flagged if row.get("verified") is False else quotes
+            bucket.setdefault(key, []).extend(extract_numbers(quote))
+        flagged_hint = (
+            "is only in a note whose quote was not found in the text you read - copy the "
+            "exact wording from the source and note it again"
+        )
         for unit in parsed.units:
             numbers = extract_numbers(unit.text, for_report=True)
             if not numbers:
@@ -961,8 +1137,17 @@ def verify_report(
             noted = [r for r in unit.refs if quotes.get(r)]
             if not noted:
                 for ref in unit.refs:
-                    add("no_notes", ref, "numbers are cited from this source but none of its "
-                        "notes has a quote - note the supporting quotes first", unit.line)
+                    if flagged.get(ref):
+                        detail = (
+                            "numbers are cited from this source but its notes' quotes were not "
+                            "found in the text you read - copy the exact wording and note it again"
+                        )
+                    else:
+                        detail = (
+                            "numbers are cited from this source but none of its notes has a "
+                            "quote - note the supporting quotes first"
+                        )
+                    add("no_notes", ref, detail, unit.line)
                 continue
             pool = [n for r in noted for n in quotes[r]]
             for number in numbers:
@@ -971,7 +1156,9 @@ def verify_report(
                     continue
                 refs = ", ".join(unit.refs)
                 hint = "not in any note for it - correct or remove the number"
-                if seen_text is not None and any(
+                if any(number_supported(number, flagged.get(r, [])) for r in unit.refs):
+                    hint = flagged_hint
+                elif seen_text is not None and any(
                     number_supported(number, extract_numbers(seen_text(r) or "")) for r in noted
                 ):
                     hint = "it is in the text you read but not in your notes - note the quote"
@@ -992,7 +1179,12 @@ def verify_report(
                 ),
             }
         )
-    return VerifyResult(mismatches=mismatches, refs=refs_info, numbers_checked=numbers_checked)
+    return VerifyResult(
+        mismatches=mismatches,
+        refs=refs_info,
+        numbers_checked=numbers_checked,
+        lookups_skipped=lookups_skipped,
+    )
 
 
 # ── Bibliography ──────────────────────────────────────────────────────
@@ -1049,9 +1241,12 @@ _REFS_SECTION_RE = re.compile(
 
 
 def replace_references(text: str, bibliography: str) -> str:
-    """Drop the report's own References section(s) and append ``bibliography``."""
-    m = _REFS_SECTION_RE.search(text)
-    if m:
+    """Drop every References / Sources section of the report and append
+    ``bibliography``."""
+    while True:
+        m = _REFS_SECTION_RE.search(text)
+        if not m:
+            break
         level = len(re.match(r"\s*(#+)", m.group(0)).group(1))
         rest = text[m.end() :]
         nxt = re.search(rf"(?m)^\s{{0,3}}#{{1,{level}}}\s", rest)
@@ -1061,6 +1256,16 @@ def replace_references(text: str, bibliography: str) -> str:
 
 
 # ── Run logs ──────────────────────────────────────────────────────────
+
+
+def _json_value(value: Any) -> Any:
+    """A logged tool argument/result: parsed already, or a JSON string."""
+    if isinstance(value, (str, bytes, bytearray)):
+        try:
+            return json.loads(value or "{}")
+        except ValueError:
+            return None
+    return value
 
 
 def opened_from_events(events: str | Path | Iterable[Mapping[str, Any]]) -> set[str]:
@@ -1082,22 +1287,22 @@ def opened_from_events(events: str | Path | Iterable[Mapping[str, Any]]) -> set[
     pending: dict[str, list[str]] = {}
     out: set[str] = set()
     for row in rows:
+        if not isinstance(row, Mapping):
+            continue
         name = str(row.get("name") or "")
         if name not in {"read_pdf", "web_fetch"}:
             continue
         if row.get("type") == "tool_call":
-            try:
-                args = json.loads(row.get("arguments") or "{}")
-            except ValueError:
+            args = _json_value(row.get("arguments"))
+            if not isinstance(args, dict):
                 args = {}
             pending.setdefault(name, []).append(str(args.get("url") or args.get("path") or ""))
         elif row.get("type") == "tool_result" and pending.get(name):
             target = pending[name].pop(0)
-            try:
-                result = json.loads(row.get("result") or "{}")
-            except ValueError:
-                result = {}
-            if isinstance(result, dict) and result.get("error"):
+            result = _json_value(row.get("result"))
+            if not isinstance(result, dict):
+                result = {}  # plain text or a list: the read worked
+            if result.get("error"):
                 continue
             for raw in (target, str(result.get("source") or ""), str(result.get("url") or "")):
                 ident = identity(raw)
@@ -1116,11 +1321,14 @@ __all__ = [
     "extract_numbers",
     "format_reference",
     "identity",
+    "is_metadata",
+    "lookup_error",
     "name_matches",
     "normalize_arxiv_id",
     "normalize_url",
     "opened_from_events",
     "parse_author_names",
+    "pubmed_name",
     "parse_report",
     "replace_references",
     "source_identities",

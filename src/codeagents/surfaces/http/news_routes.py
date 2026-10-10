@@ -8,7 +8,7 @@ GET  /news/status                      store + per-source health
 GET  /news/clusters?since=&until=&limit=&lang=   ranked story clusters
 GET  /news/digest?period=day|week&date=YYYY-MM-DD saved digest (or null)
 GET  /news/digests                     available digests
-GET  /news/watchlists                  topics
+GET  /news/watchlists                  topics (+ the user's watchlist file)
 POST /news/watchlists                  {name, keywords, threshold?, notify?}
 DELETE /news/watchlists/{name}
 POST /news/fetch                       start a fetch in the background
@@ -67,7 +67,10 @@ class NewsRoutesMixin:
         self._respond({"digests": self._news().digests()})  # type: ignore[attr-defined]
 
     def _get_news_watchlists(self) -> None:
-        self._respond({"topics": self._news().watch_list()})  # type: ignore[attr-defined]
+        service = self._news()
+        topics = service.watch_list()
+        # The user's file under .codeagents/news/, not the shipped default.
+        self._respond({"topics": topics, "file": str(service.paths.watchlists)})  # type: ignore[attr-defined]
 
     def _post_news_watchlists(self) -> None:
         payload: dict[str, Any] = self._payload  # type: ignore[attr-defined]

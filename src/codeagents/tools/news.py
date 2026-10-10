@@ -7,8 +7,9 @@ or topics outside the configured feeds, the model should fall back to
 ``web_search`` with ``time_range``.
 
 All three are READ_ONLY: they never touch workspace files. ``news_watch``
-edits only the user's own watchlist (``registry/news/watchlists.toml``),
-which is app configuration, so it is offered in ask mode too.
+edits only the user's own watchlist (``.codeagents/news/watchlists.toml``,
+seeded from ``registry/news/watchlists.toml``), which is app data, so it is
+offered in ask mode too.
 """
 
 from __future__ import annotations

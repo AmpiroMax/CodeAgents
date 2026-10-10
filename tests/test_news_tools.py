@@ -136,6 +136,9 @@ def test_news_watch_roundtrip_keeps_valid_toml(paths) -> None:
     assert updated["topic"]["threshold"] == 0.55 and updated["topic"]["notify"] is False
     raw = tomllib.loads(paths.watchlists.read_text(encoding="utf-8"))
     assert [t["name"] for t in raw["topic"]] == ["Space", "robotics"]
+    # The shipped default (the seed) keeps its single topic.
+    seed = tomllib.loads(paths.watchlists_seed.read_text(encoding="utf-8"))
+    assert [t["name"] for t in seed["topic"]] == ["Space"]
     assert news_watch({"action": "remove", "name": "Robotics"}) == {"removed": True}
     assert "error" in news_watch({"action": "remove", "name": "Robotics"})
     assert "error" in news_watch({"action": "add"})
@@ -174,3 +177,18 @@ def test_gui_fetch_reports_a_running_scheduled_fetch(paths) -> None:
         assert service_mod.fetch_unless_running() == {
             "note": "a scheduled fetch is already running"
         }
+
+
+def test_cli_watch_edits_the_user_watchlist(paths, capsys) -> None:
+    import argparse
+
+    from codeagents.news.cli import register_news_cli, run_news_cli
+
+    parser = argparse.ArgumentParser()
+    register_news_cli(parser.add_subparsers(dest="command"))
+    run_news_cli(parser.parse_args(["news", "watch", "add", "Robotics", "humanoid,Unitree"]))
+    run_news_cli(parser.parse_args(["news", "watch", "list"]))
+    out = capsys.readouterr().out
+    assert "added Robotics" in out and "Robotics: humanoid, Unitree" in out
+    assert f"(file: {paths.watchlists})" in out
+    assert "Robotics" not in paths.watchlists_seed.read_text(encoding="utf-8")

@@ -118,7 +118,7 @@ def run_fetch(
             if notifier is _DEFAULT:
                 notifier = build_notifier(cfg.settings.notify)
             if topics is None:
-                topics = load_watchlists(paths.watchlists)
+                topics = load_watchlists(paths.watchlists, seed=paths.watchlists_seed)
             return _run(
                 cfg,
                 store,

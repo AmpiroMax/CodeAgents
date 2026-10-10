@@ -10,7 +10,7 @@ import {
   fetchDigest,
   fetchJobs,
   fetchNewsStatus,
-  listWatch,
+  fetchWatchlist,
   parseKeywords,
   relativeTime,
   saveWatch,
@@ -250,6 +250,7 @@ function DigestTab({ base }: { base: string }) {
 
 function TopicsTab({ base }: { base: string }) {
   const [topics, setTopics] = useState<WatchTopic[] | null>(null);
+  const [file, setFile] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [keywords, setKeywords] = useState("");
@@ -258,8 +259,11 @@ function TopicsTab({ base }: { base: string }) {
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(() => {
-    void listWatch(base)
-      .then(setTopics)
+    void fetchWatchlist(base)
+      .then((list) => {
+        setTopics(list.topics);
+        setFile(list.file);
+      })
       .catch((e: unknown) => setError(errorText(e)));
   }, [base]);
   useEffect(load, [load]);
@@ -293,6 +297,12 @@ function TopicsTab({ base }: { base: string }) {
         Новые статьи по этим темам поднимаются выше в ленте и дайджесте; с уведомлением приходит
         системное оповещение (и ntfy, если настроен). Совпадение — ключевое слово в тексте или
         смысловая близость не ниже порога.
+        {file ? (
+          <>
+            {" "}
+            Темы хранятся в <code>{file}</code>.
+          </>
+        ) : null}
       </p>
       {error ? <div className="modal-error">{error}</div> : null}
       {topics && topics.length === 0 ? <div className="modal-hint">Тем пока нет.</div> : null}

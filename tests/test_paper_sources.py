@@ -240,7 +240,7 @@ def test_europepmc_marks_open_access_full_text(workspace: Workspace, route) -> N
     (url,) = http.urls(papers.EUROPEPMC_SEARCH_URL)
     assert "PUB_YEAR:[2020 TO 3000]" in _qs(url)["query"][0]
     (paper,) = res["results"]
-    assert paper["pmcid"] == "PMC999" and paper["authors"] == "Doe J, Roe R"
+    assert paper["pmcid"] == "PMC999" and paper["authors"] == "J. Doe, R. Roe"
     assert paper["title"] == "Gene editing in mice" and paper["venue"] == "Nature"
     assert paper["abstract"] == "Background Edits genes."
 

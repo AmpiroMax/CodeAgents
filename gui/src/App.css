@@ -1869,6 +1869,24 @@ body.resizing .sidebar-resizer {
   overflow-wrap: anywhere;
 }
 
+.permission-remember {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 12px 0 0;
+  padding: 0;
+  border: 0;
+  font-size: 13px;
+}
+
+.permission-remember label {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
 /* ── context menu ─────────────────────────────────────────────────── */
 .context-menu {
   position: fixed;

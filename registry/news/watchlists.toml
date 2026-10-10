@@ -1,5 +1,7 @@
-# News watchlist: topics to follow. Managed by `codeagents news watch`, the
-# news_watch agent tool and the GUI feed («Лента»); hand edits are fine too.
+# Default news watchlist, shipped with the app. On first use it is copied to
+# .codeagents/news/watchlists.toml, the user's own watchlist, which
+# `codeagents news watch`, the news_watch agent tool and the GUI feed («Лента»)
+# edit (hand edits are fine too). This file is never rewritten.
 #
 # A new article matches a topic when one of its keywords occurs in the title
 # or text (case-insensitive), or when its embedding is at least `threshold`

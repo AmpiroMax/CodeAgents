@@ -132,7 +132,14 @@ export interface SessionsApi {
   autoTitle(chatId: string, prompt: string, model?: string): Promise<string>;
   sendMessage(chatId: string, body: SendMessageBody): Promise<SendMessageResult>;
   cancelRun(chatId: string): Promise<boolean>;
-  confirmTool(decisionId: string, approved: boolean, remember?: boolean): Promise<void>;
+  /** ``remember``: keep the approval (exact command / tool / host); with
+   *  ``rememberPattern``, remember that shell pattern instead. */
+  confirmTool(
+    decisionId: string,
+    approved: boolean,
+    remember?: boolean,
+    rememberPattern?: string | null,
+  ): Promise<void>;
   events(chatId: string, after: number, signal: AbortSignal): AsyncIterable<RunEvent>;
   /** Yields one ``ping`` as soon as the stream is open, then server events. */
   sessionsStream(signal: AbortSignal): AsyncIterable<SessionsEvent>;
@@ -391,8 +398,8 @@ export function createHttpSessionsApi(base: string): SessionsApi {
       const r = await fetch(`${b}/chats/${enc(chatId)}/cancel`, { method: "POST" });
       return (await json<{ cancelled?: boolean }>(r)).cancelled === true;
     },
-    confirmTool(decisionId, approved, remember = false) {
-      return confirmToolHttp(b, decisionId, approved, remember);
+    confirmTool(decisionId, approved, remember = false, rememberPattern = null) {
+      return confirmToolHttp(b, decisionId, approved, remember, rememberPattern);
     },
     async *events(chatId, after, signal) {
       const r = await fetch(`${b}/chats/${enc(chatId)}/events?after=${Math.max(0, after)}`, {

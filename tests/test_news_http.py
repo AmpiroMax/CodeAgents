@@ -114,6 +114,9 @@ def test_watchlist_crud(server) -> None:
     assert status == 200 and body["topic"]["keywords"] == ["ракета", "rocket"]
     status, body = _call(srv, "GET", "/news/watchlists")
     assert [t["name"] for t in body["topics"]] == ["Космос"]
+    # Saved in the user's data dir; the shipped default is not touched.
+    assert body["file"] == str(paths.watchlists) and paths.watchlists.exists()
+    assert paths.watchlists_seed.read_text(encoding="utf-8") == ""
     assert _call(srv, "POST", "/news/watchlists", {"keywords": "x"})[0] == 400
     assert _call(srv, "POST", "/news/watchlists", {"name": "a", "notify": "yes"})[0] == 400
     status, body = _call(srv, "DELETE", "/news/watchlists/" + quote("Космос"))

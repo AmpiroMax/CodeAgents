@@ -43,6 +43,7 @@ import re
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import urlparse
@@ -506,7 +507,12 @@ def split_parts(markdown: str, *, size: int = PART_CHARS) -> list[str]:
 
 
 def _fetch_text(url: str, *, timeout: int) -> str | None:
-    """GET ``url`` as text (None on 404 / non-200); tests replace this."""
+    """GET ``url`` as text; tests replace this.
+
+    None means the document does not exist (404 / 410), which callers
+    remember. Rate limits, server errors and other statuses raise, so a
+    transient failure is retried next time instead of cached as missing.
+    """
     import httpx
 
     # Fixed public hosts (arxiv.org, Europe PMC), still SSRF-guarded on every
@@ -515,8 +521,10 @@ def _fetch_text(url: str, *, timeout: int) -> str | None:
         follow_redirects=True, timeout=timeout, event_hooks=netguard.httpx_event_hooks()
     ) as client:
         response = client.get(url, headers={"User-Agent": "CodeAgents/0.1 (+local-agent)"})
-        if response.status_code != 200:
+        if response.status_code in {404, 410}:
             return None
+        if response.status_code != 200:
+            raise RuntimeError(f"HTTP {response.status_code} from {url}")
         if len(response.content) > MAX_HTML_BYTES:
             raise ValueError("document too large")
         return response.text
@@ -565,13 +573,73 @@ def _arxiv_html_doc(html_page: str) -> _PartsDoc | None:
         t = re.search(r"(?is)<title>(.*?)</title>", html_page)
         title = _strip_html(t.group(1)) if t else ""
     names: list[str] = []
-    for raw in re.findall(r'(?is)<span[^>]*class="ltx_personname"[^>]*>(.*?)</span>', html_page):
-        raw = re.split(r"(?i)<br|<span[^>]*ltx_author_notes", raw)[0]
-        names.extend(parse_author_names(_strip_html(raw))[0])
+    for raw in _personnames(html_page):
+        names.extend(parse_author_names(raw)[0])
     markdown = _html_to_markdown(html_page)
     if len(markdown) < 1500:
         return None  # conversion failed; the PDF is the better source
     return _PartsDoc(title, list(dict.fromkeys(names)), split_parts(markdown), "html")
+
+
+class _PersonNames(HTMLParser):
+    """Text of each ``ltx_personname`` span (LaTeXML author block).
+
+    Nested spans are tracked by depth, so a footnote span inside the first
+    name does not end the list; note and author-note contents are skipped,
+    and the text after a ``<br>`` (an affiliation line) is dropped.
+    """
+
+    _SKIP = ("ltx_note", "ltx_author_notes")
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.names: list[str] = []
+        self._depth = 0  # open elements inside the current personname
+        self._skip_at: int | None = None  # depth where a skipped element opened
+        self._broken = False
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        classes = (dict(attrs).get("class") or "").split()
+        if self._depth == 0:
+            if tag == "span" and "ltx_personname" in classes:
+                self._depth, self._skip_at, self._broken, self._parts = 1, None, False, []
+            return
+        if tag == "br":
+            self._broken = True
+            return
+        if tag in {"img", "hr", "wbr", "input", "meta", "link"}:
+            return  # void elements never close
+        self._depth += 1
+        if self._skip_at is None and any(c.startswith(self._SKIP) for c in classes):
+            self._skip_at = self._depth
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._depth and tag == "br":
+            self._broken = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._depth == 0 or tag == "br":
+            return
+        if self._skip_at is not None and self._depth == self._skip_at:
+            self._skip_at = None
+        self._depth -= 1
+        if self._depth == 0:
+            self.names.append(" ".join("".join(self._parts).split()))
+
+    def handle_data(self, data: str) -> None:
+        if self._depth and self._skip_at is None and not self._broken:
+            self._parts.append(data)
+
+
+def _personnames(html_page: str) -> list[str]:
+    parser = _PersonNames()
+    try:
+        parser.feed(html_page)
+        parser.close()
+    except Exception:  # malformed markup: keep what was read
+        pass
+    return [name for name in parser.names if name]
 
 
 def _jats_doc(xml_text: str) -> _PartsDoc | None:

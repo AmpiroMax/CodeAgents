@@ -5,7 +5,10 @@ export type PendingTool = {
   decision_id: string;
   name: string;
   arguments: string;
+  /** The server can remember this approval (exact command / tool / host). */
   remember_supported: boolean;
+  /** A broader shell pattern the server offers to remember (``python3 -m pytest *``). */
+  remember_pattern: string | null;
   warning: string;
 };
 
@@ -47,6 +50,8 @@ export type TimelineItem =
       diff?: DiffSummary;
       decisionId?: string;
       warning?: string;
+      rememberSupported?: boolean;
+      rememberPattern?: string | null;
     }
   | { id: string; kind: "notice"; level: string; message: string }
   | { id: string; kind: "terminal"; sessionId: string; chunk: string }
@@ -469,6 +474,7 @@ export function appendStreamRow(
             args: String(row.arguments ?? "") || tool.args,
             decisionId: String(row.decision_id ?? ""),
             warning: String(row.warning ?? ""),
+            ...rememberFields(row),
           };
           return [...items.slice(0, index), merged, ...items.slice(index + 1)];
         }
@@ -486,6 +492,7 @@ export function appendStreamRow(
           startedAt: now,
           decisionId: String(row.decision_id ?? ""),
           warning: String(row.warning ?? ""),
+          ...rememberFields(row),
         },
       ];
     }
@@ -557,9 +564,15 @@ export function pendingToolFromItem(item: TimelineItem): PendingTool | null {
     decision_id: item.decisionId,
     name: item.name,
     arguments: item.args,
-    remember_supported: false,
+    remember_supported: item.rememberSupported ?? false,
+    remember_pattern: item.rememberPattern ?? null,
     warning: item.warning ?? "",
   };
+}
+
+function rememberFields(row: StreamRow): { rememberSupported: boolean; rememberPattern: string | null } {
+  const pattern = typeof row.remember_pattern === "string" ? row.remember_pattern.trim() : "";
+  return { rememberSupported: row.remember_supported === true, rememberPattern: pattern || null };
 }
 
 function appendText(

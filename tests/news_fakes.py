@@ -110,15 +110,18 @@ class FakeEmbedder:
 
 
 def news_paths(tmp_path: Path, *, sources: str = "", watch: str = "") -> NewsPaths:
+    """Like the app: ``watch`` is the shipped default (registry), copied to
+    the user's watchlist under the data dir on first use."""
     registry = tmp_path / "registry"
     registry.mkdir(exist_ok=True)
     (registry / "sources.toml").write_text(sources, encoding="utf-8")
     (registry / "watchlists.toml").write_text(watch, encoding="utf-8")
     return NewsPaths(
         sources=registry / "sources.toml",
-        watchlists=registry / "watchlists.toml",
+        watchlists=tmp_path / "data" / "news" / "watchlists.toml",
         db=tmp_path / "data" / "news.sqlite3",
         data_dir=tmp_path / "data" / "news",
+        watchlists_seed=registry / "watchlists.toml",
     )
 
 
@@ -126,6 +129,8 @@ def use_news_paths(monkeypatch, paths: NewsPaths) -> None:
     """Point ``default_paths()`` (tools, HTTP, CLI) at ``paths``."""
     monkeypatch.setenv("CODEAGENTS_NEWS_SOURCES", str(paths.sources))
     monkeypatch.setenv("CODEAGENTS_NEWS_WATCHLISTS", str(paths.watchlists))
+    if paths.watchlists_seed is not None:
+        monkeypatch.setenv("CODEAGENTS_NEWS_WATCHLISTS_SEED", str(paths.watchlists_seed))
     monkeypatch.setenv("CODEAGENTS_NEWS_DB", str(paths.db))
     monkeypatch.setenv("CODEAGENTS_NEWS_DIR", str(paths.data_dir))
 
