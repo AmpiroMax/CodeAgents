@@ -552,14 +552,23 @@ def save_report(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     if keys:
         # [S#] citations: the References section is rendered from API
         # metadata of the opened sources, replacing whatever the model wrote.
-        from codeagents.tools.evidence import EvidenceLedger, ensure_metadata, render_bibliography
+        from codeagents.tools.evidence import (
+            EvidenceLedger,
+            ensure_metadata,
+            lookups_note,
+            render_bibliography,
+        )
 
         ledger = EvidenceLedger.for_workspace(workspace)
-        sources = ensure_metadata(workspace, ledger, keys)
+        looked_up: dict[str, Any] = {}
+        sources = ensure_metadata(workspace, ledger, keys, results=looked_up)
         known = [k for k in keys if k in sources]
         if known:
             content = replace_references(content, render_bibliography(sources, known))
         extra["references"] = len(known)
+        note = lookups_note(looked_up)
+        if note:
+            extra["network"] = note
         unknown = [k for k in keys if k not in sources]
         if unknown:
             extra["unknown_keys"] = unknown

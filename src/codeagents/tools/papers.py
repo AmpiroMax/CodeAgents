@@ -35,11 +35,12 @@ import time
 import urllib.error
 import urllib.parse
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any, Callable
 
 from codeagents.core.workspace import Workspace
 from codeagents.tools import web as _web
+from codeagents.tools.citations import LOOKUP_ERROR, LOOKUP_SKIPPED
 
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
 S2_SEARCH_URL = "https://api.semanticscholar.org/graph/v1/paper/search"
@@ -63,6 +64,13 @@ S2_RETRY_DELAY = 1.5
 S2_KEY_INTERVAL = 1.05
 # Title lookups accept a hit only this similar (rapidfuzz ratio, 0-100).
 TITLE_MATCH_MIN = 90
+# One lookup_metadata call (all its ids) gets this long; refs still pending
+# then are reported as not checked. Lookups run LOOKUP_WORKERS at a time.
+LOOKUP_BUDGET_SECONDS = 45
+LOOKUP_WORKERS = 4
+# An id the APIs do not know is remembered this long, so a verify / fix /
+# verify loop does not ask again.
+META_MISS_TTL_SECONDS = 3600
 
 _ATOM = "{http://www.w3.org/2005/Atom}"
 _ARXIV = "{http://arxiv.org/schemas/atom}"
@@ -644,28 +652,123 @@ def _best_title_match(title: str, candidates: list[dict[str, Any]]) -> dict[str,
     return best if best_score >= TITLE_MATCH_MIN else None
 
 
-def _find_by_title(title: str) -> dict[str, Any] | None:
+class _LookupFailed(RuntimeError):
+    """No answer: the providers failed (``skipped`` False) or the [network]
+    policy kept us offline (``skipped`` True)."""
+
+    def __init__(self, reason: str, *, skipped: bool = False) -> None:
+        super().__init__(reason)
+        self.skipped = skipped
+
+
+def _not_found(exc: Exception) -> bool:
+    return isinstance(exc, urllib.error.HTTPError) and exc.code in {404, 410}
+
+
+def _network_refusal(url: str, workspace: Workspace | None) -> str | None:
+    """Why the ``[network]`` policy keeps a metadata lookup at ``url`` offline.
+
+    The lookups run inside READ_ONLY tools (bibliography, verify_citations,
+    save_report), which never prompt: "never" skips them unless the host is
+    in ``allow_domains``; "ask" skips them unless the host is allowlisted or
+    was approved in this workspace; "always" runs them.
+    """
+    from codeagents.core.permissions import WorkspaceApprovalStore, load_default_policy
+
+    host = urllib.parse.urlparse(url).hostname or ""
+    decision = load_default_policy().network.decide(host)
+    if decision == "allow":
+        return None
+    site = ".".join(host.split(".")[-2:])
+    if decision == "ask":
+        if workspace is not None:
+            store = WorkspaceApprovalStore(workspace.root)
+            if any(store.is_network_host_approved(h) for h in {host, site}):
+                return None
+        return (
+            f'metadata lookups at {host} need approval ([network] policy = "ask"); add '
+            f'"{site}" to [network] allow_domains in registry/permissions.toml to allow them'
+        )
+    return f'network access to {host} is off ([network] policy = "never")'
+
+
+def _try_providers(
+    attempts: list[tuple[str, str, Callable[[], dict[str, Any] | None]]],
+    workspace: Workspace | None,
+) -> dict[str, Any] | None:
+    """First paper any provider finds; None when they answered "not found".
+
+    ``attempts`` are ``(label, url, fetch)``. Raises :class:`_LookupFailed`
+    when nothing was found and a provider failed or was kept offline.
+    """
+    failures: list[str] = []
+    skipped: list[str] = []
+    answered = False
+    for label, url, fetch in attempts:
+        refusal = _network_refusal(url, workspace)
+        if refusal:
+            skipped.append(refusal)
+            continue
+        try:
+            paper = fetch()
+        except Exception as exc:
+            if _not_found(exc):
+                answered = True
+            else:
+                failures.append(f"{label}: {_error_text(exc)}")
+            continue
+        if paper:
+            return paper
+        answered = True
+    if failures:
+        raise _LookupFailed("; ".join(failures))
+    if skipped and not answered:
+        raise _LookupFailed(skipped[0], skipped=True)
+    return None
+
+
+def _lookup_doi(doi: str, workspace: Workspace | None) -> dict[str, Any] | None:
+    attempts: list[tuple[str, str, Callable[[], dict[str, Any] | None]]] = [
+        ("Crossref", CROSSREF_WORKS_URL, lambda: _crossref_by_doi(doi))
+    ]
+    openalex_key = _secret("openalex")
+    if openalex_key:
+        attempts.append(("OpenAlex", OPENALEX_WORKS_URL, lambda: _openalex_by_doi(doi, openalex_key)))
+    return _try_providers(attempts, workspace)
+
+
+def _find_by_title(title: str, workspace: Workspace | None = None) -> dict[str, Any] | None:
+    """An arXiv title search, then Crossref; only a near-identical title counts."""
+    attempts: list[tuple[str, str, Callable[[], dict[str, Any] | None]]] = []
     words = [w for w in re.findall(r"[A-Za-z0-9]{3,}", title) if w.lower() not in _STOPWORDS][:8]
     if words:
-        params = {
-            "search_query": " AND ".join(f"ti:{w}" for w in words),
-            "max_results": "5",
-        }
-        try:
-            hit = _best_title_match(
+        params = {"search_query": " AND ".join(f"ti:{w}" for w in words), "max_results": "5"}
+        attempts.append((
+            "arXiv",
+            ARXIV_API_URL,
+            lambda: _best_title_match(
                 title, _parse_arxiv_atom(_http_get(f"{ARXIV_API_URL}?{urllib.parse.urlencode(params)}"))
-            )
-            if hit:
-                return hit
-        except Exception:
-            pass
-    try:
+            ),
+        ))
+
+    def crossref() -> dict[str, Any] | None:
         params = {"query.bibliographic": title, "rows": "5", **_crossref_params()}
         raw = _http_json(f"{CROSSREF_WORKS_URL}?{urllib.parse.urlencode(params)}", what="Crossref")
         items = ((raw or {}).get("message") or {}).get("items") or []
         return _best_title_match(title, [p for p in map(_crossref_work, items) if p])
-    except Exception:
-        return None
+
+    attempts.append(("Crossref", CROSSREF_WORKS_URL, crossref))
+    return _try_providers(attempts, workspace)
+
+
+def _lookup_arxiv_batch(ids: list[str], workspace: Workspace | None) -> dict[str, dict[str, Any]]:
+    refusal = _network_refusal(ARXIV_API_URL, workspace)
+    if refusal:
+        raise _LookupFailed(refusal, skipped=True)
+    try:
+        return _arxiv_by_ids(ids)
+    except Exception as exc:
+        raise _LookupFailed(f"arXiv: {_error_text(exc)}") from exc
 
 
 def _meta_view(paper: dict[str, Any]) -> dict[str, Any]:
@@ -690,6 +793,12 @@ def _meta_view(paper: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in out.items() if v not in (None, "", [])}
 
 
+def _error_marker(exc: BaseException) -> dict[str, Any]:
+    if isinstance(exc, _LookupFailed):
+        return {LOOKUP_ERROR: str(exc), **({LOOKUP_SKIPPED: True} if exc.skipped else {})}
+    return {LOOKUP_ERROR: _error_text(exc) if isinstance(exc, Exception) else str(exc)}
+
+
 def lookup_metadata(
     refs: list[dict[str, Any]], *, workspace: Workspace | None = None
 ) -> dict[str, dict[str, Any] | None]:
@@ -697,79 +806,107 @@ def lookup_metadata(
 
     arXiv ids are looked up in one batched arXiv API call; DOIs through
     Crossref (then OpenAlex when keyed); title-only refs by an arXiv title
-    search, then Crossref, accepting only a near-identical title. Results
-    are cached for 30 days in the workspace web cache. Unknown → ``None``.
+    search, then Crossref, accepting only a near-identical title. The
+    lookups run in parallel under one ``LOOKUP_BUDGET_SECONDS`` deadline.
+
+    Per ref: the metadata; ``None`` when the APIs answered "not found"; or
+    ``{"lookup_error": reason}`` (plus ``"lookup_skipped": True`` when the
+    ``[network]`` policy kept it offline) when it could not be checked.
+    Hits are cached for 30 days and misses for ``META_MISS_TTL_SECONDS`` in
+    the workspace web cache; failures are not cached.
     """
     out: dict[str, dict[str, Any] | None] = {}
 
-    def cache_get(key: str) -> dict[str, Any] | None:
+    def cache_get(key: str) -> tuple[bool, dict[str, Any] | None]:
         if workspace is None:
-            return None
+            return False, None
         hit = _web._web_cache_get(workspace, "paper_meta_v1:" + key, ttl_seconds=META_CACHE_TTL_SECONDS)
-        return hit.get("meta") if isinstance(hit, dict) else None
+        if isinstance(hit, dict) and hit.get("meta"):
+            return True, hit["meta"]
+        miss = _web._web_cache_get(workspace, "paper_meta_miss_v1:" + key, ttl_seconds=META_MISS_TTL_SECONDS)
+        return (True, None) if miss else (False, None)
 
-    def cache_put(key: str, meta: dict[str, Any]) -> None:
-        if workspace is not None:
+    def cache_put(key: str, meta: dict[str, Any] | None) -> None:
+        if workspace is None:
+            return
+        if meta:
             _web._web_cache_put(workspace, "paper_meta_v1:" + key, {"meta": meta})
+        else:
+            _web._web_cache_put(workspace, "paper_meta_miss_v1:" + key, {"miss": True})
 
-    pending_arxiv: dict[str, list[str]] = {}
+    # What to look up, deduplicated: lookup key -> ref names.
+    arxiv_names: dict[str, list[str]] = {}
+    other_names: dict[str, list[str]] = {}
+    jobs: dict[str, Callable[[], Any]] = {}
     for ref in refs:
         name = str(ref.get("ref") or "")
-        arxiv = str(ref.get("arxiv_id") or "").lower()
+        arxiv = _strip_version(str(ref.get("arxiv_id") or "").lower())
+        doi = _doi_of(ref.get("doi"))
+        title = str(ref.get("title") or "").strip()
         if arxiv:
-            arxiv = _strip_version(arxiv)
-            cached = cache_get(f"arxiv:{arxiv}")
-            if cached:
-                out[name] = cached
+            key = f"arxiv:{arxiv}"
+        elif doi:
+            key = f"doi:{doi}"
+        elif title:
+            key = "title:" + _norm_title(title)
+        else:
+            out[name] = None
+            continue
+        cached, meta = cache_get(key)
+        if cached:
+            out[name] = meta
+            continue
+        if arxiv:
+            arxiv_names.setdefault(arxiv, []).append(name)
+            continue
+        other_names.setdefault(key, []).append(name)
+        if key not in jobs:
+            if doi:
+                jobs[key] = lambda doi=doi: _lookup_doi(doi, workspace)
             else:
-                pending_arxiv.setdefault(arxiv, []).append(name)
-    if pending_arxiv:
+                jobs[key] = lambda title=title: _find_by_title(title, workspace)
+    if arxiv_names:
+        ids = sorted(arxiv_names)
+        jobs["arxiv-batch"] = lambda: _lookup_arxiv_batch(ids, workspace)
+    if not jobs:
+        return out
+
+    budget = float(LOOKUP_BUDGET_SECONDS)
+    pool = ThreadPoolExecutor(max_workers=min(LOOKUP_WORKERS, len(jobs)))
+    futures = {key: pool.submit(fn) for key, fn in jobs.items()}
+    done, _pending = wait(futures.values(), timeout=budget)
+    # Stragglers finish (or time out) in the background; nothing waits on them.
+    pool.shutdown(wait=False, cancel_futures=True)
+
+    def result_of(key: str) -> tuple[Any, dict[str, Any] | None]:
+        """``(value, error marker)`` of job ``key``."""
+        future = futures[key]
+        if future not in done:
+            return None, {LOOKUP_ERROR: f"timed out after {budget:g}s (arXiv/Crossref/OpenAlex are slow)"}
         try:
-            found = _arxiv_by_ids(sorted(pending_arxiv))
-        except Exception:
-            found = {}
-        for arxiv, names in pending_arxiv.items():
-            meta = _meta_view(found[arxiv]) if arxiv in found else None
-            if meta:
+            return future.result(), None
+        except BaseException as exc:  # noqa: BLE001 - reported per ref
+            return None, _error_marker(exc)
+
+    if arxiv_names:
+        found, error = result_of("arxiv-batch")
+        for arxiv, names in arxiv_names.items():
+            if error is not None:
+                meta: dict[str, Any] | None = error
+            else:
+                meta = _meta_view(found[arxiv]) if arxiv in (found or {}) else None
                 cache_put(f"arxiv:{arxiv}", meta)
             for name in names:
                 out[name] = meta
-
-    openalex_key: str | None = None
-    for ref in refs:
-        name = str(ref.get("ref") or "")
-        if name in out:
-            continue
-        doi = _doi_of(ref.get("doi"))
-        title = str(ref.get("title") or "").strip()
-        meta = None
-        if doi:
-            meta = cache_get(f"doi:{doi}")
-            if meta is None:
-                paper = None
-                try:
-                    paper = _crossref_by_doi(doi)
-                except Exception:
-                    paper = None
-                if paper is None:
-                    openalex_key = openalex_key or _secret("openalex")
-                    if openalex_key:
-                        try:
-                            paper = _openalex_by_doi(doi, openalex_key)
-                        except Exception:
-                            paper = None
-                meta = _meta_view(paper) if paper else None
-                if meta:
-                    cache_put(f"doi:{doi}", meta)
-        elif title:
-            key = "title:" + _norm_title(title)
-            meta = cache_get(key)
-            if meta is None:
-                paper = _find_by_title(title)
-                meta = _meta_view(paper) if paper else None
-                if meta:
-                    cache_put(key, meta)
-        out[name] = meta
+    for key, names in other_names.items():
+        paper, error = result_of(key)
+        if error is not None:
+            meta = error
+        else:
+            meta = _meta_view(paper) if paper else None
+            cache_put(key, meta)
+        for name in names:
+            out[name] = meta
     return out
 
 

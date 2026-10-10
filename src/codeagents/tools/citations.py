@@ -873,6 +873,8 @@ class VerifyResult:
     mismatches: list[Mismatch]
     refs: list[dict[str, Any]]
     numbers_checked: int = 0
+    # Why metadata lookups were skipped (the [network] policy), if they were.
+    lookups_skipped: str | None = None
 
     @property
     def errors(self) -> list[Mismatch]:
@@ -902,10 +904,37 @@ class VerifyResult:
             "numbers_checked": self.numbers_checked,
             "mismatches": [m.to_dict() for m in ordered[:limit]],
             **({"omitted": len(ordered) - limit} if len(ordered) > limit else {}),
+            **({"network": skipped_lookups_note(self.lookups_skipped)} if self.lookups_skipped else {}),
         }
 
 
+def skipped_lookups_note(reason: str) -> str:
+    return (
+        f"metadata lookups skipped: {reason}. Titles, authors and years were not checked "
+        "against arXiv/Crossref/OpenAlex."
+    )
+
+
 LookupFn = Callable[[list[dict[str, Any]]], Mapping[str, Mapping[str, Any] | None]]
+
+# A lookup answers per ref with metadata, None ("the APIs do not know this
+# id") or a marker {LOOKUP_ERROR: reason} when it could not check the id
+# (network failure, time budget); LOOKUP_SKIPPED marks a lookup the
+# [network] policy kept offline.
+LOOKUP_ERROR = "lookup_error"
+LOOKUP_SKIPPED = "lookup_skipped"
+
+
+def lookup_error(meta: Any) -> str | None:
+    """The reason a lookup result is a failure marker, else None."""
+    if isinstance(meta, Mapping) and meta.get(LOOKUP_ERROR):
+        return str(meta[LOOKUP_ERROR])
+    return None
+
+
+def is_metadata(meta: Any) -> bool:
+    """True for real metadata (not None, not a failure marker)."""
+    return bool(meta) and lookup_error(meta) is None
 
 
 def _short_authors(names: list[str], n: int = 4) -> str:
@@ -993,6 +1022,7 @@ def verify_report(
     for claim in parsed.claims:
         claims_by_ref.setdefault(claim.ref, []).append(claim)
     metas: dict[str, Mapping[str, Any] | None] = {}
+    lookups_skipped: str | None = None
     if lookup is not None:
         wanted: list[dict[str, Any]] = []
         for ref in parsed.refs:
@@ -1017,11 +1047,25 @@ def verify_report(
         if wanted:
             try:
                 metas.update(lookup(wanted))
-            except Exception:
-                pass
+            except Exception as exc:
+                failed = {LOOKUP_ERROR: f"metadata lookup failed: {exc or type(exc).__name__}"}
+                metas.update({item["ref"]: failed for item in wanted})
         for item in wanted:
             ref = item["ref"]
-            if metas.get(ref) is None and ("arxiv_id" in item or "doi" in item):
+            meta = metas.get(ref)
+            error = lookup_error(meta)
+            if error is not None:
+                metas[ref] = None
+                if isinstance(meta, Mapping) and meta.get(LOOKUP_SKIPPED):
+                    lookups_skipped = lookups_skipped or error
+                else:
+                    add(
+                        "unverified",
+                        ref,
+                        f"metadata could not be checked ({error}) - run the check again later",
+                        first_line(ref),
+                    )
+            elif meta is None and ("arxiv_id" in item or "doi" in item):
                 add(
                     "unverified",
                     ref,
@@ -1135,7 +1179,12 @@ def verify_report(
                 ),
             }
         )
-    return VerifyResult(mismatches=mismatches, refs=refs_info, numbers_checked=numbers_checked)
+    return VerifyResult(
+        mismatches=mismatches,
+        refs=refs_info,
+        numbers_checked=numbers_checked,
+        lookups_skipped=lookups_skipped,
+    )
 
 
 # ── Bibliography ──────────────────────────────────────────────────────
@@ -1272,6 +1321,8 @@ __all__ = [
     "extract_numbers",
     "format_reference",
     "identity",
+    "is_metadata",
+    "lookup_error",
     "name_matches",
     "normalize_arxiv_id",
     "normalize_url",

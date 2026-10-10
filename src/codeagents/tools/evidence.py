@@ -38,9 +38,13 @@ from codeagents.tools import ParamSpec, ToolRegistry, ToolSpec
 from codeagents.tools.citations import (
     cited_keys,
     extract_numbers,
+    LOOKUP_SKIPPED,
     format_reference,
     identity,
+    is_metadata,
+    lookup_error,
     normalize_doi,
+    skipped_lookups_note,
     source_identities,
     verify_report,
 )
@@ -344,9 +348,18 @@ def _lookup(refs: list[dict[str, Any]], workspace: Workspace | None) -> dict[str
 
 
 def ensure_metadata(
-    workspace: Workspace, ledger: EvidenceLedger, keys: Iterable[str]
+    workspace: Workspace,
+    ledger: EvidenceLedger,
+    keys: Iterable[str],
+    *,
+    results: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Fetch and cache API metadata for ledger ``keys`` that lack it."""
+    """Fetch and cache API metadata for ledger ``keys`` that lack it.
+
+    ``results`` (optional) receives what the lookup answered per key it
+    asked about - metadata, None or a failure marker - so a caller can
+    report skipped lookups and avoid asking again.
+    """
     sources = ledger.sources()
     wanted: list[dict[str, Any]] = []
     for key in keys:
@@ -361,12 +374,22 @@ def ensure_metadata(
             wanted.append({"ref": key, "title": src["title"]})
     if wanted:
         try:
-            found = _lookup(wanted, workspace)
-        except Exception:
-            found = {}
-        ledger.store_meta({k: v for k, v in found.items() if v})
+            found = dict(_lookup(wanted, workspace))
+        except Exception as exc:
+            found = {w["ref"]: {"lookup_error": f"metadata lookup failed: {exc}"} for w in wanted}
+        ledger.store_meta({k: v for k, v in found.items() if is_metadata(v)})
+        if results is not None:
+            results.update({w["ref"]: found.get(w["ref"]) for w in wanted})
         sources = ledger.sources()
     return sources
+
+
+def lookups_note(results: dict[str, Any]) -> str | None:
+    """The tool-result note when the [network] policy skipped lookups."""
+    for meta in results.values():
+        if isinstance(meta, dict) and meta.get(LOOKUP_SKIPPED):
+            return skipped_lookups_note(lookup_error(meta) or "network access is off")
+    return None
 
 
 def render_bibliography(sources: dict[str, dict[str, Any]], keys: Iterable[str]) -> str:
@@ -533,11 +556,15 @@ def bibliography(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         except OSError as exc:
             return {"error": f"cannot read {args['path']}: {exc}"}
     keys = [str(k).strip("[] ") for k in args.get("keys") or []] or _cited_or_all(ledger, text)
-    sources = ensure_metadata(workspace, ledger, keys)
+    looked_up: dict[str, Any] = {}
+    sources = ensure_metadata(workspace, ledger, keys, results=looked_up)
     missing = [k for k in keys if k not in sources]
     out: dict[str, Any] = {"markdown": render_bibliography(sources, keys), "count": len(keys) - len(missing)}
     if missing:
         out["missing"] = missing
+    note = lookups_note(looked_up)
+    if note:
+        out["network"] = note
     return out
 
 
@@ -555,11 +582,19 @@ def verify_citations(workspace: Workspace, args: dict[str, Any]) -> dict[str, An
             "error": "pass path=<saved report, e.g. reports/topic.md> or content=<the answer text>"
         }
     ledger = EvidenceLedger.for_workspace(workspace)
-    ensure_metadata(workspace, ledger, cited_keys(text))
+    # Keys looked up here are not asked again below (misses, failures).
+    looked_up: dict[str, Any] = {}
+    ensure_metadata(workspace, ledger, cited_keys(text), results=looked_up)
 
     def lookup(refs: list[dict[str, Any]]) -> dict[str, Any]:
-        found = _lookup(refs, workspace)
-        ledger.store_meta({r: m for r, m in found.items() if m and re.fullmatch(r"S\d+", r)})
+        found = {r["ref"]: looked_up[r["ref"]] for r in refs if r["ref"] in looked_up}
+        fresh = [r for r in refs if r["ref"] not in looked_up]
+        if fresh:
+            more = dict(_lookup(fresh, workspace))
+            ledger.store_meta(
+                {r: m for r, m in more.items() if is_metadata(m) and re.fullmatch(r"S\d+", r)}
+            )
+            found.update(more)
         return found
 
     result = verify_report(
@@ -570,6 +605,10 @@ def verify_citations(workspace: Workspace, args: dict[str, Any]) -> dict[str, An
         seen_text=ledger.seen_text,
     )
     out = result.to_dict(limit=30)
+    if "network" not in out:
+        note = lookups_note(looked_up)
+        if note:
+            out["network"] = note
     if not out["cited"]:
         out["next"] = "The report cites nothing: cite every fact with its [S#] key from read_notes."
     elif result.ok:
