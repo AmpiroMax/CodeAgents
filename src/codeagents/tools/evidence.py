@@ -580,6 +580,52 @@ def verify_citations(workspace: Workspace, args: dict[str, Any]) -> dict[str, An
     return out
 
 
+# ── Grading entry point (nightly suite) ───────────────────────────────
+
+
+def ledger_dirs(workspace_root: str | Path) -> list[Path]:
+    """Chat ledgers under a workspace (``.codeagents/notes/<chat_id>/``)."""
+    base = Path(workspace_root) / ".codeagents" / "notes"
+    return sorted(p.parent for p in base.glob("*/sources.json"))
+
+
+def verify_report_file(
+    report: str | Path,
+    *,
+    ledger_dir: str | Path | None = None,
+    events: str | Path | None = None,
+    lookup: Callable[[list[dict[str, Any]]], Any] | None = None,
+    check_numbers: bool | None = None,
+):
+    """Check a saved report outside a chat (e.g. a benchmark run).
+
+    ``ledger_dir`` — the run's ledger (see :func:`ledger_dirs`): sources,
+    notes and seen text, enabling provenance and number checks.
+    ``events`` — the run's ``events.jsonl``: provenance from the
+    read_pdf / web_fetch calls when there is no ledger (or in addition).
+    ``lookup`` — metadata fetcher such as
+    :func:`codeagents.tools.papers.lookup_metadata` (network) or a recorded
+    one; ``None`` skips the title/author/year checks.
+    Returns a :class:`codeagents.tools.citations.VerifyResult`.
+    """
+    from codeagents.tools.citations import opened_from_events
+
+    text = Path(report).read_text(encoding="utf-8")
+    sources = notes = seen = None
+    if ledger_dir is not None:
+        ledger = EvidenceLedger(Path(ledger_dir))
+        sources, notes, seen = ledger.sources(), ledger.notes(), ledger.seen_text
+    return verify_report(
+        text,
+        sources=sources,
+        notes=notes,
+        opened=opened_from_events(events) if events is not None else None,
+        lookup=lookup,
+        check_numbers=check_numbers,
+        seen_text=seen,
+    )
+
+
 # ── Registration ──────────────────────────────────────────────────────
 
 
@@ -697,10 +743,12 @@ __all__ = [
     "EvidenceLedger",
     "bibliography",
     "ensure_metadata",
+    "ledger_dirs",
     "note",
     "read_notes",
     "record_opened_source",
     "register_evidence_tools",
     "render_bibliography",
     "verify_citations",
+    "verify_report_file",
 ]

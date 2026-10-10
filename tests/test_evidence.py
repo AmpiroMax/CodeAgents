@@ -241,6 +241,24 @@ def test_verify_citations_flags_unopened_and_wrong_authors(ws: Workspace) -> Non
     assert any("Tianhao Wu" in m["detail"] for m in res["mismatches"])
 
 
+def test_verify_report_file_for_the_nightly_grader(ws: Workspace) -> None:
+    _open(ws, "2403.12421", PAGE_S1)
+    E.note(ws, {"source": "S1", "quote": "achieves 72.64% success over 30+ object categories"})
+    report = ws.root / "report.md"
+    report.write_text("It reaches 72.6% [S1] and 91% [S1].\n\nSee arXiv:2403.12861.\n", encoding="utf-8")
+    (ledger_dir,) = E.ledger_dirs(ws.root)
+    result = E.verify_report_file(report, ledger_dir=ledger_dir, lookup=lambda refs: {})
+    assert {(m.kind, m.ref) for m in result.errors} == {
+        ("number", "S1"), ("not_opened", "arxiv:2403.12861")
+    }
+    # Without a ledger, provenance can come from the run's events.jsonl.
+    fixtures = Path(__file__).parent / "fixtures" / "research" / "dexterous"
+    graded = E.verify_report_file(
+        fixtures / "gemma4_31b.report.md", events=fixtures / "gemma4_31b.events.jsonl"
+    )
+    assert {m.ref for m in graded.errors} == {"arxiv:2606.08828", "arxiv:2605.30350"}
+
+
 def test_bibliography_tool(ws: Workspace) -> None:
     _open(ws, "2403.12421", PAGE_S1)
     _open(ws, "https://example.com/post", "a post", title="A Blog Post")
