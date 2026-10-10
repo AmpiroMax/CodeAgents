@@ -457,7 +457,8 @@ class RunManager:
         """Replay events with ``seq > after``, then follow the run live.
 
         * Cursor inside the previous run (client missed its end): replay
-          that run's tail and stop after its ``run_end``.
+          that run's tail and stop after its ``run_end``. If that tail was
+          trimmed from the buffer, continue with the latest run instead.
         * Otherwise follow the current (or most recent) run and stop after
           its ``run_end``.
         * Nothing to replay and nothing running: a single ``idle`` event.
@@ -495,8 +496,19 @@ class RunManager:
                         return
                     state.cond.wait(poll)
                     batch = self._slice_locked(state, target, cursor)
+                if not batch:
+                    # The rest of an ended run was trimmed away (a long newer
+                    # run pushed it out, or the idle buffer was retired). Go on
+                    # with the latest run; with nothing left, say idle — a
+                    # stream without run_end/idle makes clients retry forever.
+                    latest = state.runs[-1] if state.runs else None
+                    idle_seq = state.seq
             if not batch:
-                return  # ended and fully delivered (or trimmed away)
+                if latest is not None and latest is not target:
+                    target = latest
+                    continue
+                yield {"type": "idle", "seq": idle_seq}
+                return
             for event in batch:
                 yield event
                 cursor = event["seq"]
