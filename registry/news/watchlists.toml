@@ -1,0 +1,13 @@
+# News watchlist: topics to follow. Managed by `codeagents news watch`, the
+# news_watch agent tool and the GUI feed («Лента»); hand edits are fine too.
+#
+# A new article matches a topic when one of its keywords occurs in the title
+# or text (case-insensitive), or when its embedding is at least `threshold`
+# cosine-similar to the topic (name + keywords). `notify = true` sends a macOS
+# notification (and ntfy, if configured in sources.toml) for new matches.
+
+[[topic]]
+name = "Local LLMs"
+keywords = ["Ollama", "llama.cpp", "open-weight", "Qwen", "Gemma", "DeepSeek", "локальные модели"]
+threshold = 0.62
+notify = true

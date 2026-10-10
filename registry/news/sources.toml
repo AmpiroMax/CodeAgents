@@ -1,0 +1,198 @@
+# News sources for `codeagents news fetch` (run every 30 min by `codeagents jobs`).
+#
+# kinds:
+#   rss          — any RSS/Atom feed: url = "..."
+#   google_news  — Google News RSS search: query = "...", lang = "ru" | "en",
+#                  when = "1d" (freshness), region = "RU" (optional)
+#   hn           — Hacker News top stories: limit, min_score
+#   gdelt        — GDELT DOC 2.0 article search (max 1 request / 5 s):
+#                  query = "...", timespan = "1d", limit
+#   rsshub       — a route on your RSSHub (Telegram channels and more):
+#                  route = "/telegram/channel/<name>"; needs [settings].rsshub_base
+#
+# Common keys: name (unique), lang, limit (items per run, default 30),
+# fetch_text (download the article page for full text; default true),
+# enabled (default true).
+
+[settings]
+# Self-hosted RSSHub, e.g. "http://localhost:1200" (docker run -p 1200:1200 diygod/rsshub).
+rsshub_base = ""
+# Embedding model; "" = the [models.embeddings] profile, then [runtime].embedding_model.
+embedding_model = ""
+# Model profile (config/models.toml) that writes the digest, and its language.
+digest_model = "general"
+digest_lang = "ru"
+digest_clusters = 12          # stories in a daily digest (weekly: 1.25x)
+cluster_threshold = 0.75      # cosine to join an open story cluster
+cluster_window_hours = 72     # a story stays open this long after its last article
+dedup_threshold = 0.8         # MinHash Jaccard for wire copies
+max_text_fetch = 40           # article pages downloaded per run
+max_resolve = 20              # Google News links resolved to publisher URLs per run (~1 MB each)
+host_delay = 1.0              # seconds between requests to one host
+retention_days = 90
+
+[notify]
+macos = true                  # osascript notification for watchlist matches
+ntfy_topic = ""               # e.g. "codeagents-<random>" to get alerts on the phone
+ntfy_server = "https://ntfy.sh"
+digest = true                 # announce the finished daily digest
+
+# ── world news ──────────────────────────────────────────────────────
+
+[[source]]
+name = "BBC World"
+kind = "rss"
+url = "https://feeds.bbci.co.uk/news/world/rss.xml"
+lang = "en"
+
+[[source]]
+name = "The Guardian World"
+kind = "rss"
+url = "https://www.theguardian.com/world/rss"
+lang = "en"
+
+[[source]]
+name = "Al Jazeera"
+kind = "rss"
+url = "https://www.aljazeera.com/xml/rss/all.xml"
+lang = "en"
+
+[[source]]
+name = "Meduza"
+kind = "rss"
+url = "https://meduza.io/rss/all"
+lang = "ru"
+
+[[source]]
+name = "BBC Русская служба"
+kind = "rss"
+url = "https://feeds.bbci.co.uk/russian/rss.xml"
+lang = "ru"
+
+[[source]]
+name = "Новая газета Европа"
+kind = "rss"
+url = "https://novayagazeta.eu/feed/rss"
+lang = "ru"
+
+[[source]]
+name = "DW на русском"
+kind = "rss"
+url = "https://rss.dw.com/xml/rss-ru-all"
+lang = "ru"
+
+# Many .ru sites do not answer outside Russia (or through some VPNs);
+# enable these when they are reachable from your network.
+[[source]]
+name = "Интерфакс"
+kind = "rss"
+url = "https://www.interfax.ru/rss.asp"
+lang = "ru"
+enabled = false
+
+[[source]]
+name = "Коммерсантъ"
+kind = "rss"
+url = "https://www.kommersant.ru/rss/news.xml"
+lang = "ru"
+enabled = false
+
+[[source]]
+name = "РБК"
+kind = "rss"
+url = "https://rssexport.rbc.ru/rbcnews/news/30/full.rss"
+lang = "ru"
+enabled = false
+
+# ── technology ──────────────────────────────────────────────────────
+
+[[source]]
+name = "Ars Technica"
+kind = "rss"
+url = "https://feeds.arstechnica.com/arstechnica/index"
+lang = "en"
+
+[[source]]
+name = "The Verge"
+kind = "rss"
+url = "https://www.theverge.com/rss/index.xml"
+lang = "en"
+
+[[source]]
+name = "MIT Technology Review"
+kind = "rss"
+url = "https://www.technologyreview.com/feed/"
+lang = "en"
+
+[[source]]
+name = "Хабр"
+kind = "rss"
+url = "https://habr.com/ru/rss/articles/?fl=ru"
+lang = "ru"
+
+[[source]]
+name = "iXBT"
+kind = "rss"
+url = "https://www.ixbt.com/export/news/rss.xml"
+lang = "ru"
+
+[[source]]
+name = "OpenNET"
+kind = "rss"
+url = "https://www.opennet.ru/opennews/opennews_all_utf.rss"
+lang = "ru"
+
+[[source]]
+name = "Hacker News"
+kind = "hn"
+limit = 30
+min_score = 100
+
+# ── searches ────────────────────────────────────────────────────────
+
+[[source]]
+name = "Google News: ИИ"
+kind = "google_news"
+query = "искусственный интеллект"
+lang = "ru"
+when = "1d"
+limit = 25
+
+[[source]]
+name = "Google News: AI"
+kind = "google_news"
+query = "artificial intelligence"
+lang = "en"
+when = "1d"
+limit = 25
+
+[[source]]
+name = "GDELT: LLM"
+kind = "gdelt"
+query = '("large language model" OR "open-weight model" OR "AI model") sourcelang:english'
+timespan = "1d"
+limit = 50
+
+[[source]]
+name = "GDELT: Россия, технологии"
+kind = "gdelt"
+query = "(нейросеть OR искусственный OR робот) sourcelang:russian"
+timespan = "1d"
+limit = 50
+enabled = false
+
+# ── Telegram channels via RSSHub (set rsshub_base first) ────────────
+
+[[source]]
+name = "Telegram: Durov's Channel"
+kind = "rsshub"
+route = "/telegram/channel/durov"
+lang = "ru"
+enabled = false
+
+[[source]]
+name = "Telegram: Сиолошная"
+kind = "rsshub"
+route = "/telegram/channel/seeallochnaya"
+lang = "ru"
+enabled = false

@@ -11,6 +11,7 @@ from codeagents.observability.audit import AuditLog
 from codeagents.benchmark import load_eval_cases, run_benchmark, write_benchmark_results
 from codeagents.core.config import PROJECT_ROOT, load_app_config
 from codeagents.jobs.cli import register_jobs_cli
+from codeagents.news.cli import register_news_cli
 from codeagents.rag.workspace_index import build_index, index_summary, search_index
 from codeagents.observability.inference_log import InferenceLogger
 from codeagents.core.runtime.service import LocalModelService, RegisteredModel
@@ -142,6 +143,7 @@ def main() -> None:
         help="Model profile keys to benchmark.",
     )
 
+    register_news_cli(subparsers)
     register_jobs_cli(subparsers)
 
     args = parser.parse_args()
@@ -213,7 +215,7 @@ def main() -> None:
         print(json.dumps(InferenceLogger().tail(args.limit), ensure_ascii=False, indent=2))
     elif args.command == "benchmark":
         benchmark(Path(args.evals), model_keys=args.models)
-    elif args.command == "jobs":
+    elif args.command in {"news", "jobs"}:
         args.run(args)
 
 
