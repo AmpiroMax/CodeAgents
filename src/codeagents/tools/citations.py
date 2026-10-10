@@ -233,10 +233,14 @@ _FIELD_RE = re.compile(
     r"venue|title|название)\s*\**\s*[:：]\s*\**\s*(.*)$",
     re.I,
 )
+# The whole heading is the word ("## 9. References", "## Источники:"), so a
+# section such as "## Sources of error" is not mistaken for a bibliography.
+_REFS_WORDS = (
+    r"(?:references?|bibliography|sources|works cited|литература|источники|"
+    r"список литературы|ссылки)"
+)
 _REFS_HEADING_RE = re.compile(
-    r"\b(references?|bibliography|sources|works cited|литература|источники|список литературы|"
-    r"ссылки)\b",
-    re.I,
+    rf"^\s{{0,3}}#{{1,6}}\s*\**\s*(?:\d+[.)]?\s*)?{_REFS_WORDS}\s*\**\s*:?\s*$", re.I
 )
 _LIST_MARKER_RE = re.compile(r"^\s*(?:[-*+•]\s+|\d+[.)]\s+|\[\w+\]\s*)")
 _YEAR_PAREN_RE = re.compile(r"\((?:[^()]*?,\s*)?((?:19|20)\d{2})[a-z]?\)")
@@ -1040,8 +1044,7 @@ def cited_keys(text: str) -> list[str]:
 
 
 _REFS_SECTION_RE = re.compile(
-    r"(?im)^\s{0,3}#{1,6}\s*\**\s*(?:references?|bibliography|sources|works cited|литература|"
-    r"источники|список литературы|ссылки)\b.*$"
+    rf"(?im)^\s{{0,3}}#{{1,6}}\s*\**\s*(?:\d+[.)]?\s*)?{_REFS_WORDS}\s*\**\s*:?\s*$"
 )
 
 

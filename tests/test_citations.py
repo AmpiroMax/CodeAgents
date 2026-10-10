@@ -276,6 +276,8 @@ def test_bibliography_round_trip_passes_verification() -> None:
     )
     assert "Wrong et al." not in report and "## Appendix" in report
     assert report.rstrip().endswith("https://arxiv.org/abs/2403.12421")
+    kept = C.replace_references("# R\n\n## Sources of error\nNoise.\n", "## References\n\n" + line)
+    assert "## Sources of error\nNoise." in kept
     result = C.verify_report(report, sources=sources, lookup=lambda refs: {})
     assert result.ok and not result.mismatches
 
