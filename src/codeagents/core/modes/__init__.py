@@ -98,6 +98,13 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "save_report",
         "kg_query",
         "kg_resolve_conflicts",
+        # Evidence ledger: write facts as you read, cite only what is noted.
+        "note",
+        "read_notes",
+        "bibliography",
+        "verify_citations",
+        # Sub-agent: read a paper in a fresh context and note its facts.
+        "task",
         *_SKILL_TOOLS,
         *_SESSION_TOOLS,
     ),
@@ -128,8 +135,11 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "lsp_definition",
         "lsp_references",
         "lsp_diagnostics",
+        "lsp_hover",
         "code_context",
         "repo_map",
+        "search_code",
+        "recall_chat",
         # Sub-agent for read-only exploration in an isolated context.
         "task",
         *_SKILL_TOOLS,

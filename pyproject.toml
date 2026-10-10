@@ -39,6 +39,13 @@ web = [
 repair = [
   "json_repair>=0.30",
 ]
+# Structured paper reading (Markdown PDFs, arXiv HTML) and citation checks;
+# each falls back gracefully when missing (pypdf text, regex HTML, difflib).
+research = [
+  "pymupdf4llm>=0.0.17",
+  "rapidfuzz>=3.0",
+  "trafilatura>=2.0",
+]
 
 [project.scripts]
 codeagents = "codeagents.cli:main"

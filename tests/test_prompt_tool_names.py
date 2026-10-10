@@ -35,6 +35,7 @@ _NOT_TOOLS = {
     "py_compile",  # `python3 -m py_compile file.py`
     "arxiv_id",  # paper_search result fields
     "pdf_url",
+    "cite_as",  # read_pdf / web_fetch result field: the evidence-ledger key
 }
 
 _SNAKE_RE = re.compile(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b")

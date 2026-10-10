@@ -216,9 +216,10 @@ def _cap_tool_text(text: str, limit: int = TOOL_RESULT_MAX_CHARS, *, spill_note:
 
 
 # Identity fields worth keeping when a stale result is elided: losing a
-# paper's title/authors/id is what makes models invent them later.
+# paper's title/authors/id is what makes models invent them later. cite_as
+# is the evidence-ledger key (S3) the model must cite the source by.
 _STUB_KEYS = ("status", "error", "source", "url", "path", "title", "authors", "year",
-              "arxiv_id", "doi", "header", "exit_code")
+              "arxiv_id", "doi", "cite_as", "header", "exit_code")
 # The bulk of a result; its first lines stay in the stub as a preview.
 _STUB_BODY_KEYS = ("text", "content", "markdown", "stdout", "output", "body", "result")
 _ELIDED_MARK = "…[older tool output elided"
@@ -588,6 +589,7 @@ class AgentCore:
         # future per-chat side-effects) write into <chats_dir>/<chat_id>/plans/
         # without forcing the model to thread chat_id through every call.
         self.workspace.chat_id = chat.id or ""
+        self.workspace.chat_model = model  # research sub-calls reuse it
         self._restore_cwd(chat)
         meta = merge_chat_meta(chat.meta)
         mode = meta.mode

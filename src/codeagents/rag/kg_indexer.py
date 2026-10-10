@@ -1,7 +1,10 @@
-"""Background community-detection worker for the KG (Phase 2.C.2).
+"""Community detection for the per-chat KG (Phase 2.C.2).
 
 When ``KGStore.is_dirty()`` is true, recompute community structure and
-write the resulting ``Community`` rows. We try ``python-igraph`` +
+write the resulting ``Community`` rows. ``kg_query`` calls
+:func:`reindex_kg` on demand: a per-chat graph has at most a few hundred
+nodes, so clustering takes milliseconds and needs no background thread.
+We try ``python-igraph`` +
 ``leidenalg`` (proper Leiden, ships in ``[kg]`` extras); when those
 aren't installed we fall back to undirected connected components — far
 weaker but enough to keep the rest of the research pipeline functional.
@@ -9,8 +12,8 @@ weaker but enough to keep the rest of the research pipeline functional.
 Public surface
 --------------
 - :func:`reindex_kg` — synchronous; safe to call from tests.
-- :func:`start_kg_worker` — launches a daemon thread that polls for
-  dirty graphs and reindexes every ``interval`` seconds.
+- :func:`start_kg_worker` — optional daemon thread that polls every chat
+  for dirty graphs (the app does not start it; kept for batch use).
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ def reindex_kg(store: KGStore) -> int:
     entities = {e.id for e in store.all_entities()}
     edges = [(r.src_id, r.dst_id, r.weight) for r in store.all_relations()]
     if not entities:
+        store.replace_communities([])
         store.mark_indexed()
         return 0
 
@@ -40,12 +44,17 @@ def reindex_kg(store: KGStore) -> int:
     if communities is None:
         communities = _connected_components(entities, edges)
 
-    for idx, members in enumerate(communities):
-        cid = f"c{idx}-{len(members)}"
-        summary = _summarise_members(members)
-        store.upsert_community(
-            Community(id=cid, level=0, member_ids=sorted(members), summary=summary)
+    # Replace, not upsert: ids encode the cluster size, so an upsert would
+    # leave the previous clustering next to the new one.
+    store.replace_communities(
+        Community(
+            id=f"c{idx}-{len(members)}",
+            level=0,
+            member_ids=sorted(members),
+            summary=_summarise_members(members),
         )
+        for idx, members in enumerate(communities)
+    )
     store.mark_indexed()
     return len(communities)
 

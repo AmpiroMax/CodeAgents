@@ -85,6 +85,14 @@ PAPER_PAGES = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def pypdf_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests pin the pypdf plain-text path (exact line layout); the
+    Markdown engine and arXiv HTML are covered in test_read_pdf_structured."""
+    monkeypatch.setattr(pdf_mod, "PDF_ENGINE", "pypdf")
+    monkeypatch.setattr(pdf_mod, "_fetch_text", lambda url, *, timeout: None)
+
+
 @pytest.fixture
 def workspace(tmp_path: Path) -> Workspace:
     return Workspace.from_path(tmp_path)
@@ -149,7 +157,9 @@ def test_arxiv_id_is_downloaded_from_pdf_url(
 
 def test_read_pdf_compact_shape(workspace: Workspace, paper: Path) -> None:
     res = read_pdf(workspace, {"path": "paper.pdf"})
-    assert set(res) == {"source", "title", "n_pages", "pages_read", "text", "truncated"}
+    assert set(res) == {"source", "title", "n_pages", "pages_read", "text", "truncated", "cite_as"}
+    assert res["cite_as"] == "S1"
+    assert read_pdf(workspace, {"path": "paper.pdf", "find": "Results"})["cite_as"] == "S1"
     assert res["n_pages"] == 3
     assert res["pages_read"] == "1-3"
     assert res["truncated"] is False

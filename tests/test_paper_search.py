@@ -134,6 +134,8 @@ def http(monkeypatch: pytest.MonkeyPatch) -> FakeHTTP:
     fake = FakeHTTP()
     monkeypatch.setattr(web_tools, "_http_get_text", fake)
     monkeypatch.setattr(papers, "S2_RETRY_DELAY", 0)
+    # No keys from the developer's env or Keychain (OpenAlex would join "all").
+    monkeypatch.setattr(papers, "_secret", lambda provider: None)
     monkeypatch.delenv("SEMANTIC_SCHOLAR_API_KEY", raising=False)
     monkeypatch.delenv("S2_API_KEY", raising=False)
     return fake
@@ -208,7 +210,7 @@ def test_paper_search_merges_and_dedupes(workspace: Workspace, http: FakeHTTP) -
     assert len(survey["abstract"]) <= 600 and survey["abstract"].endswith("…")
     assert set(survey) <= {
         "title", "authors", "year", "date", "venue", "citations", "abstract",
-        "arxiv_id", "pdf_url", "url",
+        "arxiv_id", "doi", "pdf_url", "url",
     }
     assert "read_pdf" in res["next"]
 
@@ -318,7 +320,9 @@ def test_paper_search_registered_and_callable(
     spec = agent.tools.get("paper_search")
     assert spec.permission == Permission.NETWORK
     assert spec.permission == agent.tools.get("web_search").permission
-    assert {p.name for p in spec.params} == {"query", "limit", "source", "year_from", "sort"}
+    assert {p.name for p in spec.params} == {
+        "query", "limit", "source", "year_from", "sort", "date",
+    }
     assert "Example: paper_search" in spec.description
 
     for mode in ("agent", "ask", "plan", "research"):

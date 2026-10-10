@@ -196,9 +196,12 @@ def network_target(tool_name: str, arguments: dict[str, Any]) -> tuple[bool, str
         src = arguments.get("url") or arguments.get("path")
         if not isinstance(src, str) or not src.strip():
             return False, None
-        # Exactly read_pdf's own rule: arXiv ids/links become URLs.
-        from codeagents.tools.pdf import normalize_pdf_source
+        # Exactly read_pdf's own rule: arXiv ids/links become URLs, and a
+        # PMCID (bare or in a link) is read from Europe PMC's full-text API.
+        from codeagents.tools.pdf import EUROPEPMC_FULLTEXT_URL, normalize_pdf_source, pmcid_of
 
+        if pmcid_of(src):
+            return True, urlparse(EUROPEPMC_FULLTEXT_URL).hostname
         parsed = urlparse(normalize_pdf_source(src))
         if parsed.scheme in {"http", "https"}:
             return True, parsed.hostname

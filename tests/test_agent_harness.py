@@ -512,9 +512,11 @@ def test_elided_stub_keeps_paper_identity() -> None:
 
     pdf = json.dumps({"source": "https://arxiv.org/pdf/2505.21864", "title": "DexUMI",
                       "header": "DexUMI: Using Human Hand ... Mengda Xu, Han Zhang ...",
-                      "text": "x" * 8000})
+                      "cite_as": "S3", "text": "x" * 8000})
     stub = json.loads(_stub_head(pdf))
     assert stub["title"] == "DexUMI" and "Mengda Xu" in stub["header"] and "text" not in stub
+    # The evidence-ledger key survives: the model still cites it as [S3].
+    assert stub["cite_as"] == "S3"
     search = json.dumps({"results": [{"title": "T", "authors": "A et al.", "arxiv_id": "1",
                                       "abstract": "y" * 600}]})
     stub = json.loads(_stub_head(search))

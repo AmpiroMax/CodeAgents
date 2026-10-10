@@ -92,6 +92,11 @@ def test_network_target() -> None:
         True,
         "example.org",
     )
+    # A PMCID is read from Europe PMC's full-text API.
+    assert network_target("read_pdf", {"url": "PMC1234567"}) == (True, "www.ebi.ac.uk")
+    assert network_target(
+        "read_pdf", {"url": "https://europepmc.org/article/PMC/PMC1234567"}
+    ) == (True, "www.ebi.ac.uk")
     # A local PDF never goes online, whatever the policy.
     assert network_target("read_pdf", {"path": "papers/a.pdf"}) == (False, None)
 

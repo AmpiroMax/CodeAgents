@@ -93,7 +93,8 @@ def test_visible_token_budget_dropped_significantly(tmp_path: Path) -> None:
     everything = agent._agent_tools_as_specs()
     coding = agent._agent_tools_as_specs(mode="agent")
     # The coding toolbox is a compact subset of everything registered:
-    # 20 coding tools + task + use_skill + the 3 inter-session tools +
-    # browser_check + process (background servers).
-    assert len(coding) <= 27
+    # 19 coding tools (incl. repo_map, search_code, recall_chat) +
+    # browser_check + process + task + use_skill + the 3 inter-session
+    # tools; the 5 LSP tools (code_context too) drop out without a server.
+    assert len(coding) <= 26
     assert len(coding) <= len(everything) * 0.7
