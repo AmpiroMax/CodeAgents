@@ -621,8 +621,9 @@ response_format = "FORMAT_HTML"
 
 def test_agent_exposes_web_tools_with_safe_defaults(tmp_path: Path) -> None:
     agent = AgentCore.from_workspace(tmp_path)
-    assert agent.tools.get("web_search").permission.value == "read_only"
-    assert agent.tools.get("web_fetch").permission.value == "read_only"
+    # Network tools sit under the NETWORK permission ([network] policy).
+    for name in ("web_search", "web_fetch", "paper_search", "read_pdf"):
+        assert agent.tools.get(name).permission.value == "network", name
 
     visible = {tool.name for tool in agent.tools.list()}
     assert {"web_search", "web_fetch", "paper_search"}.issubset(visible)

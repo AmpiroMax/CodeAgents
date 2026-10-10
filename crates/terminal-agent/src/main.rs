@@ -1,4 +1,5 @@
 mod api;
+mod auth;
 mod tui;
 
 use anyhow::{Context, Result};

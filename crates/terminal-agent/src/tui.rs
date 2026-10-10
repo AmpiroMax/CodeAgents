@@ -290,8 +290,9 @@ pub struct TuiApp {
     chat_id: Option<String>,
     chat_title: String,
     pending_tool: Option<(String, Value)>,
-    /// Stream-driven approval: (decision_id, name, arguments_raw, remember_supported, warning)
-    pending_confirm: Option<(String, String, String, bool, String)>,
+    /// Stream-driven approval: (decision_id, name, arguments_raw, remember_supported,
+    /// warning, remember_pattern)
+    pending_confirm: Option<(String, String, String, bool, String, Option<String>)>,
     pending_response: Option<PendingResponse>,
     scroll_offset: u16,
     total_visual: usize,
@@ -628,12 +629,11 @@ impl TuiApp {
 
         let title = if self.pending_tool.is_some() {
             " approve? Enter=yes Esc=no ".to_string()
-        } else if let Some((_, name, _, remember_supported, _)) = &self.pending_confirm {
-            if *remember_supported {
-                format!(" approve {name}? Enter/y=once  a=always here  Esc/n=no ")
-            } else {
-                format!(" approve {name}? Enter/y=once  Esc/n=no ")
-            }
+        } else if let Some((_, name, _, remember_supported, _, pattern)) = &self.pending_confirm {
+            format!(
+                " approve {name}? {} ",
+                approval_controls(*remember_supported, pattern.as_deref())
+            )
         } else if self.pending_response.is_some() {
             match self.mode {
                 Mode::Normal => " streaming… s=stop q=quit ".to_string(),
@@ -1344,32 +1344,56 @@ impl TuiApp {
     }
 
     fn handle_confirm_key(&mut self, key: KeyEvent) -> Result<bool> {
-        let (approved, remember) = match key.code {
-            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => (true, false),
-            KeyCode::Char('a') | KeyCode::Char('A') => (true, true),
-            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => (false, false),
+        // a = remember this exact command; p = remember the offered pattern.
+        let (approved, remember, use_pattern) = match key.code {
+            KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => (true, false, false),
+            KeyCode::Char('a') | KeyCode::Char('A') => (true, true, false),
+            KeyCode::Char('p') | KeyCode::Char('P') => (true, true, true),
+            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => (false, false, false),
             _ => return Ok(false),
         };
-        if let Some((decision_id, name, arguments, remember_supported, warning)) =
+        if let Some((decision_id, name, arguments, remember_supported, warning, pattern)) =
             self.pending_confirm.take()
         {
             let remember = remember && remember_supported;
-            if let Err(err) = self.api.confirm_tool(&decision_id, approved, remember) {
+            let chosen = pattern.as_deref().filter(|_| remember && use_pattern);
+            if use_pattern && chosen.is_none() {
+                // No pattern on offer: keep waiting for a valid key.
+                self.pending_confirm = Some((
+                    decision_id,
+                    name,
+                    arguments,
+                    remember_supported,
+                    warning,
+                    pattern,
+                ));
+                return Ok(false);
+            }
+            if let Err(err) = self
+                .api
+                .confirm_tool(&decision_id, approved, remember, chosen)
+            {
                 // Keep the prompt so the user can simply press the key again.
-                self.pending_confirm =
-                    Some((decision_id, name, arguments, remember_supported, warning));
+                self.pending_confirm = Some((
+                    decision_id,
+                    name,
+                    arguments,
+                    remember_supported,
+                    warning,
+                    pattern,
+                ));
                 return Err(
                     err.context("failed to send the approval — press the key again to retry")
                 );
             }
             let label = if approved {
-                if remember {
-                    "approved forever in this workspace"
-                } else {
-                    "approved once"
+                match chosen {
+                    Some(p) => format!("approved for `{p}` in this workspace"),
+                    None if remember => "approved (this exact command) in this workspace".into(),
+                    None => "approved once".into(),
                 }
             } else {
-                "rejected"
+                "rejected".into()
             };
             if !warning.is_empty() {
                 self.push_system(&format!("WARNING for {name}: {warning}"));
@@ -1923,22 +1947,25 @@ impl TuiApp {
                 name,
                 arguments,
                 remember_supported,
+                remember_pattern,
                 warning,
             } => {
                 let preview = truncate_str(&arguments, 80);
-                let controls = if remember_supported {
-                    "Enter/y=once  a=always here  Esc/n=no"
-                } else {
-                    "Enter/y=once  Esc/n=no"
-                };
+                let controls = approval_controls(remember_supported, remember_pattern.as_deref());
                 let mut text = format!("⚠ approve {name}({preview})? {controls}");
                 if !warning.is_empty() {
                     text.push_str(&format!("\n\nBIG WARNING: {warning}"));
                 }
                 self.push_live(Role::Tool, text);
                 self.status = format!("waiting approval: {name}");
-                self.pending_confirm =
-                    Some((decision_id, name, arguments, remember_supported, warning));
+                self.pending_confirm = Some((
+                    decision_id,
+                    name,
+                    arguments,
+                    remember_supported,
+                    warning,
+                    remember_pattern,
+                ));
             }
             StreamEvent::Notice { level, message } => {
                 let prefix = match level.as_str() {
@@ -3080,6 +3107,18 @@ fn render_text_block(text: &str, label: &str) -> String {
     out
 }
 
+/// Key hints for a tool approval: "a" remembers the exact command, "p" the
+/// pattern the server offered.
+fn approval_controls(remember_supported: bool, pattern: Option<&str>) -> String {
+    if !remember_supported {
+        return "Enter/y=once  Esc/n=no".into();
+    }
+    match pattern {
+        Some(p) => format!("Enter/y=once  a=always (this command)  p=always `{p}`  Esc/n=no"),
+        None => "Enter/y=once  a=always (this command)  Esc/n=no".into(),
+    }
+}
+
 fn truncate_str(s: &str, max_chars: usize) -> String {
     let char_count = s.chars().count();
     if char_count <= max_chars {
@@ -3702,6 +3741,19 @@ mod tests {
     }
 
     #[test]
+    fn approval_controls_offer_exact_and_pattern() {
+        assert_eq!(approval_controls(false, None), "Enter/y=once  Esc/n=no");
+        assert_eq!(
+            approval_controls(true, None),
+            "Enter/y=once  a=always (this command)  Esc/n=no"
+        );
+        assert_eq!(
+            approval_controls(true, Some("python3 -m pytest *")),
+            "Enter/y=once  a=always (this command)  p=always `python3 -m pytest *`  Esc/n=no"
+        );
+    }
+
+    #[test]
     fn approval_answered_elsewhere_is_dropped() {
         let mut app = test_app();
         let _tx = start_pending(&mut app, true);
@@ -3710,6 +3762,7 @@ mod tests {
             name: "bash".into(),
             arguments: "{}".into(),
             remember_supported: false,
+            remember_pattern: None,
             warning: String::new(),
         });
         assert!(app.pending_confirm.is_some());

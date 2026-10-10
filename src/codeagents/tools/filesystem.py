@@ -18,6 +18,7 @@ from typing import Any
 
 from codeagents.core.workspace import Workspace, WorkspaceError
 from codeagents.tools.shell import _python_search, _run
+from codeagents.tools.trash import move_to_trash
 
 
 def _require_str(args: dict[str, Any], key: str) -> str:
@@ -122,13 +123,21 @@ def rm(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         if force:
             return {"status": "missing", "path": str(rel_path)}
         return {"error": f"Path not found: {relative}"}
-    if path.is_dir():
-        if not recursive:
-            return {"error": f"Is a directory: {relative}. Pass recursive=true to remove directories."}
-        shutil.rmtree(path)
-        return {"status": "removed", "path": str(rel_path), "kind": "directory", "recursive": True}
-    path.unlink()
-    return {"status": "removed", "path": str(rel_path), "kind": "file", "recursive": False}
+    # Never delete for good: the Trash (or .codeagents/trash) keeps it.
+    is_dir = path.is_dir() and not path.is_symlink()
+    if is_dir and not recursive:
+        return {"error": f"Is a directory: {relative}. Pass recursive=true to remove directories."}
+    try:
+        moved_to = move_to_trash(path, workspace_root=workspace.root)
+    except OSError as exc:
+        return {"error": f"Could not move {relative} to the Trash: {exc}"}
+    return {
+        "status": "removed",
+        "path": str(rel_path),
+        "kind": "directory" if is_dir else "file",
+        "recursive": is_dir,
+        "moved_to": moved_to,
+    }
 
 
 def write_file(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:

@@ -36,7 +36,8 @@ Check without loading anything:
 ```bash
 codeagents audio-caps                       # configured + installed audio-family models
 codeagents audio-caps gemma4:e4b            # one model
-curl -s localhost:8765/audio/models         # same over HTTP
+curl -s -H "Authorization: Bearer $(cat ~/.codeagents/api_token)" \
+  localhost:8765/audio/models               # same over HTTP
 ```
 
 ## Enabling it
@@ -174,16 +175,17 @@ say -o /tmp/q.aiff "What is the capital of France?"          # macOS TTS sample
 codeagents audio-caps gemma4:e4b
 codeagents ask --model gemma4:e4b --audio /tmp/q.aiff "Answer the question in the recording."
 
-# over HTTP (server on 8765)
-CHAT=$(curl -s -X POST localhost:8765/chats -H 'Content-Type: application/json' \
+# over HTTP (server on 8765; every endpoint but /health needs the API token)
+AUTH="Authorization: Bearer $(cat ~/.codeagents/api_token)"
+CHAT=$(curl -s -H "$AUTH" -X POST localhost:8765/chats -H 'Content-Type: application/json' \
   -d '{"title":"voice"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["chat"]["id"])')
-ATT=$(curl -s -X POST localhost:8765/chats/$CHAT/attachments -H 'Content-Type: application/json' \
+ATT=$(curl -s -H "$AUTH" -X POST localhost:8765/chats/$CHAT/attachments -H 'Content-Type: application/json' \
   -d "{\"filename\":\"q.aiff\",\"content_base64\":\"$(base64 -i /tmp/q.aiff)\"}")
 echo "$ATT"
 ID=$(echo "$ATT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["attachment_id"])')
-curl -s -X POST localhost:8765/chats/$CHAT/messages -H 'Content-Type: application/json' \
+curl -s -H "$AUTH" -X POST localhost:8765/chats/$CHAT/messages -H 'Content-Type: application/json' \
   -d "{\"model\":\"gemma4:e4b\",\"mode\":\"ask\",\"attachments\":[\"$ID\"]}"
-curl -sN "localhost:8765/chats/$CHAT/events?after=0"
-curl -s -X POST localhost:8765/audio/transcribe -H 'Content-Type: application/json' \
+curl -sN -H "$AUTH" "localhost:8765/chats/$CHAT/events?after=0"
+curl -s -H "$AUTH" -X POST localhost:8765/audio/transcribe -H 'Content-Type: application/json' \
   -d "{\"filename\":\"q.aiff\",\"content_base64\":\"$(base64 -i /tmp/q.aiff)\"}"
 ```

@@ -19,11 +19,13 @@ _GLOBAL_DIR = Path.home() / ".codeagents"
 _GLOBAL_REGISTRY = _GLOBAL_DIR / "chat_registry.jsonl"
 
 
-# Hard-coded chat library used by every client (TUI / GUI / SDK).
-# Pinned to the project repo for development / debugging convenience so the
-# user can inspect `.json` files directly. The ``CODEAGENTS_CHATS_DIR`` env
-# var still overrides this for tests and one-off setups.
-HARDCODED_CHATS_DIR = Path("/Users/ampiro/programs/CodeAgents/.codeagents/chats")
+# The chat library shared by every client (TUI / GUI / SDK) lives in the
+# repo's ``.codeagents/chats`` (an editable install runs from the repo), so
+# the user can inspect the ``.json`` files directly. The
+# ``CODEAGENTS_CHATS_DIR`` env var still overrides this for tests and
+# one-off setups.
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_CHATS_DIR = PROJECT_ROOT / ".codeagents" / "chats"
 
 
 def default_chats_dir() -> Path:
@@ -31,14 +33,14 @@ def default_chats_dir() -> Path:
 
     1. ``CODEAGENTS_CHATS_DIR`` env var (absolute or ``~`` accepted) — escape
        hatch for tests and special setups.
-    2. :data:`HARDCODED_CHATS_DIR` — fixed location pinned to the dev repo so
-       TUI, GUI and the SDK all see the same library while we iterate.
+    2. :data:`DEFAULT_CHATS_DIR` — ``<repo>/.codeagents/chats``, so TUI, GUI
+       and the SDK all see the same library.
     """
 
     raw = os.environ.get("CODEAGENTS_CHATS_DIR", "").strip()
     if raw:
         return Path(raw).expanduser().resolve()
-    return HARDCODED_CHATS_DIR.resolve()
+    return DEFAULT_CHATS_DIR.resolve()
 
 
 # Chat ids become directory names under the chats root, so anything outside

@@ -69,6 +69,10 @@ class StreamToolPendingEvent(BaseModel):
     name: str
     arguments: str
     remember_supported: bool = False
+    # Broader "remember" offer for shell commands (``python3 -m pytest *``);
+    # send it back as ``remember_pattern`` to remember the pattern instead
+    # of the exact command.
+    remember_pattern: str | None = None
     warning: str = ""
     tool_call_id: str = Field(
         default="",

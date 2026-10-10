@@ -9,6 +9,18 @@ Base URL: `http://127.0.0.1:8765` (configurable). All bodies are JSON
 (`Content-Type: application/json`). Streams are NDJSON (one JSON object per
 line, `Content-Type: application/x-ndjson`).
 
+Authentication: every endpoint except `GET /health`, the static `/ui/`
+shell and `GET /preview/<token>/…` (its URL token, minted by the
+token-checked `GET /chats/{id}/preview`, is its own credential) needs the API
+token, sent as `Authorization: Bearer <token>` (or
+`X-CodeAgents-Token`; `?token=` is accepted on GET for media URLs). The
+server creates it once in `~/.codeagents/api_token` (mode 0600;
+`CODEAGENTS_API_TOKEN_FILE` moves it, `CODEAGENTS_API_TOKEN` sets it,
+`CODEAGENTS_API_TOKEN_DISABLED=1` turns the check off). The `/ui/` shell
+served to a client on the same machine carries the token in
+`<meta name="codeagents-api-token">` and an HttpOnly cookie, so the GUI needs
+no setup. Missing or wrong token: `401 {"error": "unauthorized"}`.
+
 ## Concepts
 
 - **Project** — a named working directory (`root`). Every chat belongs to a

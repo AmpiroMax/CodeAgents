@@ -37,7 +37,9 @@ from typing import Any, Callable
 
 from bs4 import BeautifulSoup
 
+from codeagents.core.secrets import resolve_secret_ref
 from codeagents.core.workspace import Workspace
+from codeagents.tools import netguard
 
 
 logger = logging.getLogger(__name__)
@@ -100,10 +102,30 @@ def _http_request_bytes(
         },
         method=method,
     )
+    if not verify_ssl_certs:
+        _warn_unverified_tls(url)
     context = None if verify_ssl_certs else ssl._create_unverified_context()
-    with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
+    # Fetching a model-chosen URL: refuse local/private targets on every hop.
+    opener = netguard.open_url if netguard.public_only_active() else urllib.request.urlopen
+    with opener(request, timeout=timeout, context=context) as response:
         data = response.read()
         return response.status, response.headers, data
+
+
+_UNVERIFIED_TLS_WARNED: set[str] = set()
+
+
+def _warn_unverified_tls(url: str) -> None:
+    """Log once per host that TLS certificates are not checked for it."""
+    host = urllib.parse.urlparse(url).hostname or url
+    if host in _UNVERIFIED_TLS_WARNED:
+        return
+    _UNVERIFIED_TLS_WARNED.add(host)
+    logger.warning(
+        "TLS certificate verification is OFF for %s (verify_ssl_certs = false in "
+        "config/local.toml); traffic to it can be intercepted.",
+        host,
+    )
 
 
 def _http_post_text(
@@ -187,7 +209,10 @@ def _deep_merge(target: dict[str, Any], source: dict[str, Any]) -> None:
 def _config_value(section: str, key: str, *env_names: str) -> str | None:
     value = _local_config().get(section, {}).get(key)
     if value is not None and value != "":
-        return str(value)
+        # ``keychain:<service>/<account>`` values are looked up in the Keychain.
+        resolved = resolve_secret_ref(str(value))
+        if resolved:
+            return resolved
     for env_name in env_names:
         env_value = os.getenv(env_name)
         if env_value:
@@ -1260,6 +1285,9 @@ def _fetch_client(timeout: float) -> Any:
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.5",
             "Accept-Language": "en,ru;q=0.9",
         },
+        # SSRF guard: each request (every redirect hop in _download is one)
+        # must target a public address, and so must the connected peer.
+        event_hooks=netguard.httpx_event_hooks(),
     )
 
 
@@ -1267,7 +1295,8 @@ def _download(url: str, *, timeout: float = 30) -> dict[str, Any]:
     """GET ``url`` from this machine: the single entry point for page downloads.
 
     Redirects are followed here, hop by hop, so every URL that gets requested
-    passes through this loop (the place for an address guard). The body is
+    passes through this loop and the client's SSRF guard (netguard hooks):
+    localhost / private / metadata targets raise BlockedURLError. The body is
     capped at FETCH_MAX_BYTES. Returns ``{url, status, content_type, body,
     truncated}`` where ``url`` is the final URL.
     """
@@ -1440,6 +1469,8 @@ def _fetch_page(
                 delay_seconds=retry_delay_seconds,
             )
             local = _page_from_download(download)
+        except netguard.BlockedURLError:
+            raise  # the SSRF guard's verdict: no cloud reader for it either
         except Exception as exc:
             if provider == "direct":
                 raise
@@ -1651,6 +1682,10 @@ def _pdf_fetch_view(
 
 def web_fetch(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     url = _require_url(args, "url")
+    try:
+        netguard.check_url(url)
+    except netguard.BlockedURLError as exc:
+        return {"error": str(exc), "url": url}
     max_chars = max(1, min(int(args.get("max_chars") or WEB_FETCH_MAX_CHARS), 100_000))
     include_html = bool(args.get("include_html", False))
     timeout = int(args.get("timeout", 30))

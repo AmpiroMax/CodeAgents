@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -145,21 +146,43 @@ def test_shell_approval_is_scoped_to_executable(tmp_path: Path) -> None:
     assert first.confirmation_required is True
     assert first.result["status"] == "confirmation_required"
 
-    agent.approvals.approve_shell_command("echo", permission)
+    # "Remember" covers exactly the approved command line…
+    agent.approvals.approve_shell_command(["echo", "123"], permission)
     remembered = agent.call_tool("bash", {"command": "echo 123"})
     assert remembered.confirmation_required is False
     assert remembered.result["exit_code"] == 0
     assert remembered.result["stdout"].strip() == "123"
+    assert agent.call_tool("bash", {"command": "echo 456"}).confirmation_required is True
 
     compound = agent.call_tool("bash", {"command": "echo 123 && echo unsafe"})
     assert compound.confirmation_required is True
     assert compound.result["status"] == "confirmation_required"
 
-    # Approving `python3` must not cover an arbitrary binary that happens to
-    # share the basename.
-    agent.approvals.approve_shell_command(Path(sys.executable).name, permission)
+    # …or an explicit pattern; approving one python3 command never allows
+    # arbitrary python3 code.
+    name = Path(sys.executable).name
+    agent.approvals.approve_shell_command([name, "-c", "print(1)"], permission)
+    assert agent.call_tool("bash", {"command": f"{name} -c 'print(2)'"}).confirmation_required
+    agent.approvals.approve_shell_pattern(f"{name} -m json.tool *", permission)
+    assert not agent.approvals.is_shell_command_approved([name, "-c", "x"], permission)
+    assert agent.approvals.is_shell_command_approved([name, "-m", "json.tool", "a"], permission)
     pathed = agent.call_tool("bash", {"command": f"{sys.executable} -c 'print(1)'"})
     assert pathed.confirmation_required is True
+
+
+def test_legacy_program_approvals_only_cover_read_only_programs(tmp_path: Path) -> None:
+    agent = AgentCore.from_workspace(tmp_path)
+    permission = agent.tools.get("bash").permission
+    approvals = tmp_path / ".codeagents" / "approvals.json"
+    approvals.parent.mkdir(parents=True, exist_ok=True)
+    entry = {"permission": permission.value, "workspace": str(tmp_path.resolve()), "granted_at": 1}
+    approvals.write_text(
+        json.dumps({"version": 1, "shell_commands": {"python3": entry, "ls": entry}}),
+        encoding="utf-8",
+    )
+    # Old approvals keyed on argv[0]: `python3` no longer means "any python3".
+    assert agent.call_tool("bash", {"command": "python3 -c 'print(1)'"}).confirmation_required
+    assert not agent.call_tool("bash", {"command": "ls -la"}).confirmation_required
 
 
 def test_rm_removes_only_workspace_paths(tmp_path: Path) -> None:

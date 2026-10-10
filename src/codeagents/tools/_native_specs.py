@@ -164,7 +164,7 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name='web_search',
         kind='native',
-        permission=Permission('read_only'),
+        permission=Permission('network'),
         description='Web search. Returns {provider, results: [{title, url, snippet, published?}]} (snippets <= 300 chars; answer-style providers add a short `answer`). provider=auto uses the local SearXNG when it runs, then keyed providers (Brave, Ollama, Yandex, Tavily), then Jina, with retries and caching. For news, prices, releases and anything recent set time_range (day, week, month, year). Then web_fetch the 2-3 best URLs. For scientific papers use paper_search instead.\n\nExample: web_search {"query":"FastAPI dependency injection docs","limit":5}\nExample: web_search {"query":"новости робототехники","language":"ru","time_range":"week"}',
         params=(
             ParamSpec(
@@ -204,7 +204,7 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name='web_fetch',
         kind='native',
-        permission=Permission('read_only'),
+        permission=Permission('network'),
         description='Fetch a web page as markdown of its main content. Returns {title, markdown, truncated, links (<= 10), published?}; markdown is capped by max_chars (default 8000). Use for docs, GitHub pages, articles; follow links[].url to navigate. PDF URLs are routed through read_pdf (for papers prefer read_pdf with find). Example: web_fetch {"url": "https://docs.python.org/3/library/venv.html", "max_chars": 4000}',
         mcp_input_schema={
             'type': 'object',
@@ -234,7 +234,7 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name='paper_search',
         kind='native',
-        permission=Permission('read_only'),
+        permission=Permission('network'),
         description='Find scientific papers on arXiv + Semantic Scholar (merged, deduped). Returns compact results: title, authors, year, venue, citations, abstract (<= 600 chars), arxiv_id, pdf_url, url. Use sort="date" for recent work and year_from to filter by year. Then read a paper in pieces: read_pdf {"url": <arxiv_id or pdf_url>, "find": "Conclusion"}.\n\nExample: paper_search {"query":"dexterous manipulation","limit":5,"sort":"date","year_from":2025}\nExample: paper_search {"query":"diffusion policy tactile sensing","source":"arxiv"}',
         params=(
             ParamSpec(
@@ -275,7 +275,7 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         name='rm',
         kind='native',
         permission=Permission('shell_dangerous'),
-        description='Delete a file or directory inside the current workspace. The bash tool refuses any command containing rm — this is the only path to delete. Always requires user confirmation. Use recursive=true for dirs.\n\nExample: rm {"path":"old_file.py"}\nExample: rm {"path":"build_output","recursive":true}\nExample: rm {"path":"maybe_missing.tmp","force":true}',
+        description='Delete a file or directory inside the current workspace by moving it to the Trash (recoverable). The bash tool refuses any command containing rm — this is the only path to delete. Always requires user confirmation. Use recursive=true for dirs.\n\nExample: rm {"path":"old_file.py"}\nExample: rm {"path":"build_output","recursive":true}\nExample: rm {"path":"maybe_missing.tmp","force":true}',
         params=(
             ParamSpec(
                 name='path',
@@ -353,13 +353,19 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         name='bash',
         kind='native',
         permission=Permission('shell_dangerous'),
-        description='Run a bash command in the current directory and return exit_code, stdout, stderr and the resulting cwd. `cd` inside the command persists for later calls, like a terminal. Use it to build, run tests, run scripts, check syntax (node --check, python -m py_compile), git, etc. Foreground commands are killed at the timeout: start servers and watchers with background=true (returns a process id; manage it with the process tool). Commands containing `rm` are refused — use the rm tool. Example: bash {"command": "node --check game.js && ls -la"}\nExample: bash {"command": "python3 -m http.server 8000", "background": true}',
+        description='Run a bash command in the current directory and return exit_code, stdout, stderr and the resulting cwd. `cd` inside the command persists for later calls, like a terminal. Use it to build, run tests, run scripts, check syntax (node --check, python -m py_compile), git, etc. Foreground commands are killed at the timeout: start servers and watchers with background=true (returns a process id; manage it with the process tool). Commands containing `rm` are refused — use the rm tool. Runs in a sandbox: files can be written only in the workspace, temp dirs and package caches. Example: bash {"command": "node --check game.js && ls -la"}\nExample: bash {"command": "python3 -m http.server 8000", "background": true}',
         params=(
             ParamSpec(
                 name='command',
                 type='string',
                 description='Bash command line to execute.',
                 required=True,
+            ),
+            ParamSpec(
+                name='sandbox',
+                type='boolean',
+                description='Set false only after a run failed because of the sandbox and the write outside the workspace is needed; the user must approve it.',
+                required=False,
             ),
             ParamSpec(
                 name='timeout',

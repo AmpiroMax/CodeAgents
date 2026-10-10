@@ -1,3 +1,4 @@
+use crate::auth;
 use anyhow::{Context, Result};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
@@ -317,6 +318,8 @@ pub enum StreamEvent {
         name: String,
         arguments: String,
         remember_supported: bool,
+        /// A broader "remember" the server offers (`python3 -m pytest *`).
+        remember_pattern: Option<String>,
         warning: String,
     },
     ModelInfo {
@@ -423,6 +426,8 @@ pub enum AgentNdjsonEvent {
         #[serde(default)]
         remember_supported: bool,
         #[serde(default)]
+        remember_pattern: Option<String>,
+        #[serde(default)]
         warning: String,
     },
     #[serde(rename = "notice")]
@@ -506,12 +511,14 @@ impl From<AgentNdjsonEvent> for StreamEvent {
                 name,
                 arguments,
                 remember_supported,
+                remember_pattern,
                 warning,
             } => StreamEvent::ToolPending {
                 decision_id,
                 name,
                 arguments,
                 remember_supported,
+                remember_pattern: remember_pattern.filter(|p| !p.trim().is_empty()),
                 warning,
             },
             AgentNdjsonEvent::Notice { level, message } => StreamEvent::Notice { level, message },
@@ -645,11 +652,21 @@ impl ApiClient {
         self.get(&format!("/chats/{chat_id}"))
     }
 
-    pub fn confirm_tool(&self, decision_id: &str, approved: bool, remember: bool) -> Result<()> {
-        let _: Value = self.post(
-            "/chat/confirm",
-            &json!({ "decision_id": decision_id, "approved": approved, "remember": remember }),
-        )?;
+    /// `remember_pattern` (with `remember`) stores a pattern such as
+    /// `python3 -m pytest *` instead of the exact command.
+    pub fn confirm_tool(
+        &self,
+        decision_id: &str,
+        approved: bool,
+        remember: bool,
+        remember_pattern: Option<&str>,
+    ) -> Result<()> {
+        let mut body =
+            json!({ "decision_id": decision_id, "approved": approved, "remember": remember });
+        if let Some(pattern) = remember_pattern.filter(|_| remember) {
+            body["remember_pattern"] = json!(pattern);
+        }
+        let _: Value = self.post("/chat/confirm", &body)?;
         Ok(())
     }
 
@@ -697,10 +714,7 @@ impl ApiClient {
             workspace,
         };
         let url = format!("{}/chat/stream", self.base_url);
-        let response = self
-            .stream_client
-            .post(&url)
-            .json(&payload)
+        let response = auth::authorize(self.stream_client.post(&url).json(&payload))
             .send()
             .with_context(|| format!("cannot reach {url} — {BACKEND_HINT}"))?;
         Ok(NdjsonStream::new(check_status(response)?))
@@ -769,9 +783,7 @@ impl ApiClient {
     /// `run_end` (or a single `idle`).
     pub fn chat_events(&self, chat_id: &str, after: u64) -> Result<NdjsonStream> {
         let url = format!("{}{}", self.base_url, events_path(chat_id, after));
-        let response = self
-            .stream_client
-            .get(&url)
+        let response = auth::authorize(self.stream_client.get(&url))
             .send()
             .with_context(|| format!("cannot reach {url} — {BACKEND_HINT}"))?;
         Ok(NdjsonStream::new(check_status(response)?))
@@ -780,13 +792,14 @@ impl ApiClient {
     /// `POST /chats/{id}/cancel` — true if an active run was asked to stop.
     pub fn cancel_chat(&self, chat_id: &str) -> Result<bool> {
         let url = format!("{}/chats/{chat_id}/cancel", self.base_url);
-        let response = self
-            .client
-            .post(&url)
-            .json(&json!({}))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .with_context(|| format!("cannot reach {url} — {BACKEND_HINT}"))?;
+        let response = auth::authorize(
+            self.client
+                .post(&url)
+                .json(&json!({}))
+                .timeout(Duration::from_secs(5)),
+        )
+        .send()
+        .with_context(|| format!("cannot reach {url} — {BACKEND_HINT}"))?;
         let value: Value = decode_response(response)?;
         Ok(value
             .get("cancelled")
@@ -807,9 +820,7 @@ impl ApiClient {
         T: for<'de> Deserialize<'de>,
     {
         let url = format!("{}{}", self.base_url, path);
-        let response = self
-            .client
-            .get(&url)
+        let response = auth::authorize(self.client.get(&url))
             .send()
             .with_context(|| format!("cannot reach {url} — {BACKEND_HINT}"))?;
         decode_response(response)
@@ -821,10 +832,7 @@ impl ApiClient {
         B: Serialize + ?Sized,
     {
         let url = format!("{}{}", self.base_url, path);
-        let response = self
-            .client
-            .post(&url)
-            .json(body)
+        let response = auth::authorize(self.client.post(&url).json(body))
             .send()
             .with_context(|| format!("cannot reach {url} — {BACKEND_HINT}"))?;
         decode_response(response)
@@ -973,7 +981,14 @@ mod tests {
         assert_eq!(pending.seq, None);
         assert!(matches!(
             pending.event,
-            StreamEvent::ToolPending { ref decision_id, remember_supported: true, .. } if decision_id == "d1"
+            StreamEvent::ToolPending { ref decision_id, remember_supported: true, remember_pattern: None, .. } if decision_id == "d1"
+        ));
+        let with_pattern = parse(
+            r#"{"type":"tool_pending","decision_id":"d2","name":"bash","arguments":"{}","remember_supported":true,"remember_pattern":"npm run build *"}"#,
+        );
+        assert!(matches!(
+            with_pattern.event,
+            StreamEvent::ToolPending { remember_pattern: Some(ref p), .. } if p == "npm run build *"
         ));
         assert_eq!(
             parse(r#"{"type":"done","model":"m","stop_reason":"completed"}"#).event,

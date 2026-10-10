@@ -88,6 +88,8 @@ Start the service:
 Use `requests` from another script:
 
 ```python
+from pathlib import Path
+
 import requests
 
 payload = {
@@ -104,7 +106,12 @@ payload = {
     },
 }
 
-response = requests.post("http://127.0.0.1:8765/inference/chat", json=payload, timeout=120)
+# Every endpoint but /health needs the API token the server keeps here.
+token = (Path.home() / ".codeagents" / "api_token").read_text().strip()
+auth = {"Authorization": f"Bearer {token}"}
+response = requests.post(
+    "http://127.0.0.1:8765/inference/chat", json=payload, headers=auth, timeout=120
+)
 print(response.json())
 ```
 
@@ -114,6 +121,7 @@ Batch endpoint:
 requests.post(
     "http://127.0.0.1:8765/inference/batch",
     json={"requests": [payload]},
+    headers=auth,
     timeout=600,
 )
 ```

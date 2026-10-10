@@ -42,6 +42,7 @@ from codeagents.surfaces.http.persistence import (
     index_new_messages_async,
     persist_client_chat,
 )
+from codeagents.surfaces.http import auth as api_auth
 from codeagents.surfaces.http.edits_api import EditsApiMixin
 from codeagents.surfaces.http.models_api import ModelsApiMixin
 from codeagents.surfaces.http.preview import PREVIEW_PREFIX, PreviewApiMixin
@@ -152,6 +153,9 @@ class AgentRequestHandler(
     request_logger: ServiceRequestLogger
     allowed_cors_origins: frozenset[str] = frozenset()
     gui_static_dir: Path | None = None
+    # API token (see :mod:`.auth`); ``serve()`` sets it. None = not enforced
+    # (handler subclasses built by tests).
+    api_token: str | None = None
     # Sessions API v2. ``serve()`` sets both; handler subclasses built
     # elsewhere (tests) get lazily-created ones next to their chat store.
     project_store: ProjectStore | None = None
@@ -222,10 +226,23 @@ class AgentRequestHandler(
         ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         if ctype.startswith("text/") or ctype == "application/javascript":
             ctype = f"{ctype}; charset=utf-8"
+        # The same-origin GUI gets the API token with its HTML shell; only
+        # clients on this machine (LAN clients must bring the token).
+        token = type(self).api_token
+        hand_token = (
+            token is not None
+            and path.name == "index.html"
+            and api_auth.is_loopback_client(str(self.client_address[0]))
+        )
+        if hand_token:
+            data = api_auth.inject_meta(data, token)
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Content-Type-Options", "nosniff")
+        if hand_token:
+            self.send_header("Set-Cookie", api_auth.cookie_header(token))
+            self.send_header("Cache-Control", "no-store")
         # No clickjacking: only our own pages and the VS Code webview (the
         # extension's session panel iframes the GUI) may frame the GUI.
         self.send_header("Content-Security-Policy", GUI_FRAME_ANCESTORS)
@@ -245,7 +262,7 @@ class AgentRequestHandler(
             )
             self.send_header(
                 "Access-Control-Allow-Headers",
-                "Content-Type",
+                f"Content-Type, Authorization, {api_auth.HEADER}",
             )
             self.send_header("Access-Control-Max-Age", "86400")
         super().end_headers()
@@ -308,6 +325,35 @@ class AgentRequestHandler(
             if ctype in _SIMPLE_BODY_TYPES:
                 self._respond_error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "json_body_required")
                 return True
+        # Every endpoint but /health and the /ui/ shell needs the API token,
+        # including ones added later: this runs before any routing.
+        # GET /preview/<token>/... is exempt: the preview iframe cannot send
+        # headers, and its URL token (minted by the token-checked
+        # /chats/{id}/preview) is its own credential for one workspace.
+        token = type(self).api_token
+        if (
+            token is not None
+            and not api_auth.is_public_path(self.path)
+            and not (self.command == "GET" and self.path.startswith(PREVIEW_PREFIX))
+            and not api_auth.token_matches(
+                token, api_auth.presented_token(self.headers, self.path, self.command)
+            )
+        ):
+            self._send_json(
+                {
+                    "error": "unauthorized",
+                    "message": (
+                        "Missing or wrong API token. Send 'Authorization: Bearer <token>'; "
+                        f"the token is in {api_auth.token_path()}."
+                    ),
+                },
+                status=HTTPStatus.UNAUTHORIZED,
+            )
+            self._log_request(
+                self.command, {}, int(HTTPStatus.UNAUTHORIZED), self._req_started,
+                error="unauthorized",
+            )
+            return True
         return False
 
     def do_GET(self) -> None:
@@ -1201,7 +1247,13 @@ class AgentRequestHandler(
                 decision_id = _require_str(payload, "decision_id")
                 approved = bool(payload.get("approved", False))
                 remember = bool(payload.get("remember", False))
-                delivered = submit_confirmation(decision_id, approved, remember=remember)
+                pattern = payload.get("remember_pattern")
+                delivered = submit_confirmation(
+                    decision_id,
+                    approved,
+                    remember=remember,
+                    remember_pattern=pattern if isinstance(pattern, str) else None,
+                )
                 self._send_json({"delivered": delivered})
                 self._log_request("POST", payload, 200, started)
                 return
@@ -1554,7 +1606,7 @@ class AgentRequestHandler(
         self.request_logger.record(
             ServiceRequestLogEntry(
                 service="codeagents-api",
-                path=self.path,
+                path=api_auth.redact_token(self.path),
                 method=method,
                 payload=payload,
                 status=status,
@@ -1654,6 +1706,7 @@ def serve(
     Handler.plan_store = PlanStore.global_default()
     Handler.request_logger = ServiceRequestLogger()
     Handler.allowed_cors_origins = cors_origins_from_env()
+    Handler.api_token = api_auth.server_token()
     # Sessions API v2: projects.json sits next to the chat library; the run
     # manager owns background agent runs and is exposed to the agents'
     # inter-session tools through the process-global session host hook.
@@ -1714,6 +1767,18 @@ def serve(
             "LAN names or IPs clients use to CODEAGENTS_ALLOWED_HOSTS (comma-separated)."
         )
     print(f"Workspace: {agent.workspace.root}")
+    if Handler.api_token is None:
+        print(f"Warning: API token check is OFF ({api_auth.DISABLED_ENV}=1).")
+    else:
+        source = (
+            f"${api_auth.TOKEN_ENV}"
+            if os.environ.get(api_auth.TOKEN_ENV, "").strip()
+            else str(api_auth.token_path())
+        )
+        print(
+            f"API token: {source} (send 'Authorization: Bearer <token>'; "
+            "/health and /ui/ need none)"
+        )
     if gui_path is not None:
         print(f"Web UI: http://{host}:{port}/ui/")
 

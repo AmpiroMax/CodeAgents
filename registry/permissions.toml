@@ -4,11 +4,39 @@
 #
 # * allow_workspace_write: writes inside the workspace need user approval
 #   when this is false.
-# * allow_network: network tools need user approval when this is false.
-# * allow_shell_dangerous: rm/mv outside the workspace etc. need approval.
+# * allow_network: legacy switch for the network tools; false means at
+#   least "ask" whatever [network] policy says.
+# * allow_shell_dangerous: bash commands and rm need approval when this is
+#   false. Commands that delete or discard data (find -delete, git clean -f,
+#   shutil.rmtree in python -c, ...) always need approval.
 
 [permissions]
 default_mode = "propose"
 allow_workspace_write = false
-allow_network = false
+allow_network = true
 allow_shell_dangerous = false
+
+# Network tools: web_search, web_fetch, read_pdf of a URL, paper_search
+# (bash is not covered: it runs under [sandbox] below).
+[network]
+# "always" - run without asking (searching and reading public pages)
+# "ask"    - ask before each request; "remember" covers that host
+# "never"  - refuse; only hosts in allow_domains are reachable
+policy = "always"
+# Hosts (and their subdomains) that never prompt and stay reachable under
+# "never", e.g. ["arxiv.org", "wttr.in", "docs.python.org"].
+allow_domains = []
+# SSRF guard: refuse URLs that resolve to localhost, private, link-local or
+# cloud-metadata addresses, and non-http(s) schemes; re-checked on every
+# redirect. Turn off only if the agent must read servers on your LAN.
+block_private_addresses = true
+
+# Agent bash runs under macOS sandbox-exec: writes only in the workspace,
+# temp dirs and package caches (~/.cache, ~/.npm, ~/Library/Caches, ~/.cargo,
+# conda/pip caches); network stays open. A command the sandbox stopped says
+# so, and the agent can ask you to approve one unsandboxed run.
+# CODEAGENTS_BASH_SANDBOX=0 in the environment turns it off as well.
+[sandbox]
+bash = true
+# Extra writable directories (absolute or ~/...).
+extra_writable = []
