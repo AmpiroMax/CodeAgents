@@ -1,12 +1,83 @@
-# MCP servers exposed to the agent. Set ``enabled = true`` and adjust
-# ``command``/``args``/``env`` to wire a server. The bridge runs each as a
-# stdio subprocess via :mod:`codeagents.mcp.bridge`. Set the env var
-# ``CODEAGENTS_DISABLE_MCP=1`` to skip discovery entirely.
+# MCP servers exposed to the agent. The bridge (codeagents.surfaces.mcp.bridge)
+# starts each enabled server once per backend process and keeps the session
+# open, so state such as a Playwright browser survives between calls. Set the
+# env var ``CODEAGENTS_DISABLE_MCP=1`` to skip discovery entirely.
 #
-# Layout matches the legacy ``[mcp.<name>]`` tables that used to live in
-# ``config/tools.toml``; the rest of that file (native tool descriptions
-# and ``[permissions]``) moved into Python and ``registry/permissions.toml``
-# during the Stage-2 refactor.
+# Tools are named ``mcp__<server>__<tool>``. Keys per server:
+#   enabled          start the server with the backend (default false)
+#   command, args    a stdio server; uvx / npx are also found in ~/.local/bin
+#                    and /opt/homebrew/bin when the app's PATH lacks them
+#   url, headers     a remote (streamable HTTP) server instead of a command
+#   env, cwd         environment and working directory of a stdio server;
+#                    env and header values may use $VAR to keep secrets out
+#   permission       read_only | propose | workspace_write | network |
+#                    shell_safe | shell_dangerous; the mode's permission
+#                    filter and registry/permissions.toml still apply
+#   modes            agent modes that list the tools (default ["agent"]);
+#                    every tool adds its description to those modes' prompt
+#   timeout          seconds per tool call (default 120)
+#   startup_timeout  seconds to start the server and list its tools (default 30)
+
+# Current time and time-zone conversion (modelcontextprotocol/servers).
+# Enabled: uvx is installed on this machine. Two small tools.
+[mcp.time]
+enabled = true
+command = "uvx"
+args = ["mcp-server-time"]
+permission = "read_only"
+modes = ["agent", "ask", "plan", "research"]
+description = "Current time and time-zone conversion."
+startup_timeout = 60
+
+# Browser automation (Microsoft Playwright MCP): navigate, click, type,
+# read the accessibility snapshot. About 20 tools, so agent mode only.
+# The first start downloads the package and may need `npx playwright install`.
+[mcp.playwright]
+enabled = false
+command = "npx"
+args = ["-y", "@playwright/mcp@latest", "--headless"]
+permission = "network"
+modes = ["agent"]
+description = "Browser automation with Playwright."
+timeout = 180
+startup_timeout = 120
+
+# Fetch a URL as markdown (modelcontextprotocol/servers). web_fetch already
+# does this locally; enable only to compare.
+[mcp.fetch]
+enabled = false
+command = "uvx"
+args = ["mcp-server-fetch"]
+permission = "network"
+modes = ["agent"]
+description = "Fetch a URL and return it as markdown."
+startup_timeout = 60
+
+# Git read and write tools (modelcontextprotocol/servers): status, diff, log,
+# add, commit, branches. Tools take the repository path as an argument.
+[mcp.git]
+enabled = false
+command = "uvx"
+args = ["mcp-server-git"]
+permission = "workspace_write"
+modes = ["agent"]
+description = "Git repository tools."
+startup_timeout = 60
+
+# alphaXiv (remote): paper search, summaries, full text. Needs an alphaXiv
+# account: either run it through mcp-remote, which signs in through the
+# browser on first start (comment out url/headers, uncomment command/args),
+# or put a token in ALPHAXIV_TOKEN for the Authorization header.
+[mcp.alphaxiv]
+enabled = false
+url = "https://api.alphaxiv.org/mcp/v1"
+headers = { Authorization = "Bearer ${ALPHAXIV_TOKEN}" }
+# command = "npx"
+# args = ["-y", "mcp-remote", "https://api.alphaxiv.org/mcp/v1"]
+permission = "network"
+modes = ["research", "agent"]
+description = "alphaXiv: research papers."
+startup_timeout = 60
 
 [mcp.filesystem]
 enabled = false
