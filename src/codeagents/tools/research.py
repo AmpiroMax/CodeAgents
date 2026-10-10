@@ -30,6 +30,7 @@ from typing import Any, Callable
 from codeagents.core.permissions import Permission
 from codeagents.stores.research import ResearchReport, ResearchSection, ResearchStore
 from codeagents.tools import ParamSpec, ToolRegistry, ToolSpec
+from codeagents.tools.citations import cited_keys, replace_references
 from codeagents.core.workspace import Workspace
 
 # File names coding agents read as project instructions (casefolded).
@@ -341,7 +342,9 @@ def extract_facts(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     """Pull discrete claims out of fetched text and record them.
 
     Each fact is appended to ``notes.jsonl`` and (when ``report_id`` is
-    provided) attached to the named section for ``draft_section``.
+    provided) attached to the named section for ``draft_section``. When
+    ``source_url`` was opened in this chat, the facts' verbatim spans also
+    go to the evidence ledger under that source's ``S#`` key.
     """
     text = _require_str(args, "text")
     source_url = str(args.get("source_url", "")).strip()
@@ -406,11 +409,60 @@ def extract_facts(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         except FileNotFoundError:
             pass
 
-    return {"facts": facts, "count": len(facts)}
+    out: dict[str, Any] = {"facts": facts, "count": len(facts)}
+    if facts and source_url:
+        from codeagents.tools.evidence import EvidenceLedger
+
+        ledger = EvidenceLedger.for_workspace(workspace)
+        key = ledger.resolve(source_url)
+        if key:
+            for f in facts:
+                f["source"] = key
+                if f["span"]:
+                    ledger.add_note(key, quote=f["span"], claim=f["claim"], via="extract_facts")
+            out["source"] = key
+        else:
+            out["warning"] = (
+                "source_url was not opened in this chat (read_pdf/web_fetch), so these facts are "
+                "not in the evidence ledger and cannot be cited"
+            )
+    return out
+
+
+def _ledger_facts(workspace: Workspace, section: ResearchSection, budget: int = 6000) -> list[str]:
+    """Ledger notes most relevant to ``section`` as ``- [S#] (where) "quote" - claim``."""
+    from codeagents.tools.evidence import EvidenceLedger
+
+    rows = [r for r in EvidenceLedger.for_workspace(workspace).notes() if r.get("verified") is not False]
+    if not rows:
+        return []
+    terms = set(re.findall(r"\w{4,}", " ".join([section.title, *section.questions]).lower()))
+    spans = {str(f.get("span") or "") for f in section.facts}
+
+    def score(row: dict[str, Any]) -> int:
+        text = f"{row.get('verbatim_quote', '')} {row.get('claim', '')}".lower()
+        return sum(1 for t in terms if t in text) + (5 if row.get("verbatim_quote") in spans else 0)
+
+    lines: list[str] = []
+    used = 0
+    for row in sorted(rows, key=score, reverse=True):
+        where = f" ({row['section_or_page']})" if row.get("section_or_page") else ""
+        claim = f" - {row['claim']}" if row.get("claim") else ""
+        line = f"- [{row.get('source_id')}]{where} \"{row.get('verbatim_quote', '')}\"{claim}"
+        if used + len(line) > budget:
+            break
+        lines.append(line)
+        used += len(line)
+    return lines
 
 
 def draft_section(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    """Render section markdown using collected facts and citation indices."""
+    """Render section markdown from the evidence ledger (``[S#]`` citations).
+
+    The facts come from the chat's ledger notes (verbatim quotes), not from
+    raw PDF text, so context elision cannot change them. Without ledger
+    notes, the section's ``extract_facts`` claims are used with ``[n]`` tags.
+    """
     chat_id = _require_chat_id(workspace)
     report_id = _require_str(args, "report_id")
     section_idx = int(args.get("section_idx", -1))
@@ -420,26 +472,28 @@ def draft_section(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         return {"error": f"section_idx out of range (0..{len(rep.outline) - 1})"}
     section = rep.outline[section_idx]
 
-    # Build a stable [n] citation map across the report (URL -> index).
-    url_to_idx: dict[str, int] = {}
-    for i, src in enumerate(rep.sources, start=1):
-        url = str(src.get("url", ""))
-        if url:
-            url_to_idx[url] = i
-
-    facts_lines = []
-    for f in section.facts:
-        url = str(f.get("source_url", ""))
-        idx = url_to_idx.get(url)
-        cite = f"[{idx}]" if idx else "[?]"
-        facts_lines.append(f"- {f.get('claim', '').strip()} {cite}")
+    facts_lines = _ledger_facts(workspace, section)
+    example_tag = "[S1]"
+    if not facts_lines:
+        # Legacy path: a stable [n] citation map across the report (URL -> index).
+        url_to_idx: dict[str, int] = {}
+        for i, src in enumerate(rep.sources, start=1):
+            url = str(src.get("url", ""))
+            if url:
+                url_to_idx[url] = i
+        for f in section.facts:
+            idx = url_to_idx.get(str(f.get("source_url", "")))
+            cite = f"[{idx}]" if idx else "[?]"
+            facts_lines.append(f"- {f.get('claim', '').strip()} {cite}")
+        example_tag = "[1]"
     facts_block = "\n".join(facts_lines) if facts_lines else "(no facts gathered)"
 
     prompt = (
         "Write a SECTION of a research report in markdown. Section title and "
         "guiding questions are given. Each factual statement MUST be followed "
-        "by its citation tag exactly as listed (e.g. [1]). Do NOT invent new "
-        "facts. Do NOT include a heading - just paragraphs. Output markdown only.\n\n"
+        f"by its citation tag exactly as listed (e.g. {example_tag}). Do NOT invent new "
+        "facts, names or numbers: use numbers only as they appear in the facts. "
+        "Do NOT include a heading - just paragraphs. Output markdown only.\n\n"
         f"Section title: {section.title}\n"
         f"Guiding questions:\n- " + "\n- ".join(section.questions or ["(none)"]) + "\n\n"
         f"Facts (use exactly these and their citations):\n{facts_block}"
@@ -501,7 +555,16 @@ def assemble_report(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any
     except Exception:
         pass
 
-    if rep.sources:
+    body = "\n".join(parts)
+    keys = cited_keys(body)
+    if keys:
+        # References come from API metadata via the ledger, never from the model.
+        from codeagents.tools.evidence import EvidenceLedger, ensure_metadata, render_bibliography
+
+        ledger = EvidenceLedger.for_workspace(workspace)
+        sources = ensure_metadata(workspace, ledger, keys)
+        parts.append(render_bibliography(sources, [k for k in keys if k in sources]))
+    elif rep.sources:
         parts.append("## Sources\n")
         for i, src in enumerate(rep.sources, start=1):
             url = str(src.get("url", ""))
@@ -557,13 +620,33 @@ def save_report(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
             return {"error": "report has no markdown yet - call assemble_report first"}
     if path.exists() and not bool(args.get("overwrite", False)):
         return {"error": f"{rel} already exists; pass overwrite=true to replace it"}
+    extra: dict[str, Any] = {}
+    keys = cited_keys(content)
+    if keys:
+        # [S#] citations: the References section is rendered from API
+        # metadata of the opened sources, replacing whatever the model wrote.
+        from codeagents.tools.evidence import EvidenceLedger, ensure_metadata, render_bibliography
+
+        ledger = EvidenceLedger.for_workspace(workspace)
+        sources = ensure_metadata(workspace, ledger, keys)
+        known = [k for k in keys if k in sources]
+        if known:
+            content = replace_references(content, render_bibliography(sources, known))
+        extra["references"] = len(known)
+        unknown = [k for k in keys if k not in sources]
+        if unknown:
+            extra["unknown_keys"] = unknown
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
-    return {
+    out = {
         "status": "saved",
         "path": workspace.display_path(path),
         "bytes": len(content.encode("utf-8")),
+        **extra,
     }
+    if keys:
+        out["next"] = f'verify_citations {{"path": "{out["path"]}"}} and fix every error'
+    return out
 
 
 # ── Registration ─────────────────────────────────────────────────────
@@ -655,7 +738,8 @@ def register_research_tools(registry: ToolRegistry, workspace: Workspace) -> Non
             permission=Permission.READ_ONLY,
             description=(
                 "Extract atomic claims from a passage and append them to the "
-                "report. Params: text (required), source_url, report_id, section_idx."
+                "report (and to the evidence ledger when source_url was opened). "
+                "Params: text (required), source_url, report_id, section_idx."
             ),
             params=(
                 ParamSpec(name="text", description="Source passage", required=True),
@@ -672,8 +756,8 @@ def register_research_tools(registry: ToolRegistry, workspace: Workspace) -> Non
             kind="native",
             permission=Permission.READ_ONLY,
             description=(
-                "Write the markdown body of a section using its collected facts "
-                "with [n] citations. Params: report_id, section_idx."
+                "Write the markdown body of a section from the noted evidence "
+                "(read_notes) with [S#] citations. Params: report_id, section_idx."
             ),
             params=(
                 ParamSpec(name="report_id", description="Report id", required=True),
@@ -703,7 +787,8 @@ def register_research_tools(registry: ToolRegistry, workspace: Workspace) -> Non
             description=(
                 "Save a markdown report to a .md file in the workspace (no overwrite unless "
                 "overwrite=true). Pass content=<full markdown>, or report_id after "
-                "assemble_report.\n\n"
+                "assemble_report. When the report cites [S#] keys, its References section "
+                "is generated from paper metadata (do not write one yourself).\n\n"
                 'Example: save_report {"path": "reports/dexterous-manipulation.md", '
                 '"content": "# Dexterous manipulation: recent papers\\n..."}'
             ),

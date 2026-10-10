@@ -76,6 +76,10 @@ def register_all_native_tools(registry: ToolRegistry, workspace, *, lsp=None) ->
         register_kg_tools(registry, workspace)
     except Exception:  # pragma: no cover - optional dep failure path
         pass
+    # Keep last: it wraps web_fetch to record opened sources (provenance).
+    from codeagents.tools.evidence import register_evidence_tools
+
+    register_evidence_tools(registry, workspace)
 
 
 def build_native_registry(workspace, *, lsp=None) -> ToolRegistry:
