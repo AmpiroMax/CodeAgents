@@ -189,6 +189,15 @@ def test_game_that_hangs_on_input_is_broken(tmp_path: Path) -> None:
     assert not grade.passed and "page hung" in grade.summary and grade.score == 0.0
 
 
+def test_game_that_runs_but_lacks_features_fails_with_its_score(tmp_path: Path) -> None:
+    art = _game(tmp_path, "tetris_qwen")
+    js = art.workspace / "tetris.js"
+    js.write_text("// a falling square\nconst x = 1;\n")
+    grade = grade_run(art, _context("tetris_qwen"))
+    assert not grade.passed and grade.summary.startswith("features ")
+    assert 0 < grade.score < 0.5
+
+
 def test_unavailable_browser_is_a_grader_error_not_a_failure(tmp_path: Path) -> None:
     context = GradeContext(browser_check=lambda index, out: {"unavailable": "node not found"})
     grade = grade_run(_game(tmp_path, "pacman_qwen"), context)

@@ -231,6 +231,13 @@ def test_subprocess_executor_kills_a_hung_child(monkeypatch, tmp_path: Path) -> 
     assert run.stop_reason == "killed" and run.error.startswith("killed after the time limit")
 
 
+def test_agent_environment_bypasses_the_proxy_for_the_local_runtime() -> None:
+    env = nightly.agent_environment({"NO_PROXY": "example.com,localhost", "HTTPS_PROXY": "http://proxy:3128"})
+    assert env["NO_PROXY"] == "example.com,localhost,127.0.0.1"
+    assert env["no_proxy"] == "localhost,127.0.0.1"
+    assert env["CODEAGENTS_DISABLE_MCP"] == "1"
+
+
 def test_sandbox_profile_only_allows_the_night_dir_and_caches(tmp_path: Path) -> None:
     text = nightly.sandbox_profile(tmp_path).read_text()
     assert "(deny file-write*)" in text and f'(subpath "{tmp_path.resolve()}")' in text

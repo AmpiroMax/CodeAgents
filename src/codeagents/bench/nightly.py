@@ -39,7 +39,7 @@ import traceback
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, MutableMapping
 
 from codeagents.bench import power
 from codeagents.bench.agent_run import AttemptRun, ollama_stop, run_agent, slug
@@ -209,6 +209,17 @@ def sandbox_profile(night_dir: Path) -> Path:
 # ── Executors: where an attempt's agent loop runs ─────────────────────
 
 
+def agent_environment(env: MutableMapping[str, str]) -> MutableMapping[str, str]:
+    """Process environment for agent runs (as in scripts/agent_bench.py): no
+    MCP servers, and the local runtime never goes through HTTP(S)_PROXY."""
+    env.setdefault("CODEAGENTS_DISABLE_MCP", "1")
+    for key in ("NO_PROXY", "no_proxy"):
+        hosts = [h for h in env.get(key, "").split(",") if h]
+        env[key] = ",".join(hosts + [h for h in ("localhost", "127.0.0.1") if h not in hosts])
+    return env
+
+
+
 class InProcessExecutor:
     """Run the agent loop in this process (tests, ``--in-process``)."""
 
@@ -257,16 +268,13 @@ class SubprocessExecutor:
 
         src = str(Path(codeagents.__file__).resolve().parents[1])
         state = self.night_dir / ".state"
-        env = dict(os.environ)
+        env = dict(agent_environment(dict(os.environ)))
         env["PYTHONPATH"] = os.pathsep.join(filter(None, [src, env.get("PYTHONPATH", "")]))
         env["PYTHONDONTWRITEBYTECODE"] = "1"
-        env["CODEAGENTS_DISABLE_MCP"] = "1"
         env["CODEAGENTS_CHATS_DIR"] = str(state / "chats")
         env["CODEAGENTS_PLANS_DIR"] = str(state / "plans")
         # `python -m pytest` in the agent's shell should find the venv's pytest.
         env["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), env.get("PATH", "")])
-        for key in ("NO_PROXY", "no_proxy"):
-            env[key] = ",".join(filter(None, [env.get(key, ""), "localhost", "127.0.0.1"]))
         if self.sandbox_profile is not None:
             # Lets tools that start Chrome (which cannot run under
             # sandbox-exec) know to skip it, as in scripts/agent_bench.py.
@@ -800,7 +808,10 @@ def run_from_args(args: argparse.Namespace) -> int:
         for task in load_tasks(args.tasks_dir or TASKS_DIR):
             print(f"{task.id:24} {task.mode:8} {task.grader_kind:9} {task.max_minutes:>4g} min  {task.title}")
         return 0
-    return run_nightly(options_from_args(args)).exit_code
+    options = options_from_args(args)
+    if not options.isolate:
+        agent_environment(os.environ)
+    return run_nightly(options).exit_code
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -373,9 +373,7 @@ def grade_game(art: RunArtifacts, context: GradeContext) -> Grade:
     if ratio < min_features:
         problems.append(f"features {sum(features.values())}/{len(features)}")
     passed = not problems
-    summary = "plays" if passed else "; ".join(problems)
-    if passed or not broken:
-        summary += f" (features {sum(features.values())}/{len(features)})"
+    summary = f"plays (features {sum(features.values())}/{len(features)})" if passed else "; ".join(problems)
     return Grade(passed, 0.0 if broken else ratio, summary, details)
 
 
