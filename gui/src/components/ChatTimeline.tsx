@@ -15,6 +15,7 @@ import { StatusIcon } from "../design-system/primitives";
 import { formatDuration } from "../lib/audio";
 import { parseFileRef, type FileRef } from "../lib/embed";
 import { summarizeToolArgs, type AudioRef, type TimelineItem } from "../lib/timeline";
+import { EditReviewControls } from "./EditReviewControls";
 import { IconWave } from "./Icons";
 
 const STICK_THRESHOLD_PX = 80;
@@ -481,13 +482,13 @@ function DiffCard({ diff }: { diff: NonNullable<Extract<TimelineItem, { kind: "t
   return (
     <div className="diff-card">
       <div className="diff-header">
-        <span>diff</span>
+        <span>{diff.path ? `diff · ${diff.path}` : "diff"}</span>
         <span>
           +{diff.added} -{diff.removed}
         </span>
       </div>
       <pre>
-        {diff.preview.map((line) => (
+        {diff.preview.map((line, i) => (
           <div
             className={
               line.startsWith("+")
@@ -496,12 +497,13 @@ function DiffCard({ diff }: { diff: NonNullable<Extract<TimelineItem, { kind: "t
                   ? "diff-del"
                   : "diff-meta"
             }
-            key={line}
+            key={i}
           >
             {line}
           </div>
         ))}
       </pre>
+      <EditReviewControls editId={diff.editId} />
     </div>
   );
 }

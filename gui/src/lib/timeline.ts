@@ -57,6 +57,10 @@ export type DiffSummary = {
   added: number;
   removed: number;
   preview: string[];
+  /** ``pending_edit_id`` of an ``edit_file`` result: the card can be accepted/rejected. */
+  editId?: string;
+  /** The edited file (workspace-relative), when the tool reported it. */
+  path?: string;
 };
 
 function finiteOrNull(value: unknown): number | null {
@@ -233,10 +237,12 @@ export function wireMessagesToTimeline(
       if (slot !== undefined) {
         const tool = items[slot];
         if (tool && tool.kind === "tool") {
+          const diff = extractDiffSummary(tool.name, text);
           items[slot] = {
             ...tool,
             output: text,
             status: looksLikeToolError(text) ? "error" : "done",
+            ...(diff ? { diff } : {}),
           };
         }
         if (matchedKey) pendingToolIndex.delete(matchedKey);
@@ -650,17 +656,63 @@ export function summarizeToolArgs(name: string, args: string): string {
   return name;
 }
 
+/** A JSON string literal's body (possibly cut off by truncation) → text. */
+function decodeJsonStringBody(body: string): string {
+  // Drop a dangling escape left by a cut, e.g. ``…\`` or ``…\u12``.
+  const safe = body.replace(/\\(u[0-9a-fA-F]{0,3})?$/, "");
+  try {
+    return JSON.parse(`"${safe}"`) as string;
+  } catch {
+    return safe.replace(/\\n/g, "\n").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
+  }
+}
+
+/**
+ * ``edit_file`` results are JSON (``{"status", "path", "pending_edit_id",
+ * "diff", …}``), so the diff's newlines are escaped. Read the fields out —
+ * also from a result truncated in the middle (then not valid JSON).
+ */
+export function toolJsonDiff(
+  output: string,
+): { diff: string; editId?: string; path?: string } | null {
+  const text = output.trimStart();
+  if (!text.startsWith("{") || !text.includes('"diff"')) return null;
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    if (parsed && typeof parsed === "object" && typeof parsed.diff === "string") {
+      return {
+        diff: parsed.diff,
+        ...(typeof parsed.pending_edit_id === "string" ? { editId: parsed.pending_edit_id } : {}),
+        ...(typeof parsed.path === "string" ? { path: parsed.path } : {}),
+      };
+    }
+    return null;
+  } catch {
+    const diff = /"diff":\s*"((?:[^"\\]|\\.)*)/.exec(text);
+    if (!diff) return null;
+    const id = /"pending_edit_id":\s*"([0-9a-f]{8,32})"/.exec(text);
+    const path = /"path":\s*"((?:[^"\\]|\\.)*)"/.exec(text);
+    return {
+      diff: decodeJsonStringBody(diff[1] ?? ""),
+      ...(id ? { editId: id[1] } : {}),
+      ...(path ? { path: decodeJsonStringBody(path[1] ?? "") } : {}),
+    };
+  }
+}
+
 export function extractDiffSummary(name: string, output: string): DiffSummary | undefined {
-  const lower = `${name} ${output.slice(0, 200)}`.toLowerCase();
+  const fromJson = toolJsonDiff(output);
+  const text = fromJson ? fromJson.diff : output;
+  const lower = `${name} ${text.slice(0, 200)}`.toLowerCase();
   if (
     !lower.includes("diff") &&
     !lower.includes("patch") &&
     !lower.includes("edit") &&
-    !/^\s*(---|\+\+\+|@@)/m.test(output)
+    !/^\s*(---|\+\+\+|@@)/m.test(text)
   ) {
     return undefined;
   }
-  const lines = output.split(/\r?\n/);
+  const lines = text.split(/\r?\n/);
   const diffLines = lines.filter((line) => /^(---|\+\+\+|@@|[-+][^-+])/.test(line));
   if (diffLines.length === 0) {
     return undefined;
@@ -670,5 +722,7 @@ export function extractDiffSummary(name: string, output: string): DiffSummary | 
     added: diffLines.filter((line) => line.startsWith("+") && !line.startsWith("+++")).length,
     removed: diffLines.filter((line) => line.startsWith("-") && !line.startsWith("---")).length,
     preview: diffLines.slice(0, 80),
+    ...(fromJson?.editId ? { editId: fromJson.editId } : {}),
+    ...(fromJson?.path ? { path: fromJson.path } : {}),
   };
 }
