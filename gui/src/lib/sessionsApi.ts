@@ -7,7 +7,7 @@
  * interface so the in-memory mock (``sessionsMock.ts``) can stand in for
  * tests and for ``npm run dev`` without a backend.
  */
-import { confirmTool as confirmToolHttp, type WireChat } from "./api";
+import { confirmTool as confirmToolHttp, uploadBase64, type WireChat } from "./api";
 import type { Attachment, AudioModelsResult } from "./audio";
 import {
   normalizeAudioModels,
@@ -88,6 +88,12 @@ export class ApiError extends Error {
   }
 }
 
+/** ``404`` from a chat endpoint: the chat no longer exists (deleted, maybe
+ *  from another window — ``DELETE /chats/{id}`` is not broadcast). */
+export function isChatNotFound(e: unknown): boolean {
+  return e instanceof ApiError && e.status === 404;
+}
+
 export function normalizeAttachment(raw: unknown): Attachment | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
@@ -129,6 +135,11 @@ export interface SessionsApi {
   events(chatId: string, after: number, signal: AbortSignal): AsyncIterable<RunEvent>;
   /** Yields one ``ping`` as soon as the stream is open, then server events. */
   sessionsStream(signal: AbortSignal): AsyncIterable<SessionsEvent>;
+
+  /** Save a file into the chat's project for the agent to read (legacy
+   *  ``POST /chat/upload`` + ``chat_id``); returns the path relative to the
+   *  project root. The chat must exist. */
+  uploadFile(chatId: string, filename: string, contentBase64: string): Promise<string>;
 
   // ── audio + model catalog (docs/api-sessions-v2.md → Attachments and audio)
   /** Store a recording for the chat's next message. Throws ``ApiError``. */
@@ -261,6 +272,10 @@ async function json<T>(r: Response): Promise<T> {
 /** Like ``json`` but failures keep the status and error code. */
 async function jsonOrApiError<T>(r: Response): Promise<T> {
   if (r.ok) return (await r.json()) as T;
+  throw await apiErrorOf(r);
+}
+
+async function apiErrorOf(r: Response): Promise<ApiError> {
   const text = await r.text().catch(() => "");
   let code = "";
   let message = "";
@@ -271,7 +286,7 @@ async function jsonOrApiError<T>(r: Response): Promise<T> {
   } catch {
     message = text;
   }
-  throw new ApiError(r.status, code, message || code || `HTTP ${r.status}`);
+  return new ApiError(r.status, code, message || code || `HTTP ${r.status}`);
 }
 
 const JSON_HEADERS = { "Content-Type": "application/json" };
@@ -336,7 +351,8 @@ export function createHttpSessionsApi(base: string): SessionsApi {
       return s;
     },
     async loadChat(chatId) {
-      const j = await json<{ chat: WireChat }>(await fetch(`${b}/chats/${enc(chatId)}`));
+      // ApiError keeps the status: a 404 means the chat was deleted elsewhere.
+      const j = await jsonOrApiError<{ chat: WireChat }>(await fetch(`${b}/chats/${enc(chatId)}`));
       return j.chat;
     },
     async renameChat(chatId, title) {
@@ -381,7 +397,7 @@ export function createHttpSessionsApi(base: string): SessionsApi {
       const r = await fetch(`${b}/chats/${enc(chatId)}/events?after=${Math.max(0, after)}`, {
         signal,
       });
-      if (!r.ok) throw new Error(await errorText(r));
+      if (!r.ok) throw await apiErrorOf(r);
       for await (const row of readNdjsonStream(r.body)) {
         yield row as RunEvent;
       }
@@ -396,6 +412,9 @@ export function createHttpSessionsApi(base: string): SessionsApi {
         const ev = parseSessionsEvent(row);
         if (ev) yield ev;
       }
+    },
+    uploadFile(chatId, filename, contentBase64) {
+      return uploadBase64(b, filename, contentBase64, chatId);
     },
     async uploadAttachment(chatId, body) {
       const r = await fetch(`${b}/chats/${enc(chatId)}/attachments`, {

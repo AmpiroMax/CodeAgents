@@ -122,6 +122,15 @@ export class RunStore {
     this.emit();
   }
 
+  /** Drop the stream cursor: the next connect (``after=0``) asks for the
+   *  current or most recent run instead of resuming where we were. */
+  resetCursor(chatId: string): void {
+    const run = this.runs.get(chatId);
+    if (!run || run.lastSeq === 0) return;
+    this.runs.set(chatId, { ...run, lastSeq: 0 });
+    this.emit();
+  }
+
   /** Optimistically close the permission prompt after the user answered. */
   resolvePending(chatId: string, decisionId: string, approved: boolean): void {
     const run = this.runs.get(chatId);

@@ -131,7 +131,7 @@ OpenCode's desktop package is the model for a future replacement:
 | DELETE | `/chats/{id}` | remove chat from disk |
 | POST | `/chats/{id}/title` | model-generated 3-5 word title (auto-naming) |
 | POST | `/chat/stream` | NDJSON agent turn (`chat`, `task`, `workspace`, optional `mode`) — empty `workspace` defaults to `$HOME` |
-| POST | `/chat/upload` | base64 file → `.codeagents/uploads/` |
+| POST | `/chat/upload` | base64 file → `<project root>/.codeagents/uploads/`; sent with `chat_id` once the chat exists, so the file lands in the chat's project (not the server's pinned workspace) |
 | POST | `/chat/confirm` | approve/deny pending tool (`decision_id`) |
 | POST | `/chats/{id}/attachments` | upload a recording (voice message / audio file) |
 | GET | `/chats/{id}/attachments/{aid}` | play it back (`?format=wav` fallback) |

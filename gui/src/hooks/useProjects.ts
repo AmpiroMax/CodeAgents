@@ -5,6 +5,7 @@ import {
   NO_PROJECT,
   applySessionsEvent,
   findChat,
+  removeChat,
   type ApplyResult,
   type ProjectsData,
 } from "../lib/sidebar";
@@ -14,7 +15,8 @@ export type UseProjects = {
   loaded: boolean;
   error: string | null;
   refresh: () => Promise<void>;
-  refreshGroup: (groupKey: string) => Promise<void>;
+  /** Re-list one group; resolves to its fresh list (null if that failed). */
+  refreshGroup: (groupKey: string) => Promise<SessionSummary[] | null>;
   /** Fold a ``/sessions/stream`` event in; returns what changed. */
   applyEvent: (ev: SessionsEvent) => ApplyResult | null;
   createProject: (root: string, name?: string) => Promise<Project>;
@@ -26,6 +28,8 @@ export type UseProjects = {
   ) => Promise<SessionSummary>;
   renameChat: (chatId: string, title: string) => Promise<void>;
   deleteChat: (chatId: string) => Promise<void>;
+  /** Forget a chat locally (the server said it no longer exists). */
+  dropChat: (chatId: string) => void;
   /** Local patch (e.g. a title we just generated). */
   patchChat: (chatId: string, patch: Partial<SessionSummary>) => void;
 };
@@ -77,7 +81,7 @@ export function useProjects(api: SessionsApi): UseProjects {
     async (groupKey: string) => {
       if (groupKey !== NO_PROJECT && !dataRef.current.projects.some((p) => p.id === groupKey)) {
         await refresh();
-        return;
+        return dataRef.current.chats[groupKey] ?? null;
       }
       try {
         const list =
@@ -86,8 +90,10 @@ export function useProjects(api: SessionsApi): UseProjects {
             : await api.listProjectChats(groupKey);
         const cur = dataRef.current;
         commit({ ...cur, chats: { ...cur.chats, [groupKey]: list } });
+        return list;
       } catch {
         // keep the stale list; the next refresh will fix it
+        return null;
       }
     },
     [api, commit, refresh],
@@ -172,15 +178,21 @@ export function useProjects(api: SessionsApi): UseProjects {
     [api, patchChat],
   );
 
+  const dropChat = useCallback(
+    (chatId: string) => {
+      const cur = dataRef.current;
+      const next = removeChat(cur, chatId);
+      if (next !== cur) commit(next);
+    },
+    [commit],
+  );
+
   const deleteChat = useCallback(
     async (chatId: string) => {
       await api.deleteChat(chatId);
-      const cur = dataRef.current;
-      const chats: Record<string, SessionSummary[]> = {};
-      for (const [k, list] of Object.entries(cur.chats)) chats[k] = list.filter((c) => c.id !== chatId);
-      commit({ ...cur, chats });
+      dropChat(chatId);
     },
-    [api, commit],
+    [api, dropChat],
   );
 
   return {
@@ -196,6 +208,7 @@ export function useProjects(api: SessionsApi): UseProjects {
     createChat,
     renameChat,
     deleteChat,
+    dropChat,
     patchChat,
   };
 }

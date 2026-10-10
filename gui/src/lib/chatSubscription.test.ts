@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
+import type { WireChat } from "./api";
 import { followChat } from "./chatSubscription";
+import { isRunActive, pendingToolOf } from "./runState";
 import { RunStore } from "./runStore";
+import type { RunEvent } from "./sessionsApi";
 import { MockSessionsApi } from "./sessionsMock";
 
 /** Let pending promise chains (async generators, awaits) settle. */
@@ -190,6 +193,162 @@ describe("followChat", () => {
     expect(run.userText).toBe("q");
     expect(run.items.find((i) => i.kind === "tool")).toMatchObject({ status: "pending", decisionId: "d9" });
     ctrl.abort();
+  });
+});
+
+describe("followChat — empty streams (repro r3)", () => {
+  /** A tab that saw run 1 up to seq 3, then slept through its end. */
+  function staleStore(): RunStore {
+    const store = new RunStore((fn) => fn());
+    store.applyEvent("c", { seq: 1, run_id: "r1", type: "run_start", user_text: "x" });
+    store.applyEvent("c", { seq: 3, run_id: "r1", type: "delta", content: "y" });
+    return store;
+  }
+
+  it("stops reconnecting after 3 empty 200s, settles the run and reloads the chat", async () => {
+    const store = staleStore();
+    let connects = 0;
+    let loads = 0;
+    const api = {
+      // The server answers after=3 (run 1's events were trimmed) with an
+      // empty 200: no run_end, no idle.
+      async *events(): AsyncGenerator<RunEvent> {
+        connects += 1;
+      },
+      async loadChat(): Promise<WireChat> {
+        loads += 1;
+        return { id: "c", messages: [], meta: {} };
+      },
+    };
+    const settled: string[] = [];
+    const result = await followChat({
+      api,
+      store,
+      chatId: "c",
+      signal: new AbortController().signal,
+      sleep: noSleep,
+      maxAttempts: 50,
+      onSettled: (id) => settled.push(id),
+    });
+    expect(result).toBe("settled");
+    expect(connects).toBe(3);
+    expect(loads).toBe(1);
+    expect(settled).toEqual(["c"]);
+    expect(isRunActive(store.getRun("c"))).toBe(false); // Send is enabled again
+    expect(store.getChat("c")).not.toBeNull();
+    // The next connect asks for the current run instead of the dead cursor.
+    expect(store.lastSeq("c")).toBe(0);
+  });
+
+  it("only counts consecutive empty streams; failed connects don't count", async () => {
+    const store = staleStore();
+    const script: Array<"empty" | "fail" | RunEvent[]> = [
+      "empty",
+      "empty",
+      [{ seq: 4, run_id: "r1", type: "delta", content: "z" }],
+      "empty",
+      "fail",
+      "fail",
+      "empty",
+      [{ seq: 5, run_id: "r1", type: "run_end", status: "completed" }],
+    ];
+    let connects = 0;
+    const api = {
+      async *events(): AsyncGenerator<RunEvent> {
+        const step = script[connects] ?? "empty";
+        connects += 1;
+        if (step === "fail") throw new Error("connection refused");
+        if (step === "empty") return;
+        yield* step;
+      },
+      async loadChat(): Promise<WireChat> {
+        return { id: "c", messages: [], meta: {} };
+      },
+    };
+    const result = await followChat({
+      api,
+      store,
+      chatId: "c",
+      signal: new AbortController().signal,
+      sleep: noSleep,
+    });
+    expect(result).toBe("settled");
+    expect(connects).toBe(script.length); // reached run_end, never gave up early
+    expect(store.getRun("c").endStatus).toBe("completed");
+  });
+});
+
+describe("followChat — server restart", () => {
+  it("shows the next run in an already-open chat after the server restarted (repro r4)", async () => {
+    const { api, store, chatA } = await setup();
+    api.startRun(chatA, "first");
+    for (let i = 0; i < 10; i += 1) api.emit(chatA, { type: "delta", content: "x" });
+    api.endRun(chatA, "completed", "done");
+    expect(await followChat({ api, store, chatId: chatA, signal: new AbortController().signal, sleep: noSleep })).toBe(
+      "settled",
+    );
+    expect(store.lastSeq(chatA)).toBe(12);
+
+    api.restart();
+    api.startRun(chatA, "please run tests");
+    api.emit(chatA, { type: "delta", content: "Running tests" });
+    api.emit(chatA, { type: "tool_pending", name: "bash", arguments: "{}", decision_id: "d1" });
+    const ctrl = new AbortController();
+    void followChat({ api, store, chatId: chatA, signal: ctrl.signal, sleep: noSleep });
+    await flush();
+    const run = store.getRun(chatA);
+    expect(api.connectLog.at(-1)?.after).toBe(12); // stale cursor → server replays from run_start
+    expect(run.userText).toBe("please run tests");
+    expect(isRunActive(run)).toBe(true);
+    expect(pendingToolOf(run)?.decision_id).toBe("d1");
+    expect(store.lastSeq(chatA)).toBe(3);
+    ctrl.abort();
+  });
+
+  it("rewinds the cursor on the restarted server's idle, so the next run isn't dropped", async () => {
+    const { api, store, chatA } = await setup();
+    api.startRun(chatA, "first");
+    api.emit(chatA, { type: "delta", content: "x" });
+    api.endRun(chatA, "completed", "x");
+    await followChat({ api, store, chatId: chatA, signal: new AbortController().signal, sleep: noSleep });
+    expect(store.lastSeq(chatA)).toBe(3);
+
+    api.restart();
+    expect(await followChat({ api, store, chatId: chatA, signal: new AbortController().signal, sleep: noSleep })).toBe(
+      "settled",
+    );
+    expect(store.lastSeq(chatA)).toBe(0);
+
+    api.startRun(chatA, "second");
+    api.emit(chatA, { type: "delta", content: "fresh" });
+    const ctrl = new AbortController();
+    void followChat({ api, store, chatId: chatA, signal: ctrl.signal, sleep: noSleep });
+    await flush();
+    expect(api.connectLog.at(-1)?.after).toBe(0);
+    const live = store.getRun(chatA).items.find((i) => i.kind === "assistant-live");
+    expect(live && live.kind === "assistant-live" ? live.content : "").toBe("fresh");
+    expect(isRunActive(store.getRun(chatA))).toBe(true);
+    ctrl.abort();
+  });
+});
+
+describe("followChat — deleted chat", () => {
+  it("stops on 404 and reports the chat missing instead of reconnecting", async () => {
+    const { api, store, chatA } = await setup();
+    await api.deleteChat(chatA);
+    const missing: string[] = [];
+    const result = await followChat({
+      api,
+      store,
+      chatId: chatA,
+      signal: new AbortController().signal,
+      sleep: noSleep,
+      maxAttempts: 5, // without the 404 check this would reconnect forever
+      onMissing: (id) => missing.push(id),
+    });
+    expect(result).toBe("missing");
+    expect(missing).toEqual([chatA]);
+    expect(api.connectLog).toHaveLength(1);
   });
 });
 

@@ -68,6 +68,16 @@ function patchChat(
   };
 }
 
+/** The lists without ``chatId`` — the same object when it isn't listed. */
+export function removeChat(data: ProjectsData, chatId: string): ProjectsData {
+  if (!findChat(data, chatId)) return data;
+  const chats: Record<string, SessionSummary[]> = {};
+  for (const [key, list] of Object.entries(data.chats)) {
+    chats[key] = list.some((c) => c.id === chatId) ? list.filter((c) => c.id !== chatId) : list;
+  }
+  return { ...data, chats };
+}
+
 export type ApplyResult = {
   data: ProjectsData;
   /** The event referenced a chat we don't have: refresh this group. */

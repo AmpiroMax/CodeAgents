@@ -4,9 +4,11 @@ import {
   NO_PROJECT,
   applySessionsEvent,
   buildSidebarGroups,
+  findChat,
   flattenVisibleChats,
   nextUnseen,
   relativeTime,
+  removeChat,
   type ProjectsData,
 } from "./sidebar";
 
@@ -178,6 +180,22 @@ describe("applySessionsEvent", () => {
   it("ignores pings", () => {
     const data = sample();
     expect(applySessionsEvent(data, { type: "ping" }).data).toBe(data);
+  });
+});
+
+describe("removeChat", () => {
+  it("drops a chat that 404'd (deleted in another window) and keeps the rest", () => {
+    const data = sample();
+    const next = removeChat(data, "c");
+    expect(next.chats.p1!.map((c) => c.id)).toEqual(["a", "b"]);
+    expect(next.chats[NO_PROJECT]).toBe(data.chats[NO_PROJECT]);
+    expect(findChat(next, "c")).toBeNull();
+    expect(buildSidebarGroups(next)[0]!.awaiting).toBe(0);
+  });
+
+  it("is a no-op for chats it doesn't list", () => {
+    const data = sample();
+    expect(removeChat(data, "nope")).toBe(data);
   });
 });
 

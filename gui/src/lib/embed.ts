@@ -65,6 +65,35 @@ export function parseHostMessage(data: unknown): HostMessage | null {
   return null;
 }
 
+/** Who may drive the GUI: the VS Code / Cursor webview that embeds it
+ *  (``vscode-webview://…``) or a page of our own origin. */
+export function isTrustedHostOrigin(origin: unknown, ownOrigin: string): boolean {
+  if (typeof origin !== "string" || !origin || origin === "null") return false;
+  return origin.startsWith("vscode-webview://") || origin === ownOrigin;
+}
+
+export type HostMessageEvent = { origin: string; source: unknown; data: unknown };
+
+export type HostMessageContext = {
+  /** ``?embed=vscode`` — outside embed mode nothing is accepted. */
+  embedded: boolean;
+  /** ``window`` and ``window.parent``: only a real parent frame counts. */
+  self: unknown;
+  parent: unknown;
+  /** ``window.location.origin``. */
+  ownOrigin: string;
+};
+
+/** A ``message`` event from the host, or ``null`` when it must be ignored:
+ *  not embedded, not sent by our parent frame, or from an untrusted origin
+ *  (any page could frame the GUI and post ``insertText``). */
+export function hostMessageFrom(event: HostMessageEvent, ctx: HostMessageContext): HostMessage | null {
+  if (!ctx.embedded) return null;
+  if (!ctx.parent || ctx.parent === ctx.self || event.source !== ctx.parent) return null;
+  if (!isTrustedHostOrigin(event.origin, ctx.ownOrigin)) return null;
+  return parseHostMessage(event.data);
+}
+
 /** Append inserted text to a composer draft (blank line between blocks). */
 export function appendInsertedText(draft: string, text: string): string {
   if (!text) return draft;

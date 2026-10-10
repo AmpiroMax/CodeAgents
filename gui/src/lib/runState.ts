@@ -3,7 +3,11 @@
  * ``GET /chats/{id}/events?after=<seq>`` (docs/api-sessions-v2.md).
  *
  * - Events are applied in ``seq`` order; anything with ``seq <= lastSeq`` is
- *   a duplicate from a reconnect replay and is dropped.
+ *   a duplicate from a reconnect replay and is dropped — except an event of
+ *   a run this chat has never seen: ``seq`` is per server process and starts
+ *   again at 0 after a restart, so that is the new server's run, and the
+ *   cursor rewinds to it. ``idle`` (which carries the server's latest
+ *   ``seq``) moves the cursor either way for the same reason.
  * - ``run_start`` (or any event carrying an unseen ``run_id``) starts a fresh
  *   live timeline; ``run_end`` freezes it until the persisted history is
  *   reloaded (``settleRun``), after which only the persisted chat is shown.
@@ -27,15 +31,20 @@ import {
 } from "./timeline";
 
 const NO_AUDIO: AudioRef[] = [];
+const NO_RUNS: readonly string[] = [];
+const MAX_SEEN_RUNS = 16;
 
 export type RunPhase = "idle" | "running" | "ended";
 export type RunEndStatus = "completed" | "cancelled" | "error";
 
 export type ChatRunState = {
   chatId: string;
-  /** Highest ``seq`` applied so far — the ``after`` for the next connect. */
+  /** ``seq`` of the last applied event — the ``after`` for the next connect. */
   lastSeq: number;
   runId: string | null;
+  /** Runs applied so far (newest last, bounded), so a replayed event of an
+   *  older run is never mistaken for a new server's run. */
+  seenRunIds: readonly string[];
   phase: RunPhase;
   endStatus: RunEndStatus | null;
   userText: string | null;
@@ -54,6 +63,7 @@ export function initialRunState(chatId: string): ChatRunState {
     chatId,
     lastSeq: 0,
     runId: null,
+    seenRunIds: NO_RUNS,
     phase: "idle",
     endStatus: null,
     userText: null,
@@ -76,9 +86,14 @@ function str(value: unknown): string {
 }
 
 function freshRun(state: ChatRunState, runId: string | null): ChatRunState {
+  const seen =
+    runId === null || state.seenRunIds.includes(runId)
+      ? state.seenRunIds
+      : [...state.seenRunIds, runId].slice(-MAX_SEEN_RUNS);
   return {
     ...state,
     runId,
+    seenRunIds: seen,
     phase: "running",
     endStatus: null,
     userText: null,
@@ -119,19 +134,27 @@ export function applyRunEvent(
   now = Date.now(),
 ): ChatRunState {
   const seq = seqOf(ev);
+  if (ev.type === "idle") {
+    // ``idle`` carries the server's latest seq. One below our cursor means
+    // the server restarted: rewind, or the next run's events (seq 1, 2, …)
+    // would all be dropped as duplicates.
+    return seq === null || seq === state.lastSeq ? state : { ...state, lastSeq: seq };
+  }
+  const runId = str(ev.run_id) || null;
   if (seq !== null && seq <= state.lastSeq) {
-    return state; // duplicate (replayed after a reconnect)
+    // A duplicate (replayed after a reconnect) — unless it belongs to a run
+    // we have never seen: then the server restarted, its seq began again at
+    // 0, and this is its run. Follow it; the cursor rewinds to its seq.
+    if (runId === null || runId === state.runId || state.seenRunIds.includes(runId)) {
+      return state;
+    }
   }
   let next: ChatRunState = seq !== null ? { ...state, lastSeq: seq } : { ...state };
 
-  if (ev.type === "idle") {
-    return next;
-  }
   if (ev.type === "ping") {
     return next;
   }
 
-  const runId = str(ev.run_id) || null;
   if (ev.type === "run_start") {
     if (runId === null || runId !== state.runId || state.phase !== "running") {
       next = freshRun(next, runId);
