@@ -40,7 +40,8 @@ def register_all_native_tools(registry: ToolRegistry, workspace, *, lsp=None) ->
     * code/filesystem/shell/web/plan/recall/search_code (``native_code.py``);
     * PDF reader (``pdf.py``);
     * research tools (``research.py``);
-    * the background ``process`` tool (``processes.py``);
+    * ``browser_check`` and the background ``process`` tool (``browser.py`` /
+      ``processes.py``);
     * LSP lookup tools and ``code_context`` (``lsp.py`` / ``code_context.py``);
     * KG tools (``kg.py``) when its optional native deps import cleanly.
 
@@ -58,8 +59,10 @@ def register_all_native_tools(registry: ToolRegistry, workspace, *, lsp=None) ->
     except Exception:  # pragma: no cover - optional dep failure path
         pass
     register_research_tools(registry, workspace)
+    from codeagents.tools.browser import register_browser_tools
     from codeagents.tools.processes import register_process_tools
 
+    register_browser_tools(registry, workspace)
     register_process_tools(registry, workspace)
     if lsp is not None:
         try:

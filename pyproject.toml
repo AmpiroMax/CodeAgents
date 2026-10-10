@@ -34,6 +34,10 @@ codeagents-mcp = "codeagents.surfaces.mcp.server:main"
 where = ["src"]
 exclude = ["thirdparty*"]
 
+[tool.setuptools.package-data]
+# browser_check's DevTools driver (run with node).
+"codeagents.tools" = ["*.mjs"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"

@@ -1,0 +1,14 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Throws</title></head>
+<body>
+<canvas id="game" width="200" height="120"></canvas>
+<script>
+const SIZE = 20;
+function init() {
+  SIZE = 30; // TypeError: Assignment to constant variable.
+}
+init();
+</script>
+</body>
+</html>

@@ -49,6 +49,7 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "lsp_workspace_symbol",
         "lsp_diagnostics",
         "code_context",
+        "browser_check",
         *_SKILL_TOOLS,
         *_SESSION_TOOLS,
     ),
@@ -117,8 +118,9 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "glob_files",
         "rm",
         "bash",
-        # Background processes (bash background=true).
+        # Background processes (bash background=true) and the page check.
         "process",
+        "browser_check",
         "web_search",
         "web_fetch",
         "paper_search",

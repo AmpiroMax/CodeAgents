@@ -9,7 +9,8 @@ description: Build a small browser game (Tetris, Pac-Man, Snake, Breakout…) wi
 - `game.js` — the game. If it grows past ~300 lines, split it: `logic.js` (pure rules,
   no DOM) + `game.js` (drawing, input, loop), loaded in that order. Smaller files mean
   smaller write_file calls and fewer broken JSON strings.
-- Open it with `open index.html` (macOS). Never start a web server in the foreground.
+- Check it in a headless browser with `browser_check` (below). Never start a web server in
+  the foreground; if the page needs one, use bash with `"background": true`.
 
 ## Structure
 1. Constants first: grid/cell size, colors, speeds.
@@ -48,6 +49,11 @@ description: Build a small browser game (Tetris, Pac-Man, Snake, Breakout…) wi
   pellet adds score, collision with an enemy costs a life, game over triggers. Run
   `node test_logic.js` and fix until it passes.
 - Re-read index.html: script names/order, canvas id and size match the JS.
+- Last and mandatory: `browser_check {"target": "index.html"}`. It loads the page, presses
+  Enter, Space and the arrows, and reports JS errors (file:line), freezes (infinite loops),
+  a blank canvas and "Game Over" at load. `ok: false` means the game is broken, even if
+  node tests pass: fix it and run browser_check again. Pass your game's keys if they
+  differ (`"keys": "Enter p ArrowLeft"`) and look at the screenshots it saves.
 
 ## Pitfalls
 - Check collision before moving or rotating; out of bounds counts as a collision.

@@ -258,7 +258,7 @@ def test_process_spec_examples_match_params() -> None:
 def test_process_and_bash_background_are_exposed_in_agent_mode(tmp_path: Path) -> None:
     from codeagents.core.modes import whitelist_for
 
-    assert {"process", "bash"} <= whitelist_for("agent")
+    assert {"process", "browser_check", "bash"} <= whitelist_for("agent")
     assert "process" not in whitelist_for("ask")
     agent = AgentCore.from_workspace(tmp_path)
     bash = agent.tools.get("bash")
