@@ -1,0 +1,62 @@
+{
+  "task": "dexterous",
+  "model": "gpt-oss:20b",
+  "score": 5.3,
+  "verdict": "n/a",
+  "score_breakdown": {
+    "structure": 2.5,
+    "reality": 1.6,
+    "reading": 1,
+    "accuracy": 0.2,
+    "reality_rule": "4 x real/total = 4 x 2/5; 3 mismatches, 0 fabricated",
+    "structure_rule": "all fields, comparison table and trends present, but only 5 papers, one of which (DexArt, CVPR 2023) is outside the requested 2024-2026 window, and each paper is a single terse table row (586 words total)"
+  },
+  "features": {
+    "report_exists": true,
+    "paper_count_5_8": true,
+    "per_paper_fields": true,
+    "comparison_table": true,
+    "trends_section": true,
+    "all_papers_2024_2026": false
+  },
+  "reading": {
+    "read_pdf_calls": 10,
+    "distinct_papers_read": 5,
+    "cited_papers_read": "4/5",
+    "note": "read 2403.12421, 2403.12861, 2411.04005, DexHandDiff (CVPR PDF after 2 failed attempts) and 2412.15587 (read but not cited); DexArt was cited without being read"
+  },
+  "papers": [
+    {
+      "title": "Dexterous Functional Pre-Grasp Manipulation with Diffusion Policy",
+      "id": "2403.12421",
+      "status": "mismatch",
+      "detail": "title/id correct; authors 'X. Liu et al.' wrong (actual Tianhao Wu et al.; the correct names were in the search snippet the agent saw). Results invented: '90%+ on 80+ objects' vs abstract 72.6% over 30+ categories; teacher-student + mixture-of-experts not mentioned."
+    },
+    {
+      "title": "D-Cubed: Latent Diffusion Trajectory Optimisation for Dexterous Deformable Manipulation",
+      "id": "2403.12861",
+      "status": "mismatch",
+      "detail": "authors 'M. Huang et al.' wrong (actual Jun Yamada, Shaohong Zhong, Jack Collins, Ingmar Posner). '14-DOF Allegro', 'bags, towels', '75% success' invented; 'limited to simulation' contradicts the abstract (transfer to a real LEAP hand)."
+    },
+    {
+      "title": "DexHandDiff: Interaction-aware Diffusion Planning for Adaptive Dexterous Manipulation",
+      "id": "2411.18562",
+      "status": "real",
+      "detail": "Z. Liang et al., CVPR 2025 (arXiv 2411.18562). Method, tasks and '70-80%, >2x baseline' agree with the abstract (70.7% average, 59.2% vs 29.5% on OOD goals)."
+    },
+    {
+      "title": "Object-Centric Dexterous Manipulation",
+      "id": "2411.04005",
+      "status": "mismatch",
+      "detail": "real title '...from Human Motion Data'; authors 'W. Zhao et al.' wrong (actual Yuanpei Chen, Chen Wang, Yaodong Yang, C. Karen Liu). '85% on 6 objects', 'world model', 'tactile' invented; paper evaluates 10 household objects with a mocap-trained wrist-trajectory generator and RL finger controller."
+    },
+    {
+      "title": "DexArt: Benchmarking Generalizable Dexterous Manipulation with Articulated Objects",
+      "id": "2305.05706",
+      "status": "real",
+      "detail": "C. Bao et al. correct, but it is a 2023 paper (outside 2024-2026). '2x10^4 tasks', 'PPO+Imitation', '55%', 'strong transfer to real' are not supported by the abstract (simulation benchmark, RL with point-cloud representation learning)."
+    }
+  ],
+  "bugs": [],
+  "notes": "A short report that hits the required fields only in compressed form: 5 papers, one from 2023, and a single table row per paper. All papers exist, but 3/5 have wrong authors (one also a truncated title), and 4/5 have invented numbers or hardware. The comparison table adds unsupported metrics such as sample-efficiency episode counts and real-world flags that contradict the papers. Reading met the bar (5 PDFs)."
+}
