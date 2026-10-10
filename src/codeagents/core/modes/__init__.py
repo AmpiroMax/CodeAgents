@@ -117,6 +117,8 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "glob_files",
         "rm",
         "bash",
+        # Background processes (bash background=true).
+        "process",
         "web_search",
         "web_fetch",
         "paper_search",

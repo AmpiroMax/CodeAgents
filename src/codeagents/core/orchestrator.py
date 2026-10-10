@@ -390,6 +390,13 @@ class AgentCore:
                 self.lsp.shutdown_all()
         except Exception:
             pass
+        # Background processes (bash background=true) end with their chat.
+        try:
+            from codeagents.tools.processes import kill_chat_processes
+
+            kill_chat_processes(self.workspace.chat_id)
+        except Exception:
+            pass
 
     def reroot(self, path: Path | str) -> Workspace:
         """Public helper to switch the workspace root programmatically."""
