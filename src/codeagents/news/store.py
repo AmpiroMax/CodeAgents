@@ -2,7 +2,8 @@
 
 One file (``.codeagents/news.sqlite3``) holds:
 
-* ``articles`` — canonical URL (unique), GUID, source, publisher, title,
+* ``articles`` — canonical URL (unique dedupe key), the link as published,
+  GUID, source, publisher, title,
   summary, extracted text, language, published / fetched times, MinHash
   signature, embedding (float32 blob + model name), ``dup_of`` for wire
   copies and ``cluster_id``;
@@ -24,7 +25,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable
 
 import numpy as np
 
@@ -35,6 +36,7 @@ CREATE TABLE IF NOT EXISTS articles (
     id INTEGER PRIMARY KEY,
     url TEXT NOT NULL UNIQUE,
     orig_url TEXT,
+    link TEXT,
     guid TEXT,
     source TEXT NOT NULL,
     publisher TEXT,
@@ -100,7 +102,7 @@ _FTS = (
 
 # Columns read by ``Article.from_row`` (no blobs unless asked).
 _COLS = (
-    "id, url, orig_url, guid, source, publisher, title, summary, text, lang, "
+    "id, url, orig_url, link, guid, source, publisher, title, summary, text, lang, "
     "published, fetched, ts, dup_of, cluster_id, embed_model, extra"
 )
 
@@ -124,6 +126,7 @@ class Article:
     ts: float
     fetched: float
     orig_url: str | None = None
+    link: str | None = None
     guid: str | None = None
     publisher: str | None = None
     summary: str | None = None
@@ -142,6 +145,7 @@ class Article:
             id=row["id"],
             url=row["url"],
             orig_url=row["orig_url"],
+            link=row["link"],
             guid=row["guid"],
             source=row["source"],
             publisher=row["publisher"],
@@ -157,6 +161,11 @@ class Article:
             embed_model=row["embed_model"],
             extra=json.loads(extra) if extra else {},
         )
+
+    @property
+    def href(self) -> str:
+        """The link to show: the real address (``url`` is only the dedupe key)."""
+        return self.link or self.url
 
     def content(self, limit: int = 1500) -> str:
         """Title + best available body, for embeddings and prompts."""
@@ -189,6 +198,9 @@ class NewsStore:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=30000")
         self._conn.executescript(_SCHEMA)
+        columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(articles)")}
+        if "link" not in columns:  # stores created before the column existed
+            self._conn.execute("ALTER TABLE articles ADD COLUMN link TEXT")
         try:
             self._conn.execute(_FTS)
             self.has_fts = True
@@ -258,9 +270,8 @@ class NewsStore:
         for i in range(0, len(guids), 500):
             chunk = guids[i : i + 500]
             marks = ",".join("?" * len(chunk))
-            found.update(
-                r["guid"] for r in self._q(f"SELECT guid FROM articles WHERE guid IN ({marks})", chunk)
-            )
+            rows = self._q(f"SELECT guid FROM articles WHERE guid IN ({marks})", chunk)
+            found.update(r["guid"] for r in rows)
         return found
 
     def add_article(
@@ -272,6 +283,7 @@ class NewsStore:
         fetched: float,
         ts: float,
         orig_url: str | None = None,
+        link: str | None = None,
         guid: str | None = None,
         publisher: str | None = None,
         summary: str | None = None,
@@ -285,11 +297,11 @@ class NewsStore:
         """Insert one article; ``None`` when its canonical URL is already stored."""
         with self._lock:
             cur = self._conn.execute(
-                "INSERT OR IGNORE INTO articles (url, orig_url, guid, source, publisher, title, "
-                "summary, text, lang, published, fetched, ts, dup_of, minhash, extra) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT OR IGNORE INTO articles (url, orig_url, link, guid, source, publisher, "
+                "title, summary, text, lang, published, fetched, ts, dup_of, minhash, extra) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    url, orig_url, guid, source, publisher, title, summary, text, lang,
+                    url, orig_url, link, guid, source, publisher, title, summary, text, lang,
                     published, fetched, ts, dup_of, minhash,
                     json.dumps(extra, ensure_ascii=False) if extra else None,
                 ),
@@ -414,7 +426,9 @@ class NewsStore:
         for i in range(0, len(ids), 500):
             chunk = ids[i : i + 500]
             marks = ",".join("?" * len(chunk))
-            self._x(f"UPDATE articles SET cluster_id = ? WHERE id IN ({marks})", [cluster_id, *chunk])
+            self._x(
+                f"UPDATE articles SET cluster_id = ? WHERE id IN ({marks})", [cluster_id, *chunk]
+            )
 
     def dups_of(self, article_ids: Iterable[int]) -> list[tuple[int, int]]:
         ids = list(article_ids)
@@ -675,7 +689,9 @@ class NewsStore:
                 "AND centroid IS NOT NULL",
                 chunk,
             ):
-                out[r["id"]] = (blob_to_vec(r["centroid"]), r["embed_model"])  # type: ignore[assignment]
+                vec = blob_to_vec(r["centroid"])
+                if vec is not None:
+                    out[r["id"]] = (vec, r["embed_model"])
         return out
 
     # ── feeds / alerts / topics ───────────────────────────────────────
@@ -782,14 +798,13 @@ class NewsStore:
             "embedded": int(row["embedded"] or 0),
             "oldest": row["oldest"],
             "newest": row["newest"],
-            "last_24h": {"articles": int(recent["n"] or 0), "clusters": int(recent["clusters"] or 0)},
+            "last_24h": {
+                "articles": int(recent["n"] or 0),
+                "clusters": int(recent["clusters"] or 0),
+            },
             "clusters": int(self._q("SELECT count(*) AS n FROM clusters")[0]["n"] or 0),
             "embedding_models": models,
         }
-
-    def iter_ids(self, sql: str, params: Iterable[Any] = ()) -> Iterator[int]:
-        for row in self._q(sql, params):
-            yield int(row[0])
 
 
 __all__ = ["Article", "Cluster", "NewsStore", "blob_to_vec", "vec_to_blob"]

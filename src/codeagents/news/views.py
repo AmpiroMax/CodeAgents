@@ -52,7 +52,9 @@ def day_start(day: date) -> float:
     return datetime(day.year, day.month, day.day).timestamp()
 
 
-def parse_since(value: str | float | int | None, *, now: float | None = None, default: str = "7d") -> float:
+def parse_since(
+    value: str | float | int | None, *, now: float | None = None, default: str = "7d"
+) -> float:
     """``24h`` / ``7d`` / ``2w`` / ``30m`` / ``YYYY-MM-DD`` / ``today`` → Unix seconds."""
     now = now or time.time()
     if value is None or value == "":
@@ -121,7 +123,7 @@ def article_dict(article: Article, *, snippet: int = 280) -> dict[str, Any]:
     out: dict[str, Any] = {
         "id": article.id,
         "title": article.title,
-        "url": article.url,
+        "url": article.href,
         "publisher": article.publisher or article.source,
         "source": article.source,
         "published": iso(article.ts),

@@ -244,7 +244,8 @@ def job_env(job: Job) -> dict[str, str]:
     env = dict(os.environ)
     venv_bin = str(Path(sys.executable).parent)
     path = env.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"
-    extra = [p for p in (venv_bin, "/opt/homebrew/bin", "/usr/local/bin") if p not in path.split(":")]
+    present = path.split(":")
+    extra = [p for p in (venv_bin, "/opt/homebrew/bin", "/usr/local/bin") if p not in present]
     env["PATH"] = ":".join([*extra, path])
     env["CODEAGENTS_JOB"] = job.name
     env.update(job.env)
@@ -265,7 +266,8 @@ def command_argv(job: Job, env: dict[str, str]) -> list[str]:
             argv = ([found] if found else fallback) + argv[1:]
         return argv
     text = job.command.strip()
-    if text.split(" ", 1)[0] == "codeagents" and not shutil.which("codeagents", path=env.get("PATH")):
+    installed = shutil.which("codeagents", path=env.get("PATH"))
+    if text.split(" ", 1)[0] == "codeagents" and not installed:
         text = shlex.join(fallback) + text[len("codeagents"):]
     return ["/bin/sh", "-c", text]
 

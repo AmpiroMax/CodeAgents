@@ -102,7 +102,8 @@ def install(
 def uninstall(*, directory: Path | None = None, run: Runner = subprocess.run) -> dict[str, Any]:
     path = plist_path(directory)
     if sys.platform == "darwin":
-        result = run(["launchctl", "bootout", f"{_domain()}/{LABEL}"], capture_output=True, text=True)
+        target = f"{_domain()}/{LABEL}"
+        result = run(["launchctl", "bootout", target], capture_output=True, text=True)
         if result.returncode != 0 and path.exists():
             run(["launchctl", "unload", "-w", str(path)], capture_output=True, text=True)
     removed = path.exists()
@@ -116,7 +117,8 @@ def agent_status(*, directory: Path | None = None, run: Runner = subprocess.run)
     loaded = False
     if sys.platform == "darwin" and path.exists():
         try:
-            result = run(["launchctl", "print", f"{_domain()}/{LABEL}"], capture_output=True, text=True)
+            target = f"{_domain()}/{LABEL}"
+            result = run(["launchctl", "print", target], capture_output=True, text=True)
             loaded = result.returncode == 0
         except OSError:
             loaded = False

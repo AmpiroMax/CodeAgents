@@ -52,7 +52,10 @@ def assign_online(
         nonlocal created
         created += 1
         cid = store.create_cluster(
-            title=article.title, centroid=vec, model=model if vec is not None else None, ts=article.ts
+            title=article.title,
+            centroid=vec,
+            model=model if vec is not None else None,
+            ts=article.ts,
         )
         store.set_cluster([article.id], cid)
         return cid
@@ -133,13 +136,14 @@ def recluster(
         return {"articles": len(ids), "clusters": 0, "changed": 0}
     from sklearn.cluster import HDBSCAN
 
+    # Unit vectors: euclidean distance orders pairs exactly like cosine. No
+    # allow_single_cluster — on a news day it lumps everything into one blob.
     labels = HDBSCAN(
         min_cluster_size=max(2, min_cluster_size),
         min_samples=1,
-        metric="euclidean",  # vectors are unit length: ordering matches cosine
-        allow_single_cluster=True,
+        metric="euclidean",
         copy=True,
-    ).fit_predict(matrix)
+    ).fit_predict(matrix.astype(np.float64))
 
     groups: dict[int, list[int]] = {}
     for idx, label in enumerate(labels):
@@ -181,7 +185,9 @@ def recluster(
         cid = current.get(aid)
         if cid is None or cid in claimed:
             article = store.articles([aid])[0]
-            cid = store.create_cluster(title=article.title, centroid=None, model=model, ts=article.ts)
+            cid = store.create_cluster(
+                title=article.title, centroid=None, model=model, ts=article.ts
+            )
             created += 1
         claimed.add(cid)
         assignment[aid] = cid
@@ -199,7 +205,12 @@ def recluster(
     touched.discard(None)
     store.refresh_cluster_stats(touched)  # type: ignore[arg-type]
     _retitle(store, {assignment[aid] for aid in changed})
-    return {"articles": len(ids), "clusters": len(final), "changed": len(changed), "created": created}
+    return {
+        "articles": len(ids),
+        "clusters": len(final),
+        "changed": len(changed),
+        "created": created,
+    }
 
 
 def _retitle(store: NewsStore, cluster_ids: Iterable[int]) -> None:

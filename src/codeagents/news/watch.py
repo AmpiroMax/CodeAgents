@@ -72,7 +72,9 @@ def topic_vectors(
     return out
 
 
-def cached_topic_vectors(store: NewsStore, topics: Iterable[WatchTopic]) -> dict[str, tuple[np.ndarray, str]]:
+def cached_topic_vectors(
+    store: NewsStore, topics: Iterable[WatchTopic]
+) -> dict[str, tuple[np.ndarray, str]]:
     """Cached topic vectors (no model call) — for read-only views."""
     stored = store.topic_vectors()
     out: dict[str, tuple[np.ndarray, str]] = {}
@@ -143,7 +145,12 @@ def ntfy_notify(settings: NotifySettings, title: str, message: str, url: str | N
         return
     import httpx
 
-    payload = {"topic": settings.ntfy_topic, "title": title, "message": message, "tags": ["newspaper"]}
+    payload = {
+        "topic": settings.ntfy_topic,
+        "title": title,
+        "message": message,
+        "tags": ["newspaper"],
+    }
     if url:
         payload["click"] = url
     httpx.post(settings.ntfy_server.rstrip("/") + "/", json=payload, timeout=10)
@@ -189,7 +196,7 @@ def send_alerts(
         title = f"CodeAgents · {topic}"
         message = first.title if count == 1 else f"{count} новых: {first.title}"
         if notifier is not None:
-            notifier(title, message, first.url)
+            notifier(title, message, first.href)
         sent += count
     return sent
 

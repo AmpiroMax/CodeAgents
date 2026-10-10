@@ -260,7 +260,7 @@ def parse_story_reply(text: str, articles: list[Article]) -> tuple[str, list[Bul
         for n in numbers:
             if 1 <= n <= len(articles):
                 a = articles[n - 1]
-                link = Link(a.publisher or a.source, a.url)
+                link = Link(a.publisher or a.source, a.href)
                 if link not in links:
                     links.append(link)
         if not links and articles:
@@ -287,11 +287,12 @@ def extractive_story(view: StoryView, articles: list[Article]) -> tuple[str, lis
     lead = articles[0]
     bullets: list[Bullet] = []
     first = _first_sentences(lead.summary or lead.text or "") or lead.title
-    bullets.append(Bullet(first, [Link(lead.publisher or lead.source, lead.url)]))
+    bullets.append(Bullet(first, [Link(lead.publisher or lead.source, lead.href)]))
     for article in articles[1:]:
         if len(bullets) >= 3:
             break
-        bullets.append(Bullet(article.title, [Link(article.publisher or article.source, article.url)]))
+        link = Link(article.publisher or article.source, article.href)
+        bullets.append(Bullet(article.title, [link]))
     return view.title, bullets
 
 
@@ -358,7 +359,7 @@ def build_digest(
             title, bullets = extractive_story(view, articles)
         links: list[Link] = []
         for article in articles:
-            link = Link(article.publisher or article.source, article.url)
+            link = Link(article.publisher or article.source, article.href)
             if link not in links:
                 links.append(link)
         stories.append(
@@ -460,8 +461,10 @@ def render_markdown(digest: Digest) -> str:
 
 _HTML_STYLE = """
 :root{--bg:#fbfaf7;--fg:#1d1d1f;--muted:#6b6b70;--line:#e4e1da;--accent:#2f6fde;--warn:#b5651d}
-@media (prefers-color-scheme:dark){:root{--bg:#18181b;--fg:#ececee;--muted:#a1a1aa;--line:#2e2e33;--accent:#7aa7ff;--warn:#e0a060}}
-body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+@media (prefers-color-scheme:dark){:root{--bg:#18181b;--fg:#ececee;--muted:#a1a1aa;
+--line:#2e2e33;--accent:#7aa7ff;--warn:#e0a060}}
+body{margin:0;background:var(--bg);color:var(--fg);
+font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
 main{max-width:760px;margin:0 auto;padding:32px 16px 64px}
 h1{font-size:1.6rem;margin:0 0 4px}h2{font-size:1.15rem;margin:28px 0 4px}
 .meta{color:var(--muted);font-size:.9rem}.warn{color:var(--warn);font-weight:600}
@@ -513,7 +516,8 @@ def render_html(digest: Digest) -> str:
     return (
         "<!doctype html><html lang=\"{lang}\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-        "<title>{title}</title><style>{style}</style></head><body><main>{body}</main></body></html>\n"
+        "<title>{title}</title><style>{style}</style></head>"
+        "<body><main>{body}</main></body></html>\n"
     ).format(
         lang=e(digest.lang),
         title=e(f"{heading} {date_label}"),

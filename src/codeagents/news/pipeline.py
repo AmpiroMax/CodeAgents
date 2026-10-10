@@ -40,6 +40,7 @@ from codeagents.news.config import (
 from codeagents.news.dedup import (
     NearDuplicateIndex,
     canonical_url,
+    display_url,
     minhash,
     minhash_to_bytes,
     url_domain,
@@ -48,7 +49,13 @@ from codeagents.news.embed import Embedder, build_embedder
 from codeagents.news.http import PoliteClient, fetch_text
 from codeagents.news.sources import RawItem, feed_url, fetch_source, resolve_google_news_url
 from codeagents.news.store import NewsStore
-from codeagents.news.watch import Notifier, build_notifier, match_articles, send_alerts, topic_vectors
+from codeagents.news.watch import (
+    Notifier,
+    build_notifier,
+    match_articles,
+    send_alerts,
+    topic_vectors,
+)
 from codeagents.platform.filelock import try_lock
 
 # A teaser shorter than this is replaced by the extracted article text.
@@ -292,6 +299,7 @@ def _run(
             # Google News items keep their redirect link so the next run
             # recognises them without resolving again.
             orig_url=item.extra.get("google_news_url") or (item.url if item.url != canon else None),
+            link=display_url(item.url),
             guid=_guid_key(item) or None,
             source=item.source,
             publisher=item.publisher or url_domain(item.url),
@@ -363,7 +371,8 @@ def _embed(
     if embedder is None:
         return None, []
     since = now - settings.cluster_window_hours * 3600
-    hint = store.meta_get("embed_model") or (embedder.candidates[0] if embedder.candidates else "")
+    stored = store.meta_get("embed_model")
+    hint = stored or (embedder.candidates[0] if embedder.candidates else "")
     targets = [a for a in store.articles(new_ids) if a.dup_of is None]
     target_ids = {a.id for a in targets}
     backfill = [
@@ -372,7 +381,7 @@ def _embed(
     ]
     batch = targets + backfill
     if not batch:
-        return store.meta_get("embed_model") or None, []
+        return stored or None, []
     vectors = embedder.embed([a.content() for a in batch])
     if vectors is None or embedder.model is None:
         report["embed_error"] = embedder.error
@@ -380,7 +389,7 @@ def _embed(
         return None, []
     for article, vec in zip(batch, vectors):
         store.set_embedding(article.id, vec, embedder.model)
-    if embedder.model != hint:
+    if embedder.model != stored:
         store.meta_set("embed_model", embedder.model)
     report["embedded"] = len(batch)
     report["embed_model"] = embedder.model

@@ -33,7 +33,8 @@ def register_jobs_cli(subparsers: Any) -> None:
     log.add_argument("-n", "--lines", type=int, default=40)
 
     install = sub.add_parser(
-        "install", help="Install the launchd agent (~/Library/LaunchAgents/com.codeagents.jobs.plist)."
+        "install",
+        help="Install the launchd agent (~/Library/LaunchAgents/com.codeagents.jobs.plist).",
     )
     install.add_argument("--interval", type=int, default=900, help="Seconds between runs (900).")
     install.add_argument("--print", action="store_true", help="Only print the plist.")
@@ -78,8 +79,11 @@ def run_jobs_cli(args: argparse.Namespace) -> None:
             print(f"{row['name']:<22} {row['schedule']:<20} {state:<9} "
                   f"last {_short(row['last_started']):<12} next {_short(row['next_run'])}")
             print(f"  {row['command']}")
-        installed = "loaded" if agent["loaded"] else ("installed" if agent["installed"] else "not installed")
-        print(f"launchd agent: {installed} ({agent['plist']})")
+        if agent["loaded"]:
+            state = "loaded"
+        else:
+            state = "installed, not loaded" if agent["installed"] else "not installed"
+        print(f"launchd agent: {state} ({agent['plist']})")
     elif command == "run":
         try:
             actions = run_due(paths, wait=args.wait, only=args.job or None, force=args.force,

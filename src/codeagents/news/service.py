@@ -205,12 +205,23 @@ def start_background(kind: str, target, **kwargs: Any) -> dict[str, Any]:
     return {"started": True, "running": True}
 
 
+def fetch_unless_running() -> dict[str, Any]:
+    """``run_fetch`` that reports, instead of failing, when launchd's fetch is busy."""
+    from codeagents.news.pipeline import run_fetch
+    from codeagents.platform.filelock import LockBusyError
+
+    try:
+        return run_fetch()
+    except LockBusyError:
+        return {"note": "a scheduled fetch is already running"}
+
+
 def _summary(out: Any) -> Any:
     if isinstance(out, dict):
         keep = ("new", "fetched", "duplicates", "wire_copies", "alerts", "key", "stories",
-                "method", "embed_error")
+                "method", "embed_error", "note")
         return {k: out[k] for k in keep if k in out}
     return out
 
 
-__all__ = ["NewsService", "background_state", "start_background"]
+__all__ = ["NewsService", "background_state", "fetch_unless_running", "start_background"]

@@ -49,6 +49,8 @@ class PoliteClient:
         self._sleep = sleep
         self._next: dict[str, float] = {}
         self._lock = threading.Lock()
+        # A self-hosted RSSHub on this machine bypasses HTTP(S)_PROXY.
+        local = {f"all://{host}": httpx.HTTPTransport() for host in ("127.0.0.1", "localhost")}
         self.client = httpx.Client(
             headers={
                 "User-Agent": USER_AGENT,
@@ -57,6 +59,7 @@ class PoliteClient:
             timeout=timeout,
             follow_redirects=True,
             transport=transport,
+            mounts=None if transport is not None else local,
         )
         # Without it, EU visitors are bounced to consent.google.com and Google
         # News links cannot be resolved ("reject all" choice, no tracking).

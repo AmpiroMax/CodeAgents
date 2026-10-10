@@ -101,10 +101,14 @@ def test_fetch_dedupes_clusters_and_alerts_once(tmp_path) -> None:
     assert report["texts"] == 1  # only the robot page has extractable text
     assert report["embedded"] == 4  # wire copies are not embedded
     assert report["sources"]["Alpha"]["status"] == "ok"
+    assert store.meta_get("embed_model") == "fake-embed"
 
     articles = {a.title: a for a in store.articles_between(NOW - 86400)}
     election = articles["Election turnout hits record"]
-    assert election.url == "https://alpha.example/election"
+    assert election.url == "https://alpha.example/election"  # dedupe key
+    assert election.href == "https://alpha.example/election"  # utm_source dropped
+    repost_free = articles["Robot learns to fold laundry"]
+    assert repost_free.href == "https://alpha.example/robot"
     assert articles["Record turnout in national election"].dup_of == election.id
     robot = articles["Robot learns to fold laundry"]
     assert "gripper slipped" in (robot.text or "")

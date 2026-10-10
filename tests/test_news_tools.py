@@ -165,3 +165,12 @@ def test_service_background_runs_do_not_overlap(monkeypatch) -> None:
         time.sleep(0.02)
     assert state["ok"] is True and state["result"] == {"new": 3, "fetched": 9}
     assert calls == [{"x": 1}]
+
+
+def test_gui_fetch_reports_a_running_scheduled_fetch(paths) -> None:
+    from codeagents.platform.filelock import try_lock
+
+    with try_lock(paths.fetch_lock):
+        assert service_mod.fetch_unless_running() == {
+            "note": "a scheduled fetch is already running"
+        }

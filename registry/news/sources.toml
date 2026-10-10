@@ -81,28 +81,26 @@ kind = "rss"
 url = "https://rss.dw.com/xml/rss-ru-all"
 lang = "ru"
 
-# Many .ru sites do not answer outside Russia (or through some VPNs);
-# enable these when they are reachable from your network.
+# Reachability depends on the network: many .ru sites do not answer from
+# abroad, and Meduza / BBC / DW / Novaya Gazeta need a VPN from Russia.
+# `codeagents news status` lists failing sources; set enabled = false there.
 [[source]]
 name = "Интерфакс"
 kind = "rss"
 url = "https://www.interfax.ru/rss.asp"
 lang = "ru"
-enabled = false
 
 [[source]]
 name = "Коммерсантъ"
 kind = "rss"
 url = "https://www.kommersant.ru/rss/news.xml"
 lang = "ru"
-enabled = false
 
 [[source]]
 name = "РБК"
 kind = "rss"
 url = "https://rssexport.rbc.ru/rbcnews/news/30/full.rss"
 lang = "ru"
-enabled = false
 
 # ── technology ──────────────────────────────────────────────────────
 

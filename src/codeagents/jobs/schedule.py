@@ -165,7 +165,9 @@ class Schedule:
     cron: CronSpec | None = None
 
     @classmethod
-    def parse(cls, *, every: str | int | float | None = None, cron: str | None = None) -> "Schedule":
+    def parse(
+        cls, *, every: str | int | float | None = None, cron: str | None = None
+    ) -> "Schedule":
         if (every is None) == (cron is None):
             raise ValueError("set exactly one of `every` or `cron`")
         if every is not None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 from codeagents.news.dedup import (
     NearDuplicateIndex,
     canonical_url,
+    display_url,
     minhash,
     minhash_from_bytes,
     minhash_to_bytes,
@@ -29,6 +30,13 @@ def test_canonical_url_amp_mobile_and_query_order() -> None:
     # Non-web links pass through untouched.
     assert canonical_url("mailto:x@y.z") == "mailto:x@y.z"
     assert canonical_url("") == ""
+
+
+def test_display_url_keeps_host_and_path() -> None:
+    assert display_url("https://www.bbc.co.uk/news/x?at_medium=RSS&at_campaign=rss&id=2#c") == (
+        "https://www.bbc.co.uk/news/x?id=2"
+    )
+    assert display_url("https://meduza.io/amp/news/1") == "https://meduza.io/amp/news/1"
 
 
 def test_url_domain() -> None:

@@ -46,6 +46,7 @@ class Embedder:
         client: httpx.Client | None = None,
         fallback: Callable[[list[str], str], list[list[float]]] | None = None,
         batch: int = BATCH,
+        trust_env: bool = False,
     ) -> None:
         seen: set[str] = set()
         self.candidates = [m for m in candidates if m and not (m in seen or seen.add(m))]
@@ -53,6 +54,8 @@ class Embedder:
         self._client = client
         self._fallback = fallback
         self.batch = batch
+        # A local Ollama must not be reached through HTTP(S)_PROXY.
+        self.trust_env = trust_env
         self.model: str | None = None
         self.error: str | None = None
         self._dead: set[str] = set()
@@ -60,7 +63,7 @@ class Embedder:
     @property
     def client(self) -> httpx.Client:
         if self._client is None:
-            self._client = httpx.Client(timeout=TIMEOUT)
+            self._client = httpx.Client(timeout=TIMEOUT, trust_env=self.trust_env)
         return self._client
 
     def _ollama(self, model: str, texts: list[str]) -> list[list[float]]:
@@ -154,7 +157,12 @@ def build_embedder(
 
         return embedding_runtime(app_config).embed(texts, model=model)
 
-    return Embedder(candidates, base_url=base or "http://127.0.0.1:11434", fallback=_runtime)
+    return Embedder(
+        candidates,
+        base_url=base or "http://127.0.0.1:11434",
+        fallback=_runtime,
+        trust_env=provider.locality != "local",
+    )
 
 
 __all__ = ["Embedder", "build_embedder", "embedding_candidates", "normalize"]

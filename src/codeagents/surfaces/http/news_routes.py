@@ -60,7 +60,8 @@ class NewsRoutesMixin:
             raise ValueError("period must be day or week")
         service = self._news()
         digest = service.digest(period=period, day=q.get("date") or None)
-        self._respond({"digest": digest, "available": service.digests()[:60]})  # type: ignore[attr-defined]
+        out = {"digest": digest, "available": service.digests()[:60]}
+        self._respond(out)  # type: ignore[attr-defined]
 
     def _get_news_digests(self) -> None:
         self._respond({"digests": self._news().digests()})  # type: ignore[attr-defined]
@@ -86,15 +87,15 @@ class NewsRoutesMixin:
 
     def _delete_news_watchlist(self, name: str) -> None:
         if not self._news().watch_remove(name):
-            self._respond_error(HTTPStatus.NOT_FOUND, f"no topic named {name!r}")  # type: ignore[attr-defined]
+            error = f"no topic named {name!r}"
+            self._respond_error(HTTPStatus.NOT_FOUND, error)  # type: ignore[attr-defined]
             return
         self._respond({"removed": name})  # type: ignore[attr-defined]
 
     def _post_news_fetch(self) -> None:
-        from codeagents.news.pipeline import run_fetch
-        from codeagents.news.service import start_background
+        from codeagents.news.service import fetch_unless_running, start_background
 
-        self._respond(start_background("fetch", run_fetch))  # type: ignore[attr-defined]
+        self._respond(start_background("fetch", fetch_unless_running))  # type: ignore[attr-defined]
 
     def _post_news_digest(self) -> None:
         from codeagents.news.digest import run_digest
@@ -116,7 +117,8 @@ class NewsRoutesMixin:
         from codeagents.jobs.launchd import agent_status
         from codeagents.jobs.runner import describe_jobs
 
-        self._respond({"jobs": describe_jobs(), "launchd": agent_status()})  # type: ignore[attr-defined]
+        out = {"jobs": describe_jobs(), "launchd": agent_status()}
+        self._respond(out)  # type: ignore[attr-defined]
 
 
 __all__ = ["NewsRoutesMixin"]
