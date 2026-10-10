@@ -87,3 +87,59 @@ def test_fuzzy_quote_match_rejects_changed_numbers(ws: Workspace) -> None:
     # OCR-style noise with the same numbers still matches.
     assert led.quote_found(key, "The rnethod reaches 72% success on the benchmark with 12 objects.")
     assert led.quote_found(key, "The method reaches 72.0% success on the benchmark with 12 objects.")
+
+
+# ── 4-6. numbers: ranges, signs, rounding, non-claims ─────────────────
+
+
+def _report_numbers(text: str) -> list[tuple[str, float]]:
+    blanked = C._blank(text, C._line_occurrences(text))
+    return [(n.raw, n.value) for n in C.extract_numbers(blanked, for_report=True)]
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("success rose 30-50% [S1]", [("30", 30.0), ("50%", 50.0)]),
+        ("a 2-3x speedup over 12 baselines [S1]", [("3x", 3.0), ("12", 12.0)]),
+        ("scores of 85.1/90.2 on the two splits [S1]", [("85.1", 85.1), ("90.2", 90.2)]),
+        ("accuracy changed by -3.2% [S1]", [("-3.2%", -3.2)]),
+        ("accuracy changed by −3.2% [S1]", [("−3.2%", -3.2)]),
+        ("gains of 12–15% [S1]", [("12", 12.0), ("15%", 15.0)]),
+    ],
+)
+def test_number_ranges_and_signs_are_extracted(text: str, expected: list[tuple[str, float]]) -> None:
+    assert _report_numbers(text) == expected
+
+
+def test_number_lookbehind_still_skips_names_and_dates() -> None:
+    assert _report_numbers("GPT-4 and top-5 accuracy on Llama-3-70B [S1]") == []
+    assert _report_numbers("released on 2024-03-12 [S1]") == []
+    assert _report_numbers("see pp. 12-20 and Table 11-12 [S1]") == []
+
+
+@pytest.mark.parametrize("source, cited", [(86.5, "87"), (0.125, "0.13"), (72.5, "73"), (72.64, "72.6")])
+def test_rounding_half_up_is_accepted(source: float, cited: str) -> None:
+    decimals = len(str(source).split(".")[1])
+    cand = [C.Number(str(source), source, decimals)]
+    assert C.number_supported(C.extract_numbers(cited)[0], cand)
+    assert not C.number_supported(C.extract_numbers("88")[0], [C.Number("86.5", 86.5, 1)])
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("Llama 3.1 and Qwen 2.5 reach 87.9% [S1].", [("87.9%", 87.9)]),
+        ("Version 2.0 of the dataset has 400 clips [S1]", [("400", 400.0)]),
+        ("Published on 12 March 2024, it reaches 88% [S2].", [("88%", 88.0)]),
+        ("Since March 12, it reaches 88% [S2].", [("88%", 88.0)]),
+        ("Опубликовано 12 марта 2024, точность 88% [S2].", [("88%", 88.0)]),
+        ("as reported in [12] and [S1], 85%", [("85%", 85.0)]),
+        ("prior work [12, 14] and [S1] reach 85%", [("85%", 85.0)]),
+        ("Among 30 tasks, 12 succeeded [S1]", [("30", 30.0), ("12", 12.0)]),
+    ],
+)
+def test_versions_dates_and_reference_markers_are_not_claims(
+    text: str, expected: list[tuple[str, float]]
+) -> None:
+    assert _report_numbers(text) == expected

@@ -164,16 +164,52 @@ def _strip_md(text: str) -> str:
 # ── Numbers ───────────────────────────────────────────────────────────
 
 _NUM_RE = re.compile(
-    r"(?<![\w.,/:#\-])"
-    r"(\d{1,3}(?:[,  ]\d{3})+(?!\d)|\d+)"
-    r"(?:[.,](\d+))?"
-    r"(?:\s?(%|×|x|k|K|M)(?![A-Za-z]))?"
+    # A range end or a ratio ("30-50%", "2-3x", "85.1/90.2") follows a digit
+    # and a dash or slash. Any other number must not touch a word, dot or
+    # slash ("GPT-4", "v1.2", "arXiv:2403") and may carry a sign ("-3.2%").
+    r"(?:(?<=\d[-/])|(?<![\w.,/:#\-−+])(?P<sign>[-−+](?=\d))?)"
+    r"(?P<whole>\d{1,3}(?:[,  ]\d{3})+(?!\d)|\d+)"
+    r"(?:[.,](?P<frac>\d+))?"
+    r"(?:\s?(?P<unit>%|×|x|k|K|M)(?![A-Za-z]))?"
     r"(?![\w])"
 )
 _NUM_SKIP_WORDS = re.compile(
     r"(?:table|tab\.|fig\.?|figure|eq\.?|equation|section|sec\.|appendix|chapter|page|p\.|"
     r"таблиц\w*|рис\.?|рисун\w*|раздел\w*|стр\.?)\s*$",
     re.I,
+)
+_RANGE_DASHES = "-/–—"
+_MONTHS_EN = (
+    r"(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?|July?|Aug(?:ust)?|"
+    r"Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\.?"
+)
+_MONTHS_RU = (
+    r"(?i:январ[яь]|феврал[яь]|марта?|апрел[яь]|ма[яй]|июн[яь]|июл[яь]|августа?|"
+    r"сентябр[яь]|октябр[яь]|ноябр[яь]|декабр[яь])"
+)
+_DAY = r"(?:[12]?\d|3[01])(?:st|nd|rd|th)?"
+# Model and software names whose version is not a result ("Llama 3.1",
+# "Qwen 2.5", "Python 3.11").
+_VERSIONED_NAMES = (
+    r"llama|qwen|gemma|gpt|claude|mistral|mixtral|phi|deepseek|gemini|grok|olmo|falcon|"
+    r"vicuna|internlm|chatglm|glm|baichuan|minicpm|smollm|granite|nemotron|codellama|"
+    r"starcoder|python|cuda|pytorch|tensorflow|ubuntu|ios|android|macos|windows"
+)
+# Spans whose numbers are not claims: numeric reference markers ("[12]",
+# "[3, 5]"), dates ("12 March 2024", "March 12", "2024-03-12"), versions
+# ("Version 2.0", "Llama 3.1").
+_NOT_CLAIM_RE = re.compile(
+    "|".join(
+        [
+            r"\[\s*\d{1,3}(?:\s*[,;–—-]\s*\d{1,3})*\s*\]",
+            rf"\b{_DAY}\s+(?:{_MONTHS_EN}|{_MONTHS_RU})(?!\w)",
+            rf"\b{_MONTHS_EN}\s+{_DAY}\b",
+            r"\b(?:19|20)\d{2}[-/.]\d{1,2}[-/.]\d{1,2}\b",
+            r"\b\d{1,2}[-/.]\d{1,2}[-/.](?:19|20)\d{2}\b",
+            r"(?i:\b(?:version|ver\.|release|версия|версии|версию)\s*v?\d+(?:\.\d+)*)",
+            rf"(?i:\b(?:{_VERSIONED_NAMES})\s+v?\d+(?:\.\d+)*)",
+        ]
+    )
 )
 
 
@@ -186,10 +222,14 @@ class Number:
 
 def extract_numbers(text: str, *, for_report: bool = False) -> list[Number]:
     """Numbers in ``text``. ``for_report`` drops ones that are not claims
-    (years, single digits, table/figure numbers)."""
+    (years, single digits, table/figure/page numbers, dates, versions,
+    numeric reference markers)."""
+    text = text or ""
     out: list[Number] = []
-    for m in _NUM_RE.finditer(text or ""):
-        whole, frac, unit = m.group(1), m.group(2), m.group(3) or ""
+    not_claims = [m.span() for m in _NOT_CLAIM_RE.finditer(text)] if for_report else []
+    prev_end, prev_labelled = -2, False
+    for m in _NUM_RE.finditer(text):
+        whole, frac, unit = m.group("whole"), m.group("frac"), m.group("unit") or ""
         digits = re.sub(r"[,  ]", "", whole)
         try:
             value = float(f"{digits}.{frac}" if frac else digits)
@@ -199,26 +239,36 @@ def extract_numbers(text: str, *, for_report: bool = False) -> list[Number]:
             value *= 1_000
         elif unit == "M":
             value *= 1_000_000
+        if m.group("sign") in {"-", "−"}:
+            value = -value
         if for_report:
+            # A range end shares the label of its start ("Table 11-12", "pp. 12-20").
+            range_end = m.start() == prev_end + 1 and text[prev_end : m.start()] in _RANGE_DASHES
+            labelled = (range_end and prev_labelled) or bool(
+                _NUM_SKIP_WORDS.search(text[max(0, m.start() - 14) : m.start()])
+            )
+            prev_end, prev_labelled = m.end(), labelled
+            if labelled or any(a <= m.start() < b for a, b in not_claims):
+                continue
             plain_int = not frac and not unit
-            if plain_int and value < 10:
+            if plain_int and abs(value) < 10:
                 continue
             if plain_int and 1900 <= value <= 2099 and len(digits) == 4:
-                continue
-            if _NUM_SKIP_WORDS.search(text[max(0, m.start() - 14) : m.start()]):
                 continue
         out.append(Number(raw=m.group(0).strip(), value=value, decimals=len(frac or "")))
     return out
 
 
 def number_supported(number: Number, candidates: Iterable[Number]) -> bool:
-    """Equal, or equal after rounding the source value (87.9% → "88%")."""
+    """Equal, or equal after rounding the source value (87.9% → "88%",
+    86.5 → "87")."""
     for cand in candidates:
         if abs(cand.value - number.value) < 1e-9:
             return True
-        if cand.decimals > number.decimals and abs(
-            round(cand.value, number.decimals) - number.value
-        ) < 1e-9:
+        if (
+            cand.decimals > number.decimals
+            and abs(cand.value - number.value) <= 0.5 * 10 ** -number.decimals + 1e-9
+        ):
             return True
     return False
 
