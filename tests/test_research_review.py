@@ -178,3 +178,47 @@ def test_parenthesised_doi_and_wiki_url_are_not_reported_unopened() -> None:
     assert res.ok and not res.mismatches
     assert C.identity("https://doi.org/10.1000/ABC(2)") == "doi:10.1000/abc(2)"
     assert C.identity("doi:10.1000/abc).") == "doi:10.1000/abc"
+
+
+# ── 8. card headings: bylines and section titles ──────────────────────
+
+DEXUMI_META = {
+    "title": "DexUMI: Using Human Hand as the Universal Manipulation Interface for Dexterous Manipulation",
+    "authors": ["Mengda Xu", "Han Zhang", "Yifan Hou"],
+    "year": 2025,
+}
+DEXUMI_SOURCES = {"S1": {"key": "S1", "url": "https://arxiv.org/abs/2505.21864", "arxiv_id": "2505.21864",
+                         "opened": True, "meta": DEXUMI_META}}
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "### DexUMI (Xu et al., 2025) [S1]",
+        "### 2.1 DexUMI — Xu et al. (2025) [S1]",
+        "### DexUMI (Xu and Zhang, 2025) [S1]",
+        "## Data collection [S1]",
+        "### DexUMI [S1]",
+    ],
+)
+def test_card_headings_do_not_raise_id_mismatch(heading: str) -> None:
+    res = C.verify_report(f"# R\n\n{heading}\n\nIt uses an exoskeleton.\n",
+                          sources=DEXUMI_SOURCES, notes=[], lookup=lambda refs: {})
+    assert res.ok, res.to_dict()
+    assert "id_mismatch" not in {m.kind for m in res.mismatches}
+
+
+def test_heading_byline_is_stripped_and_year_kept() -> None:
+    assert C._clean_heading("DexUMI (Xu et al., 2025)") == ("DexUMI", 2025)
+    assert C._clean_heading("2.1 DexUMI — Xu et al. (2025)") == ("DexUMI", 2025)
+    assert C._clean_heading("Perception, Planning and Control (2024)") == (
+        "Perception, Planning and Control", 2024
+    )
+    # A heading that names a different paper is still worth a warning.
+    res = C.verify_report("# R\n\n## Gene editing in mice [S1]\n\nText.\n",
+                          sources=DEXUMI_SOURCES, notes=[], lookup=lambda refs: {})
+    assert res.ok and "heading_mismatch" in {m.kind for m in res.warnings}
+    # A title given in a Title: line keeps the id_mismatch error.
+    card = "# R\n\n## Paper [S1]\n\n- **Title:** Gene editing in mice\n"
+    res = C.verify_report(card, sources=DEXUMI_SOURCES, notes=[], lookup=lambda refs: {})
+    assert ("id_mismatch", "S1") in {(m.kind, m.ref) for m in res.errors}

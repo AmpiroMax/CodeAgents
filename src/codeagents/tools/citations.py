@@ -331,6 +331,9 @@ class Claim:
     authors: str | None = None  # raw text; None = not given
     year: int | None = None
     authors_labelled: bool = False
+    # The title is a section heading, which may name a topic rather than
+    # the paper ("## Data collection [S1]").
+    title_from_heading: bool = False
 
 
 @dataclass
@@ -410,15 +413,34 @@ def _blank(text: str, occs: list[_Occurrence]) -> str:
     return "".join(chars)
 
 
+_HEADING_YEAR_RE = re.compile(r"(?:\(\s*|,\s*)((?:19|20)\d{2})[a-z]?\s*\)?\s*$")
+_SURNAME = r"[A-ZА-ЯЁ][\w'’\-]+"
+_ET_AL = r"(?:et\.?\s*al\.?|и\s+др\.?)"
+# A byline after the paper's name: "(Xu et al., 2025)", "(Xu and Zhang,
+# 2025)", "— Xu et al. (2025)", ", Xu et al." (the year is cut first).
+_HEADING_BYLINE_RE = re.compile(
+    rf"(?:\(\s*{_SURNAME}(?:\s+{_SURNAME})?(?:\s+{_ET_AL}|\s+(?:and|&|и)\s+{_SURNAME})?"
+    rf"|[—–]\s*{_SURNAME}(?:\s+{_SURNAME})?\s+(?:{_ET_AL}|(?:and|&|и)\s+{_SURNAME})"
+    rf"|,\s*{_SURNAME}\s+{_ET_AL})"
+    rf"(?:,?\s+(?P<year>(?:19|20)\d{{2}})[a-z]?)?[\s,.;]*$"
+)
+
+
 def _clean_heading(text: str) -> tuple[str, int | None]:
+    """A card heading's paper name and year, without numbering or byline."""
     year = None
     text = _strip_md(text)
-    m = re.search(r"\(\s*((?:19|20)\d{2})\s*\)\s*$", text)
+    m = _HEADING_YEAR_RE.search(text)
     if m:
         year = int(m.group(1))
         text = text[: m.start()]
+    m = _HEADING_BYLINE_RE.search(text)
+    if m:
+        if year is None and m.group("year"):
+            year = int(m.group("year"))
+        text = text[: m.start()]
     text = re.sub(r"^\s*(?:\d+(?:\.\d+)*[.)]?|[IVX]+\.)\s+", "", text)
-    return text.strip(" :—–-"), year
+    return text.strip(" :—–-,"), year
 
 
 def _cells(row: str) -> list[str]:
@@ -567,7 +589,8 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
             continue
         card_of_section[hline] = ref
         title, year = _clean_heading(_blank(htext, _line_occurrences(htext)))
-        claim = Claim(ref=ref, line=hline + 1, where="section", title=title or None, year=year)
+        claim = Claim(ref=ref, line=hline + 1, where="section", title=title or None, year=year,
+                      title_from_heading=bool(title))
         for j in range(hline + 1, end):
             fm = _FIELD_RE.match(lines[j])
             if not fm:
@@ -581,6 +604,7 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
                 claim.year = _first_year(value)
             elif label in {"title", "название"} and value:
                 claim.title = value
+                claim.title_from_heading = False
         out.claims.append(claim)
         if not claim.authors_labelled:
             out.cards_without_authors.setdefault(ref, hline + 1)
@@ -802,6 +826,7 @@ _SEVERITY = {
     "authors_missing": "warning",
     "year": "warning",
     "unverified": "warning",
+    "heading_mismatch": "warning",
 }
 
 
@@ -988,7 +1013,11 @@ def verify_report(
             for claim in claims:
                 if claim.title and actual_title:
                     res = compare_title(claim.title, actual_title)
-                    if res:
+                    if res and res[0] == "id_mismatch" and claim.title_from_heading:
+                        add("heading_mismatch", ref, f'the heading "{claim.title}" does not name '
+                            f'this paper ("{actual_title}") - fine for a topic heading; if it is '
+                            "meant as the paper's title, the id is wrong", claim.line)
+                    elif res:
                         add(res[0], ref, f'{res[1]}: report has "{claim.title}"; the paper is '
                             f'"{actual_title}"', claim.line)
                 if claim.authors and actual_authors:
