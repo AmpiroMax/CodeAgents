@@ -42,6 +42,7 @@ def register_all_native_tools(registry: ToolRegistry, workspace, *, lsp=None) ->
     * research tools (``research.py``);
     * ``browser_check`` and the background ``process`` tool (``browser.py`` /
       ``processes.py``);
+    * the ranked ``repo_map`` outline (``repo_map.py``);
     * LSP lookup tools and ``code_context`` (``lsp.py`` / ``code_context.py``);
     * KG tools (``kg.py``) when its optional native deps import cleanly.
 
@@ -51,6 +52,7 @@ def register_all_native_tools(registry: ToolRegistry, workspace, *, lsp=None) ->
     """
     from codeagents.tools.native_code import register_code_tools
     from codeagents.tools.pdf import register_pdf_tools
+    from codeagents.tools.repo_map import register_repo_map_tools
     from codeagents.tools.research import register_research_tools
 
     register_code_tools(registry, workspace, lsp=lsp)
@@ -64,6 +66,7 @@ def register_all_native_tools(registry: ToolRegistry, workspace, *, lsp=None) ->
 
     register_browser_tools(registry, workspace)
     register_process_tools(registry, workspace)
+    register_repo_map_tools(registry, workspace)
     if lsp is not None:
         try:
             from codeagents.tools.lsp import register_lsp_lookup_tools

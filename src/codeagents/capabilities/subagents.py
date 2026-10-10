@@ -67,6 +67,7 @@ SUBAGENT_MODES: dict[str, SubagentMode] = {
             "ls",
             "grep",
             "glob_files",
+            "repo_map",
             "web_search",
             "web_fetch",
             "paper_search",

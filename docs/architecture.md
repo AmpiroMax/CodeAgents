@@ -68,6 +68,7 @@ src/codeagents/
 │   ├── workspace_ctl.py    cd, change_workspace
 │   ├── lsp.py              5 narrow LSP lookup tools
 │   ├── code_context.py     umbrella LSP+RAG context tool
+│   ├── repo_map.py         ranked, token-budgeted repo outline (Aider-style)
 │   ├── pdf.py · research.py · kg.py · rag.py
 ├── lsp/                    long-lived per-language LSP server pool
 │   └── manager.py · session.py · diagnostics.py · config.py
@@ -178,7 +179,7 @@ The stable internal abstraction is `ToolSpec`; MCP tools are adapted into that a
 
 ## LSP (optional)
 
-- [`config/lsp.toml`](../config/lsp.toml): enable a server under `[servers.*]` to register the native tool `lsp_query` (`document_symbols`, `workspace_symbol`). Implementation: [`src/codeagents/lsp/`](../src/codeagents/lsp/). (Future work: this file is slated to migrate under `registry/`.)
+- [`registry/lsp.toml`](../registry/lsp.toml) (legacy fallback: [`config/lsp.toml`](../config/lsp.toml)): language servers under `[servers.*]` for the LSP lookup tools. `enabled = "auto"` (the default for pyright, rust-analyzer, typescript-language-server and gopls) turns a server on when its `command` is on `PATH`; `CODEAGENTS_LSP_AUTO=0` switches auto entries off. Implementation: [`src/codeagents/lsp/`](../src/codeagents/lsp/).
 
 ## Platform hooks (indexing, documents, evals)
 

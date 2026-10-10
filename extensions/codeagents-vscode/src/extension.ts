@@ -5,11 +5,15 @@
  *  - One editor panel per session (GUI embed mode), several side by side
  *  - Backend health in the status bar; Start/Stop Backend
  *  - Editor → session: send selection / ask about file / forward messages
+ *  - Code actions on a selection: Explain / Fix / Write tests
+ *  - Inline completions from a local FIM model via Ollama (not the backend)
  */
 import * as vscode from "vscode";
 import { CodeAgentsClient } from "./api";
 import { BackendManager, BackendMonitor, readSettings } from "./backend";
+import { SelectionCodeActionProvider } from "./codeActions";
 import { openFileFromGui, registerCommands, Services } from "./commands";
+import { InlineCompletionController } from "./inline";
 import { SessionsModel } from "./model";
 import { SESSION_VIEW_TYPE, SessionPanelManager } from "./panels";
 import { StatusBarController } from "./statusBar";
@@ -43,6 +47,18 @@ export function activate(context: vscode.ExtensionContext): void {
 
     services = { client, model, panels, backend, monitor, log, settings: readSettings };
     registerCommands(context, services);
+
+    // ── editor: code actions and inline completions ──
+    const completions = new InlineCompletionController(log);
+    context.subscriptions.push(
+        vscode.languages.registerCodeActionsProvider(
+            [{ scheme: "file" }, { scheme: "untitled" }],
+            new SelectionCodeActionProvider(),
+            SelectionCodeActionProvider.metadata
+        ),
+        completions,
+        vscode.languages.registerInlineCompletionItemProvider({ pattern: "**" }, completions)
+    );
 
     // ── tree ──
     const tree = new SessionsTreeProvider(model, (id) => panels.has(id));

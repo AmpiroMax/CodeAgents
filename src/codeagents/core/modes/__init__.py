@@ -50,6 +50,7 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "lsp_diagnostics",
         "code_context",
         "browser_check",
+        "repo_map",
         *_SKILL_TOOLS,
         *_SESSION_TOOLS,
     ),
@@ -75,6 +76,7 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "lsp_workspace_symbol",
         "lsp_diagnostics",
         "code_context",
+        "repo_map",
         *_SKILL_TOOLS,
         *_SESSION_TOOLS,
     ),
@@ -131,6 +133,7 @@ _MODE_TOOLS: dict[str, tuple[str, ...]] = {
         "lsp_references",
         "lsp_diagnostics",
         "code_context",
+        "repo_map",
         # Sub-agent for read-only exploration in an isolated context.
         "task",
         *_SKILL_TOOLS,

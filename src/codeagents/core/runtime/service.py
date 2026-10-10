@@ -134,7 +134,7 @@ class LocalModelService:
     def download(self, model_key: str, *, output_dir: Path | None = None) -> dict[str, Any]:
         model = self.registry.get(model_key)
         if model.source.startswith("ollama:"):
-            return _run(["ollama", "pull", model.source.removeprefix("ollama:")])
+            return _pull_ollama(model.source.removeprefix("ollama:"))
         if not model.source:
             raise ValueError(f"Model '{model_key}' has no source configured")
         target_dir = output_dir or PROJECT_ROOT / ".codeagents" / "weights"
@@ -202,20 +202,20 @@ def _spawn_if_available(command: list[str]) -> dict[str, Any]:
     return {"started": True, "pid": process.pid, "command": command}
 
 
-def _run(command: list[str]) -> dict[str, Any]:
+def _pull_ollama(name: str) -> dict[str, Any]:
+    """Blocking pull through the model manager, so the disk-space guard of the
+    GUI's Models dialog applies here too (``ollama pull`` had none)."""
+    from codeagents.core.runtime.model_manager import DiskSpaceError, OllamaModelManager
+
+    last: dict[str, Any] = {}
     try:
-        completed = subprocess.run(command, text=True, capture_output=True, timeout=3600)
-    except FileNotFoundError:
-        return {
-            "exit_code": 127,
-            "stdout": "",
-            "stderr": f"Executable not found: {command[0]}",
-        }
-    return {
-        "exit_code": completed.returncode,
-        "stdout": completed.stdout,
-        "stderr": completed.stderr,
-    }
+        for row in OllamaModelManager().pull(name):
+            last = row
+    except DiskSpaceError as exc:
+        return {"exit_code": 1, "model": name, "error": "disk_space", "stderr": str(exc)}
+    if last.get("type") == "done":
+        return {"exit_code": 0, "model": name}
+    return {"exit_code": 1, "model": name, "stderr": str(last.get("message") or "pull failed")}
 
 
 def _toml_string(value: str, *, bare: bool = False) -> str:

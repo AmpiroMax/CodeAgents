@@ -6,11 +6,17 @@
 # subprocess is started lazily on the first request and shut down after
 # `idle_timeout_seconds` of inactivity.
 #
-# `enabled = false` keeps the entry on disk but skips startup. Servers
-# whose `command` is missing from PATH are silently ignored.
+# `enabled` takes three values:
+#   true   — always use the server (skipped at start-up if `command` is
+#            missing from PATH);
+#   false  — keep the entry on disk but never start it;
+#   "auto" — enabled iff `command` is found on PATH when the config is
+#            loaded, so installing e.g. pyright is enough to turn it on.
+#            Set CODEAGENTS_LSP_AUTO=0 to switch every "auto" entry off
+#            (the test suite does this).
 
 [servers.pyright]
-enabled = false
+enabled = "auto"
 command = "pyright-langserver"
 args = ["--stdio"]
 languages = ["python"]
@@ -18,7 +24,7 @@ root_markers = ["pyproject.toml", "setup.py", "setup.cfg"]
 idle_timeout_seconds = 600
 
 [servers.rust_analyzer]
-enabled = false
+enabled = "auto"
 command = "rust-analyzer"
 args = []
 languages = ["rust"]
@@ -26,9 +32,17 @@ root_markers = ["Cargo.toml"]
 idle_timeout_seconds = 600
 
 [servers.tsserver]
-enabled = false
+enabled = "auto"
 command = "typescript-language-server"
 args = ["--stdio"]
 languages = ["typescript", "typescriptreact", "javascript", "javascriptreact"]
 root_markers = ["package.json", "tsconfig.json"]
+idle_timeout_seconds = 600
+
+[servers.gopls]
+enabled = "auto"
+command = "gopls"
+args = []
+languages = ["go"]
+root_markers = ["go.mod"]
 idle_timeout_seconds = 600
