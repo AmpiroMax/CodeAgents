@@ -45,7 +45,10 @@ src/codeagents/
 ├── capabilities/           skills, sub-agents, project instructions (AGENTS.md)
 │   └── skills.py · subagents.py · project_instructions.py
 ├── core/                   agent core, runtime client, conversation, modes
-│   ├── orchestrator.py     AgentCore + lifecycle / tool dispatch / chat loop
+│   ├── orchestrator.py     AgentCore + lifecycle / tool policy & dispatch
+│   ├── loop/               the chat loop (complete_chat_stream), one module per stage
+│   │   ├── driver.py       run_agent_loop: prepare → call → parse → run tools → decide
+│   │   └── state.py · prepare.py · model_call.py · tool_calls.py · tool_exec.py · control.py
 │   ├── routing.py          ConfirmationDecision, ToolCallResult, helpers
 │   ├── permissions.py      Permission, WorkspaceApprovalStore, policy loader
 │   ├── workspace.py        Workspace dataclass + change_root / change_cwd
