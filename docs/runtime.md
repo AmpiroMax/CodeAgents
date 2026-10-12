@@ -85,6 +85,88 @@ previous night; a regression posts a macOS notification.
 .venv/bin/python scripts/nightly.py --attempts 3              # best-of-3 at temperature 0.7
 ```
 
+## Scheduled Jobs and Background Processes
+
+`codeagents jobs` runs shell / CLI commands on a schedule. A launchd agent
+(`~/Library/LaunchAgents/com.codeagents.jobs.plist`) calls `codeagents jobs
+run` every 15 minutes and at login. Each call starts the jobs that are due as
+detached `codeagents jobs exec <name>` processes. A run missed while the Mac
+slept happens once on wake. `max_delay` drops a catch-up that would be too
+late. A cron job that is new, rescheduled or switched back on waits for its
+next slot instead of catching up on earlier ones.
+
+**Where things live.** The jobs are in the user's
+`.codeagents/jobs/jobs.toml`, next to `state.json`, `logs/<name>.log` and
+`locks/`. On first use the file is seeded from the shipped
+`registry/jobs.toml`, `enabled` flags included. The shipped file is never
+rewritten. Edits validate the whole job with the scheduler's parser and then
+replace the file atomically. Comments written next to jobs are not kept.
+`CODEAGENTS_JOBS_DIR`, `CODEAGENTS_JOBS_FILE` and `CODEAGENTS_JOBS_SEED`
+point the scheduler elsewhere, as the tests do.
+
+**One run at a time.** Every start goes through the job's lock, whether it
+comes from the scheduler, «Запустить сейчас» / `jobs start` or `jobs exec`.
+The launcher takes the lock before it spawns `jobs exec` and hands the
+descriptor down, so a second start is refused even while the first one is
+still booting. Stopping a job sends SIGTERM to `jobs exec`. It sends SIGTERM to
+the job's process group and SIGKILL 5 s later, records the outcome `stopped`
+and releases the lock. If `jobs exec` itself hangs, both it and the group are
+killed. A job cannot be removed while it runs.
+
+Job statuses: `running`, `ok`, `failed` (also timeouts and interrupted runs),
+`missed`, `stopped`, `never` (never run) and `off` (disabled).
+
+```bash
+codeagents jobs list [--json]                  # status, last / next run, launchd state
+codeagents jobs add backup -c "tar czf ~/b.tgz notes" --cron "30 7 * * *" \
+    [-d "description"] [--timeout 20m] [--max-delay 3h] [--env K=V] [--disabled]
+codeagents jobs add ping -c "curl -s localhost:8000/health" --every 30m
+codeagents jobs edit backup --every 2h --timeout 0      # only the options given; 0 = no timeout
+codeagents jobs enable|disable|start|stop|remove backup
+codeagents jobs log backup -n 100
+codeagents jobs exec backup                    # foreground, under the same lock
+codeagents jobs run [--dry-run] [--wait] [--job NAME --force]
+codeagents jobs install [--interval 900] | uninstall
+```
+
+**GUI.** The «Фоновые задачи» panel opens from the command palette
+(«Фоновые задачи…»), from the pill in the chat header that counts what is
+running, and from «Расписание…» in the news feed.
+
+- Tab «По расписанию» shows the launchd agent with an on/off switch. For each
+  job it shows the schedule in words, a status pill and the last and next
+  run. Row buttons: enable switch, «Запустить сейчас», «Остановить», «Лог»
+  (a live tail), «Изменить» and «Удалить» (with inline confirmation). «Новая
+  задача» opens a form for interval, daily, weekday or raw cron schedules.
+- Tab «Процессы агентов» lists the agents' `bash background=true` processes
+  across all chats, with «Лог» and «Остановить».
+
+The panel polls every 3 s and the header pill every 15 s. The GUI cannot start
+arbitrary processes; agents start them, and user-made background work is a
+job.
+
+**HTTP.** All of these need the API token. Errors are `{error, message,
+field?}`.
+
+| Method | Path | |
+|---|---|---|
+| GET | `/jobs` | `{jobs, running, launchd, file}`; rows add `status`, `every`/`cron`, `timeout`, `pid`, `running_since` |
+| POST | `/jobs` | `{name, command, every \| cron, description?, timeout?, max_delay?, cwd?, env?, enabled?}` → 201; 400 with `field`, 409 `job_exists` |
+| PATCH | `/jobs/{name}` | any of those fields; the name cannot change |
+| DELETE | `/jobs/{name}` | 409 `job_running` while it runs |
+| POST | `/jobs/{name}/run` | start now (detached); 409 `job_running` |
+| POST | `/jobs/{name}/stop` | SIGTERM → SIGKILL the process group; 409 `job_not_running` |
+| GET | `/jobs/{name}/log?lines=N` | tail of the log (≤ 2000 lines) |
+| GET / POST | `/jobs/scheduler` | launchd agent state / `{installed: bool, interval?}` |
+| GET | `/processes` | agent background processes: id, chat id + title, command, cwd, pid, status, ports, started, last line |
+| GET | `/processes/{id}/log?lines=N` | tail of the process output |
+| POST | `/processes/{id}/kill` | stop it and its children |
+
+Agents get no tool for jobs: a job runs any command without approval, so only
+the user creates or changes them. The jobs file sits under `.codeagents/`,
+which agent file tools refuse to modify and which the bash sandbox mounts
+read-only.
+
 ## Model Profile Rule
 
 Model profile keys are stable agent names; the `name` field is the actual

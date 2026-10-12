@@ -144,6 +144,8 @@ OpenCode's desktop package is the model for a future replacement:
 | POST | `/audio/transcribe` | dictation |
 | GET | `/audio/models` | who can listen (mic default, mic glyph in the picker) |
 | GET | `/models`, `/providers` | model picker grouped by provider; palette **Providers…** (`?health=1`) |
+| GET/POST/PATCH/DELETE | `/jobs`, `/jobs/{name}[/run\|/stop\|/log]`, `/jobs/scheduler` | «Фоновые задачи» › «По расписанию» (`components/BackgroundTasks.tsx`, `lib/backgroundApi.ts`); see [runtime.md](runtime.md#scheduled-jobs-and-background-processes) |
+| GET/POST | `/processes`, `/processes/{id}/log`, `/processes/{id}/kill` | «Фоновые задачи» › «Процессы агентов»; header pill `BackgroundIndicator` counts running jobs + processes |
 
 ## Tests
 

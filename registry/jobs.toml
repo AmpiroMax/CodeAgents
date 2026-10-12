@@ -1,4 +1,8 @@
-# Scheduled jobs for `codeagents jobs run`.
+# Scheduled jobs for `codeagents jobs run` — the shipped default.
+#
+# On first use this file is copied to .codeagents/jobs/jobs.toml, which the
+# scheduler reads and the GUI («Фоновые задачи») and `codeagents jobs
+# add|edit|remove|enable|disable` edit. Change that copy, not this file.
 #
 # launchd calls `codeagents jobs run` every 15 minutes (install it with
 # `codeagents jobs install`); each run starts the jobs that are due. Runs
