@@ -361,7 +361,16 @@ def add_job(paths: JobsPaths | None, spec: dict[str, Any]) -> dict[str, Any]:
         save_items(paths, items)
     # A fresh job has no history, even if one with this name existed before.
     drop_state(paths, item["name"])
+    _skip_past_slots(paths, item)
     return get_job_row(paths, item["name"])
+
+
+def _skip_past_slots(paths: JobsPaths, item: dict[str, Any]) -> None:
+    """A cron job that is new, rescheduled or switched back on starts with
+    its next slot: the scheduler's catch-up is for runs missed while the Mac
+    slept, not for slots from before the job (or this schedule) existed."""
+    if item.get("cron") and item.get("enabled", True):
+        update_state(paths, item["name"], last_scheduled=_iso(_now()))
 
 
 def update_job(paths: JobsPaths | None, name: str, changes: dict[str, Any]) -> dict[str, Any]:
@@ -369,8 +378,13 @@ def update_job(paths: JobsPaths | None, name: str, changes: dict[str, Any]) -> d
     with wait_lock(paths.jobs_lock):
         items = load_items(paths)
         index = _index(items, name)
-        items[index] = build_item(changes, items[index])
+        old = items[index]
+        items[index] = new = build_item(changes, old)
         save_items(paths, items)
+    rescheduled = (old.get("cron"), old.get("every")) != (new.get("cron"), new.get("every"))
+    switched_on = not old.get("enabled", True) and new.get("enabled", True)
+    if rescheduled or switched_on:
+        _skip_past_slots(paths, new)
     return get_job_row(paths, name)
 
 

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -242,6 +243,32 @@ def test_edit_enable_disable_and_remove(paths: JobsPaths) -> None:
     # A new job with an old name starts without history.
     manage.add_job(paths, {"name": "nightly", "command": "true", "every": "1h"})
     assert manage.get_job_row(paths, "nightly")["runs"] == 0
+
+
+def test_new_rescheduled_or_reenabled_cron_jobs_wait_for_their_next_slot(paths: JobsPaths) -> None:
+    """No catch-up run for a slot from before the job (or schedule) existed."""
+    def due() -> set[str]:
+        return {a["job"] for a in run_due(paths, dry_run=True)}
+
+    now = datetime.now().astimezone()
+    earlier = (now - timedelta(minutes=5)).replace(second=0, microsecond=0)
+    cron = f"{earlier.minute} {earlier.hour} * * *"  # its latest slot was 5 min ago
+    row = manage.add_job(paths, {"name": "daily", "command": "true", "cron": cron})
+    assert "daily" not in due()
+    assert datetime.fromisoformat(row["next_run"]) > now + timedelta(hours=23)
+
+    manage.add_job(paths, {"name": "other", "command": "true", "cron": "0 0 1 1 *"})
+    update_state(paths, "other", last_scheduled=(now - timedelta(days=400)).isoformat())
+    manage.update_job(paths, "other", {"cron": cron})
+    assert "other" not in due()
+
+    manage.set_enabled(paths, "daily", False)
+    update_state(paths, "daily", last_scheduled=(now - timedelta(days=2)).isoformat())
+    manage.set_enabled(paths, "daily", True)
+    assert "daily" not in due()
+    # Interval jobs still start at the next tick, as before.
+    manage.add_job(paths, {"name": "often", "command": "true", "every": "30m"})
+    assert "often" in due()
 
 
 # ── run now / stop / concurrency / logs ──────────────────────────────
