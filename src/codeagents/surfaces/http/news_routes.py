@@ -1,4 +1,4 @@
-"""HTTP handlers for the GUI news feed («Лента») and the job scheduler.
+"""HTTP handlers for the GUI news feed («Лента»).
 
 Mixed into :class:`~codeagents.surfaces.http.server.AgentRequestHandler`;
 the routes are registered in that module's route tables, so they share the
@@ -13,7 +13,8 @@ POST /news/watchlists                  {name, keywords, threshold?, notify?}
 DELETE /news/watchlists/{name}
 POST /news/fetch                       start a fetch in the background
 POST /news/digest                      {period, date?, llm?} build in the background
-GET  /jobs                             scheduled jobs + launchd agent state
+
+The scheduled jobs behind the feed (``GET /jobs`` …) are in .background_api.
 """
 
 from __future__ import annotations
@@ -115,13 +116,6 @@ class NewsRoutesMixin:
         self._respond(  # type: ignore[attr-defined]
             start_background("digest", run_digest, period=period, day=day, use_llm=use_llm)
         )
-
-    def _get_jobs(self) -> None:
-        from codeagents.jobs.launchd import agent_status
-        from codeagents.jobs.runner import describe_jobs
-
-        out = {"jobs": describe_jobs(), "launchd": agent_status()}
-        self._respond(out)  # type: ignore[attr-defined]
 
 
 __all__ = ["NewsRoutesMixin"]

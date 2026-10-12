@@ -29,6 +29,7 @@ import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -63,7 +64,7 @@ def clean_log_text(text: str) -> str:
     return "\n".join(lines)
 
 
-def _tail_text(path: Path, lines: int) -> str:
+def _tail_text(path: Path, lines: int, *, max_chars: int = MAX_TAIL_CHARS) -> str:
     try:
         with path.open("rb") as handle:
             handle.seek(0, os.SEEK_END)
@@ -74,9 +75,31 @@ def _tail_text(path: Path, lines: int) -> str:
         return ""
     text = clean_log_text(raw.decode("utf-8", errors="replace"))
     out = "\n".join(text.rstrip("\n").split("\n")[-max(1, lines) :])
-    if len(out) > MAX_TAIL_CHARS:
-        out = "…" + out[-MAX_TAIL_CHARS:]
+    if len(out) > max_chars:
+        out = "…" + out[-max_chars:]
     return out
+
+
+def _last_line(path: Path, limit: int = 300) -> str:
+    """The last non-empty output line (cheap: reads the end of the log)."""
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - 8192))
+            raw = handle.read()
+    except OSError:
+        return ""
+    for line in reversed(clean_log_text(raw.decode("utf-8", errors="replace")).split("\n")):
+        if line.strip():
+            line = line.strip()
+            return line if len(line) <= limit else line[: limit - 1] + "…"
+    return ""
+
+
+def _iso_time(ts: float | None) -> str | None:
+    if ts is None:
+        return None
+    return datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
 
 
 @dataclass
@@ -157,6 +180,28 @@ class BackgroundProcess:
         if tail_lines:
             info["output"] = _tail_text(self.log_path, tail_lines)
         return info
+
+
+    def snapshot(self) -> dict[str, Any]:
+        """Everything the GUI's «Процессы агентов» list shows (``GET /processes``)."""
+        running = self.running
+        return {
+            "id": self.id,
+            "chat_id": self.owner or None,
+            "command": self.command,
+            "cwd": str(self.cwd),
+            "workspace": str(self.root),
+            "pid": self.pid,
+            "status": self.status,
+            "running": running,
+            "exit_code": None if running else self.exit_code,
+            "ports": self.listening_ports() if running else [],
+            "started": _iso_time(self.started_at),
+            "ended": _iso_time(self.ended_at),
+            "uptime_s": round((self.ended_at or time.time()) - self.started_at, 1),
+            "last_line": _last_line(self.log_path),
+            "log": str(self.log_path),
+        }
 
 
 def _display(path: Path, root: Path) -> str:

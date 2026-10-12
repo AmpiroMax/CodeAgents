@@ -43,6 +43,7 @@ from codeagents.surfaces.http.persistence import (
     persist_client_chat,
 )
 from codeagents.surfaces.http import auth as api_auth
+from codeagents.surfaces.http.background_api import BackgroundApiMixin
 from codeagents.surfaces.http.edits_api import EditsApiMixin
 from codeagents.surfaces.http.models_api import ModelsApiMixin
 from codeagents.surfaces.http.news_routes import NewsRoutesMixin
@@ -143,7 +144,12 @@ def cors_origins_from_env() -> frozenset[str]:
 
 
 class AgentRequestHandler(
-    ModelsApiMixin, PreviewApiMixin, EditsApiMixin, NewsRoutesMixin, BaseHTTPRequestHandler
+    ModelsApiMixin,
+    PreviewApiMixin,
+    EditsApiMixin,
+    NewsRoutesMixin,
+    BackgroundApiMixin,
+    BaseHTTPRequestHandler,
 ):
     # Disable output buffering so NDJSON events flush immediately.
     wbufsize = 0
@@ -1743,14 +1749,13 @@ AgentRequestHandler._DELETE_ROUTES = (  # type: ignore[attr-defined]
     _Route("DELETE", "_delete_project", pattern="/projects/{project_id}"),
 )
 
-# News feed («Лента») and scheduled jobs; handlers live in .news_routes.
+# News feed («Лента»); handlers live in .news_routes.
 AgentRequestHandler._GET_ROUTES += (  # type: ignore[attr-defined]
     _Route("GET", "_get_news_status", path="/news/status"),
     _Route("GET", "_get_news_clusters", path="/news/clusters"),
     _Route("GET", "_get_news_digest", path="/news/digest"),
     _Route("GET", "_get_news_digests", path="/news/digests"),
     _Route("GET", "_get_news_watchlists", path="/news/watchlists"),
-    _Route("GET", "_get_jobs", path="/jobs"),
 )
 AgentRequestHandler._POST_ROUTES += (  # type: ignore[attr-defined]
     _Route("POST", "_post_news_watchlists", path="/news/watchlists"),
@@ -1759,6 +1764,29 @@ AgentRequestHandler._POST_ROUTES += (  # type: ignore[attr-defined]
 )
 AgentRequestHandler._DELETE_ROUTES += (  # type: ignore[attr-defined]
     _Route("DELETE", "_delete_news_watchlist", pattern="/news/watchlists/{name}"),
+)
+
+# «Фоновые задачи»: scheduled jobs and agent background processes; handlers
+# live in .background_api. ``/jobs/scheduler`` comes before ``/jobs/{name}``.
+AgentRequestHandler._GET_ROUTES += (  # type: ignore[attr-defined]
+    _Route("GET", "_get_jobs", path="/jobs"),
+    _Route("GET", "_get_jobs_scheduler", path="/jobs/scheduler"),
+    _Route("GET", "_get_job_log", pattern="/jobs/{name}/log"),
+    _Route("GET", "_get_processes", path="/processes"),
+    _Route("GET", "_get_process_log", pattern="/processes/{proc_id}/log"),
+)
+AgentRequestHandler._POST_ROUTES += (  # type: ignore[attr-defined]
+    _Route("POST", "_post_jobs", path="/jobs"),
+    _Route("POST", "_post_jobs_scheduler", path="/jobs/scheduler"),
+    _Route("POST", "_post_job_run", pattern="/jobs/{name}/run"),
+    _Route("POST", "_post_job_stop", pattern="/jobs/{name}/stop"),
+    _Route("POST", "_post_process_kill", pattern="/processes/{proc_id}/kill"),
+)
+AgentRequestHandler._PATCH_ROUTES += (  # type: ignore[attr-defined]
+    _Route("PATCH", "_patch_job", pattern="/jobs/{name}"),
+)
+AgentRequestHandler._DELETE_ROUTES += (  # type: ignore[attr-defined]
+    _Route("DELETE", "_delete_job", pattern="/jobs/{name}"),
 )
 
 
