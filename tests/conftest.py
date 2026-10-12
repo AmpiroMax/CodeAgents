@@ -27,10 +27,14 @@ def _offline_safety(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.Te
     """Keep tests off the user's machine state and off real DNS.
 
     * the rm tool moves files to a temp "Trash", not ~/.Trash;
+    * the job scheduler keeps its jobs file, state and logs in a temp dir;
     * the SSRF guard resolves names to a public address instead of asking
       real DNS; numeric hosts (``127.1``, ``0x7f.1``) still resolve locally.
     """
     monkeypatch.setenv("CODEAGENTS_TRASH_DIR", str(tmp_path_factory.mktemp("trash")))
+    # The job scheduler's user file, state and logs (seeded from the real
+    # registry/jobs.toml, which is only read).
+    monkeypatch.setenv("CODEAGENTS_JOBS_DIR", str(tmp_path_factory.mktemp("jobs")))
     from codeagents.tools import netguard
 
     def fake_getaddrinfo(host: str, port: int | None) -> list[str]:

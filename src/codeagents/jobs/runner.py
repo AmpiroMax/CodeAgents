@@ -4,18 +4,24 @@
 plus once at login). Each invocation:
 
 1. takes ``run.lock`` (a second concurrent ``jobs run`` exits at once);
-2. loads ``registry/jobs.toml`` and ``.codeagents/jobs/state.json``;
+2. loads the user's ``.codeagents/jobs/jobs.toml`` (seeded from the shipped
+   ``registry/jobs.toml`` on first use) and ``.codeagents/jobs/state.json``;
 3. decides which jobs are due. Interval jobs: their interval has passed
    since the last start. Cron jobs: the latest scheduled time is newer than
    the last one handled — so a run missed while the Mac slept happens once
    on wake (several missed runs coalesce). ``max_delay`` drops a catch-up
    that would be too late (a 02:00 benchmark should not start at noon);
-4. records the start, then launches each due job as a detached
-   ``codeagents jobs exec <name>`` process (``--wait`` runs them inline).
+4. takes each due job's lock, records the start and launches the job as a
+   detached ``codeagents jobs exec <name>`` process that inherits the lock
+   (``--wait`` runs them inline instead).
 
-``jobs exec`` holds the job's own lock (a job never overlaps itself), runs
-the command with a timeout (whole process group killed on expiry), appends
-output to ``.codeagents/jobs/logs/<name>.log`` and stores the outcome.
+``jobs exec`` holds the job's own lock (a job never overlaps itself — the
+scheduler, «Запустить сейчас» in the GUI and ``jobs exec`` all go through
+it), runs the command with a timeout (whole process group killed on expiry),
+appends output to ``.codeagents/jobs/logs/<name>.log`` and stores the
+outcome. SIGTERM / SIGINT / SIGHUP to ``jobs exec`` stop the job: its
+process group gets SIGTERM, then SIGKILL, and the run is recorded as
+``stopped`` (see :func:`codeagents.jobs.manage.stop_job`).
 """
 
 from __future__ import annotations
@@ -27,22 +33,37 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import tomllib
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, ContextManager
 
 from codeagents.core.config import PROJECT_ROOT
-from codeagents.jobs.schedule import Schedule, parse_duration
-from codeagents.platform.filelock import LockBusyError, is_locked, try_lock, wait_lock
+from codeagents.jobs.schedule import Schedule, format_duration, parse_duration
+from codeagents.platform.filelock import (
+    LockBusyError,
+    acquire_for_child,
+    adopt_lock,
+    is_locked,
+    lock_owner,
+    set_owner,
+    try_lock,
+    wait_lock,
+)
 
 DEFAULT_TIMEOUT = 3600.0
 LOG_MAX_BYTES = 1_000_000
 # Interval jobs fire this much early so a 30 min job is not pushed to 45 min
 # by launchd's 15 min tick jitter.
 MAX_SLACK = 60.0
+# A stopped job's process group gets this long between SIGTERM and SIGKILL.
+STOP_GRACE = 5.0
+# ``jobs exec`` finds the job lock its launcher took for it here ("<fd>:<name>").
+LOCK_FD_ENV = "CODEAGENTS_JOB_LOCK_FD"
 
 
 @dataclass(frozen=True)
@@ -65,8 +86,10 @@ class Job:
 
 @dataclass(frozen=True)
 class JobsPaths:
-    jobs_file: Path
+    jobs_file: Path  # the user's jobs (read by the scheduler, edited by GUI / CLI)
     state_dir: Path
+    # Shipped default copied to ``jobs_file`` the first time it is needed.
+    seed: Path | None = None
 
     @property
     def state_file(self) -> Path:
@@ -80,6 +103,11 @@ class JobsPaths:
     def state_lock(self) -> Path:
         return self.state_dir / "state.lock"
 
+    @property
+    def jobs_lock(self) -> Path:
+        """Guards read-modify-write of ``jobs_file``."""
+        return self.state_dir / "jobs.lock"
+
     def job_lock(self, name: str) -> Path:
         return self.state_dir / "locks" / f"{name}.lock"
 
@@ -88,57 +116,102 @@ class JobsPaths:
 
 
 def default_paths() -> JobsPaths:
-    jobs_file = os.environ.get("CODEAGENTS_JOBS_FILE") or PROJECT_ROOT / "registry" / "jobs.toml"
-    state_dir = os.environ.get("CODEAGENTS_JOBS_DIR") or PROJECT_ROOT / ".codeagents" / "jobs"
-    return JobsPaths(jobs_file=Path(jobs_file), state_dir=Path(state_dir))
+    """``.codeagents/jobs/{jobs.toml,state.json,logs,locks}``, seeded from
+    ``registry/jobs.toml``. ``CODEAGENTS_JOBS_DIR`` / ``CODEAGENTS_JOBS_FILE``
+    / ``CODEAGENTS_JOBS_SEED`` point them elsewhere (tests)."""
+    state_dir = Path(os.environ.get("CODEAGENTS_JOBS_DIR") or PROJECT_ROOT / ".codeagents" / "jobs")
+    jobs_file = Path(os.environ.get("CODEAGENTS_JOBS_FILE") or state_dir / "jobs.toml")
+    seed = Path(os.environ.get("CODEAGENTS_JOBS_SEED") or PROJECT_ROOT / "registry" / "jobs.toml")
+    return JobsPaths(jobs_file=jobs_file, state_dir=state_dir, seed=seed)
+
+
+def ensure_jobs_file(paths: JobsPaths) -> Path | None:
+    """The file to read: the user's ``jobs_file``, created from ``seed`` (the
+    shipped default, with its ``enabled`` flags) if it does not exist yet.
+    None when neither exists."""
+    path = paths.jobs_file
+    if path.exists():
+        return path
+    seed = paths.seed
+    if seed is None or not seed.exists() or seed.resolve() == path.resolve():
+        return None
+    try:
+        text = seed.read_text(encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        return seed  # read-only data dir: use the default as is
+    return path
 
 
 _JOB_KEYS = {"name", "command", "every", "cron", "enabled", "description", "timeout",
              "max_delay", "cwd", "env"}
 
 
+def _no_timeout(value: Any) -> bool:
+    return value in (0, "0", None, "none", "")
+
+
+def parse_job(item: dict[str, Any], where: str = "[[job]]") -> Job:
+    """One ``[[job]]`` table → :class:`Job` (``ValueError`` on bad input)."""
+    unknown = sorted(set(item) - _JOB_KEYS)
+    if unknown:
+        raise ValueError(f"{where}: unknown keys {', '.join(unknown)}")
+    name = str(item.get("name") or "").strip()
+    if not name or not all(c.isalnum() or c in "-_." for c in name):
+        raise ValueError(f"{where}: name must be non-empty [A-Za-z0-9-_.]")
+    command = item.get("command")
+    if isinstance(command, list) and command and all(isinstance(c, str) for c in command):
+        command = tuple(command)
+    elif not isinstance(command, str) or not command.strip():
+        raise ValueError(f"{where} {name}: command must be a string or a list of strings")
+    try:
+        schedule = Schedule.parse(every=item.get("every"), cron=item.get("cron"))
+    except ValueError as exc:
+        raise ValueError(f"{where} {name}: {exc}") from exc
+    timeout = item.get("timeout", DEFAULT_TIMEOUT)
+    return Job(
+        name=name,
+        command=command,
+        schedule=schedule,
+        enabled=bool(item.get("enabled", True)),
+        description=str(item.get("description", "")),
+        timeout=None if _no_timeout(timeout) else parse_duration(timeout),
+        max_delay=parse_duration(item["max_delay"]) if item.get("max_delay") else None,
+        cwd=str(item.get("cwd", "")),
+        env={str(k): str(v) for k, v in (item.get("env") or {}).items()},
+    )
+
+
+def parse_jobs(raw: dict[str, Any]) -> list[Job]:
+    jobs: list[Job] = []
+    names: set[str] = set()
+    for index, item in enumerate(raw.get("job") or []):
+        job = parse_job(item, f"[[job]] #{index + 1}")
+        if job.name.lower() in names:
+            raise ValueError(f"[[job]] #{index + 1}: duplicate job name {job.name!r}")
+        names.add(job.name.lower())
+        jobs.append(job)
+    return jobs
+
+
 def load_jobs(path: Path) -> list[Job]:
     if not path.exists():
         return []
     with path.open("rb") as handle:
-        raw = tomllib.load(handle)
-    jobs: list[Job] = []
-    names: set[str] = set()
-    for index, item in enumerate(raw.get("job") or []):
-        where = f"[[job]] #{index + 1}"
-        unknown = sorted(set(item) - _JOB_KEYS)
-        if unknown:
-            raise ValueError(f"{where}: unknown keys {', '.join(unknown)}")
-        name = str(item.get("name") or "").strip()
-        if not name or not all(c.isalnum() or c in "-_." for c in name):
-            raise ValueError(f"{where}: name must be non-empty [A-Za-z0-9-_.]")
-        if name in names:
-            raise ValueError(f"{where}: duplicate job name {name!r}")
-        names.add(name)
-        command = item.get("command")
-        if isinstance(command, list) and command and all(isinstance(c, str) for c in command):
-            command = tuple(command)
-        elif not isinstance(command, str) or not command.strip():
-            raise ValueError(f"{where} {name}: command must be a string or a list of strings")
-        try:
-            schedule = Schedule.parse(every=item.get("every"), cron=item.get("cron"))
-        except ValueError as exc:
-            raise ValueError(f"{where} {name}: {exc}") from exc
-        timeout = item.get("timeout", DEFAULT_TIMEOUT)
-        jobs.append(
-            Job(
-                name=name,
-                command=command,
-                schedule=schedule,
-                enabled=bool(item.get("enabled", True)),
-                description=str(item.get("description", "")),
-                timeout=None if timeout in (0, "0", None, "none") else parse_duration(timeout),
-                max_delay=parse_duration(item["max_delay"]) if item.get("max_delay") else None,
-                cwd=str(item.get("cwd", "")),
-                env={str(k): str(v) for k, v in (item.get("env") or {}).items()},
-            )
-        )
-    return jobs
+        return parse_jobs(tomllib.load(handle))
+
+
+def read_jobs(paths: JobsPaths) -> list[Job]:
+    """The user's jobs (seeding the file from the shipped default if needed)."""
+    source = ensure_jobs_file(paths)
+    return load_jobs(source) if source is not None else []
+
+
+def find_job(paths: JobsPaths, name: str) -> Job | None:
+    return next((j for j in read_jobs(paths) if j.name == name), None)
 
 
 # ── state ────────────────────────────────────────────────────────────
@@ -171,6 +244,12 @@ def load_state(paths: JobsPaths) -> dict[str, dict[str, Any]]:
     return jobs if isinstance(jobs, dict) else {}
 
 
+def _write_state(paths: JobsPaths, state: dict[str, Any]) -> None:
+    tmp = paths.state_file.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps({"jobs": state}, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, paths.state_file)
+
+
 def update_state(paths: JobsPaths, name: str, **fields: Any) -> dict[str, Any]:
     """Merge ``fields`` into job ``name``'s state (atomic, under the state lock)."""
     paths.state_dir.mkdir(parents=True, exist_ok=True)
@@ -186,10 +265,18 @@ def update_state(paths: JobsPaths, name: str, **fields: Any) -> dict[str, Any]:
             else:
                 entry[key] = value
         state[name] = entry
-        tmp = paths.state_file.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps({"jobs": state}, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, paths.state_file)
+        _write_state(paths, state)
         return entry
+
+
+def drop_state(paths: JobsPaths, name: str) -> None:
+    """Forget job ``name``'s run history (it was removed)."""
+    if not paths.state_file.exists():
+        return
+    with wait_lock(paths.state_lock):
+        state = load_state(paths)
+        if state.pop(name, None) is not None:
+            _write_state(paths, state)
 
 
 # ── due evaluation ───────────────────────────────────────────────────
@@ -242,6 +329,7 @@ def next_run(job: Job, entry: dict[str, Any], now: datetime) -> datetime | None:
 
 def job_env(job: Job) -> dict[str, str]:
     env = dict(os.environ)
+    env.pop(LOCK_FD_ENV, None)
     venv_bin = str(Path(sys.executable).parent)
     path = env.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"
     present = path.split(":")
@@ -280,8 +368,9 @@ def _rotate(log_path: Path) -> None:
         pass
 
 
-def _kill_group(proc: subprocess.Popen) -> None:
-    for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+def _kill_group(proc: subprocess.Popen, term_grace: float = 10.0) -> None:
+    """SIGTERM the job's process group, SIGKILL it after ``term_grace``."""
+    for sig, grace in ((signal.SIGTERM, term_grace), (signal.SIGKILL, 5.0)):
         try:
             os.killpg(proc.pid, sig)
         except (ProcessLookupError, PermissionError):
@@ -293,13 +382,88 @@ def _kill_group(proc: subprocess.Popen) -> None:
             continue
 
 
+class _StopSignals:
+    """While active, SIGTERM / SIGINT / SIGHUP ask the running job to stop
+    instead of killing ``jobs exec`` (which would orphan the job's process
+    group and lose the outcome). Only the main thread can install handlers;
+    elsewhere this is a no-op."""
+
+    SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+    def __init__(self) -> None:
+        self.requested = False
+        self._previous: dict[int, Any] = {}
+
+    def _handle(self, signum: int, frame: Any) -> None:
+        self.requested = True
+
+    def __enter__(self) -> "_StopSignals":
+        if threading.current_thread() is threading.main_thread():
+            for sig in self.SIGNALS:
+                try:
+                    self._previous[sig] = signal.signal(sig, self._handle)
+                except (ValueError, OSError):
+                    pass
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        for sig, handler in self._previous.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError, TypeError):
+                pass
+
+
+def _wait(proc: subprocess.Popen, timeout: float | None, stop: _StopSignals) -> tuple[str, int | None]:
+    deadline = None if timeout is None else time.monotonic() + timeout
+    while True:
+        try:
+            code = proc.wait(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        if stop.requested:
+            _kill_group(proc, term_grace=STOP_GRACE)
+            return "stopped", proc.returncode
+        if deadline is not None and time.monotonic() >= deadline:
+            _kill_group(proc)
+            return "timeout", proc.returncode
+    if stop.requested:
+        return "stopped", code
+    return ("ok" if code == 0 else "failed"), code
+
+
+def _inherited_lock_fd(job: Job) -> int | None:
+    """The job lock a launcher took for this process (see :func:`spawn_detached`)."""
+    raw = os.environ.pop(LOCK_FD_ENV, None)
+    if not raw:
+        return None
+    fd_text, _, name = raw.partition(":")
+    if name != job.name or not fd_text.isdigit():
+        return None
+    fd = int(fd_text)
+    try:
+        os.fstat(fd)
+    except OSError:
+        return None
+    return fd
+
+
+def _job_lock(job: Job, paths: JobsPaths) -> ContextManager[None]:
+    fd = _inherited_lock_fd(job)
+    path = paths.job_lock(job.name)
+    return adopt_lock(fd, path) if fd is not None else try_lock(path)
+
+
 def execute_job(job: Job, paths: JobsPaths) -> dict[str, Any]:
     """Run ``job`` now (blocking) under its own lock; returns the outcome."""
-    try:
-        with try_lock(paths.job_lock(job.name)):
-            return _execute_locked(job, paths)
-    except LockBusyError:
-        return {"job": job.name, "status": "busy", "note": "already running"}
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(_job_lock(job, paths))
+        except LockBusyError:
+            return {"job": job.name, "status": "busy", "note": "already running"}
+        return _execute_locked(job, paths)
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def _execute_locked(job: Job, paths: JobsPaths) -> dict[str, Any]:
@@ -311,33 +475,32 @@ def _execute_locked(job: Job, paths: JobsPaths) -> dict[str, Any]:
     if not cwd.is_absolute():
         cwd = PROJECT_ROOT / cwd
     started = time.time()
-    update_state(paths, job.name, last_status="running", pid=os.getpid())
+    update_state(paths, job.name, last_status="running", pid=os.getpid(),
+                 running_since=_iso(_now()), child_pid=None)
     status = "failed"
     code: int | None = None
-    with log_path.open("a", encoding="utf-8") as log:
+    with _StopSignals() as stop, log_path.open("a", encoding="utf-8") as log:
         log.write(f"\n=== {_iso(_now())} {job.name}: {job.command_text()}\n")
         log.flush()
-        try:
-            proc = subprocess.Popen(
-                command_argv(job, env),
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                cwd=str(cwd),
-                env=env,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            log.write(f"=== could not start: {exc}\n")
-            code = None
+        proc: subprocess.Popen | None = None
+        if stop.requested:  # stopped before the command started
+            status = "stopped"
         else:
             try:
-                code = proc.wait(timeout=job.timeout)
-                status = "ok" if code == 0 else "failed"
-            except subprocess.TimeoutExpired:
-                _kill_group(proc)
-                code = proc.returncode
-                status = "timeout"
+                proc = subprocess.Popen(
+                    command_argv(job, env),
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.DEVNULL,
+                    cwd=str(cwd),
+                    env=env,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                log.write(f"=== could not start: {exc}\n")
+        if proc is not None:
+            update_state(paths, job.name, child_pid=proc.pid)
+            status, code = _wait(proc, job.timeout, stop)
         duration = time.time() - started
         log.write(f"=== {status} (exit {code}) after {duration:.1f}s\n")
     entry = update_state(
@@ -348,17 +511,30 @@ def _execute_locked(job: Job, paths: JobsPaths) -> dict[str, Any]:
         last_finished=_iso(_now()),
         duration=round(duration, 1),
         pid=None,
-        increment=["runs"] + (["failures"] if status != "ok" else []),
+        child_pid=None,
+        running_since=None,
+        stop_requested=None,
+        increment=["runs"] + (["failures"] if status not in {"ok", "stopped"} else []),
     )
     return {"job": job.name, "status": status, "exit_code": code, "duration": entry["duration"],
             "log": str(log_path)}
 
 
-def spawn_detached(job: Job, paths: JobsPaths) -> int:
-    """Start ``codeagents jobs exec <name>`` in its own session; returns the pid."""
+def spawn_detached(job: Job, paths: JobsPaths, lock_fd: int | None = None) -> int:
+    """Start ``codeagents jobs exec <name>`` in its own session; returns the pid.
+
+    ``lock_fd`` (from :func:`acquire_for_child`) is the job's lock, already
+    held: the child inherits and keeps it, so no second run can start while
+    this one is still booting.
+    """
     env = dict(os.environ)
     env["CODEAGENTS_JOBS_FILE"] = str(paths.jobs_file)
     env["CODEAGENTS_JOBS_DIR"] = str(paths.state_dir)
+    env.pop(LOCK_FD_ENV, None)
+    pass_fds: tuple[int, ...] = ()
+    if lock_fd is not None:
+        env[LOCK_FD_ENV] = f"{lock_fd}:{job.name}"
+        pass_fds = (lock_fd,)
     proc = subprocess.Popen(
         [sys.executable, "-m", "codeagents.cli", "jobs", "exec", job.name],
         stdin=subprocess.DEVNULL,
@@ -367,8 +543,40 @@ def spawn_detached(job: Job, paths: JobsPaths) -> int:
         cwd=str(PROJECT_ROOT),
         env=env,
         start_new_session=True,
+        pass_fds=pass_fds,
     )
+    if lock_fd is not None:
+        set_owner(lock_fd, proc.pid)
     return proc.pid
+
+
+Spawner = Callable[[Job, JobsPaths, int], int]
+
+
+def launch_detached(
+    job: Job,
+    paths: JobsPaths,
+    *,
+    spawn: Spawner = spawn_detached,
+    **state: Any,
+) -> int:
+    """Take ``job``'s lock, record ``state`` and start it detached.
+
+    Raises :class:`LockBusyError` when the job is already running and
+    ``OSError`` when it cannot be started (recorded as failed).
+    """
+    fd = acquire_for_child(paths.job_lock(job.name))
+    try:
+        update_state(paths, job.name, **state)
+        try:
+            pid = spawn(job, paths, fd)
+        except OSError as exc:
+            update_state(paths, job.name, last_status="failed", last_error=str(exc))
+            raise
+        update_state(paths, job.name, pid=pid, last_error=None)
+        return pid
+    finally:
+        os.close(fd)
 
 
 def run_due(
@@ -379,7 +587,7 @@ def run_due(
     only: list[str] | None = None,
     force: bool = False,
     dry_run: bool = False,
-    spawn: Callable[[Job, JobsPaths], int] = spawn_detached,
+    spawn: Spawner = spawn_detached,
     execute: Callable[[Job, JobsPaths], dict[str, Any]] = execute_job,
 ) -> list[dict[str, Any]]:
     """Start every due job; raises :class:`LockBusyError` when another run is active."""
@@ -388,7 +596,7 @@ def run_due(
     now = now or _now()
     actions: list[dict[str, Any]] = []
     with try_lock(paths.run_lock):
-        jobs = load_jobs(paths.jobs_file)
+        jobs = read_jobs(paths)
         if only:
             unknown = sorted(set(only) - {j.name for j in jobs})
             if unknown:
@@ -418,22 +626,83 @@ def run_due(
                 actions.append({"job": job.name, "action": "would_run", "reason": decision.reason,
                                 "scheduled": _iso(scheduled)})
                 continue
-            update_state(paths, job.name, last_scheduled=_iso(scheduled),
-                         last_started=_iso(now), last_status="started")
+            started = {"last_scheduled": _iso(scheduled), "last_started": _iso(now),
+                       "last_status": "started"}
             if wait:
+                update_state(paths, job.name, **started)
                 result = execute(job, paths)
                 actions.append({"action": "ran", "reason": decision.reason, **result})
-            else:
-                try:
-                    pid = spawn(job, paths)
-                except OSError as exc:
-                    update_state(paths, job.name, last_status="failed", last_error=str(exc))
-                    actions.append({"job": job.name, "action": "failed", "error": str(exc)})
-                    continue
-                update_state(paths, job.name, pid=pid, last_error=None)
-                actions.append({"job": job.name, "action": "started", "pid": pid,
-                                "reason": decision.reason})
+                continue
+            try:
+                pid = launch_detached(job, paths, spawn=spawn, **started)
+            except LockBusyError:
+                actions.append({"job": job.name, "action": "busy", "reason": "still running"})
+                continue
+            except OSError as exc:
+                actions.append({"job": job.name, "action": "failed", "error": str(exc)})
+                continue
+            actions.append({"job": job.name, "action": "started", "pid": pid,
+                            "reason": decision.reason})
     return actions
+
+
+# ── listing ──────────────────────────────────────────────────────────
+
+
+def job_status(job: Job, entry: dict[str, Any], running: bool) -> str:
+    """running | off | never | ok | failed | missed | stopped."""
+    if running:
+        return "running"
+    if not job.enabled:
+        return "off"
+    last = entry.get("last_status")
+    if not last:
+        return "never"
+    if last in {"ok", "missed", "stopped"}:
+        return last
+    # failed, timeout, or "started" / "running" without the lock: the run
+    # was interrupted (the Mac shut down, ``jobs exec`` was killed).
+    return "failed"
+
+
+def describe_job(
+    job: Job, paths: JobsPaths, entry: dict[str, Any], now: datetime
+) -> dict[str, Any]:
+    running = is_locked(paths.job_lock(job.name))
+    upcoming = next_run(job, entry, now)
+    schedule = job.schedule
+    row: dict[str, Any] = {
+        "name": job.name,
+        "description": job.description,
+        "schedule": schedule.describe(),
+        "every": format_duration(schedule.every) if schedule.every is not None else None,
+        "every_seconds": schedule.every,
+        "cron": schedule.cron.expr if schedule.cron is not None else None,
+        "command": job.command_text(),
+        "timeout": format_duration(job.timeout) if job.timeout is not None else None,
+        "max_delay": format_duration(job.max_delay) if job.max_delay is not None else None,
+        "cwd": job.cwd,
+        "enabled": job.enabled,
+        "status": job_status(job, entry, running),
+        "running": running,
+        "last_status": "running" if running else entry.get("last_status"),
+        "last_started": entry.get("last_started"),
+        "last_finished": entry.get("last_finished"),
+        "duration": entry.get("duration"),
+        "exit_code": entry.get("exit_code"),
+        "runs": entry.get("runs", 0),
+        "failures": entry.get("failures", 0),
+        "next_run": _iso(upcoming) if upcoming else None,
+        "pid": None,
+        "running_since": None,
+        "log": str(paths.log_file(job.name)),
+    }
+    if running:
+        row["pid"] = lock_owner(paths.job_lock(job.name)) or entry.get("pid")
+        row["running_since"] = entry.get("running_since") or entry.get("last_started")
+    if entry.get("last_error"):
+        row["last_error"] = entry["last_error"]
+    return row
 
 
 def describe_jobs(
@@ -443,52 +712,44 @@ def describe_jobs(
     paths = paths or default_paths()
     now = now or _now()
     state = load_state(paths)
-    rows = []
-    for job in load_jobs(paths.jobs_file):
-        entry = state.get(job.name) or {}
-        upcoming = next_run(job, entry, now)
-        running = is_locked(paths.job_lock(job.name))
-        rows.append(
-            {
-                "name": job.name,
-                "description": job.description,
-                "schedule": job.schedule.describe(),
-                "command": job.command_text(),
-                "enabled": job.enabled,
-                "running": running,
-                "last_status": "running" if running else entry.get("last_status"),
-                "last_started": entry.get("last_started"),
-                "last_finished": entry.get("last_finished"),
-                "duration": entry.get("duration"),
-                "exit_code": entry.get("exit_code"),
-                "runs": entry.get("runs", 0),
-                "failures": entry.get("failures", 0),
-                "next_run": _iso(upcoming) if upcoming else None,
-                "log": str(paths.log_file(job.name)),
-            }
-        )
-    return rows
+    return [describe_job(job, paths, state.get(job.name) or {}, now) for job in read_jobs(paths)]
 
 
 def tail_log(paths: JobsPaths, name: str, lines: int = 40) -> str:
     path = paths.log_file(name)
-    if not path.exists():
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - 512_000))
+            data = handle.read()
+    except OSError:
         return ""
-    data = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    return "\n".join(data[-lines:])
+    text = data.decode("utf-8", errors="replace").splitlines()
+    return "\n".join(text[-max(1, lines):])
 
 
 __all__ = [
     "Decision",
     "Job",
     "JobsPaths",
+    "LOCK_FD_ENV",
     "default_paths",
+    "describe_job",
     "describe_jobs",
+    "drop_state",
+    "ensure_jobs_file",
     "evaluate",
     "execute_job",
+    "find_job",
+    "job_status",
+    "launch_detached",
     "load_jobs",
     "load_state",
     "next_run",
+    "parse_job",
+    "parse_jobs",
+    "read_jobs",
     "run_due",
     "spawn_detached",
     "tail_log",

@@ -167,10 +167,10 @@ def test_run_due_spawns_detached_and_respects_locks(jobs_paths: JobsPaths) -> No
     now = at(10, 12)
     # The nightly slot (02:00) is 10 h old: recorded as missed, not run.
     with try_lock(jobs_paths.job_lock("fetch")):  # a previous fetch still running
-        actions = run_due(jobs_paths, now=now, spawn=lambda job, p: spawned.append(job.name) or 4242)
+        actions = run_due(jobs_paths, now=now, spawn=lambda job, p, fd: spawned.append(job.name) or 4242)
     assert {(a["job"], a["action"]) for a in actions} == {("fetch", "busy"), ("bench", "missed")}
     assert spawned == []
-    actions = run_due(jobs_paths, now=now, spawn=lambda job, p: spawned.append(job.name) or 4242)
+    actions = run_due(jobs_paths, now=now, spawn=lambda job, p, fd: spawned.append(job.name) or 4242)
     assert spawned == ["fetch"] and actions[0]["pid"] == 4242
     assert load_state(jobs_paths)["bench"]["last_status"] == "missed"
     assert run_due(jobs_paths, now=now + timedelta(minutes=10), dry_run=True) == []
