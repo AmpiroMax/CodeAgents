@@ -1,4 +1,4 @@
-import type { CSSProperties } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { MODE_COLORS } from "../lib/modeColors";
 import type { ModelGroup } from "../lib/models";
 import type { ConnectionState } from "../lib/runStore";
@@ -26,6 +26,7 @@ export function ChatHeader({
   onNewChat,
   previewOpen = false,
   onTogglePreview = null,
+  extraControls = null,
 }: {
   title: string;
   projectName: string | null;
@@ -50,6 +51,8 @@ export function ChatHeader({
   /** Page preview side panel (see PreviewPanel). */
   previewOpen?: boolean;
   onTogglePreview?: (() => void) | null;
+  /** Extra items at the start of the controls (the background-tasks indicator). */
+  extraControls?: ReactNode;
 }) {
   return (
     <header className="chat-header">
@@ -89,6 +92,7 @@ export function ChatHeader({
         </div>
       </div>
       <div className="chat-header-controls">
+        {extraControls}
         {onNewChat ? (
           <button
             aria-label="New chat"

@@ -1,14 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Button, StatusIcon, Tabs } from "../design-system/primitives";
+import { Button, Tabs } from "../design-system/primitives";
 import {
   FEED_RANGES,
   clusterMeta,
   deleteWatch,
   fetchClusters,
   fetchDigest,
-  fetchJobs,
   fetchNewsStatus,
   fetchWatchlist,
   parseKeywords,
@@ -16,25 +15,22 @@ import {
   saveWatch,
   startDigest,
   startFetch,
-  untilTime,
   type ClustersPayload,
   type DigestInfo,
   type DigestListItem,
   type FeedRange,
-  type JobsPayload,
   type NewsCluster,
   type NewsStatus,
   type WatchTopic,
 } from "../lib/newsApi";
 import "./NewsFeed.css";
 
-type Tab = "stories" | "digest" | "topics" | "jobs";
+type Tab = "stories" | "digest" | "topics";
 
 const TABS: Array<{ id: Tab; label: string }> = [
   { id: "stories", label: "Сюжеты" },
   { id: "digest", label: "Дайджест" },
   { id: "topics", label: "Темы" },
-  { id: "jobs", label: "Расписание" },
 ];
 
 function errorText(e: unknown): string {
@@ -378,67 +374,18 @@ function TopicsTab({ base }: { base: string }) {
   );
 }
 
-function JobsTab({ base }: { base: string }) {
-  const [data, setData] = useState<JobsPayload | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
-    void fetchJobs(base)
-      .then(setData)
-      .catch((e: unknown) => setError(errorText(e)));
-  }, [base]);
-
-  const statusIcon = (s: string | null, running: boolean) =>
-    running ? "running" : s === "ok" ? "done" : s === "failed" || s === "timeout" ? "error" : "muted";
-
-  return (
-    <section className="news-section">
-      {error ? <div className="modal-error">{error}</div> : null}
-      {data ? (
-        <>
-          <p className="modal-hint">
-            {data.launchd.loaded
-              ? `Планировщик запущен (launchd, каждые ${Math.round((data.launchd.interval ?? 900) / 60)} мин).`
-              : data.launchd.installed
-                ? "Агент launchd установлен, но не загружен."
-                : "Планировщик не установлен: выполните "}
-            {!data.launchd.loaded && !data.launchd.installed ? <code>codeagents jobs install</code> : null}
-            {" "}Задачи — в <code>registry/jobs.toml</code>.
-          </p>
-          <table className="news-jobs">
-            <thead>
-              <tr>
-                <th>задача</th>
-                <th>расписание</th>
-                <th>последний запуск</th>
-                <th>следующий</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.jobs.map((j) => (
-                <tr className={j.enabled ? "" : "disabled"} key={j.name} title={j.command}>
-                  <td>
-                    <StatusIcon label={j.last_status ?? "never"} status={statusIcon(j.last_status, j.running)} />{" "}
-                    {j.name}
-                    {j.description ? <div className="news-hint">{j.description}</div> : null}
-                  </td>
-                  <td>{j.enabled ? j.schedule : "выключена"}</td>
-                  <td>
-                    {j.last_started ? relativeTime(j.last_started) : "—"}
-                    {j.last_status && j.last_status !== "ok" ? ` · ${j.last_status}` : ""}
-                  </td>
-                  <td>{j.enabled ? untilTime(j.next_run) : "—"}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </>
-      ) : null}
-    </section>
-  );
-}
-
-/** «Лента»: today's story clusters, the digest, the watchlist and job status. */
-export function NewsFeed({ base, onClose }: { base: string; onClose: () => void }) {
+/** «Лента»: today's story clusters, the digest and the watchlist. The jobs
+ *  that fetch and digest on a schedule live in «Фоновые задачи». */
+export function NewsFeed({
+  base,
+  onClose,
+  onOpenSchedule,
+}: {
+  base: string;
+  onClose: () => void;
+  /** Open the «Фоновые задачи» panel (scheduled fetch / digest jobs). */
+  onOpenSchedule?: () => void;
+}) {
   const [tab, setTab] = useState<Tab>("stories");
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -461,6 +408,11 @@ export function NewsFeed({ base, onClose }: { base: string; onClose: () => void 
           <div className="news-heading">Лента</div>
           <Tabs active={tab} onChange={(id) => setTab(id as Tab)} tabs={TABS} />
           <span className="composer-spacer" />
+          {onOpenSchedule ? (
+            <Button onClick={onOpenSchedule} title="Сбор ленты и дайджесты по расписанию" variant="ghost">
+              Расписание…
+            </Button>
+          ) : null}
           <button aria-label="Закрыть ленту" className="plan-viewer-close" onClick={onClose} type="button">
             esc
           </button>
@@ -469,7 +421,6 @@ export function NewsFeed({ base, onClose }: { base: string; onClose: () => void 
           {tab === "stories" ? <StoriesTab base={base} /> : null}
           {tab === "digest" ? <DigestTab base={base} /> : null}
           {tab === "topics" ? <TopicsTab base={base} /> : null}
-          {tab === "jobs" ? <JobsTab base={base} /> : null}
         </div>
       </div>
     </div>

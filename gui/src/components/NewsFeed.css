@@ -213,24 +213,3 @@
   width: 72px;
   flex: 0 0 auto;
 }
-
-.news-jobs {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 12.5px;
-}
-.news-jobs th {
-  padding: 4px 6px;
-  border-bottom: 1px solid var(--border);
-  color: var(--text-muted);
-  font-weight: 500;
-  text-align: left;
-}
-.news-jobs td {
-  padding: 6px;
-  border-bottom: 1px solid var(--border-subtle);
-  vertical-align: top;
-}
-.news-jobs tr.disabled td {
-  color: var(--text-dim);
-}

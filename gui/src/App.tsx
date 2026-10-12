@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppProviders } from "./components/AppProviders";
 import { ChatHeader } from "./components/ChatHeader";
 import { ChatTimeline } from "./components/ChatTimeline";
+import { BackgroundIndicator } from "./components/BackgroundIndicator";
+import { BackgroundTasks } from "./components/BackgroundTasks";
 import { CommandPalette } from "./components/CommandPalette";
 import { Composer } from "./components/Composer";
 import { ConfirmDialog, PromptDialog } from "./components/ConfirmDialog";
@@ -436,6 +438,8 @@ function AppInner() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [metricsOpen, setMetricsOpen] = useState(false);
   const [newsOpen, setNewsOpen] = useState(false);
+  const [backgroundOpen, setBackgroundOpen] = useState(false);
+  const [backgroundVersion, setBackgroundVersion] = useState(0);
   const [providersOpen, setProvidersOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
   const [modelsVersion, setModelsVersion] = useState(0);
@@ -449,6 +453,7 @@ function AppInner() {
     paletteOpen ||
     metricsOpen ||
     newsOpen ||
+    backgroundOpen ||
     providersOpen ||
     modelsOpen ||
     exitOpen ||
@@ -986,6 +991,7 @@ function AppInner() {
           viewPlan: setPlanViewer,
           openMetrics: () => setMetricsOpen(true),
           openNews: () => setNewsOpen(true),
+          openBackground: () => setBackgroundOpen(true),
           openProviders: () => setProvidersOpen(true),
           openModels: () => setModelsOpen(true),
           togglePreview: () => setPreviewOpen((v) => !v),
@@ -1091,6 +1097,14 @@ function AppInner() {
           previewOpen={previewOpen}
           projectName={viewProject?.name ?? null}
           cwd={metaString(chat, "cwd") || null}
+          extraControls={
+            <BackgroundIndicator
+              base={base}
+              disabled={mock}
+              onOpen={() => setBackgroundOpen(true)}
+              refreshKey={backgroundVersion}
+            />
+          }
           projectPath={viewProject?.root || metaString(chat, "workspace") || null}
           running={running}
           showSidebarToggle={!embedded && sidebarCollapsed}
@@ -1191,7 +1205,25 @@ function AppInner() {
         open={paletteOpen}
       />
       {metricsOpen ? <MetricsPanel base={base} onClose={() => setMetricsOpen(false)} /> : null}
-      {newsOpen ? <NewsFeed base={base} onClose={() => setNewsOpen(false)} /> : null}
+      {newsOpen ? (
+        <NewsFeed
+          base={base}
+          onClose={() => setNewsOpen(false)}
+          onOpenSchedule={() => {
+            setNewsOpen(false);
+            setBackgroundOpen(true);
+          }}
+        />
+      ) : null}
+      {backgroundOpen ? (
+        <BackgroundTasks
+          base={base}
+          onClose={() => {
+            setBackgroundOpen(false);
+            setBackgroundVersion((v) => v + 1);
+          }}
+        />
+      ) : null}
       {providersOpen ? <ProvidersDialog api={api} onClose={() => setProvidersOpen(false)} /> : null}
       {modelsOpen ? (
         <ModelsDialog

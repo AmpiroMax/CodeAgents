@@ -1,4 +1,4 @@
-/** Client for the news feed («Лента») and scheduler endpoints.
+/** Client for the news feed («Лента») endpoints (jobs: backgroundApi.ts).
  *
  *  Backend: src/codeagents/surfaces/http/news_routes.py. Pure helpers
  *  (query strings, keyword parsing, relative times) are exported for tests. */
@@ -76,27 +76,6 @@ export type NewsStatus = {
   sources: Array<{ name: string; kind: string; enabled: boolean; status: string | null; error: string | null }>;
   watchlist: string[];
   background: Record<string, BackgroundRun>;
-};
-
-export type JobRow = {
-  name: string;
-  description: string;
-  schedule: string;
-  command: string;
-  enabled: boolean;
-  running: boolean;
-  last_status: string | null;
-  last_started: string | null;
-  last_finished: string | null;
-  duration: number | null;
-  next_run: string | null;
-  runs: number;
-  failures: number;
-};
-
-export type JobsPayload = {
-  jobs: JobRow[];
-  launchd: { installed: boolean; loaded: boolean; plist: string; interval: number | null };
 };
 
 export type FeedRange = "24h" | "3d" | "7d";
@@ -235,8 +214,4 @@ export async function deleteWatch(base: string, name: string): Promise<void> {
   await json(
     await fetch(`${base}/news/watchlists/${encodeURIComponent(name)}`, { method: "DELETE" }),
   );
-}
-
-export async function fetchJobs(base: string): Promise<JobsPayload> {
-  return json(await fetch(`${base}/jobs`));
 }
