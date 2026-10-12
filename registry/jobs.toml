@@ -18,6 +18,7 @@ description = "Fetch news feeds, dedupe, cluster stories, alert on watchlist mat
 command = "codeagents news fetch"
 every = "30m"
 timeout = "20m"
+enabled = false
 
 [[job]]
 name = "news-recluster"
@@ -25,6 +26,7 @@ description = "Re-cluster the last week of stories with HDBSCAN"
 command = "codeagents news recluster --days 7"
 cron = "0 5 * * *"
 timeout = "15m"
+enabled = false
 
 [[job]]
 name = "news-digest-daily"
@@ -33,6 +35,7 @@ command = "codeagents news digest --period day"
 cron = "30 7 * * *"
 timeout = "1h"
 max_delay = "12h"
+enabled = false
 
 [[job]]
 name = "news-digest-weekly"
@@ -41,6 +44,7 @@ command = "codeagents news digest --period week"
 cron = "0 8 * * mon"
 timeout = "2h"
 max_delay = "2d"
+enabled = false
 
 [[job]]
 name = "nightly-regression"
