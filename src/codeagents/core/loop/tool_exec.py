@@ -102,10 +102,9 @@ def _run_call(state: RunState, tc: dict[str, Any]) -> Generator[AgentStreamEvent
         if not approved:
             return False
 
-    executed = yield from _execute(state, tc, name, args, needs_confirm=needs_confirm)
-    if executed is None:
-        return False
-    result_value, result_text = executed
+    result_value, result_text = yield from _execute(
+        state, tc, name, args, needs_confirm=needs_confirm
+    )
     # The client sees exactly what the model sees, so a replayed
     # history is byte-identical to the in-flight one.
     result_text = agent._cap_result(result_text, str(tc["_id"]), state.model_name)
@@ -203,9 +202,8 @@ def _ask_approval(
 
 def _execute(
     state: RunState, tc: dict[str, Any], name: str, args: Any, *, needs_confirm: bool
-) -> Generator[AgentStreamEvent, None, tuple[Any, str] | None]:
-    """Run the tool: ``(result_value, result_text)``, or None when the
-    call was already answered."""
+) -> Generator[AgentStreamEvent, None, tuple[Any, str]]:
+    """Run the tool: ``(result_value, result_text)``."""
     agent = state.agent
     result_value: Any = None
     try:
@@ -215,25 +213,10 @@ def _execute(
             # becomes the tool result.
             result_value = yield from run_task(agent, args, model=state.model)
         elif needs_confirm:
-            # User-approved: execute directly to bypass policy gate.
+            # User-approved: execute directly to bypass policy gate. The
+            # arguments passed the strict check before the prompt, and an
+            # approval cannot change them, so they are not checked again.
             spec = agent.tools.get(name)
-            invalid_args = agent._invalid_tool_arguments(name, args, spec)
-            if invalid_args is not None:
-                result_value = invalid_args
-                result_text = json.dumps(result_value, ensure_ascii=False)
-                yield StreamToolResultEvent(
-                    name=name,
-                    result=result_text,
-                    tool_call_id=tc["_id"],
-                )
-                state.messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc["_id"],
-                        "content": result_text,
-                    }
-                )
-                return None
             handler = agent.tools.handler(name)
             result_value = handler(args)
             agent.audit.record(

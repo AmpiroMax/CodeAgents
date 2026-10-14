@@ -198,3 +198,23 @@ def test_turn_limit_summary_is_fitted_with_goal_note_and_output_cap(
     last = summary["messages"][-1]
     assert last["role"] == "user" and "maximum number of tool-call iterations" in last["content"]
     assert "<task-reminder>" in last["content"]
+
+
+# ── 4. an approved call runs the arguments that were checked ────────────
+
+
+def test_approved_call_is_validated_once_and_runs(tmp_path, monkeypatch) -> None:
+    agent = _write_needing_approval(tmp_path, monkeypatch)
+    checks: list[bool] = []
+    original = agent._invalid_tool_arguments
+
+    def spy(name, args, spec, *, strict=False):
+        checks.append(strict)
+        return original(name, args, spec, strict=strict)
+
+    monkeypatch.setattr(agent, "_invalid_tool_arguments", spy)
+    chat = Chat(messages=[UserMessage(index=0, content=[TextContent(text="go")])], meta={})
+    run, _ = _run(agent, chat, "general", [{"approved": True}], start_index=1)
+    assert checks == [True]  # the strict check before the prompt, nothing after
+    assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "x"
+    assert run["events"][-1]["stop_reason"] == "completed"
