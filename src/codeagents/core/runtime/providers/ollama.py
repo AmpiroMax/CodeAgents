@@ -76,7 +76,10 @@ class OllamaNativeProvider(BaseProvider):
     def _activity_probe(self, model_name: str) -> Any:
         if self.quirks.get("activity_probe") is False:
             return None
-        return local_ollama_probe(self._root, model_name)
+        root = self._root
+        return local_ollama_probe(
+            root, model_name, show=lambda: self._ollama_show(root, model_name)
+        )
 
     def _num_ctx(self, params: Any) -> int:
         num_ctx = int(getattr(params, "num_ctx", 0) or 0)
@@ -270,7 +273,11 @@ class OllamaNativeProvider(BaseProvider):
             return
         except TimeoutError:
             stream.close()
-            yield stall_event(stream.silent_for or timeouts.first_byte, before_first_token=True)
+            yield stall_event(
+                stream.silent_for or timeouts.first_byte,
+                before_first_token=True,
+                capped=stream.capped,
+            )
             return
 
         content_len = 0
@@ -292,7 +299,9 @@ class OllamaNativeProvider(BaseProvider):
             silent_for = stream.silent_for or (
                 timeouts.idle if stream.received and timeouts.idle else timeouts.first_byte
             )
-            yield stall_event(silent_for, before_first_token=not stream.received)
+            yield stall_event(
+                silent_for, before_first_token=not stream.received, capped=stream.capped
+            )
         except OSError as exc:
             yield {"type": "error", "message": f"Runtime stream interrupted: {exc}"}
         finally:
