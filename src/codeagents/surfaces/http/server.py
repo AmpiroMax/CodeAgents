@@ -64,7 +64,12 @@ from codeagents.observability.resource_metrics import collect_resource_snapshot
 from codeagents.core.runtime.openai_client import RuntimeErrorWithHint
 from codeagents.core.stream_events import StreamErrorEvent, stream_event_to_json
 from codeagents.core.schemas import BatchInferenceRequest, Chat, InferenceRequest
-from codeagents.tools.processes import kill_all_processes, kill_chat_processes
+from codeagents.core.conversation.compaction import delete_spill_dir, prune_spill_dirs
+from codeagents.tools.processes import (
+    kill_all_processes,
+    kill_chat_processes,
+    prune_process_logs,
+)
 
 
 def _agent_for(workspace: Path, chat_id: str) -> AgentCore:
@@ -191,6 +196,16 @@ class AgentRequestHandler(
                         projects=self._projects(),
                     )
         return cls.run_manager
+
+    def _chat_workspaces(self, chat_id: str) -> list[Path]:
+        """Workspaces a chat's agent may have used: its own (meta / project)
+        and the server's."""
+        roots = [Path(self.agent.workspace.root)]
+        try:
+            roots.append(self._runs().workspace_for_chat(chat_id))
+        except Exception:
+            pass
+        return list(dict.fromkeys(roots))
 
     def _serve_gui_static(self, started: float) -> bool:
         """Serve the built SPA from ``Handler.gui_static_dir`` under ``/ui/``."""
@@ -1504,11 +1519,14 @@ class AgentRequestHandler(
                 # Stop a run first; its final flush skips deleted chats.
                 self._runs().cancel(validate_chat_id(chat_id))
                 kill_chat_processes(chat_id)
+                workspaces = self._chat_workspaces(chat_id)  # needs the chat's meta
                 removed = self.chat_store.delete(chat_id)
                 if not removed:
                     self._send_json({"error": "chat_not_found"}, status=HTTPStatus.NOT_FOUND)
                     self._log_request("DELETE", {}, 404, started, error="chat_not_found")
                     return
+                for root in workspaces:
+                    delete_spill_dir(root, chat_id)
                 self._send_json({"deleted": chat_id})
                 self._log_request("DELETE", {}, 200, started)
                 return
@@ -1830,6 +1848,18 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
+def prune_workspace_leftovers(roots: list[Path]) -> None:
+    """Drop what chats leave behind in these workspaces: context spill dirs
+    untouched for 14 days and logs of background processes finished 7 days
+    ago. Best effort; run once at server start."""
+    for root in dict.fromkeys(Path(r) for r in roots):
+        for prune in (prune_spill_dirs, prune_process_logs):
+            try:
+                prune(root)
+            except Exception:
+                pass
+
+
 def serve(
     *,
     host: str,
@@ -1861,6 +1891,14 @@ def serve(
         projects=Handler.project_store,
     )
     set_session_host(Handler.run_manager)
+    leftover_roots = [agent.workspace.root]
+    try:
+        leftover_roots += [Path(p.root) for p in Handler.project_store.list()]
+    except Exception:
+        pass
+    threading.Thread(
+        target=prune_workspace_leftovers, args=(leftover_roots,), name="prune", daemon=True
+    ).start()
     gui_path: Path | None = gui_dir
     if gui_path is None and os.environ.get("CODEAGENTS_GUI_DIR"):
         gui_path = Path(os.environ["CODEAGENTS_GUI_DIR"])
