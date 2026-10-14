@@ -139,6 +139,12 @@ class SubprocessExecutor:
             # Lets tools that start Chrome (which cannot run under
             # sandbox-exec) know to skip it, as in scripts/agent_bench.py.
             env["CODEAGENTS_BENCH_SANDBOXED"] = "1"
+            # macOS refuses a sandbox inside a sandbox: every bash call failed
+            # with "sandbox-exec: sandbox_apply: Operation not permitted"
+            # (exit 71; 40 calls in 21 runs on 2026-10-11..13) until the model
+            # retried with sandbox=false. This profile already confines writes
+            # to the night's directory, temp dirs and caches.
+            env["CODEAGENTS_BASH_SANDBOX"] = "0"
         return env
 
     def __call__(self, spec: AttemptSpec) -> AttemptRun:

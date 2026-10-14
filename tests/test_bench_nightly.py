@@ -211,10 +211,13 @@ def test_subprocess_executor_runs_the_child(tmp_path: Path) -> None:
     assert "WORD_RE.findall" in (spec.workspace / "textstats" / "stats.py").read_text()
     env = executor.environment()
     assert env["CODEAGENTS_CHATS_DIR"] == str(tmp_path / ".state" / "chats")
+    assert "CODEAGENTS_BASH_SANDBOX" not in env or env["CODEAGENTS_BASH_SANDBOX"] != "0"
     sandboxed = SubprocessExecutor(
         tmp_path, tasks_dir=TASKS_DIR, fixtures_dir=FIXTURES_DIR, sandbox_profile=tmp_path / "sandbox.sb"
     )
     assert sandboxed.command(tmp_path / "spec.json")[:3] == ["sandbox-exec", "-f", str(tmp_path / "sandbox.sb")]
+    # No bash sandbox inside the night's sandbox (macOS cannot nest them).
+    assert sandboxed.environment()["CODEAGENTS_BASH_SANDBOX"] == "0"
 
 
 def test_subprocess_executor_kills_a_hung_child(monkeypatch, tmp_path: Path) -> None:
