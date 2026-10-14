@@ -390,3 +390,60 @@ def test_europepmc_builds_names_from_first_and_last_name() -> None:
                                                        "The Mouse Consortium"]
     fallback = papers._europepmc_work({"title": "T", "authorString": "Doe J, Roe RA."})
     assert fallback["authors"] == ["J. Doe", "R. A. Roe"]
+
+
+# ── 16. a bare number is an arXiv id only where it can be one ─────────
+
+
+def test_bare_numbers_are_not_arxiv_ids_without_context() -> None:
+    line = "The loss fell to 1203.5000 after 2310.12345 steps [S1]."
+    assert [o.ident for o in C._line_occurrences(line)] == ["S1"]
+    assert _report_numbers(line) == [("1203.5000", 1203.5), ("2310.12345", 2310.12345)]
+    assert C.parse_report(f"# R\n\n{line}\n").refs == ["S1"]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "Built on arXiv:2310.12345.",
+        "See https://arxiv.org/abs/2310.12345v2.",
+        "- **arXiv:** 2310.12345",
+        "- Link: 2310.12345",
+        "[S3] Smith et al. A study of things. 2310.12345",
+        "[2310.12345](https://huggingface.co/papers/2310.12345)",
+    ],
+)
+def test_bare_ids_in_an_id_position_are_arxiv_ids(line: str) -> None:
+    assert "arxiv:2310.12345" in [o.ident for o in C._line_occurrences(line)]
+
+
+def test_bare_id_counts_when_the_report_cites_it_elsewhere_or_in_references() -> None:
+    report = (
+        "# R\n\n## Paper A\n\n- **Link:** https://arxiv.org/abs/2403.12421\n\n"
+        "## Discussion\n\nBoth 2403.12421 and 1203.5000 show gains.\n\n"
+        "## References\n\n- Lee et al. Another paper. 2405.01234\n"
+    )
+    parsed = C.parse_report(report)
+    assert parsed.refs == ["arxiv:2403.12421", "arxiv:2405.01234"]
+    assert parsed.lines_of["arxiv:2403.12421"] == [5, 9]
+
+
+# ── 17. comma lists and space-grouped thousands ───────────────────────
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("we sweep k = 1,2,4,8 and 16,32,64 [S1]", [("16", 16.0), ("32", 32.0), ("64", 64.0)]),
+        ("n = 1 024 tokens [S1]", [("1 024", 1024.0)]),
+        ("a 10 000-sample set [S1]", [("10 000", 10000.0)]),
+        ("рост в 1,5 раза [S1]", [("1,5", 1.5)]),
+        ("1,234,567 rows [S1]", [("1,234,567", 1234567.0)]),
+    ],
+)
+def test_comma_lists_and_space_thousands(text: str, expected: list[tuple[str, float]]) -> None:
+    assert _report_numbers(text) == expected
+
+
+def test_a_comma_list_is_integers_not_a_decimal() -> None:
+    assert [n.value for n in C.extract_numbers("k = 1,2,4,8")] == [1.0, 2.0, 4.0, 8.0]

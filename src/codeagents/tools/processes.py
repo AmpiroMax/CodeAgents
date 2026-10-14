@@ -4,7 +4,8 @@ A foreground ``bash`` call is killed at its timeout, so the agent cannot run
 a dev server and then check it. A background process keeps running in its
 own process group; its stdout+stderr go to
 ``<workspace>/.codeagents/processes/<id>.log``. The ``process`` tool lists
-them, tails their logs, kills them and waits for a TCP port to open.
+them, tails their logs, kills them and waits for a TCP port to open. Logs
+of finished processes are deleted after 7 days without output.
 
 Processes belong to the chat that started them (``workspace.chat_id``) and
 are killed when the chat is deleted, when its agent shuts down (pool
@@ -41,6 +42,9 @@ LOG_DIR = Path(".codeagents") / "processes"
 # A chatty dev server must not fill the disk: past this size the log keeps
 # only its newest half.
 MAX_LOG_BYTES = 2_000_000
+# Logs of finished processes are deleted after this many days without output
+# (at server start and whenever a process starts in that workspace).
+LOG_MAX_AGE_DAYS = 7
 MAX_RUNNING_PER_CHAT = 8
 # How long ``start`` waits for first output (or an early exit) before
 # returning, so a command that fails at once is reported as failed.
@@ -248,6 +252,7 @@ class ProcessManager:
                 "kill one first (process {\"action\": \"kill\", \"id\": ...})."
             )
         proc_id = f"p{next(self._ids)}"
+        prune_process_logs(root, manager=self)
         log_dir = Path(root) / LOG_DIR
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / f"{proc_id}.log"
@@ -418,6 +423,38 @@ class ProcessManager:
         proc.killed = proc.killed or was_running
         if not _group_alive(pgid):
             proc.group_gone = True
+
+
+def prune_process_logs(
+    root: Path,
+    *,
+    max_age_days: float = LOG_MAX_AGE_DAYS,
+    now: float | None = None,
+    manager: ProcessManager | None = None,
+) -> int:
+    """Delete ``<root>/.codeagents/processes/*.log`` not written to in
+    ``max_age_days``, except logs of processes still running here. Logs of
+    earlier server sessions are never read again (ids restart at p1)."""
+    log_dir = Path(root) / LOG_DIR
+    cutoff = (time.time() if now is None else now) - max_age_days * 86_400
+    try:
+        logs = list(log_dir.glob("*.log"))
+    except OSError:
+        return 0
+    if not logs:
+        return 0
+    procs = (manager or PROCESS_MANAGER).list()
+    live = {p.log_path.resolve() for p in procs if p.running}
+    removed = 0
+    for path in logs:
+        try:
+            if path.stat().st_mtime >= cutoff or path.resolve() in live:
+                continue
+            path.unlink()
+        except OSError:
+            continue
+        removed += 1
+    return removed
 
 
 def _trim_log(path: Path) -> int:

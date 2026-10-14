@@ -606,6 +606,31 @@ def _prune_screens(directory: Path) -> None:
             pass
 
 
+def _is_page(path: Path) -> bool:
+    return path.is_file() or (path / "index.html").is_file()
+
+
+def _local_target(workspace: Workspace, target: str) -> tuple[str, str]:
+    """``(target, note)`` for a relative file path missing from the cwd: the
+    one page the same path names from the workspace root or the cwd's
+    parent, with a note saying so; otherwise ValueError naming the cwd.
+    URLs, absolute paths and existing pages pass unchanged."""
+    raw = target.strip()
+    scheme = urlparse(raw).scheme
+    if (scheme and len(scheme) > 1) or Path(raw).expanduser().is_absolute():
+        return target, ""
+    if _is_page(workspace.cwd / raw):
+        return target, ""
+    hint, alternative = workspace.missing_path_hint(raw, exists=_is_page)
+    if alternative is None:
+        raise ValueError(f"file not found: {raw} ({hint})")
+    note = (
+        f"{raw} is not under the cwd ({workspace.display_cwd()}); "
+        f"checked {workspace.from_cwd(alternative)} instead."
+    )
+    return str(alternative), note
+
+
 def browser_check(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     target = args.get("target") or args.get("url") or args.get("path")
     if not isinstance(target, str) or not target.strip():
@@ -615,6 +640,10 @@ def browser_check(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         wait = DEFAULT_WAIT_MS if wait_ms in (None, "") else int(wait_ms)
     except (TypeError, ValueError):
         return {"error": "wait_ms must be an integer (milliseconds)"}
+    try:
+        target, note = _local_target(workspace, target)
+    except ValueError as exc:
+        return {"error": str(exc)}
     screens = workspace.root / SCREENS_DIR
     try:
         result = check_page(
@@ -631,6 +660,8 @@ def browser_check(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         return {"error": str(exc)}
     _prune_screens(screens)
     summary = summarize(result, root=workspace.root)
+    if note:
+        summary["note"] = note
     if result.get("nav_error") and urlparse(str(result.get("url"))).scheme in ("http", "https"):
         from codeagents.tools.processes import PROCESS_MANAGER
 

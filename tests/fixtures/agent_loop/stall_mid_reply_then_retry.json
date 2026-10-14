@@ -22,6 +22,14 @@
      "content": "Hel"
     },
     {
+     "event": "StreamRetractEvent",
+     "type": "retract",
+     "reason": "stalled",
+     "text": "Hel",
+     "thinking": "Let me",
+     "tool_calls": 0
+    },
+    {
      "event": "StreamNoticeEvent",
      "type": "notice",
      "level": "warn",
@@ -46,14 +54,8 @@
       {
        "trainable": false,
        "meta": null,
-       "type": "thinking",
-       "thinking": "Let me"
-      },
-      {
-       "trainable": false,
-       "meta": null,
        "type": "text",
-       "text": "HelHello"
+       "text": "Hello"
       }
      ],
      "index": 1,

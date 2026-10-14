@@ -9,7 +9,8 @@ report. Compaction now loses less:
   budget), its full text is written to
   ``<workspace>/.codeagents/spill/<chat_id>/<tool_call_id>.txt`` in a
   line-pageable form; the prompt keeps a short head and a pointer the
-  model can ``read_file``.
+  model can ``read_file``. They go with the chat when it is deleted, and
+  dirs untouched for 14 days are pruned when the server starts.
 * **Saved summaries.** The LLM summary of older messages is stored with the
   chat (``meta.context_summary``) together with the first and last message
   it covers, so later requests reuse it instead of summarising again — and
@@ -23,6 +24,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
+import time
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +46,46 @@ _GOAL_MAX_CHARS = 1_500
 def spill_dir(workspace_root: Path, chat_id: str) -> Path:
     name = _SAFE_NAME_RE.sub("_", chat_id or "") or "_"
     return Path(workspace_root) / ".codeagents" / SPILL_DIRNAME / name
+
+
+# A chat's spill files outlive it by this much when nothing deletes them
+# (chats removed outside the server, other machines' chats): see
+# :func:`prune_spill_dirs`.
+SPILL_MAX_AGE_DAYS = 14
+
+
+def delete_spill_dir(workspace_root: Path, chat_id: str) -> bool:
+    """Remove the spill files of a deleted chat; True if there were any."""
+    if not chat_id:
+        return False
+    directory = spill_dir(workspace_root, chat_id)
+    if not directory.is_dir():
+        return False
+    shutil.rmtree(directory, ignore_errors=True)
+    return True
+
+
+def prune_spill_dirs(
+    workspace_root: Path, *, max_age_days: float = SPILL_MAX_AGE_DAYS, now: float | None = None
+) -> int:
+    """Remove per-chat spill dirs nothing was written to in ``max_age_days``
+    (a dir's mtime moves with every new file). Returns how many went."""
+    base = Path(workspace_root) / ".codeagents" / SPILL_DIRNAME
+    cutoff = (time.time() if now is None else now) - max_age_days * 86_400
+    removed = 0
+    try:
+        entries = list(base.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        try:
+            if entry.is_symlink() or not entry.is_dir() or entry.stat().st_mtime >= cutoff:
+                continue
+        except OSError:
+            continue
+        shutil.rmtree(entry, ignore_errors=True)
+        removed += 1
+    return removed
 
 
 def readable_text(content: str) -> str:
@@ -223,9 +266,12 @@ def with_goal_note(messages: list[dict[str, Any]], note: str) -> list[dict[str, 
 
 __all__ = [
     "GOAL_NOTE_TAG",
+    "SPILL_MAX_AGE_DAYS",
     "apply_saved_summary",
+    "delete_spill_dir",
     "goal_note",
     "message_key",
+    "prune_spill_dirs",
     "readable_text",
     "spill",
     "spill_dir",

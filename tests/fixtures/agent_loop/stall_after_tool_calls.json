@@ -19,6 +19,12 @@
      "_id": "call_#1"
     },
     {
+     "event": "StreamNoticeEvent",
+     "type": "notice",
+     "level": "warn",
+     "message": "Model stalled: no output for 300s (mid-reply); request cancelled. Running the 1 tool call it completed."
+    },
+    {
      "event": "StreamToolResultEvent",
      "type": "tool_result",
      "name": "read_file",

@@ -260,7 +260,8 @@ SCENARIOS: list[Scenario] = [
     Scenario("stall_then_retry", [[STALL], [delta("Hello")]]),
     Scenario("stall_twice", [[STALL], [STALL]]),
     Scenario(
-        # The partial reply streamed before the stall stays in the stream.
+        # The partial reply streamed before the stall is retracted: the
+        # retry streams the whole reply again.
         "stall_mid_reply_then_retry",
         [[think("Let me"), delta("Hel"), STALL], [delta("Hello")]],
     ),

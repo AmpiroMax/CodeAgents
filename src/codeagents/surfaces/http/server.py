@@ -64,7 +64,12 @@ from codeagents.observability.resource_metrics import collect_resource_snapshot
 from codeagents.core.runtime.openai_client import RuntimeErrorWithHint
 from codeagents.core.stream_events import StreamErrorEvent, stream_event_to_json
 from codeagents.core.schemas import BatchInferenceRequest, Chat, InferenceRequest
-from codeagents.tools.processes import kill_all_processes, kill_chat_processes
+from codeagents.core.conversation.compaction import delete_spill_dir, prune_spill_dirs
+from codeagents.tools.processes import (
+    kill_all_processes,
+    kill_chat_processes,
+    prune_process_logs,
+)
 
 
 def _agent_for(workspace: Path, chat_id: str) -> AgentCore:
@@ -191,6 +196,16 @@ class AgentRequestHandler(
                         projects=self._projects(),
                     )
         return cls.run_manager
+
+    def _chat_workspaces(self, chat_id: str) -> list[Path]:
+        """Workspaces a chat's agent may have used: its own (meta / project)
+        and the server's."""
+        roots = [Path(self.agent.workspace.root)]
+        try:
+            roots.append(self._runs().workspace_for_chat(chat_id))
+        except Exception:
+            pass
+        return list(dict.fromkeys(roots))
 
     def _serve_gui_static(self, started: float) -> bool:
         """Serve the built SPA from ``Handler.gui_static_dir`` under ``/ui/``."""
@@ -1302,7 +1317,8 @@ class AgentRequestHandler(
                 self._log_request("POST", payload, 200, started)
                 return
             if self.path == "/chat/confirm":
-                from codeagents.core.orchestrator import submit_confirmation
+                from codeagents.core.routing import decision_status, submit_confirmation
+
                 decision_id = _require_str(payload, "decision_id")
                 approved = bool(payload.get("approved", False))
                 remember = bool(payload.get("remember", False))
@@ -1313,6 +1329,32 @@ class AgentRequestHandler(
                     remember=remember,
                     remember_pattern=pattern if isinstance(pattern, str) else None,
                 )
+                status = "answered" if delivered else decision_status(decision_id)
+                if status in ("cancelled", "expired"):
+                    # The run stopped (or gave up waiting) while the prompt
+                    # showed: the answer can no longer take effect.
+                    message = (
+                        "The run was stopped before this approval was answered."
+                        if status == "cancelled"
+                        else "This approval expired and was rejected."
+                    )
+                    self._send_json(
+                        {"error": "decision_closed", "status": status, "message": message},
+                        status=HTTPStatus.GONE,
+                    )
+                    self._log_request("POST", payload, 410, started, error=f"decision_{status}")
+                    return
+                if status is None:
+                    self._send_json(
+                        {
+                            "error": "decision_not_found",
+                            "message": "No such approval prompt (or the server restarted).",
+                        },
+                        status=HTTPStatus.NOT_FOUND,
+                    )
+                    self._log_request("POST", payload, 404, started, error="decision_not_found")
+                    return
+                # Delivered, or already answered (e.g. from another window).
                 self._send_json({"delivered": delivered})
                 self._log_request("POST", payload, 200, started)
                 return
@@ -1477,11 +1519,14 @@ class AgentRequestHandler(
                 # Stop a run first; its final flush skips deleted chats.
                 self._runs().cancel(validate_chat_id(chat_id))
                 kill_chat_processes(chat_id)
+                workspaces = self._chat_workspaces(chat_id)  # needs the chat's meta
                 removed = self.chat_store.delete(chat_id)
                 if not removed:
                     self._send_json({"error": "chat_not_found"}, status=HTTPStatus.NOT_FOUND)
                     self._log_request("DELETE", {}, 404, started, error="chat_not_found")
                     return
+                for root in workspaces:
+                    delete_spill_dir(root, chat_id)
                 self._send_json({"deleted": chat_id})
                 self._log_request("DELETE", {}, 200, started)
                 return
@@ -1587,8 +1632,9 @@ class AgentRequestHandler(
                 index_new_messages_async(saved, new_messages)
                 self._publish_chat_updated(saved)
 
+        stream = agent.complete_chat_stream(chat, task=task)
         try:
-            for event in agent.complete_chat_stream(chat, task=task):
+            for event in stream:
                 row = stream_event_to_json(event)
                 append_compact(log, row)
                 line = json.dumps(row, ensure_ascii=False) + "\n"
@@ -1615,6 +1661,13 @@ class AgentRequestHandler(
             try:
                 self.wfile.write(err.encode("utf-8"))
                 self.wfile.flush()
+            except Exception:
+                pass
+        finally:
+            # A client that went away mid-run leaves the agent suspended at
+            # its last event (maybe an approval prompt): end it now.
+            try:
+                stream.close()
             except Exception:
                 pass
         _try_persist(final=True)
@@ -1795,6 +1848,18 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
+def prune_workspace_leftovers(roots: list[Path]) -> None:
+    """Drop what chats leave behind in these workspaces: context spill dirs
+    untouched for 14 days and logs of background processes finished 7 days
+    ago. Best effort; run once at server start."""
+    for root in dict.fromkeys(Path(r) for r in roots):
+        for prune in (prune_spill_dirs, prune_process_logs):
+            try:
+                prune(root)
+            except Exception:
+                pass
+
+
 def serve(
     *,
     host: str,
@@ -1826,6 +1891,14 @@ def serve(
         projects=Handler.project_store,
     )
     set_session_host(Handler.run_manager)
+    leftover_roots = [agent.workspace.root]
+    try:
+        leftover_roots += [Path(p.root) for p in Handler.project_store.list()]
+    except Exception:
+        pass
+    threading.Thread(
+        target=prune_workspace_leftovers, args=(leftover_roots,), name="prune", daemon=True
+    ).start()
     gui_path: Path | None = gui_dir
     if gui_path is None and os.environ.get("CODEAGENTS_GUI_DIR"):
         gui_path = Path(os.environ["CODEAGENTS_GUI_DIR"])

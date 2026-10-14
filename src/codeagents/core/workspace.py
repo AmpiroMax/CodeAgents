@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, List
@@ -109,6 +110,39 @@ class Workspace:
             return str(path.relative_to(self.root))
         except ValueError:
             return str(path)
+
+    def display_cwd(self) -> str:
+        """The cwd for messages: relative to root (``.`` at root), else absolute."""
+        return self.display_path(self.cwd) or "."
+
+    def from_cwd(self, path: Path) -> str:
+        """``path`` as a tool argument would name it from the cwd."""
+        return os.path.relpath(path, self.cwd)
+
+    def missing_path_hint(
+        self, path: Path | str, *, exists: Callable[[Path], bool] = Path.exists
+    ) -> tuple[str, Path | None]:
+        """For a ``path`` that is not there: ``(hint, alternative)``.
+
+        Relative paths start at the cwd, so after ``cd app`` the model's
+        ``app/main.js`` means ``app/app/main.js``. The alternative is the
+        one existing path the same text names from the workspace root or the
+        cwd's parent (None if neither or both); the hint names the cwd and,
+        if there is one, the alternative as written from the cwd.
+        """
+        raw = Path(path)
+        found: list[Path] = []
+        if not raw.is_absolute():
+            missing = (self.cwd / raw).resolve()
+            for base in (self.root, self.cwd.parent):
+                candidate = (base / raw).resolve()
+                if candidate != missing and candidate not in found and exists(candidate):
+                    found.append(candidate)
+        alternative = found[0] if len(found) == 1 else None
+        hint = f"cwd: {self.display_cwd()}"
+        if alternative is not None:
+            hint += f"; did you mean {self.from_cwd(alternative)}?"
+        return hint, alternative
 
     def change_cwd(self, path: Path | str) -> Path:
         """Move the current working directory anywhere on disk.

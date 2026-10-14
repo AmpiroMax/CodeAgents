@@ -30,7 +30,7 @@ import re
 import unicodedata
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Collection, Iterable, Mapping
 from urllib.parse import parse_qsl, urlencode, urlparse
 
 # ── Identifiers ───────────────────────────────────────────────────────
@@ -184,12 +184,16 @@ _NUM_RE = re.compile(
     # A range end or a ratio ("30-50%", "2-3x", "85.1/90.2") follows a digit
     # and a dash or slash. Any other number must not touch a word, dot or
     # slash ("GPT-4", "v1.2", "arXiv:2403") and may carry a sign ("-3.2%").
+    # Thousands are grouped by commas or spaces ("1,024", "1 024").
     r"(?:(?<=\d[-/])|(?<![\w.,/:#\-−+])(?P<sign>[-−+](?=\d))?)"
-    r"(?P<whole>\d{1,3}(?:[,  ]\d{3})+(?!\d)|\d+)"
+    r"(?P<whole>\d{1,3}(?:[,   ]\d{3})+(?!\d)|\d+)"
     r"(?:[.,](?P<frac>\d+))?"
     r"(?:\s?(?P<unit>%|×|x|k|K|M)(?![A-Za-z]))?"
     r"(?![\w])"
 )
+# "k = 1,2,4,8": a list of integers, not the decimal 1.2 (a lone "1,5" is).
+_COMMA_LIST_RE = re.compile(r"(?<![\w.,])\d+(?:,\d+){2,}(?!\w|[.,]\d)")
+_THOUSANDS_RE = re.compile(r"\d{1,3}(?:,\d{3})+")
 _NUM_SKIP_WORDS = re.compile(
     r"(?:table|tab\.|fig\.?|figure|eq\.?|equation|section|sec\.|appendix|chapter|page|p\.|"
     r"таблиц\w*|рис\.?|рисун\w*|раздел\w*|стр\.?)\s*$",
@@ -237,17 +241,24 @@ class Number:
     decimals: int
 
 
+def _list_commas(m: re.Match[str]) -> str:
+    value = m.group(0)
+    return value if _THOUSANDS_RE.fullmatch(value) else value.replace(",", ";")
+
+
 def extract_numbers(text: str, *, for_report: bool = False) -> list[Number]:
     """Numbers in ``text``. ``for_report`` drops ones that are not claims
     (years, single digits, table/figure/page numbers, dates, versions,
     numeric reference markers)."""
-    text = text or ""
+    # List commas become ";" (same offsets): it ends one number and lets
+    # the next one start.
+    text = _COMMA_LIST_RE.sub(_list_commas, text or "")
     out: list[Number] = []
     not_claims = [m.span() for m in _NOT_CLAIM_RE.finditer(text)] if for_report else []
     prev_end, prev_labelled = -2, False
     for m in _NUM_RE.finditer(text):
         whole, frac, unit = m.group("whole"), m.group("frac"), m.group("unit") or ""
-        digits = re.sub(r"[,  ]", "", whole)
+        digits = re.sub(r"[,   ]", "", whole)
         try:
             value = float(f"{digits}.{frac}" if frac else digits)
         except ValueError:
@@ -361,8 +372,36 @@ class ParsedReport:
     cards_without_authors: dict[str, int] = field(default_factory=dict)
 
 
-def _line_occurrences(line: str) -> list[_Occurrence]:
-    """Identifiers in one line, left to right, without overlaps."""
+# Where a bare "2403.12421" is an id, not a number: the value of a link
+# field, a bibliography line, or the text of a link.
+_ID_FIELD_RE = re.compile(
+    r"^\s*(?:[-*+•]\s+|\d+[.)]\s+)?[*_]*\s*"
+    r"(?:arxiv(?:\s*id)?|e?print|id|links?|url|ссылка|doi)\s*[*_]*\s*[:：]",
+    re.I,
+)
+_BIB_LINE_RE = re.compile(r"^\s*(?:[-*+]\s+)?\[(?:S?\d+)\]")
+
+
+def _id_position(line: str, start: int, end: int) -> bool:
+    if _BIB_LINE_RE.match(line):
+        return True
+    field_m = _ID_FIELD_RE.match(line)
+    if field_m and start >= field_m.end():
+        return True
+    return bool(re.search(r"\[[^\[\]]*$", line[:start]) and re.match(r"[^\[\]]*\]\(", line[end:]))
+
+
+def _line_occurrences(
+    line: str, *, known: Collection[str] = (), id_context: bool = False
+) -> list[_Occurrence]:
+    """Identifiers in one line, left to right, without overlaps.
+
+    A bare ``2403.12421`` (no ``arXiv:``, no arxiv.org URL) may just as well
+    be a number ("a loss of 1203.5000"), so it counts as an arXiv id only in
+    ``id_context`` (a reference list), when it is in ``known`` (cited with a
+    prefix or URL elsewhere in the report), or in an id position: a
+    Link:/arXiv:/ID: field, a bibliography line ("[S1] …") or a link's text.
+    """
     found: list[_Occurrence] = []
 
     def free(start: int, end: int) -> bool:
@@ -382,8 +421,11 @@ def _line_occurrences(line: str) -> list[_Occurrence]:
             if ident:
                 found.append(_Occurrence(ident, m.start(), m.end()))
     for m in _ARXIV_BARE_RE.finditer(line):
-        if free(m.start(), m.end()):
-            found.append(_Occurrence(f"arxiv:{m.group(1).lower()}", m.start(), m.end()))
+        ident = f"arxiv:{m.group(1).lower()}"
+        if free(m.start(), m.end()) and (
+            id_context or ident in known or _id_position(line, m.start(), m.end())
+        ):
+            found.append(_Occurrence(ident, m.start(), m.end()))
     for m in _KEY_RE.finditer(line):
         if not free(m.start(), m.end()):
             continue
@@ -500,22 +542,6 @@ def parse_reference_line(text: str) -> tuple[str | None, str | None, int | None]
 def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) -> ParsedReport:
     """Find cited sources, the claims made about them and the numbered lines."""
     lines = text.splitlines()
-    occs = [_line_occurrences(line) for line in lines]
-
-    # Aliases learned from bibliography lines that start with a key:
-    # "[S1] … arXiv:2403.12421" makes arxiv:2403.12421 an alias of S1.
-    learned: dict[str, str] = {}
-    for line, line_occs in zip(lines, occs):
-        m = re.match(r"^\s*(?:[-*+]\s+)?\[(S\d+)\]", line)
-        if m:
-            for o in line_occs:
-                if o.ident != m.group(1):
-                    learned.setdefault(o.ident, m.group(1))
-
-    def canon(ident: str) -> str:
-        return canonical(learned.get(ident, ident))
-
-    out = ParsedReport()
 
     # Headings and sections.
     headings: list[tuple[int, str]] = []
@@ -534,6 +560,32 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
     in_refs = [
         sec is not None and bool(_REFS_HEADING_RE.search(lines[sec])) for sec in section_of
     ]
+
+    # arXiv ids the report gives with a prefix, a URL or in an id position;
+    # elsewhere the same bare number is that id too.
+    known = frozenset(
+        o.ident for line in lines for o in _line_occurrences(line) if o.ident.startswith("arxiv:")
+    )
+
+    def occurrences(text: str, *, refs_list: bool = False) -> list[_Occurrence]:
+        return _line_occurrences(text, known=known, id_context=refs_list)
+
+    occs = [occurrences(line, refs_list=in_refs[i]) for i, line in enumerate(lines)]
+
+    # Aliases learned from bibliography lines that start with a key:
+    # "[S1] … arXiv:2403.12421" makes arxiv:2403.12421 an alias of S1.
+    learned: dict[str, str] = {}
+    for line, line_occs in zip(lines, occs):
+        m = re.match(r"^\s*(?:[-*+]\s+)?\[(S\d+)\]", line)
+        if m:
+            for o in line_occs:
+                if o.ident != m.group(1):
+                    learned.setdefault(o.ident, m.group(1))
+
+    def canon(ident: str) -> str:
+        return canonical(learned.get(ident, ident))
+
+    out = ParsedReport()
 
     # Tables: line -> (header cells, is header/separator row).
     table_header: dict[int, list[str]] = {}
@@ -588,7 +640,7 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
         else:
             continue
         card_of_section[hline] = ref
-        title, year = _clean_heading(_blank(htext, _line_occurrences(htext)))
+        title, year = _clean_heading(_blank(htext, occurrences(htext)))
         claim = Claim(ref=ref, line=hline + 1, where="section", title=title or None, year=year,
                       title_from_heading=bool(title))
         for j in range(hline + 1, end):
@@ -596,7 +648,7 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
             if not fm:
                 continue
             label, value = fm.group(1).lower(), fm.group(2)
-            value = _strip_md(_blank(value, _line_occurrences(value)))
+            value = _strip_md(_blank(value, occurrences(value)))
             if label in _AUTHOR_LABELS:
                 claim.authors = value
                 claim.authors_labelled = True
@@ -621,7 +673,7 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
                 if col is None or col >= len(cells):
                     return None
                 value = cells[col]
-                return _strip_md(_blank(value, _line_occurrences(value))) or None
+                return _strip_md(_blank(value, occurrences(value))) or None
 
             if tcol is not None or acol is not None:
                 year_text = cell(ycol)
@@ -658,7 +710,7 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
         if i in table_header:
             header = table_header[i]
             header_refs = [
-                [canon(o.ident) for o in _line_occurrences(h)] for h in header
+                [canon(o.ident) for o in occurrences(h)] for h in header
             ]
             if any(header_refs):
                 # Comparison table with one source per column.

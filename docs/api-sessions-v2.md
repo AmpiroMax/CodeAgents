@@ -82,7 +82,7 @@ Chats without a project are listed by `GET /chats?project_id=none` (existing
 | POST | `/chats/{id}/messages` | `{text?: string, attachments?: string[], mode?: string, model?: string}` — `text` and/or `attachments` (ids from `POST /chats/{id}/attachments`, see *Attachments and audio*) | `202 {run_id, chat_id}`; `409 {error: "busy"}` if a run is active |
 | GET | `/chats/{id}/events?after=<seq>` | — | NDJSON stream (below) |
 | POST | `/chats/{id}/cancel` | — | `{cancelled: boolean}` |
-| POST | `/chat/confirm` | `{decision_id, approved, remember?}` | existing endpoint, unchanged |
+| POST | `/chat/confirm` | `{decision_id, approved, remember?}` | `{delivered: boolean}` (`false`: already answered, e.g. from another window); `410` once the prompt is closed, `404` for an unknown id (see *Errors*) |
 
 `POST /chats/{id}/messages` appends the user message to the stored chat on the
 server, then starts a run. The client never sends history. `mode` / `model`
@@ -108,10 +108,30 @@ Extra event types:
 - `{"type": "run_end", "run_id", "seq", "status": "completed" | "cancelled" | "error"}` — last event; the stream closes after it.
 - `{"type": "idle", "seq"}` — sent instead of a replay when nothing is running and there is nothing after `seq`; the stream closes.
 
+Agent stream event `retract` (also on the legacy `POST /chat/stream`):
+
+```json
+{"type": "retract", "reason": "stalled", "text": "Hel", "thinking": "Let me", "tool_calls": 0}
+```
+
+The stall watchdog cancelled a model request that went silent and is
+sending it again; the retry streams its whole reply anew. Discard what the
+cancelled request streamed: `text` is exactly its `delta` content and
+`thinking` its `thinking` content, so each is a suffix of the reply text /
+thinking streamed since the last `tool_result` (it may span several blocks
+when thinking and text alternate). `tool_calls` is the number of tool cards
+it opened with `tool_call_start` that never got their `tool_call`; drop the
+last that many unfinished cards. A request that already completed a tool
+call is never retried, so `retract` never removes a `tool_call` or a
+`tool_result`. It is followed by a `notice` ("… Retrying once."). The
+persisted chat never contains the retracted text.
+
 Clients render a run by applying events in `seq` order and reconnect with
 `after=<last seen seq>`. After `run_end` they reload `GET /chats/{id}` for the
 persisted history. `tool_pending` events carry `decision_id`; any window may
-answer through `/chat/confirm`.
+answer through `/chat/confirm`. A prompt closes when its run is cancelled
+or ends while it shows, or after 300 s without an answer (then rejected);
+answering it later is a `410` and the tool call stays rejected.
 
 ### Global status stream
 
@@ -247,7 +267,9 @@ of it is additive; nothing above changed shape.
 |---|---|---|
 | 400 | `{error: "<message>"}` | bad body/query; chat id not matching `^[A-Za-z0-9_-]{1,64}$` (percent-decoded first — this also closes path traversal) |
 | 404 | `{error: "chat_not_found"}` / `{error: "project_not_found"}` | unknown id |
+| 404 | `{error: "decision_not_found", message}` | `POST /chat/confirm` for an id this server never issued (or issued before a restart) |
 | 409 | `{error: "busy"}` | run already active (also returned by the legacy `POST /chat/stream` for a chat with an active v2 run) |
+| 410 | `{error: "decision_closed", status: "cancelled" \| "expired", message}` | `POST /chat/confirm` for a prompt whose run was cancelled or closed, or that expired unanswered |
 
 ### Runs and the event stream
 

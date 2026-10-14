@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 
+from codeagents.core.loop.prepare import fit_turn_context
 from codeagents.core.loop.state import Flow, RunState, TurnOutput
 from codeagents.core.stream_events import (
     AgentStreamEvent,
@@ -147,9 +148,16 @@ def finish_at_turn_limit(state: RunState) -> Generator[AgentStreamEvent, None, N
             ),
         }
     )
+    # After the longest history of the run: fit it like any other request
+    # (elision, summary, goal note, output reserve), only without tools.
+    agent = state.agent
+    yield from fit_turn_context(state, with_tools=False)
     try:
-        for event in state.agent.runtime.chat_stream(
-            model=state.model, messages=state.messages, tool_schemas=None
+        for event in agent.runtime.chat_stream(
+            model=state.model,
+            messages=agent._request_messages(state.messages),
+            tool_schemas=None,
+            **agent._turn_limits(),
         ):
             etype = event.get("type")
             if etype == "delta":

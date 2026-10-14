@@ -24,6 +24,8 @@ Contents:
 from __future__ import annotations
 
 import queue
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
 
@@ -34,6 +36,13 @@ from codeagents.core.permissions import Permission
 # ``decision_id``; value is a ``Queue[ConfirmationDecision]`` that the
 # HTTP confirm endpoint fills.
 _PENDING_DECISIONS: dict[str, queue.Queue] = {}
+# Decisions no longer pending, oldest first: id -> "answered", "cancelled"
+# (the run was stopped or closed while the prompt showed) or "expired" (no
+# answer in time). Lets ``/chat/confirm`` tell a late answer from an
+# unknown id.
+_CLOSED_DECISIONS: OrderedDict[str, str] = OrderedDict()
+_CLOSED_DECISIONS_MAX = 1024
+_DECISIONS_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -43,6 +52,37 @@ class ConfirmationDecision:
     # With ``remember``: a pattern such as ``python3 -m pytest *`` to
     # remember instead of the exact command (shell tools only).
     remember_pattern: str | None = None
+    # A rejection on behalf of a run that is being stopped (not the user's).
+    cancelled: bool = False
+
+
+def _mark_closed(decision_id: str, outcome: str) -> None:
+    with _DECISIONS_LOCK:
+        _CLOSED_DECISIONS[decision_id] = outcome
+        _CLOSED_DECISIONS.move_to_end(decision_id)
+        while len(_CLOSED_DECISIONS) > _CLOSED_DECISIONS_MAX:
+            _CLOSED_DECISIONS.popitem(last=False)
+
+
+def close_decision(decision_id: str, outcome: str) -> None:
+    """The prompt ``decision_id`` is over (``answered``, ``cancelled`` or
+    ``expired``): stop accepting answers for it. A ``cancelled`` mark made
+    earlier by :func:`cancel_confirmation` is kept."""
+    _PENDING_DECISIONS.pop(decision_id, None)
+    with _DECISIONS_LOCK:
+        if _CLOSED_DECISIONS.get(decision_id) == "cancelled":
+            return
+    _mark_closed(decision_id, outcome)
+
+
+def decision_status(decision_id: str) -> str | None:
+    """``"pending"``, a closed outcome (see ``_CLOSED_DECISIONS``), or
+    ``None`` for an id this process never issued (or forgot)."""
+    with _DECISIONS_LOCK:
+        closed = _CLOSED_DECISIONS.get(decision_id)
+    if closed is not None:
+        return closed
+    return "pending" if decision_id in _PENDING_DECISIONS else None
 
 
 def submit_confirmation(
@@ -72,6 +112,20 @@ def submit_confirmation(
         )
     except queue.Full:
         return False
+    return True
+
+
+def cancel_confirmation(decision_id: str) -> bool:
+    """Reject a pending prompt because its run is stopping. Unlike a user's
+    rejection, a later answer to it is refused as ``cancelled``."""
+    q = _PENDING_DECISIONS.get(decision_id)
+    if q is None:
+        return False
+    try:
+        q.put_nowait(ConfirmationDecision(approved=False, cancelled=True))
+    except queue.Full:
+        return False  # already answered: that answer stands
+    _mark_closed(decision_id, "cancelled")
     return True
 
 
@@ -128,6 +182,9 @@ __all__ = [
     "ToolCallResult",
     "_PENDING_DECISIONS",
     "allowed_permissions_for_mode",
+    "cancel_confirmation",
+    "close_decision",
+    "decision_status",
     "has_shell_metacharacters",
     "submit_confirmation",
     "summarize_result",
