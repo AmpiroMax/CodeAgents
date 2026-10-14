@@ -1,7 +1,46 @@
-import { useState } from "react";
-import { Button } from "../design-system/primitives";
+import { useEffect, useRef, useState } from "react";
+import { Button, Kbd } from "../design-system/primitives";
 import type { PendingTool } from "../lib/timeline";
 import { Modal } from "./Modal";
+import "./RunInsights.css";
+
+/** Enter is ignored this long after the prompt appears: an Enter typed for
+ *  the composer just as the dialog opened must never approve. */
+export const ENTER_GRACE_MS = 500;
+
+export type PermissionKeyEvent = {
+  key: string;
+  repeat?: boolean;
+  isComposing?: boolean;
+  shiftKey?: boolean;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  altKey?: boolean;
+  /** ``tagName`` (and ``type`` for inputs) of the focused element. */
+  targetTag?: string;
+  targetType?: string;
+};
+
+/**
+ * Keyboard for the permission prompt: Enter approves with the selected
+ * option ("Approve once" unless the user picked another), Esc rejects.
+ * Enter on a focused button is left to the button; held-down or modified
+ * Enter and Enter right after the prompt opened do nothing.
+ */
+export function permissionKeyAction(
+  event: PermissionKeyEvent,
+  state: { openedAt: number; now: number; busy: boolean },
+): "approve" | "reject" | null {
+  if (state.busy || event.isComposing) return null;
+  if (event.key === "Escape") return "reject";
+  if (event.key !== "Enter") return null;
+  if (event.repeat || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return null;
+  if (state.now - state.openedAt < ENTER_GRACE_MS) return null;
+  const tag = (event.targetTag ?? "").toUpperCase();
+  if (tag === "BUTTON" || tag === "TEXTAREA" || tag === "SELECT" || tag === "A") return null;
+  if (tag === "INPUT" && !["radio", "checkbox"].includes((event.targetType ?? "").toLowerCase())) return null;
+  return "approve";
+}
 
 /** How an approval is kept: once, or remembered for this workspace. */
 export type RememberChoice = { remember: boolean; pattern: string | null };
@@ -48,9 +87,11 @@ export function rememberOptions(pending: PendingTool): RememberOption[] {
 
 /**
  * Approval prompt for a ``tool_pending`` event of the open chat. Any window
- * may answer (``POST /chat/confirm``). "Later" (or Esc) only hides the
- * dialog — the tool card in the timeline keeps its Approve/Reject buttons.
- * Remembering is opt-in: "Approve once" is preselected.
+ * may answer (``POST /chat/confirm``). "Later" (or a click outside) only
+ * hides the dialog — the tool card in the timeline keeps its
+ * Approve/Reject buttons. Remembering is opt-in: "Approve once" is
+ * preselected. Keys: Enter approves (see ``permissionKeyAction``), Esc
+ * rejects, arrows move between the remember options.
  */
 export function PermissionDialog({
   pending,
@@ -77,8 +118,44 @@ export function PermissionDialog({
       setBusy(false);
     }
   };
+  const approve = () => run(() => onApprove({ remember: choice.remember, pattern: choice.pattern }));
+
+  // A new decision in the same dialog starts over: "once", fresh grace period.
+  const openedAt = useRef(Date.now());
+  useEffect(() => {
+    openedAt.current = Date.now();
+    setChoiceId("once");
+  }, [pending.decision_id]);
+
+  const keys = useRef({ busy, approve, reject: () => run(onReject) });
+  keys.current = { busy, approve, reject: () => run(onReject) };
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const action = permissionKeyAction(
+        {
+          key: event.key,
+          repeat: event.repeat,
+          isComposing: event.isComposing,
+          shiftKey: event.shiftKey,
+          metaKey: event.metaKey,
+          ctrlKey: event.ctrlKey,
+          altKey: event.altKey,
+          targetTag: target?.tagName,
+          targetType: target instanceof HTMLInputElement ? target.type : undefined,
+        },
+        { openedAt: openedAt.current, now: Date.now(), busy: keys.current.busy },
+      );
+      if (!action) return;
+      event.preventDefault();
+      void (action === "approve" ? keys.current.approve() : keys.current.reject());
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
   return (
-    <Modal className="permission-dialog" onClose={onLater} width={560}>
+    <Modal className="permission-dialog" closeOnEscape={false} onClose={onLater} width={560}>
       <div className="dialog-eyebrow">Permission required · {chatTitle}</div>
       <h2 className="modal-title">
         Run <code>{pending.name}</code>?
@@ -107,19 +184,18 @@ export function PermissionDialog({
         </fieldset>
       ) : null}
       <div className="modal-actions">
+        <span className="permission-keys">
+          <Kbd>Enter</Kbd> {choice.remember ? "approve and remember" : "approve once"} · <Kbd>Esc</Kbd> reject
+        </span>
         <Button onClick={onLater} type="button" variant="ghost">
           Later
         </Button>
         <Button disabled={busy} onClick={() => void run(onReject)} type="button" variant="danger">
           Reject
         </Button>
-        {/* No autofocus: an Enter meant for the composer must never approve. */}
-        <Button
-          disabled={busy}
-          onClick={() => void run(() => onApprove({ remember: choice.remember, pattern: choice.pattern }))}
-          type="button"
-          variant="primary"
-        >
+        {/* No autofocus on a button: Enter goes through permissionKeyAction,
+            which ignores an Enter typed for the composer as the prompt opens. */}
+        <Button disabled={busy} onClick={() => void approve()} type="button" variant="primary">
           {choice.remember ? "Approve and remember" : "Approve"}
         </Button>
       </div>

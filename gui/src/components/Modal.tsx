@@ -11,21 +11,26 @@ export function Modal({
   onClose,
   className = "",
   width = 440,
+  closeOnEscape = true,
 }: {
   title?: ReactNode;
   children: ReactNode;
   onClose: () => void;
   className?: string;
   width?: number;
+  /** ``false``: the dialog handles Esc itself (the permission prompt rejects). */
+  closeOnEscape?: boolean;
 }) {
   const titleId = useId();
   const panelRef = useRef<HTMLDivElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const escRef = useRef(closeOnEscape);
+  escRef.current = closeOnEscape;
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && escRef.current) {
         event.preventDefault();
         onCloseRef.current();
       }
