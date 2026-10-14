@@ -389,6 +389,21 @@ export function transcribeErrorMessage(status: number, code: string, message: st
   return `Transcription failed: ${message || `HTTP ${status}`}`;
 }
 
+/**
+ * ``model`` for ``POST /audio/transcribe``. The server's speech-to-text
+ * engine (``[stt]``, what voice messages use) is preferred whenever it
+ * exists; otherwise a selected model that can listen transcribes, and
+ * without one the server picks a listener (``null`` = leave it out).
+ */
+export function dictationModel(input: {
+  selected: string;
+  canListen: boolean | null;
+  hasStt: boolean;
+}): string | null {
+  if (input.hasStt || !input.selected || input.canListen !== true) return null;
+  return input.selected;
+}
+
 /** Insert dictated text into a draft: a space (not a blank line) between. */
 export function appendDictation(draft: string, text: string): string {
   const t = text.trim();

@@ -26,6 +26,7 @@ import { ProvidersDialog } from "./components/ProvidersDialog";
 import { ResearchViewer } from "./components/ResearchViewer";
 import { SIDEBAR_DEFAULT, Sidebar, clampSidebarWidth } from "./components/Sidebar";
 import { StatusBar } from "./components/StatusBar";
+import { StopBanner } from "./components/StopBanner";
 import type { VoiceControls } from "./components/VoiceInput";
 import { useTheme } from "./design-system/ThemeProvider";
 import { useBackendInfo, useBudgetPreview } from "./hooks/useBackendInfo";
@@ -36,6 +37,8 @@ import { useModelCatalog } from "./hooks/useModelCatalog";
 import { usePersistentState } from "./hooks/usePersistentState";
 import { usePlans } from "./hooks/usePlans";
 import { useProjects } from "./hooks/useProjects";
+import { useRunActions, useRunInsights } from "./hooks/useRunInsights";
+import { useTransientNote } from "./hooks/useTransientNote";
 import { useSessionStream } from "./hooks/useSessionStream";
 import { useSessionsStatus } from "./hooks/useSessionsStatus";
 import { useShortcuts } from "./hooks/useShortcuts";
@@ -43,6 +46,7 @@ import { probeAudioDuration, useVoiceRecorder, type RecordedClip } from "./hooks
 import {
   appendDictation,
   blobToDataUrl,
+  dictationModel,
   isCapturing,
   transcribeErrorMessage,
   type PendingAudio,
@@ -51,6 +55,8 @@ import {
 import { AUTO_MODEL, findPickerModel, isAutoModel } from "./lib/models";
 import { lastWrittenHtml } from "./lib/preview";
 import {
+  DECISION_CLOSED_NOTE,
+  DecisionClosedError,
   defaultApiBase,
   listResearchReports,
   refreshIndex,
@@ -175,6 +181,7 @@ function AppInner() {
   const [defaultModel, setDefaultModel] = usePersistentState<string>("codeagents.model", "");
   const [unseen, setUnseen] = useState<ReadonlySet<string>>(() => new Set());
   const [dismissedDecision, setDismissedDecision] = useState<string | null>(null);
+  const [composerNote, showNote] = useTransientNote();
   const pendingTitles = useRef(new Map<string, { prompt: string; model: string }>());
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -620,10 +627,36 @@ function AppInner() {
   const sendRef = useRef(send);
   sendRef.current = send;
 
+  // ── after a run: why it stopped, speed/context, run it again ───────
+  const insights = useRunInsights(run, chat);
+  const [modelPickerRequest, setModelPickerRequest] = useState(0);
+  const markStarted = useCallback(
+    (chatId: string) => {
+      patchChat(chatId, { status: "running", updated_at: new Date().toISOString() });
+      wake(chatId);
+    },
+    [patchChat, wake],
+  );
+  const runActions = useRunActions({
+    api,
+    chatId: activeChatId,
+    chat,
+    mode,
+    model,
+    reload: reloadActiveChat,
+    onStarted: markStarted,
+    sendText,
+  });
+  const transcriptEdit = useMemo(
+    () => (activeChatId && !running ? { submit: runActions.submitTranscript } : null),
+    [activeChatId, runActions.submitTranscript, running],
+  );
+
   // ── microphone: voice messages and dictation ───────────────────────
   const composerDisabled = !activeChatId && !draftProjectId;
-  const voiceCtx = useRef({ running, composerDisabled, model, canListen: audioDecision.canListen });
-  voiceCtx.current = { running, composerDisabled, model, canListen: audioDecision.canListen };
+  const hasStt = !!catalog.audio?.stt;
+  const voiceCtx = useRef({ running, composerDisabled, model, canListen: audioDecision.canListen, hasStt });
+  voiceCtx.current = { running, composerDisabled, model, canListen: audioDecision.canListen, hasStt };
 
   const newClipKey = useCallback(() => {
     clipCounter.current += 1;
@@ -634,15 +667,16 @@ function AppInner() {
     async (clip: RecordedClip) => {
       if (clip.mode === "dictation") {
         const key = draftKeyRef.current;
-        const { model: selected, canListen } = voiceCtx.current;
+        const { model: selected, canListen, hasStt } = voiceCtx.current;
+        const transcriber = dictationModel({ selected, canListen, hasStt });
         let text: string;
         try {
           const result = await api.transcribe({
             content_base64: await blobToDataUrl(clip.blob, clip.mime),
             filename: clip.filename,
             mime: clip.mime,
-            // Only a model that can listen; otherwise the server picks one.
-            ...(selected && canListen ? { model: selected } : {}),
+            // The server's STT engine, else a selected model that can listen.
+            ...(transcriber ? { model: transcriber } : {}),
           });
           text = result.text;
         } catch (e) {
@@ -751,10 +785,16 @@ function AppInner() {
       try {
         await api.confirmTool(decisionId, approved, remember?.remember ?? false, remember?.pattern);
       } catch (e) {
+        if (e instanceof DecisionClosedError) {
+          // Cancelled, expired or answered elsewhere: nothing to report.
+          setDismissedDecision(decisionId);
+          showNote(DECISION_CLOSED_NOTE);
+          return;
+        }
         setErrorFor(chatId, `Couldn't deliver the decision: ${errorText(e)}`);
       }
     },
-    [api, setErrorFor, store],
+    [api, setErrorFor, showNote, store],
   );
 
   const approveTool = useCallback((id: string) => void answerTool(id, true), [answerTool]);
@@ -1084,6 +1124,7 @@ function AppInner() {
           mode={mode}
           model={model}
           modelGroups={catalog.groups}
+          modelPickerOpenRequest={modelPickerRequest}
           onModeChange={(m) => setModeByKey((cur) => ({ ...cur, [draftKey]: m }))}
           onModelChange={(m) => {
             setModelByKey((cur) => ({ ...cur, [draftKey]: m }));
@@ -1133,6 +1174,15 @@ function AppInner() {
               onApproveTool={approveTool}
               onOpenFile={embedded ? onOpenFile : undefined}
               onRejectTool={rejectTool}
+              transcriptEdit={transcriptEdit}
+              footer={
+                <StopBanner
+                  onContinue={runActions.continueRun}
+                  onRetry={runActions.retryLast}
+                  onSwitchModel={() => setModelPickerRequest((n) => n + 1)}
+                  outcome={running ? null : insights.outcome}
+                />
+              }
             />
           </EditReviewContext.Provider>
         </div>
@@ -1148,6 +1198,7 @@ function AppInner() {
           input={input}
           inputRef={composerRef}
           mode={mode}
+          notice={composerNote}
           onAddAudio={addAudioFiles}
           onDismissError={() =>
             recorderError ? recorder.dismissError() : setErrorFor(draftKey, null)
@@ -1179,6 +1230,8 @@ function AppInner() {
           streaming={running}
           streamingMode={run?.mode ?? mode}
           usage={run?.usage ?? null}
+          turn={insights.turn}
+          slowNotice={insights.slowNotice}
         />
       </main>
       {previewOpen ? (

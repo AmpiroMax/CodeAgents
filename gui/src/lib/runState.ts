@@ -22,8 +22,11 @@ import {
   audioRefFromBlock,
   audioRefsFromAttachments,
   blockPreview,
+  applyRetract,
   contextUsageFromRow,
   pendingToolFromItem,
+  RETRACT_EVENT_TYPES,
+  retractFromRow,
   type AudioRef,
   type ContextUsageRow,
   type PendingTool,
@@ -204,6 +207,10 @@ export function applyRunEvent(
   const usage = contextUsageFromRow(ev);
   if (usage) {
     return { ...next, usage };
+  }
+  if (RETRACT_EVENT_TYPES.has(String(ev.type))) {
+    // The loop re-sends a stalled request: what it streamed is void.
+    return { ...next, items: applyRetract(next.items, retractFromRow(ev)) };
   }
   const items = ev.type === "tool_pending" ? next.items : resolvePendingItems(next.items);
   return { ...next, items: appendStreamRow(items, ev, now) };

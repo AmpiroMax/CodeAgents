@@ -3,6 +3,7 @@ import { Kbd } from "../design-system/primitives";
 import { AUDIO_ACCEPT, formatDuration, isAudioFile, isCapturing, type PendingAudio } from "../lib/audio";
 import { IconPaperclip, IconSend, IconStop, IconWave } from "./Icons";
 import { MicControls, RecordingStrip, type VoiceControls } from "./VoiceInput";
+import "./RunInsights.css";
 
 const PLACEHOLDERS: Record<string, string> = {
   agent: "Ask the agent to build, fix or change something…",
@@ -31,6 +32,7 @@ export function Composer({
   onSend,
   onStop,
   onDismissError,
+  notice = null,
 }: {
   input: string;
   files: File[];
@@ -54,6 +56,8 @@ export function Composer({
   onSend: () => void;
   onStop: () => void;
   onDismissError: () => void;
+  /** A quiet, self-clearing line above the box (not an error). */
+  notice?: string | null;
 }) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const capturing = voice ? isCapturing(voice.state) : false;
@@ -74,6 +78,11 @@ export function Composer({
           <button aria-label="Dismiss" onClick={onDismissError} type="button">
             ×
           </button>
+        </div>
+      ) : null}
+      {notice && !error ? (
+        <div className="composer-notice" role="status">
+          {notice}
         </div>
       ) : null}
       <div className={`composer-box${capturing ? " capturing" : ""}`}>

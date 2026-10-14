@@ -14,9 +14,11 @@ import remarkGfm from "remark-gfm";
 import { StatusIcon } from "../design-system/primitives";
 import { formatDuration } from "../lib/audio";
 import { parseFileRef, type FileRef } from "../lib/embed";
+import { isSlowNotice, slowNoticeText } from "../lib/runInsights";
 import { summarizeToolArgs, type AudioRef, type TimelineItem } from "../lib/timeline";
 import { EditReviewControls } from "./EditReviewControls";
 import { IconWave } from "./Icons";
+import { TranscriptBlock, TranscriptEditContext, type TranscriptEditApi } from "./TranscriptEditor";
 
 const STICK_THRESHOLD_PX = 80;
 const PIN_TOP_OFFSET_PX = 12;
@@ -30,7 +32,7 @@ export type AudioSrcFor = (attachmentId: string, opts?: { wav?: boolean }) => st
 /** Playback URL of a chat attachment (``GET /chats/{id}/attachments/{aid}``). */
 const AudioSrcContext = createContext<AudioSrcFor | null>(null);
 
-function AudioClip({ clip }: { clip: AudioRef }) {
+function AudioClip({ clip, messageIndex }: { clip: AudioRef; messageIndex?: number }) {
   const srcFor = useContext(AudioSrcContext);
   // The original upload first; if the browser can't decode it (AIFF in
   // Chrome, …) fall back to the server's 16 kHz WAV copy.
@@ -61,11 +63,7 @@ function AudioClip({ clip }: { clip: AudioRef }) {
           <a href={src}>{clip.name}</a>
         </audio>
       ) : null}
-      {clip.transcript ? (
-        <div className="audio-clip-transcript" title="Speech-to-text transcript">
-          {clip.transcript}
-        </div>
-      ) : null}
+      <TranscriptBlock clip={clip} messageIndex={messageIndex} />
     </div>
   );
 }
@@ -153,6 +151,8 @@ export function ChatTimeline({
   onOpenFile,
   audioSrc,
   emptyState,
+  transcriptEdit = null,
+  footer = null,
 }: {
   items: TimelineItem[];
   onApproveTool: (decisionId: string) => void;
@@ -161,6 +161,11 @@ export function ChatTimeline({
   /** Playback URL for a recording of this chat. */
   audioSrc?: AudioSrcFor;
   emptyState?: ReactNode;
+  /** Correcting voice transcripts («Исправить расшифровку»); ``null``
+   *  while a run is active. */
+  transcriptEdit?: Pick<TranscriptEditApi, "submit"> | null;
+  /** Rendered after the last item (the stop banner). */
+  footer?: ReactNode;
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   // Spacer at the very bottom of the timeline. We size it imperatively so
@@ -270,9 +275,17 @@ export function ChatTimeline({
 
   const openFile = useMemo(() => onOpenFile ?? null, [onOpenFile]);
   const srcFor = useMemo(() => audioSrc ?? null, [audioSrc]);
+  const editApi = useMemo<TranscriptEditApi | null>(
+    () =>
+      transcriptEdit
+        ? { dropsLater: (index: number) => hasItemsAfter(items, index), submit: transcriptEdit.submit }
+        : null,
+    [items, transcriptEdit],
+  );
   return (
     <OpenFileContext.Provider value={openFile}>
       <AudioSrcContext.Provider value={srcFor}>
+        <TranscriptEditContext.Provider value={editApi}>
         <div className="timeline" ref={scrollRef}>
           <div className="timeline-inner">
             {items.length === 0
@@ -291,14 +304,23 @@ export function ChatTimeline({
                 onRejectTool={onRejectTool}
               />
             ))}
+            {items.length > 0 ? footer : null}
             {/* Empty growth area beneath the chat: lets the pinned user message
                 scroll to the top edge of the viewport on short conversations. */}
             <div className="timeline-tail" ref={tailRef} aria-hidden />
           </div>
         </div>
+        </TranscriptEditContext.Provider>
       </AudioSrcContext.Provider>
     </OpenFileContext.Provider>
   );
+}
+
+/** Whether anything follows the stored message ``messageIndex`` in the
+ *  timeline (a rerun of it would drop that). */
+export function hasItemsAfter(items: TimelineItem[], messageIndex: number): boolean {
+  const pos = items.findIndex((i) => i.kind === "message" && i.messageIndex === messageIndex);
+  return pos >= 0 && pos < items.length - 1;
 }
 
 // Memoised: unchanged items keep their identity across live events, so
@@ -333,7 +355,11 @@ const TimelineEntry = memo(function TimelineEntry({
           {item.audio?.length ? (
             <div className="message-audio">
               {item.audio.map((clip, i) => (
-                <AudioClip clip={clip} key={`${clip.attachmentId ?? clip.name}-${i}`} />
+                <AudioClip
+                  clip={clip}
+                  key={`${clip.attachmentId ?? clip.name}-${i}`}
+                  messageIndex={item.role === "user" ? item.messageIndex : undefined}
+                />
               ))}
             </div>
           ) : null}
@@ -389,6 +415,17 @@ const TimelineEntry = memo(function TimelineEntry({
         </article>
       );
     case "notice":
+      if (isSlowNotice(item.message)) {
+        // Throttling / swap: worth noticing, not worth alarming.
+        return (
+          <article className="notice-row notice-slow" title={item.message}>
+            <span aria-hidden className="slow-glyph">
+              ◔
+            </span>{" "}
+            {slowNoticeText(item.message)}
+          </article>
+        );
+      }
       return (
         <article className={`notice-row notice-${item.level}`}>
           <StatusIcon status={item.level === "error" ? "error" : "muted"} />{" "}

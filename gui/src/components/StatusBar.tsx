@@ -1,14 +1,14 @@
 import type { CSSProperties } from "react";
 import type { BudgetPreview, ContextUsage } from "../lib/api";
 import { MODE_COLORS } from "../lib/modeColors";
-
-function formatTokens(value: number): string {
-  if (value >= 1000) {
-    const k = value / 1000;
-    return `${k >= 10 ? Math.round(k) : k.toFixed(1)}k`;
-  }
-  return String(value);
-}
+import {
+  contextFill,
+  formatRate,
+  formatTokens,
+  slowNoticeText,
+  type TurnStats,
+} from "../lib/runInsights";
+import "./RunInsights.css";
 
 /** "3.1.0" → "v3.1.0"; non-numeric builds (e.g. "mock") are shown as-is. */
 export function versionLabel(version: string | undefined): string {
@@ -25,6 +25,8 @@ export function StatusBar({
   serverVersion,
   modelLoading,
   budget,
+  turn = null,
+  slowNotice = null,
 }: {
   streaming: boolean;
   usage: ContextUsage | null;
@@ -43,24 +45,48 @@ export function StatusBar({
    *  while Ollama is pulling the model into VRAM/unified memory and isn't
    *  yet listed in ``/api/ps``. Driven by the metrics stream. */
   modelLoading?: boolean;
+  /** The current (or last) turn: the model that answered, its speed and
+   *  how full the context is (``context_usage`` / ``meta.last_run``). */
+  turn?: TurnStats | null;
+  /** The run's "generation slowed" notice (throttling, swap). */
+  slowNotice?: string | null;
 }) {
   const dotsStyle: CSSProperties | undefined =
     streamingMode && MODE_COLORS[streamingMode]
       ? ({ "--mode-accent": MODE_COLORS[streamingMode] } as CSSProperties)
       : undefined;
   const ctxWindow =
-    (usage?.context_window && usage.context_window > 0
-      ? usage.context_window
-      : budget?.context_window || 0) || 0;
-  const lastPrompt =
-    (usage?.prompt_tokens && usage.prompt_tokens > 0
-      ? usage.prompt_tokens
-      : budget?.last_prompt_tokens || 0) || 0;
+    (turn?.total || usage?.context_window || budget?.context_window || 0) || 0;
+  const used =
+    (turn?.used ||
+      usage?.total_tokens ||
+      usage?.prompt_tokens ||
+      budget?.last_prompt_tokens ||
+      0) || 0;
   const nextEst = budget?.estimated_next || 0;
-  const showTokens = ctxWindow > 0 && (lastPrompt > 0 || nextEst > 0);
-  const warn =
-    ctxWindow > 0 &&
-    Math.max(lastPrompt, nextEst) > ctxWindow * 0.85;
+  const showTokens = ctxWindow > 0 && (used > 0 || nextEst > 0);
+  const shown = used || nextEst;
+  const fill = contextFill(shown, ctxWindow);
+  const warn = ctxWindow > 0 && Math.max(used, nextEst) > ctxWindow * 0.85;
+  const contextTitle = [
+    `Контекст: ${shown.toLocaleString("ru-RU")} из ${ctxWindow.toLocaleString("ru-RU")} токенов (${Math.round(fill * 100)}%)`,
+    nextEst ? `Следующий запрос ≈ ${nextEst.toLocaleString("ru-RU")}` : null,
+  ]
+    .filter(Boolean)
+    .join("\n");
+  const rate = formatRate(turn?.tokensPerSecond);
+  const prefill = formatRate(turn?.promptTokensPerSecond);
+  const turnModel = turn?.model && turn.model !== model ? turn.model : null;
+  const showTurn = !!(rate || turnModel || slowNotice);
+  const turnTitle = [
+    turn?.model ? `Модель: ${turn.model}` : null,
+    rate ? `Генерация: ${rate} ток/с` : null,
+    prefill ? `Чтение промпта: ${prefill} ток/с` : null,
+    turn ? (turn.live ? "Текущий запуск" : "Последний запуск") : null,
+    slowNotice ? slowNoticeText(slowNotice) : null,
+  ]
+    .filter(Boolean)
+    .join("\n");
   return (
     <div className="status-bar" role="status" aria-live="polite">
       <div className="status-bar-left">
@@ -93,10 +119,21 @@ export function StatusBar({
             {modelLoading ? " · loading…" : ""}
           </span>
         ) : null}
+        {showTurn ? (
+          <span className="turn-stats" title={turnTitle}>
+            {turnModel ? <span className="turn-model">{turnModel}</span> : null}
+            {rate ? (
+              <span className={`turn-rate${slowNotice ? " slow" : ""}`}>{rate} ток/с</span>
+            ) : null}
+            {slowNotice ? <span className="slow-tag">медленно</span> : null}
+          </span>
+        ) : null}
         {showTokens ? (
-          <span className={`status-context ${warn ? "warn" : ""}`}>
-            tokens: last {formatTokens(lastPrompt)} · next ~
-            {formatTokens(nextEst || lastPrompt)} / {formatTokens(ctxWindow)}
+          <span className={`status-context ${warn ? "warn" : ""}`} title={contextTitle}>
+            <span aria-hidden className="ctx-meter">
+              <span className="ctx-meter-fill" style={{ width: `${Math.round(fill * 100)}%` }} />
+            </span>
+            {formatTokens(shown)} / {formatTokens(ctxWindow)}
           </span>
         ) : null}
       </div>

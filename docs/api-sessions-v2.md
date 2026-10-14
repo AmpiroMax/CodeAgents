@@ -83,11 +83,54 @@ Chats without a project are listed by `GET /chats?project_id=none` (existing
 | GET | `/chats/{id}/events?after=<seq>` | — | NDJSON stream (below) |
 | POST | `/chats/{id}/cancel` | — | `{cancelled: boolean}` |
 | POST | `/chat/confirm` | `{decision_id, approved, remember?}` | `{delivered: boolean}` (`false`: already answered, e.g. from another window); `410` once the prompt is closed, `404` for an unknown id (see *Errors*) |
+| PATCH | `/chats/{id}/messages/{index}` | `{transcript: string, attachment_id?: string}` | `{message}` — corrects a voice message's transcript (below); `409 {error: "busy"}` while a run is active |
+| POST | `/chats/{id}/messages/{index}/rerun` | `{mode?: string, model?: string}` | `202 {run_id, chat_id}` — runs user message `index` again (below); `409 {error: "busy"}` |
 
 `POST /chats/{id}/messages` appends the user message to the stored chat on the
 server, then starts a run. The client never sends history. `mode` / `model`
 default to the chat's last ones (`meta.mode`, `meta.last_model`) and are
 saved back to `meta`.
+
+### Correcting a transcript, running a message again
+
+`{index}` is the message's `index` in `GET /chats/{id}`. Unknown index:
+`404 {error: "message_not_found"}`; not a user message, no recording, an
+empty transcript: `400 {error}`.
+
+- `PATCH /chats/{id}/messages/{index}` replaces the speech-to-text transcript
+  of the message's recording (`attachment_id` picks one when there are
+  several). The recording stays attached; the audio item gets
+  `meta: {transcript_edited: true, transcript_original: "<what STT heard>"}`.
+  Models that cannot listen get the corrected text instead of the recording;
+  models that listen get it as a text part after the recording. The
+  attachment's own metadata gets the transcript too, so attaching it again
+  reuses the fix. Nothing is re-run.
+- `POST /chats/{id}/messages/{index}/rerun` drops every message after user
+  message `index` (their recall chunks too) and starts a run for it without
+  appending anything — the "edit and resend" of a voice message, and
+  «Повторить» after a stalled run. The run is an ordinary run: `run_start`
+  (with the message's text as `user_text` and its recordings, with their
+  current transcripts, as `attachments`), events, `run_end`. Unread inbox
+  mail waits for the next regular message.
+
+### `meta.last_run`
+
+When a run ends, the chat's meta records how (so a client can show it after
+a reload, until the next run ends):
+
+```ts
+type LastRun = {
+  run_id: string;
+  status: "completed" | "cancelled" | "error";      // = run_end.status
+  stop_reason?: string;   // done.stop_reason: completed | stalled | stuck | max_turns | empty_turns | error | …
+  model?: string;         // the model that answered (model_info)
+  ended_at: string;       // ISO 8601, UTC
+  usage?: {               // the last context_usage event of the run
+    prompt_tokens: number; completion_tokens: number; total_tokens: number;
+    context_window: number; tokens_per_second?: number; prompt_tokens_per_second?: number;
+  };
+};
+```
 
 ### Event stream
 

@@ -578,8 +578,13 @@ def audio_ref_part(
     duration_s: float | None = None,
     mime: str | None = None,
     transcript: str = "",
+    transcript_edited: bool = False,
 ) -> dict[str, Any]:
-    """Internal ``input_audio`` part without data; providers materialize it."""
+    """Internal ``input_audio`` part without data; providers materialize it.
+
+    ``transcript_edited``: the user corrected the speech-to-text transcript,
+    so a model that listens gets it as text next to the recording too.
+    """
     ref: dict[str, Any] = {"path": path, "name": name or "recording"}
     if duration_s is not None:
         ref["duration_s"] = duration_s
@@ -587,6 +592,8 @@ def audio_ref_part(
         ref["mime"] = mime
     if transcript:
         ref["transcript"] = transcript
+        if transcript_edited:
+            ref["transcript_edited"] = True
     return {"type": "input_audio", "input_audio": {"format": "wav"}, AUDIO_REF_KEY: ref}
 
 
@@ -689,7 +696,14 @@ def materialize_audio(
 def voice_transcript_text(ref: dict[str, Any]) -> str:
     """What a model that can't listen gets for a transcribed recording."""
     label = describe_clip(ref.get("name"), ref.get("duration_s"))
-    return f"[voice message: {label}; speech-to-text transcript]\n{str(ref['transcript']).strip()}"
+    kind = "transcript corrected by the user" if ref.get("transcript_edited") else "speech-to-text transcript"
+    return f"[voice message: {label}; {kind}]\n{str(ref['transcript']).strip()}"
+
+
+def corrected_transcript_text(ref: dict[str, Any]) -> str:
+    """Sent after the recording to a model that listens when the user
+    corrected the transcript: their text wins over what the model hears."""
+    return f"[the user corrected the transcript of this voice message:]\n{str(ref['transcript']).strip()}"
 
 
 def _materialize_one(
@@ -723,10 +737,13 @@ def _materialize_one(
             report.clips += 1
             report.chunks += len(chunks)
             report.seconds += duration
-            return [
+            parts: list[dict[str, Any]] = [
                 {"type": "input_audio", "input_audio": {"data": c.data_b64, "format": "wav"}}
                 for c in chunks
             ]
+            if ref.get("transcript_edited") and isinstance(transcript, str) and transcript.strip():
+                parts.append({"type": "text", "text": corrected_transcript_text(ref)})
+            return parts
     report.degraded += 1
     report.reasons.append(reason)
     return [{"type": "text", "text": audio_placeholder(ref, reason)}]

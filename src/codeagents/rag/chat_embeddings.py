@@ -133,6 +133,28 @@ class ChatEmbeddingStore:
             conn.commit()
             return len(chunks)
 
+    def forget_from(self, message_index: int) -> int:
+        """Drop the chunks (and vectors) of messages ``>= message_index``.
+
+        A rerun cuts the chat after a user message; the replies that follow
+        reuse those indexes, and indexing is idempotent per index. Returns
+        the number of chunks removed.
+        """
+        if not self.db_path.exists():
+            return 0
+        with sqlite3.connect(self.db_path) as conn:
+            _init_chat_db(conn)
+            conn.execute(
+                "delete from embeddings where chunk_id in "
+                "(select id from chunks where message_index >= ?)",
+                (message_index,),
+            )
+            removed = conn.execute(
+                "delete from chunks where message_index >= ?", (message_index,)
+            ).rowcount
+            conn.commit()
+            return int(removed or 0)
+
     def recall(
         self,
         query: str,

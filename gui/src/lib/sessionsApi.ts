@@ -131,6 +131,23 @@ export interface SessionsApi {
   /** Server-side auto-title (old endpoint ``POST /chats/{id}/title``). */
   autoTitle(chatId: string, prompt: string, model?: string): Promise<string>;
   sendMessage(chatId: string, body: SendMessageBody): Promise<SendMessageResult>;
+  /** Correct the transcript of a stored voice message
+   *  (``PATCH /chats/{id}/messages/{index}``); the recording stays.
+   *  Throws ``BusyError`` while a run is active, ``ApiError`` otherwise. */
+  setTranscript(
+    chatId: string,
+    messageIndex: number,
+    transcript: string,
+    attachmentId?: string | null,
+  ): Promise<void>;
+  /** Run stored user message ``messageIndex`` again; everything after it
+   *  is dropped (``POST /chats/{id}/messages/{index}/rerun``). Throws
+   *  ``BusyError`` while a run is active, ``ApiError`` otherwise. */
+  rerunMessage(
+    chatId: string,
+    messageIndex: number,
+    opts?: { mode?: string; model?: string },
+  ): Promise<SendMessageResult>;
   cancelRun(chatId: string): Promise<boolean>;
   /** ``remember``: keep the approval (exact command / tool / host); with
    *  ``rememberPattern``, remember that shell pattern instead. */
@@ -393,6 +410,29 @@ export function createHttpSessionsApi(base: string): SessionsApi {
       });
       if (r.status === 409) throw new BusyError();
       return json<SendMessageResult>(r);
+    },
+    async setTranscript(chatId, messageIndex, transcript, attachmentId) {
+      const body: Record<string, string> = { transcript };
+      if (attachmentId) body.attachment_id = attachmentId;
+      const r = await fetch(`${b}/chats/${enc(chatId)}/messages/${messageIndex}`, {
+        method: "PATCH",
+        headers: JSON_HEADERS,
+        body: JSON.stringify(body),
+      });
+      if (r.status === 409) throw new BusyError();
+      await jsonOrApiError<unknown>(r);
+    },
+    async rerunMessage(chatId, messageIndex, opts = {}) {
+      const body: Record<string, string> = {};
+      if (opts.mode) body.mode = opts.mode;
+      if (opts.model) body.model = opts.model;
+      const r = await fetch(`${b}/chats/${enc(chatId)}/messages/${messageIndex}/rerun`, {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify(body),
+      });
+      if (r.status === 409) throw new BusyError();
+      return jsonOrApiError<SendMessageResult>(r);
     },
     async cancelRun(chatId) {
       const r = await fetch(`${b}/chats/${enc(chatId)}/cancel`, { method: "POST" });

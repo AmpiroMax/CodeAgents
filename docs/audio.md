@@ -40,6 +40,15 @@ in-process engine runs (the native one would repeat what the model hears).
 `POST /audio/transcribe` (dictation) uses the same engines unless the request
 names a model; `GET /audio/models` reports `"stt": {"engine", "model"}`.
 
+A misheard transcript can be corrected:
+`PATCH /chats/{id}/messages/{index}` `{transcript}` stores the fix
+(`meta.transcript_edited`, the STT text kept in `meta.transcript_original`),
+and `POST /chats/{id}/messages/{index}/rerun` runs the message again
+(docs/api-sessions-v2.md). Models that can't listen get the corrected text
+as `[voice message: …; transcript corrected by the user]`; models that
+listen still hear the recording and get the correction as a text part
+after it.
+
 ## Models and runtimes
 
 | Model | Audio | Per-clip limit | Runtime |
@@ -155,7 +164,9 @@ The composer has a mic button with a `voice | dictate` switch
   `POST /chats/{id}/attachments`, then sent as `attachments: [id]`. If a run
   is still going, it waits as a chip until the next message.
 - **dictate**: the recording goes to `POST /audio/transcribe` and the text
-  lands in the composer.
+  lands in the composer. With a speech-to-text engine the request names no
+  model, so dictation uses the same engine as voice messages; otherwise a
+  selected model that listens transcribes.
 - Esc or × cancels. Recordings shorter than 0.5 s are rejected in the
   browser, and recording stops by itself at 20 min.
 - The default comes from `GET /audio/models`. With a speech-to-text engine
@@ -167,6 +178,10 @@ The composer has a mic button with a `voice | dictate` switch
   shows install instructions.
 - While a run streams, the transcript appears as a `transcript:` row; once
   the chat reloads it sits under the recording's player.
+- «Исправить расшифровку» under a stored voice message (while nothing runs)
+  opens an editor: «Отправить заново» (⌘Enter) saves the text and runs the
+  message again — replies after it are dropped, the recording stays —
+  and «Сохранить» only saves. A corrected transcript is marked «исправлено».
 - Audio files picked with the paperclip become chips and use the same upload
   path. User messages show an `<audio>` player for each recording, using the
   original file or `?format=wav` when the browser can't decode it.
@@ -203,7 +218,6 @@ The composer has a mic button with a `voice | dictate` switch
   Qwen3-ASR-1.7B transcribed the one clip with a known text exactly and 4
   more Russian clips plausibly (plan: ~50 clips vs.
   GigaAM-v3, see `docs/architecture-v2-proposal.md` §6).
-- The transcript can't be edited in the chat yet.
 - No audio output; assistant audio is not generated.
 
 ## Live check (when the GPU is free)

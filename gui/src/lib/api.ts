@@ -384,6 +384,22 @@ export async function requestAutoTitle(
   return j.title;
 }
 
+/** ``POST /chat/confirm`` answered ``410 decision_closed`` (the prompt was
+ *  cancelled or expired) or ``404 decision_not_found``: nothing waits for
+ *  this answer any more. ``reason``: ``cancelled`` / ``expired`` /
+ *  ``not_found``. */
+export class DecisionClosedError extends Error {
+  readonly reason: string;
+  constructor(reason: string, message = "") {
+    super(message || `decision ${reason}`);
+    this.name = "DecisionClosedError";
+    this.reason = reason;
+  }
+}
+
+/** Shown (quietly) when an approval arrives after its prompt closed. */
+export const DECISION_CLOSED_NOTE = "Запрос уже неактуален";
+
 export async function confirmTool(
   base: string,
   decisionId: string,
@@ -402,7 +418,21 @@ export async function confirmTool(
     }),
   });
   if (!r.ok) {
-    throw new Error(await r.text());
+    const text = await r.text().catch(() => "");
+    let body: { error?: unknown; status?: unknown; message?: unknown } = {};
+    try {
+      body = JSON.parse(text) as typeof body;
+    } catch {
+      // not JSON
+    }
+    const message = typeof body.message === "string" ? body.message : "";
+    if (r.status === 410 || body.error === "decision_closed") {
+      throw new DecisionClosedError(typeof body.status === "string" ? body.status : "closed", message);
+    }
+    if (r.status === 404 && body.error === "decision_not_found") {
+      throw new DecisionClosedError("not_found", message);
+    }
+    throw new Error(text || `HTTP ${r.status}`);
   }
 }
 

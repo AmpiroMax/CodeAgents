@@ -40,12 +40,21 @@ export function ModelPicker({
   value,
   groups,
   onChange,
+  openRequest = 0,
 }: {
   value: string;
   groups: ModelGroup[];
   onChange: (model: string) => void;
+  /** Bump to open the menu from elsewhere (the stop banner's «Сменить модель»). */
+  openRequest?: number;
 }) {
   const [open, setOpen] = useState(false);
+  const seenRequest = useRef(openRequest);
+  useEffect(() => {
+    if (openRequest === seenRequest.current) return;
+    seenRequest.current = openRequest;
+    setOpen(true);
+  }, [openRequest]);
   const [active, setActive] = useState(0);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);

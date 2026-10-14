@@ -40,10 +40,11 @@ from codeagents.core.chat_attachments import (
     chat_attachments_dir,
     load_attachment,
     public_attachment,
+    save_attachment_transcript,
 )
 from codeagents.core.routing import cancel_confirmation
 from codeagents.core.runtime.router import AUTO_ALIASES
-from codeagents.core.schemas import Chat, TextContent, UserMessage
+from codeagents.core.schemas import AudioContent, Chat, TextContent, UserMessage
 from codeagents.core.sessions import (
     ChatBusyError,
     format_inbox_message,
@@ -204,6 +205,114 @@ def _set_should_stop(agent: Any, check: Callable[[], bool] | None) -> None:
         pass
 
 
+class MessageNotFoundError(LookupError):
+    """No stored message has that ``index`` (HTTP ``404 message_not_found``)."""
+
+    def __str__(self) -> str:
+        return "message_not_found"
+
+
+def _user_message_position(chat: Chat, message_index: int) -> int:
+    """Position in ``chat.messages`` of the user message with ``index``."""
+    for pos, message in enumerate(chat.messages):
+        if message.index == message_index:
+            if not isinstance(message, UserMessage):
+                raise ValueError(f"message {message_index} is not a user message")
+            return pos
+    raise MessageNotFoundError(message_index)
+
+
+def _recording_slot(message: UserMessage, message_index: int, attachment_id: str | None) -> int:
+    """Content position of the (``attachment_id``) recording of ``message``."""
+    slots = [
+        i
+        for i, item in enumerate(message.content)
+        if isinstance(item, AudioContent) and item.path
+        and (attachment_id is None or item.attachment_id == attachment_id)
+    ]
+    if not slots:
+        if attachment_id:
+            raise ValueError(f"message {message_index} has no recording {attachment_id}")
+        raise ValueError(f"message {message_index} has no voice recording")
+    if len(slots) > 1:
+        raise ValueError(f"message {message_index} has several recordings: pass attachment_id")
+    return slots[0]
+
+
+def _public_recording(directory: Path, content: AudioContent) -> dict[str, Any]:
+    """``run_start.attachments`` row of a stored recording (its transcript
+    is the message's, which may have been corrected)."""
+    try:
+        row = public_attachment(load_attachment(directory, str(content.attachment_id)))
+    except Exception:
+        row = {
+            "attachment_id": content.attachment_id,
+            "kind": "audio",
+            "name": content.name,
+            "mime": content.mime,
+            "bytes": None,
+            "duration_s": content.duration_s,
+        }
+    row.pop("transcript", None)
+    if content.audio.strip():
+        row["transcript"] = content.audio
+    return row
+
+
+_USAGE_KEYS = (
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "context_window",
+    "tokens_per_second",
+    "prompt_tokens_per_second",
+)
+
+
+def _note_outcome(outcome: dict[str, Any], row: dict[str, Any]) -> None:
+    """Remember what ``meta.last_run`` reports from one stream event."""
+    etype = row.get("type")
+    if etype == "model_info" and row.get("model"):
+        outcome["model"] = row["model"]
+    elif etype == "context_usage":
+        outcome["usage"] = {k: row[k] for k in _USAGE_KEYS if row.get(k) is not None}
+    elif etype == "done":
+        outcome["stop_reason"] = row.get("stop_reason") or "completed"
+        if row.get("model"):
+            outcome.setdefault("model", row["model"])
+
+
+def _last_run(run: _Run, status: str) -> dict[str, Any]:
+    """``meta.last_run``: how the chat's latest run ended (GUI banner and
+    speed/context line after a reload)."""
+    out: dict[str, Any] = {
+        "run_id": run.run_id,
+        "status": status,
+        "ended_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    stop_reason = run.outcome.get("stop_reason")
+    if stop_reason:
+        out["stop_reason"] = stop_reason
+    model = run.outcome.get("model") or run.model
+    if model:
+        out["model"] = model
+    if run.outcome.get("usage"):
+        out["usage"] = run.outcome["usage"]
+    return out
+
+
+def _forget_embeddings(chat_dir: Path, from_index: int) -> None:
+    """Drop recall chunks of messages a rerun cut off (best effort)."""
+    if not (Path(chat_dir) / "embeddings.sqlite3").is_file():
+        return
+    try:
+        from codeagents.rag.chat_embeddings import ChatEmbeddingStore
+
+        ChatEmbeddingStore(Path(chat_dir)).forget_from(from_index)
+    except Exception:
+        pass
+
+
 @dataclass
 class _Run:
     run_id: str
@@ -226,6 +335,8 @@ class _Run:
     status: str | None = None  # completed | cancelled | error, once ended
     cancel: threading.Event = field(default_factory=threading.Event)
     pending_decisions: set[str] = field(default_factory=set)
+    # How the run went (model, stop_reason, last usage) → ``meta.last_run``.
+    outcome: dict[str, Any] = field(default_factory=dict)
 
     @property
     def ended(self) -> bool:
@@ -322,6 +433,7 @@ class RunManager:
         mode: str | None = None,
         model: str | None = None,
         attachments: list[str] | None = None,
+        rerun_index: int | None = None,
     ) -> dict[str, str]:
         """Append the user message (plus unread inbox mail) and start a run.
 
@@ -329,10 +441,16 @@ class RunManager:
         becomes an :class:`~codeagents.core.schemas.AudioContent` after the
         text of the new user message.
 
+        ``rerun_index`` instead runs the stored user message with that
+        ``index`` again: every message after it is dropped and nothing is
+        appended (``text``/``attachments`` are ignored; unread inbox mail
+        waits for the next regular run).
+
         Raises :class:`ChatBusyError` if the chat has an active run,
         :class:`~codeagents.stores.chat.ChatNotFoundError` if it doesn't
-        exist and ``ValueError`` for bad input (unknown mode or attachment,
-        nothing to say).
+        exist, :class:`MessageNotFoundError` for an unknown ``rerun_index``
+        and ``ValueError`` for bad input (unknown mode or attachment,
+        nothing to say, ``rerun_index`` not a user message).
         """
         validate_chat_id(chat_id)
         if mode is not None and mode not in VALID_MODES:
@@ -345,6 +463,8 @@ class RunManager:
             not isinstance(attachments, list) or not all(isinstance(a, str) for a in attachments)
         ):
             raise ValueError("attachments must be a list of attachment ids")
+        if rerun_index is not None and (isinstance(rerun_index, bool) or not isinstance(rerun_index, int)):
+            raise ValueError("rerun_index must be an integer")
         state = self._state(chat_id)
         with state.cond:
             # Reserve the slot before any I/O so two concurrent POSTs can't
@@ -355,9 +475,12 @@ class RunManager:
         with self._states_lock:
             self._idle_buffers.pop(chat_id, None)  # busy chats are never retired
         try:
-            chat, run = self._prepare(
-                chat_id, text=text, mode=mode, model=model, attachments=attachments or []
-            )
+            if rerun_index is not None:
+                chat, run = self._prepare_rerun(chat_id, rerun_index, mode=mode, model=model)
+            else:
+                chat, run = self._prepare(
+                    chat_id, text=text, mode=mode, model=model, attachments=attachments or []
+                )
             agent = self.agent_pool.get(run.workspace, chat_id, pin=True)
         except BaseException:
             with state.cond:
@@ -403,6 +526,74 @@ class RunManager:
     def start_inbox_run(self, chat_id: str) -> dict[str, str]:
         """SessionHost: start a run whose only input is the unread inbox."""
         return self.start_run(chat_id, text=None)
+
+    def set_transcript(
+        self,
+        chat_id: str,
+        message_index: int,
+        transcript: str,
+        *,
+        attachment_id: str | None = None,
+    ) -> UserMessage:
+        """Replace the transcript of a recording in a stored user message.
+
+        The recording stays attached; the content item gets
+        ``meta.transcript_edited`` (and the speech-to-text original in
+        ``meta.transcript_original``), so every model gets the corrected
+        text — models that listen next to the recording. The attachment's
+        own metadata is updated too, so re-attaching it reuses the fix.
+        ``attachment_id`` picks the recording when the message has several.
+
+        Refused (:class:`ChatBusyError`) while a run is active: the run owns
+        the message list and would write the old transcript back.
+        """
+        validate_chat_id(chat_id)
+        if isinstance(message_index, bool) or not isinstance(message_index, int):
+            raise ValueError("message index must be an integer")
+        text = transcript.strip() if isinstance(transcript, str) else ""
+        if not text:
+            raise ValueError("transcript must be a non-empty string")
+        state = self._state(chat_id)
+        with state.cond:
+            if state.active is not None or state.starting:
+                raise ChatBusyError(chat_id)
+            state.starting = True  # hold the slot: no run may start mid-edit
+        edited: dict[str, Any] = {}
+        try:
+
+            def _apply(chat: Chat) -> Chat:
+                pos = _user_message_position(chat, message_index)
+                message = chat.messages[pos]
+                slot = _recording_slot(message, message_index, attachment_id)
+                content = message.content[slot]
+                meta = dict(content.meta or {})
+                if not meta.get("transcript_edited"):
+                    meta["transcript_original"] = content.audio
+                meta["transcript_edited"] = True
+                items = list(message.content)
+                items[slot] = content.model_copy(update={"audio": text, "meta": meta})
+                messages = list(chat.messages)
+                messages[pos] = message.model_copy(update={"content": items})
+                edited.update(message=messages[pos], content=items[slot])
+                return Chat(id=chat.id, messages=messages, meta=chat.meta, functions=chat.functions)
+
+            chat = self.chat_store.mutate(chat_id, _apply)
+        finally:
+            with state.cond:
+                state.starting = False
+                state.cond.notify_all()
+        content = edited["content"]
+        if content.attachment_id and (content.base or "chat") == "chat":
+            try:
+                save_attachment_transcript(
+                    chat_attachments_dir(self.chat_store.root, chat_id),
+                    content.attachment_id,
+                    {"text": text, "engine": "user"},
+                )
+            except Exception:
+                pass  # the chat has the fix; the attachment copy is a cache
+        self._publish_chat_updated(chat)
+        return edited["message"]
 
     def publish_inbox(self, *, chat_id: str, from_chat_id: str, preview: str) -> None:
         self.bus.publish(
@@ -627,6 +818,70 @@ class RunManager:
         )
         return chat, run
 
+    def _prepare_rerun(
+        self,
+        chat_id: str,
+        message_index: int,
+        *,
+        mode: str | None,
+        model: str | None,
+    ) -> tuple[Chat, _Run]:
+        """Cut the stored chat right after user message ``message_index``."""
+        resolved: dict[str, Any] = {}
+        directory = chat_attachments_dir(self.chat_store.root, chat_id)
+
+        def _apply(chat: Chat) -> Chat:
+            pos = _user_message_position(chat, message_index)
+            message = chat.messages[pos]
+            meta = dict(chat.meta or {})
+            run_mode = mode or str(meta.get("mode") or "agent")
+            if run_mode == "general" or run_mode not in VALID_MODES:
+                run_mode = "agent"
+            run_model = model or meta.get("last_model") or None
+            meta["mode"] = run_mode
+            if run_model:
+                meta["last_model"] = run_model
+            workspace = self._workspace_for(meta)
+            meta.setdefault("workspace", str(workspace))
+            resolved.update(
+                base_len=pos,
+                mode=run_mode,
+                model=run_model,
+                workspace=workspace,
+                user_text="\n\n".join(
+                    c.text for c in message.content if isinstance(c, TextContent)
+                ),
+                attachments=[
+                    _public_recording(directory, c)
+                    for c in message.content
+                    if isinstance(c, AudioContent) and c.path and c.attachment_id
+                ],
+                project_id=meta.get("project_id") or None,
+                task=run_model or str(meta.get("task") or "general"),
+            )
+            return Chat(
+                id=chat.id,
+                messages=list(chat.messages[: pos + 1]),
+                meta=meta,
+                functions=chat.functions,
+            )
+
+        chat = self.chat_store.mutate(chat_id, _apply)
+        _forget_embeddings(self.chat_store.root / chat_id, message_index + 1)
+        run = _Run(
+            run_id=f"r_{uuid.uuid4().hex[:12]}",
+            chat_id=chat_id,
+            project_id=resolved["project_id"],
+            workspace=resolved["workspace"],
+            task=resolved["task"],
+            mode=resolved["mode"],
+            model=resolved["model"],
+            user_text=resolved["user_text"],
+            base_len=resolved["base_len"],
+            attachments=resolved["attachments"],
+        )
+        return chat, run
+
     def workspace_for_chat(self, chat_id: str) -> Path:
         """Workspace a run of ``chat_id`` would use (raises ChatNotFoundError)."""
         chat = self.chat_store.load(validate_chat_id(chat_id))
@@ -659,6 +914,7 @@ class RunManager:
                     row = event if isinstance(event, dict) else stream_event_to_json(event)
                     append_compact(log, row)
                     self._emit(state, run, row)
+                    _note_outcome(run.outcome, row)
                     etype = row.get("type")
                     if etype == "done" and row.get("stop_reason") in ("error", "stalled"):
                         status = "error"
@@ -681,7 +937,9 @@ class RunManager:
                 except Exception:
                     pass
             _set_should_stop(agent, None)
-            saved = self._persist(run, chat, log, agent, final=True)
+            saved = self._persist(
+                run, chat, log, agent, final=True, last_run=_last_run(run, status)
+            )
             try:
                 self.agent_pool.release(run.workspace, run.chat_id)
             except Exception:
@@ -696,10 +954,13 @@ class RunManager:
         agent: Any,
         *,
         final: bool = False,
+        last_run: dict[str, Any] | None = None,
     ) -> Chat | None:
         extra: dict[str, Any] = {"mode": run.mode}
         if run.model and run.model.strip().lower() in AUTO_ALIASES:
             extra["last_model"] = run.model  # the chat stays on "auto"
+        if last_run:
+            extra["last_run"] = last_run
         try:
             saved, new_messages = persist_run(
                 self.chat_store, chat, log, agent=agent, extra_meta=extra
@@ -849,6 +1110,7 @@ class RunManager:
 __all__ = [
     "AgentPool",
     "EventBus",
+    "MessageNotFoundError",
     "RunManager",
     "VALID_MODES",
     "default_agent_pool",

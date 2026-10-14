@@ -27,6 +27,7 @@ export function ChatHeader({
   previewOpen = false,
   onTogglePreview = null,
   extraControls = null,
+  modelPickerOpenRequest = 0,
 }: {
   title: string;
   projectName: string | null;
@@ -53,6 +54,8 @@ export function ChatHeader({
   onTogglePreview?: (() => void) | null;
   /** Extra items at the start of the controls (the background-tasks indicator). */
   extraControls?: ReactNode;
+  /** Bump to open the model picker (stop banner → «Сменить модель»). */
+  modelPickerOpenRequest?: number;
 }) {
   return (
     <header className="chat-header">
@@ -141,7 +144,12 @@ export function ChatHeader({
             </button>
           ))}
         </div>
-        <ModelPicker groups={modelGroups} onChange={onModelChange} value={model} />
+        <ModelPicker
+          groups={modelGroups}
+          onChange={onModelChange}
+          openRequest={modelPickerOpenRequest}
+          value={model}
+        />
         {running ? (
           <button
             className={`stop-button${awaiting ? " awaiting" : ""}`}
