@@ -7,7 +7,7 @@
  * - ``npm run dev`` with ``?mock=1`` (or ``VITE_MOCK=1``) runs scripted fake
  *   agent runs so the UI can be developed without the Python backend.
  */
-import type { WireChat, WireContent, WireMessage } from "./api";
+import { DecisionClosedError, type WireChat, type WireContent, type WireMessage } from "./api";
 import { baseMime, splitDataUrl, type Attachment, type AudioModelRow, type AudioModelsResult } from "./audio";
 import type { ModelInfo, ProviderInfo } from "./models";
 import {
@@ -225,10 +225,6 @@ export class MockSessionsApi implements SessionsApi {
   startRun(chatId: string, userText: string, mode = "agent", attachments: Attachment[] = []): string {
     const rec = this.record(chatId);
     if (rec.running) throw new BusyError();
-    const runId = this.id("r");
-    rec.running = true;
-    rec.runId = runId;
-    rec.runEvents = [];
     const audio: WireContent[] = attachments.map((a) => ({
       type: "audio",
       audio: "",
@@ -240,8 +236,22 @@ export class MockSessionsApi implements SessionsApi {
     }));
     this.appendMessage(rec, "user", userText, audio);
     rec.summary = { ...rec.summary, inbox_unread: 0 };
+    return this.beginRun(rec, userText, mode, attachments);
+  }
+
+  /** ``run_start`` for a user message that is already stored. */
+  private beginRun(
+    rec: ChatRecord,
+    userText: string,
+    mode: string,
+    attachments: ReadonlyArray<Record<string, unknown>>,
+  ): string {
+    const runId = this.id("r");
+    rec.running = true;
+    rec.runId = runId;
+    rec.runEvents = [];
     this.setStatus(rec, "running");
-    this.emit(chatId, {
+    this.emit(rec.summary.id, {
       type: "run_start",
       user_text: userText,
       mode,
@@ -270,6 +280,30 @@ export class MockSessionsApi implements SessionsApi {
     const rec = this.record(chatId);
     if (!rec.running) return;
     if (assistantText) this.appendMessage(rec, "assistant", assistantText);
+    // Like the server: how the run ended, for the stop banner after a reload.
+    const done = [...rec.runEvents].reverse().find((e) => e.type === "done");
+    const usage = [...rec.runEvents].reverse().find((e) => e.type === "context_usage");
+    const model = [...rec.runEvents].reverse().find((e) => e.type === "model_info");
+    rec.chat = {
+      ...rec.chat,
+      meta: {
+        ...rec.chat.meta,
+        last_run: {
+          run_id: rec.runId,
+          status,
+          ended_at: this.iso(),
+          ...(done ? { stop_reason: done.stop_reason || "completed" } : {}),
+          ...(model?.model ? { model: model.model } : {}),
+          ...(usage
+            ? {
+                usage: Object.fromEntries(
+                  Object.entries(usage).filter(([k]) => !["type", "seq", "run_id"].includes(k)),
+                ),
+              }
+            : {}),
+        },
+      },
+    };
     rec.running = false;
     rec.pendingDecision = null;
     rec.cancel = null;
@@ -394,6 +428,48 @@ export class MockSessionsApi implements SessionsApi {
     this.appendMessage(lit, "user", "Find 5 recent papers on diffusion policies for robot manipulation.");
     this.appendMessage(lit, "assistant", "Here is a short list with one-line summaries…");
     this.addChat(papers.id, "Summarise attention.pdf", "ask");
+    // A voice message the speech-to-text misheard, and a run that stalled:
+    // «Исправить расшифровку» and the stop banner (try "#stall" / "#limit"
+    // in a message for more).
+    const voice = this.addChat(games.id, "Погода голосом");
+    const recording = "a_00000000demo";
+    this.attachments.set(recording, {
+      chatId: voice.summary.id,
+      attachment: { attachment_id: recording, kind: "audio", name: "voice.webm", mime: "audio/webm", bytes: 0, duration_s: 3.2 },
+      dataUrl: "",
+    });
+    this.appendMessage(voice, "user", "", [
+      {
+        type: "audio",
+        audio: "найди погоду в масве на сегодня",
+        path: `${recording}.wav`,
+        attachment_id: recording,
+        name: "voice.webm",
+        duration_s: 3.2,
+        mime: "audio/webm",
+      },
+    ]);
+    this.appendMessage(voice, "assistant", "Ищу погоду в городе «Масва»…");
+    voice.chat = {
+      ...voice.chat,
+      meta: {
+        ...voice.chat.meta,
+        last_run: {
+          run_id: "r_demo",
+          status: "error",
+          stop_reason: "stalled",
+          model: "qwen3:32b",
+          ended_at: this.iso(),
+          usage: {
+            prompt_tokens: 21500,
+            completion_tokens: 40,
+            total_tokens: 21540,
+            context_window: 32768,
+            tokens_per_second: 4.2,
+          },
+        },
+      },
+    };
   }
 
   // ── SessionsApi ────────────────────────────────────────────────────
@@ -490,6 +566,87 @@ export class MockSessionsApi implements SessionsApi {
     if (this.opts.autoRun) {
       const said = body.text || `(voice message: ${files.map((f) => f.name).join(", ")})`;
       void this.script(chatId, runId, said, mode, body.model ?? "", files.length);
+    }
+    return { run_id: runId, chat_id: chatId };
+  }
+
+  private userMessageAt(rec: ChatRecord, messageIndex: number): { pos: number; message: WireMessage } {
+    const pos = rec.chat.messages.findIndex((m) => m.index === messageIndex);
+    if (pos < 0) throw new ApiError(404, "message_not_found", "message_not_found");
+    const message = rec.chat.messages[pos]!;
+    if (message.role !== "user") {
+      throw new ApiError(400, `message ${messageIndex} is not a user message`, `message ${messageIndex} is not a user message`);
+    }
+    return { pos, message };
+  }
+
+  async setTranscript(
+    chatId: string,
+    messageIndex: number,
+    transcript: string,
+    attachmentId?: string | null,
+  ): Promise<void> {
+    const rec = this.record(chatId);
+    if (rec.running) throw new BusyError();
+    const text = transcript.trim();
+    if (!text) throw new ApiError(400, "transcript must be a non-empty string", "transcript must be a non-empty string");
+    const { pos, message } = this.userMessageAt(rec, messageIndex);
+    const slots = message.content
+      .map((block, i) => ({ block, i }))
+      .filter(
+        ({ block }) =>
+          block.type === "audio" &&
+          typeof block.path === "string" &&
+          (!attachmentId || block.attachment_id === attachmentId),
+      );
+    if (slots.length !== 1) {
+      const why = slots.length ? "several recordings: pass attachment_id" : "no voice recording";
+      throw new ApiError(400, `message ${messageIndex} has ${why}`, `message ${messageIndex} has ${why}`);
+    }
+    const { block, i } = slots[0]!;
+    const meta = { ...((block.meta as Record<string, unknown> | undefined) ?? {}) };
+    if (!meta.transcript_edited) meta.transcript_original = block.audio ?? "";
+    meta.transcript_edited = true;
+    const content = [...message.content];
+    content[i] = { ...block, audio: text, meta };
+    const messages = [...rec.chat.messages];
+    messages[pos] = { ...message, content };
+    rec.chat = { ...rec.chat, messages };
+  }
+
+  async rerunMessage(
+    chatId: string,
+    messageIndex: number,
+    opts: { mode?: string; model?: string } = {},
+  ): Promise<{ run_id: string; chat_id: string }> {
+    const rec = this.record(chatId);
+    if (rec.running) throw new BusyError();
+    const { pos, message } = this.userMessageAt(rec, messageIndex);
+    rec.chat = { ...rec.chat, messages: rec.chat.messages.slice(0, pos + 1) };
+    const text = message.content
+      .filter((b) => b.type === "text" && typeof b.text === "string")
+      .map((b) => String(b.text))
+      .join("\n\n");
+    const recordings = message.content
+      .filter((b) => b.type === "audio" && typeof b.attachment_id === "string")
+      .map((b) => ({
+        attachment_id: b.attachment_id,
+        kind: "audio",
+        name: b.name,
+        mime: b.mime,
+        duration_s: b.duration_s,
+        ...(typeof b.audio === "string" && b.audio ? { transcript: b.audio } : {}),
+      }));
+    const mode = opts.mode || rec.summary.mode;
+    rec.summary = {
+      ...rec.summary,
+      mode: normalizeMode(mode),
+      last_model: opts.model || rec.summary.last_model,
+    };
+    const runId = this.beginRun(rec, text, mode, recordings);
+    if (this.opts.autoRun) {
+      const said = text || recordings.map((r) => String(r.transcript ?? r.name)).join(", ");
+      void this.script(chatId, runId, said, mode, opts.model ?? "", 0);
     }
     return { run_id: runId, chat_id: chatId };
   }
@@ -602,7 +759,7 @@ export class MockSessionsApi implements SessionsApi {
         return;
       }
     }
-    throw new Error("decision_not_found");
+    throw new DecisionClosedError("not_found", "decision_not_found");
   }
 
   events(chatId: string, after: number, signal: AbortSignal): AsyncIterable<RunEvent> {
@@ -708,6 +865,29 @@ export class MockSessionsApi implements SessionsApi {
       if (!(await step({ type: "tool_result", name: "write_file", result }))) return;
     }
 
+    if (text.includes("#stall")) {
+      // A slow model that goes silent (core/loop/model_call.py): partial
+      // text, the speed warning; the request is cancelled, its output
+      // retracted and re-sent once; the retry stalls too and the run stops.
+      const usage = { prompt_tokens: 21500, completion_tokens: 12, total_tokens: 21512, context_window: 32768 };
+      if (!(await step({ type: "context_usage", ...usage, tokens_per_second: 4.2 }))) return;
+      const slow =
+        "Generation slowed to 4.2 tok/s (usually ~24 tok/s for mock-model). The Mac may be thermally " +
+        "throttling, swapping, or running another model at the same time.";
+      if (!(await step({ type: "notice", level: "warn", message: slow }))) return;
+      for (const chunk of ["Сейчас ", "посмотрю…"]) {
+        if (!(await step({ type: "delta", content: chunk }))) return;
+      }
+      const retract = { type: "retract", reason: "stalled", text: "Сейчас посмотрю…", thinking: "", tool_calls: 0 };
+      if (!(await step(retract))) return;
+      if (!(await step({ type: "notice", level: "warn", message: "Model stalled (no tokens for 120 s). Retrying once." }))) return;
+      const stopped = "The model stalled twice in a row, so the run was stopped.";
+      if (!(await step({ type: "notice", level: "error", message: stopped }))) return;
+      if (!(await step({ type: "done", model: "mock-model", stop_reason: "stalled" }))) return;
+      this.endRun(chatId, "error");
+      return;
+    }
+
     const reply =
       `Mock reply for **${mode}** mode.\n\n` +
       "I looked at `src/App.tsx:12` and `src/lib/api.ts`.\n\n" +
@@ -723,10 +903,13 @@ export class MockSessionsApi implements SessionsApi {
         completion_tokens: 180,
         total_tokens: 1380,
         context_window: 32768,
+        tokens_per_second: 24.6,
+        prompt_tokens_per_second: 410,
       }))
     )
       return;
-    if (!(await step({ type: "done", model: "mock-model", stop_reason: "completed" }))) return;
+    const stopReason = text.includes("#limit") ? "max_turns" : "completed";
+    if (!(await step({ type: "done", model: "mock-model", stop_reason: stopReason }))) return;
     this.endRun(chatId, "completed", reply);
   }
 }

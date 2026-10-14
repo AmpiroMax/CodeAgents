@@ -22,6 +22,8 @@ export type AudioRef = {
   mime: string;
   /** Speech-to-text transcript (the server transcribes voice messages). */
   transcript?: string;
+  /** The user corrected the transcript (``meta.transcript_edited``). */
+  transcriptEdited?: boolean;
 };
 
 export type TimelineItem =
@@ -34,6 +36,9 @@ export type TimelineItem =
       /** Recordings (persisted ``{type: "audio"}`` items, or ``run_start.attachments``). */
       audio?: AudioRef[];
       mode?: string;
+      /** The stored message's ``index`` (persisted messages only): what
+       *  ``PATCH /chats/{id}/messages/{index}`` and ``…/rerun`` take. */
+      messageIndex?: number;
     }
   | { id: string; kind: "assistant-live"; content: string }
   | { id: string; kind: "thinking"; content: string }
@@ -100,6 +105,10 @@ export function audioRefFromBlock(block: WireContent): AudioRef | null {
   };
   // On file-backed audio, ``audio`` is the transcript.
   if (typeof block.audio === "string" && block.audio.trim()) ref.transcript = block.audio.trim();
+  const meta = block.meta;
+  if (ref.transcript && meta && typeof meta === "object" && (meta as Record<string, unknown>).transcript_edited === true) {
+    ref.transcriptEdited = true;
+  }
   return ref;
 }
 
@@ -369,6 +378,9 @@ export function wireMessagesToTimeline(
         text,
         attachments,
       };
+      if (typeof message.index === "number" && Number.isInteger(message.index)) {
+        item.messageIndex = message.index;
+      }
       if (audio.length > 0) {
         item.audio = audio;
       }
@@ -541,19 +553,138 @@ export type ContextUsageRow = {
   completion_tokens: number;
   total_tokens: number;
   context_window: number;
+  /** Decode speed of the model call (tok/s), when known. */
+  tokens_per_second?: number;
+  /** Prompt prefill speed (tok/s), when the runtime reports it. */
+  prompt_tokens_per_second?: number;
 };
+
+function positiveOrNull(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
 
 /** Extract a ``context_usage`` row into a typed object, or ``null`` if it isn't one. */
 export function contextUsageFromRow(row: StreamRow): ContextUsageRow | null {
   if (row.type !== "context_usage") {
     return null;
   }
-  return {
+  const usage: ContextUsageRow = {
     prompt_tokens: Number(row.prompt_tokens ?? 0) || 0,
     completion_tokens: Number(row.completion_tokens ?? 0) || 0,
     total_tokens: Number(row.total_tokens ?? 0) || 0,
     context_window: Number(row.context_window ?? 0) || 0,
   };
+  const tps = positiveOrNull(row.tokens_per_second);
+  if (tps !== null) usage.tokens_per_second = tps;
+  const prefill = positiveOrNull(row.prompt_tokens_per_second);
+  if (prefill !== null) usage.prompt_tokens_per_second = prefill;
+  return usage;
+}
+
+/** Stream events that tell clients to discard what a cancelled request
+ *  streamed (the loop re-sends a stalled request):
+ *  ``{type: "retract", reason, text, thinking, tool_calls}``, sent just
+ *  before the "Retrying once." notice. ``turn_restart`` is an alias. */
+export const RETRACT_EVENT_TYPES: ReadonlySet<string> = new Set(["retract", "turn_restart"]);
+
+/** What a ``retract`` event takes back: the suffixes of streamed text and
+ *  thinking since the last ``tool_result``, and the number of tool cards
+ *  opened (``tool_call_start``) that never got their ``tool_call``. */
+export type RetractInfo = { text?: string; thinking?: string; toolCalls?: number };
+
+export function retractFromRow(row: StreamRow): RetractInfo {
+  const info: RetractInfo = {};
+  if (typeof row.text === "string") info.text = row.text;
+  if (typeof row.thinking === "string") info.thinking = row.thinking;
+  const calls = Number(row.tool_calls);
+  if (row.tool_calls !== undefined && row.tool_calls !== null && Number.isFinite(calls)) {
+    info.toolCalls = Math.max(0, Math.floor(calls));
+  }
+  return info;
+}
+
+/**
+ * Take back what a cancelled request streamed. Only the part after the last
+ * finished tool (one with its ``tool_result``) is touched: the ``text`` /
+ * ``thinking`` suffixes are trimmed from the trailing reply / thinking
+ * bubbles (across several when they were split), and the last
+ * ``toolCalls`` unfinished tool cards are dropped. Completed tool calls and
+ * results are never removed. Without any detail (a bare ``turn_restart``)
+ * the whole partial turn goes (``dropPartialTurn``). Returns ``items``
+ * itself when nothing changes.
+ */
+export function applyRetract(items: TimelineItem[], info: RetractInfo): TimelineItem[] {
+  if (info.text === undefined && info.thinking === undefined && info.toolCalls === undefined) {
+    return dropPartialTurn(items);
+  }
+  let start = 0;
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i]!;
+    if (item.kind === "tool" && (item.status === "done" || item.status === "error")) {
+      start = i + 1;
+      break;
+    }
+  }
+  const out = items.slice();
+  let changed = false;
+  const trim = (kind: "assistant-live" | "thinking", count: number) => {
+    let left = count;
+    for (let i = out.length - 1; i >= start && left > 0; i -= 1) {
+      const item = out[i]!;
+      if (item.kind !== kind) continue;
+      if (item.content.length <= left) {
+        left -= item.content.length;
+        out.splice(i, 1);
+      } else {
+        out[i] = { ...item, content: item.content.slice(0, item.content.length - left) };
+        left = 0;
+      }
+      changed = true;
+    }
+  };
+  trim("assistant-live", info.text?.length ?? 0);
+  trim("thinking", info.thinking?.length ?? 0);
+  let unfinished = info.toolCalls ?? 0;
+  for (let i = out.length - 1; i >= start && unfinished > 0; i -= 1) {
+    const item = out[i]!;
+    if (item.kind === "tool" && item.status === "running" && !item.args) {
+      out.splice(i, 1);
+      unfinished -= 1;
+      changed = true;
+    }
+  }
+  return changed ? out : items;
+}
+
+/**
+ * Drop the current turn's partial output: streamed text and thinking, and
+ * tool cards that never got their complete call, after the last settled
+ * point (a finished or pending tool, a message, model/transcript rows).
+ * Notices and errors stay. Returns ``items`` itself when nothing changes.
+ */
+export function dropPartialTurn(items: TimelineItem[]): TimelineItem[] {
+  let start = items.length;
+  while (start > 0) {
+    const item = items[start - 1]!;
+    const partial =
+      item.kind === "assistant-live" ||
+      item.kind === "thinking" ||
+      item.kind === "notice" ||
+      item.kind === "error" ||
+      (item.kind === "tool" && item.status === "running" && !item.args);
+    if (!partial) break;
+    start -= 1;
+  }
+  const tail = items.slice(start);
+  const kept = tail.filter(
+    (item) =>
+      item.kind !== "assistant-live" &&
+      item.kind !== "thinking" &&
+      !(item.kind === "tool" && item.status === "running" && !item.args),
+  );
+  return kept.length === tail.length ? items : [...items.slice(0, start), ...kept];
 }
 
 export function pendingToolFromItem(item: TimelineItem): PendingTool | null {
