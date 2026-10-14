@@ -200,6 +200,24 @@ def test_turn_limit_summary_is_fitted_with_goal_note_and_output_cap(
     assert "<task-reminder>" in last["content"]
 
 
+# ── 5. a stall after complete tool calls is reported ────────────────────
+
+
+def test_stall_after_complete_tool_calls_is_reported(tmp_path, monkeypatch) -> None:
+    turns = [
+        [call("read_file", {"path": "a.txt"}), call("ls", {"path": "."}), STALL],
+        [delta("ok")],
+    ]
+    run, _ = _go(tmp_path, monkeypatch, turns, files={"a.txt": "hello\n"})
+    notices = [e["message"] for e in run["events"] if e["type"] == "notice"]
+    assert any(
+        m.startswith("Model stalled") and m.endswith("Running the 2 tool calls it completed.")
+        for m in notices
+    ), notices
+    assert [e["type"] for e in run["events"]].count("tool_result") == 2
+    assert run["events"][-1]["stop_reason"] == "completed"
+
+
 # ── 4. an approved call runs the arguments that were checked ────────────
 
 

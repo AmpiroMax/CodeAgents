@@ -168,5 +168,13 @@ def watch_stall(state: RunState, turn: TurnOutput) -> Generator[AgentStreamEvent
             )
         yield StreamNoticeEvent(level="warn", message=f"{turn.stall_msg} Retrying once.")
         return Flow.NEXT_TURN
+    if turn.stall_msg:
+        # It went silent after finishing tool calls: they run (no retry),
+        # but say why the reply ended early.
+        n = len(turn.collected_tool_calls)
+        yield StreamNoticeEvent(
+            level="warn",
+            message=f"{turn.stall_msg} Running the {n} tool call{'s' * (n != 1)} it completed.",
+        )
     state.stalls_in_row = 0
     return Flow.PROCEED
