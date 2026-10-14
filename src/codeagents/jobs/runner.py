@@ -10,7 +10,12 @@ plus once at login). Each invocation:
    since the last start. Cron jobs: the latest scheduled time is newer than
    the last one handled — so a run missed while the Mac slept happens once
    on wake (several missed runs coalesce). ``max_delay`` drops a catch-up
-   that would be too late (a 02:00 benchmark should not start at noon);
+   that would be too late. A job may also wait instead of starting:
+   ``require_ac`` defers it while the Mac runs on battery, and a catch-up
+   (more than ``CATCHUP_GRACE`` late) of a job with ``catchup_before`` /
+   ``catchup_idle`` starts only before that local time or once the user has
+   been idle that long (a 6-hour benchmark should not start at 10:00 while
+   the user works, but should still run that day);
 4. takes each due job's lock, records the start and launches the job as a
    detached ``codeagents jobs exec <name>`` process that inherits the lock
    (``--wait`` runs them inline instead).
@@ -28,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -38,7 +44,7 @@ import time
 import tomllib
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, ContextManager
 
@@ -64,6 +70,9 @@ MAX_SLACK = 60.0
 STOP_GRACE = 5.0
 # ``jobs exec`` finds the job lock its launcher took for it here ("<fd>:<name>").
 LOCK_FD_ENV = "CODEAGENTS_JOB_LOCK_FD"
+# A cron run later than this is a catch-up (launchd ticks every 15 min).
+CATCHUP_GRACE = 30 * 60.0
+_CLOCK_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 
 
 @dataclass(frozen=True)
@@ -77,6 +86,12 @@ class Job:
     max_delay: float | None = None
     cwd: str = ""
     env: dict[str, str] = field(default_factory=dict)
+    # Defer (not skip) while on battery.
+    require_ac: bool = False
+    # A catch-up starts only before this local "HH:MM" (after the slot) ...
+    catchup_before: str | None = None
+    # ... or once the user has been idle this many seconds.
+    catchup_idle: float | None = None
 
     def command_text(self) -> str:
         if isinstance(self.command, str):
@@ -147,7 +162,15 @@ def ensure_jobs_file(paths: JobsPaths) -> Path | None:
 
 
 _JOB_KEYS = {"name", "command", "every", "cron", "enabled", "description", "timeout",
-             "max_delay", "cwd", "env"}
+             "max_delay", "cwd", "env", "require_ac", "catchup_before", "catchup_idle"}
+
+
+def parse_clock(value: Any) -> str:
+    """``"9:00"`` / ``"09:00"`` → ``"09:00"`` (``ValueError`` otherwise)."""
+    match = _CLOCK_RE.match(str(value).strip())
+    if not match:
+        raise ValueError(f"bad time {value!r}: use HH:MM, e.g. 09:00")
+    return f"{int(match.group(1)):02d}:{match.group(2)}"
 
 
 def _no_timeout(value: Any) -> bool:
@@ -172,6 +195,14 @@ def parse_job(item: dict[str, Any], where: str = "[[job]]") -> Job:
     except ValueError as exc:
         raise ValueError(f"{where} {name}: {exc}") from exc
     timeout = item.get("timeout", DEFAULT_TIMEOUT)
+    require_ac = item.get("require_ac", False)
+    if not isinstance(require_ac, bool):
+        raise ValueError(f"{where} {name}: require_ac must be true or false")
+    try:
+        catchup_before = parse_clock(item["catchup_before"]) if item.get("catchup_before") else None
+        catchup_idle = parse_duration(item["catchup_idle"]) if item.get("catchup_idle") else None
+    except ValueError as exc:
+        raise ValueError(f"{where} {name}: {exc}") from exc
     return Job(
         name=name,
         command=command,
@@ -182,6 +213,9 @@ def parse_job(item: dict[str, Any], where: str = "[[job]]") -> Job:
         max_delay=parse_duration(item["max_delay"]) if item.get("max_delay") else None,
         cwd=str(item.get("cwd", "")),
         env={str(k): str(v) for k, v in (item.get("env") or {}).items()},
+        require_ac=require_ac,
+        catchup_before=catchup_before,
+        catchup_idle=catchup_idle,
     )
 
 
@@ -288,9 +322,87 @@ class Decision:
     scheduled: datetime | None = None
     missed: datetime | None = None
     reason: str = ""
+    # Due, but held back (on battery, user active): asked again next tick.
+    waiting: str = ""
 
 
-def evaluate(job: Job, entry: dict[str, Any], now: datetime) -> Decision:
+def system_on_ac() -> bool | None:
+    """True on AC power, False on battery, None when unknown.
+    ``CODEAGENTS_JOBS_ON_AC=1|0`` overrides (tests)."""
+    raw = os.environ.get("CODEAGENTS_JOBS_ON_AC", "").strip()
+    if raw in {"0", "1"}:
+        return raw == "1"
+    from codeagents.bench.power import read_power_source
+
+    return read_power_source().on_ac
+
+
+def parse_hid_idle(text: str) -> float | None:
+    """Seconds since the last keyboard/mouse input from ``ioreg -c IOHIDSystem``."""
+    match = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', text)
+    return int(match.group(1)) / 1e9 if match else None
+
+
+def system_idle_seconds() -> float | None:
+    """How long the user has not touched keyboard or mouse; None when
+    unknown. ``CODEAGENTS_JOBS_IDLE_SECONDS`` overrides (tests)."""
+    raw = os.environ.get("CODEAGENTS_JOBS_IDLE_SECONDS", "").strip()
+    if raw:
+        try:
+            return float(raw)
+        except ValueError:
+            return None
+    if shutil.which("ioreg") is None:
+        return None
+    try:
+        proc = subprocess.run(["ioreg", "-c", "IOHIDSystem", "-d", "4", "-r", "-k", "HIDIdleTime"],
+                              capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_hid_idle(proc.stdout or "")
+
+
+@dataclass(frozen=True)
+class Conditions:
+    """Probes a held-back job asks; called only when a job needs them."""
+
+    on_ac: Callable[[], bool | None] = system_on_ac
+    idle_seconds: Callable[[], float | None] = system_idle_seconds
+
+
+# For listings: no probes (their answers would only explain a wait).
+UNKNOWN_CONDITIONS = Conditions(on_ac=lambda: None, idle_seconds=lambda: None)
+
+
+def _clock_after(fire: datetime, clock: str) -> datetime:
+    """The first ``clock`` (HH:MM, fire's timezone) at or after ``fire``."""
+    hour, minute = (int(part) for part in clock.split(":"))
+    at = fire.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    return at if at >= fire else at + timedelta(days=1)
+
+
+def wait_reason(job: Job, fire: datetime, now: datetime, conditions: Conditions) -> str:
+    """Why a due cron run must not start yet ("" = it may start)."""
+    if job.require_ac and conditions.on_ac() is False:
+        return "on battery: waits for AC power"
+    late = (now - fire).total_seconds()
+    if late <= CATCHUP_GRACE or (job.catchup_before is None and job.catchup_idle is None):
+        return ""
+    if job.catchup_before is not None and now < _clock_after(fire, job.catchup_before):
+        return ""
+    if job.catchup_idle is not None:
+        idle = conditions.idle_seconds()
+        if idle is not None and idle >= job.catchup_idle:
+            return ""
+        seen = "unknown" if idle is None else f"{int(idle // 60)} min"
+        window = f"past {job.catchup_before}; " if job.catchup_before else ""
+        return f"catch-up: {window}waits until the user is idle {format_duration(job.catchup_idle)} (idle {seen})"
+    return f"catch-up: only before {job.catchup_before}"
+
+
+def evaluate(
+    job: Job, entry: dict[str, Any], now: datetime, conditions: Conditions | None = None
+) -> Decision:
     schedule = job.schedule
     if schedule.every is not None:
         last = _parse(entry.get("last_started"))
@@ -310,6 +422,9 @@ def evaluate(job: Job, entry: dict[str, Any], now: datetime) -> Decision:
     late = (now - fire).total_seconds()
     if job.max_delay is not None and late > job.max_delay:
         return Decision(False, missed=fire, reason=f"{int(late // 60)} min late")
+    waiting = wait_reason(job, fire, now, conditions or Conditions())
+    if waiting:
+        return Decision(False, scheduled=fire, waiting=waiting)
     return Decision(True, fire, reason="catch-up" if late > 120 else "on time")
 
 
@@ -318,8 +433,8 @@ def next_run(job: Job, entry: dict[str, Any], now: datetime) -> datetime | None:
         return None
     if job.schedule.every is not None:
         return job.schedule.next_after(_parse(entry.get("last_started")), now)
-    decision = evaluate(job, entry, now)
-    if decision.due:
+    decision = evaluate(job, entry, now, UNKNOWN_CONDITIONS)
+    if decision.due or decision.waiting:
         return now
     return job.schedule.cron.next(now) if job.schedule.cron else None
 
@@ -589,6 +704,7 @@ def run_due(
     dry_run: bool = False,
     spawn: Spawner = spawn_detached,
     execute: Callable[[Job, JobsPaths], dict[str, Any]] = execute_job,
+    conditions: Conditions | None = None,
 ) -> list[dict[str, Any]]:
     """Start every due job; raises :class:`LockBusyError` when another run is active."""
     paths = paths or default_paths()
@@ -608,13 +724,19 @@ def run_due(
             if not job.enabled and not (force and only):
                 continue
             entry = state.get(job.name) or {}
-            decision = Decision(True, now, reason="forced") if force else evaluate(job, entry, now)
+            decision = (Decision(True, now, reason="forced") if force
+                        else evaluate(job, entry, now, conditions))
             if decision.missed is not None:
                 actions.append({"job": job.name, "action": "missed",
                                 "scheduled": _iso(decision.missed), "reason": decision.reason})
                 if not dry_run:
                     update_state(paths, job.name, last_scheduled=_iso(decision.missed),
-                                 last_status="missed")
+                                 last_status="missed", waiting=None)
+                continue
+            if decision.waiting:
+                actions.append({"job": job.name, "action": "waiting", "reason": decision.waiting})
+                if not dry_run and entry.get("waiting") != decision.waiting:
+                    update_state(paths, job.name, waiting=decision.waiting)
                 continue
             if not decision.due:
                 continue
@@ -627,7 +749,7 @@ def run_due(
                                 "scheduled": _iso(scheduled)})
                 continue
             started = {"last_scheduled": _iso(scheduled), "last_started": _iso(now),
-                       "last_status": "started"}
+                       "last_status": "started", "waiting": None}
             if wait:
                 update_state(paths, job.name, **started)
                 result = execute(job, paths)
@@ -681,6 +803,9 @@ def describe_job(
         "command": job.command_text(),
         "timeout": format_duration(job.timeout) if job.timeout is not None else None,
         "max_delay": format_duration(job.max_delay) if job.max_delay is not None else None,
+        "require_ac": job.require_ac,
+        "catchup_before": job.catchup_before,
+        "catchup_idle": format_duration(job.catchup_idle) if job.catchup_idle is not None else None,
         "cwd": job.cwd,
         "enabled": job.enabled,
         "status": job_status(job, entry, running),
@@ -702,6 +827,8 @@ def describe_job(
         row["running_since"] = entry.get("running_since") or entry.get("last_started")
     if entry.get("last_error"):
         row["last_error"] = entry["last_error"]
+    if entry.get("waiting") and not running:
+        row["waiting"] = entry["waiting"]
     return row
 
 
@@ -730,6 +857,8 @@ def tail_log(paths: JobsPaths, name: str, lines: int = 40) -> str:
 
 
 __all__ = [
+    "CATCHUP_GRACE",
+    "Conditions",
     "Decision",
     "Job",
     "JobsPaths",
@@ -748,10 +877,13 @@ __all__ = [
     "load_state",
     "next_run",
     "parse_job",
+    "parse_clock",
+    "parse_hid_idle",
     "parse_jobs",
     "read_jobs",
     "run_due",
     "spawn_detached",
     "tail_log",
     "update_state",
+    "wait_reason",
 ]
