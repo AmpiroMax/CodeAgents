@@ -20,6 +20,9 @@ if str(SRC) not in sys.path:
 # registry/mcp.toml enables real MCP servers (uvx mcp-server-time): agents
 # built in tests must not start them. MCP tests opt back in explicitly.
 os.environ.setdefault("CODEAGENTS_DISABLE_MCP", "1")
+# The stall watchdog's busy check looks at the machine's real Ollama
+# processes; tests that cover it inject their own probe.
+os.environ.setdefault("CODEAGENTS_ACTIVITY_PROBE", "0")
 
 
 @pytest.fixture(autouse=True)
