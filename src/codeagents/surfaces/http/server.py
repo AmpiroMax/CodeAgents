@@ -45,6 +45,7 @@ from codeagents.surfaces.http.persistence import (
 from codeagents.surfaces.http import auth as api_auth
 from codeagents.surfaces.http.background_api import BackgroundApiMixin
 from codeagents.surfaces.http.edits_api import EditsApiMixin
+from codeagents.surfaces.http.messages_api import MessagesApiMixin
 from codeagents.surfaces.http.models_api import ModelsApiMixin
 from codeagents.surfaces.http.news_routes import NewsRoutesMixin
 from codeagents.surfaces.http.preview import PREVIEW_PREFIX, PreviewApiMixin
@@ -147,6 +148,7 @@ class AgentRequestHandler(
     ModelsApiMixin,
     PreviewApiMixin,
     EditsApiMixin,
+    MessagesApiMixin,
     NewsRoutesMixin,
     BackgroundApiMixin,
     BaseHTTPRequestHandler,
@@ -1731,6 +1733,7 @@ AgentRequestHandler._POST_ROUTES = (  # type: ignore[attr-defined]
     _Route("POST", "_post_projects", path="/projects"),
     _Route("POST", "_post_project_chats", pattern="/projects/{project_id}/chats"),
     _Route("POST", "_post_chat_messages", pattern="/chats/{chat_id}/messages"),
+    _Route("POST", "_post_chat_message_rerun", pattern="/chats/{chat_id}/messages/{index}/rerun"),
     _Route("POST", "_post_chat_cancel", pattern="/chats/{chat_id}/cancel"),
     _Route("POST", "_post_chat_attachments", pattern="/chats/{chat_id}/attachments"),
     _Route("POST", "_post_audio_transcribe", path="/audio/transcribe"),
@@ -1743,6 +1746,7 @@ AgentRequestHandler._POST_ROUTES = (  # type: ignore[attr-defined]
 
 AgentRequestHandler._PATCH_ROUTES = (  # type: ignore[attr-defined]
     _Route("PATCH", "_patch_project", pattern="/projects/{project_id}"),
+    _Route("PATCH", "_patch_chat_message", pattern="/chats/{chat_id}/messages/{index}"),
 )
 
 AgentRequestHandler._DELETE_ROUTES = (  # type: ignore[attr-defined]

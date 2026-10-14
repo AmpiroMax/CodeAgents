@@ -302,6 +302,8 @@ class UserMessage(BaseMessage):
                         duration_s=item.duration_s,
                         mime=item.mime,
                         transcript=item.audio,
+                        # Set by PATCH /chats/{id}/messages/{index} (the user fixed it).
+                        transcript_edited=bool((item.meta or {}).get("transcript_edited")),
                     )
                 )
             else:
