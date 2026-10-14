@@ -281,6 +281,21 @@ def test_save_report_writes_markdown_safely(fake_workspace: Workspace) -> None:
     assert "content" in R.save_report(fake_workspace, {"path": "empty.md"})["error"]
 
 
+def test_report_goes_to_the_file_the_user_named(fake_workspace: Workspace) -> None:
+    """The dexterous task asks for report.md in the current folder; the
+    research prompt and save_report's example used to say reports/<topic>.md."""
+    from codeagents.core.modes.prompts import reload_prompts, resolve_prompt
+
+    reload_prompts()
+    prompt = resolve_prompt("research", "any-model:1b")
+    assert '"report.md in the current folder" means path "report.md"' in prompt
+    assert 'verify_citations {"path": "<the saved path>"}' in prompt
+    assert 'save_report {"path": "reports/' not in prompt
+    res =R.save_report(fake_workspace, {"path": "report.md", "content": "# Review\n"})
+    assert res["status"] == "saved" and res["path"] == "report.md"
+    assert (fake_workspace.root / "report.md").read_text() == "# Review\n"
+
+
 def test_save_report_cannot_plant_skills_or_agent_instructions(fake_workspace: Workspace) -> None:
     # Research reads untrusted pages; a prompt-injected report must not
     # become a skill or project instructions that later sessions follow.

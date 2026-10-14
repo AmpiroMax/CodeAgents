@@ -691,10 +691,12 @@ def register_research_tools(registry: ToolRegistry, workspace: Workspace) -> Non
             permission=Permission.WORKSPACE_WRITE,
             description=(
                 "Save a markdown report to a .md file in the workspace (no overwrite unless "
-                "overwrite=true). Pass content=<full markdown>, or report_id after "
+                "overwrite=true). Use the file name the user asked for (\"report.md in the "
+                "current folder\" = path report.md); only without one use reports/<topic>.md. "
+                "Pass content=<full markdown>, or report_id after "
                 "assemble_report. When the report cites [S#] keys, its References section "
                 "is generated from paper metadata (do not write one yourself).\n\n"
-                'Example: save_report {"path": "reports/dexterous-manipulation.md", '
+                'Example: save_report {"path": "report.md", '
                 '"content": "# Dexterous manipulation: recent papers\\n..."}'
             ),
             params=(
