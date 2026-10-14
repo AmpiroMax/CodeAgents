@@ -139,3 +139,14 @@ def test_real_registry_entries_are_appendices_not_copies() -> None:
             assert MODEL_PROFILE_HEADING not in appendix, (path.name, name)
             assert "You are CodeAgents" not in appendix, (path.name, name)
             assert len(appendix) < 600, f"{path.name}:{name} looks like a full prompt copy"
+
+
+def test_gemma4_edits_with_old_text_not_the_edits_array() -> None:
+    """Ollama's gemma4 parser failed on all 12 of gemma's edit_file calls
+    with an ``edits`` array on 2026-10-10..13 ("gemma4 tool call parsing
+    failed": ``old_lines":[...]``); each was dropped as an empty turn, and
+    bugfix ended with no fix. Flat old_text/new_text strings parse."""
+    reload_prompts()
+    prompt = resolve_prompt("agent", "gemma4:31b")
+    assert "old_text" in prompt.split(MODEL_PROFILE_HEADING, 1)[1]
+    assert "do not use the edits array" in prompt
