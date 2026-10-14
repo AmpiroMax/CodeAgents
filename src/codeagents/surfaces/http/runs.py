@@ -41,7 +41,7 @@ from codeagents.core.chat_attachments import (
     load_attachment,
     public_attachment,
 )
-from codeagents.core.routing import submit_confirmation
+from codeagents.core.routing import cancel_confirmation
 from codeagents.core.runtime.router import AUTO_ALIASES
 from codeagents.core.schemas import Chat, TextContent, UserMessage
 from codeagents.core.sessions import (
@@ -431,7 +431,7 @@ class RunManager:
             run.cancel.set()
             pending = list(run.pending_decisions)
         for decision_id in pending:
-            submit_confirmation(decision_id, False)
+            cancel_confirmation(decision_id)
         return True
 
     def wait_idle(self, chat_id: str, timeout: float = 10.0) -> bool:
@@ -772,7 +772,7 @@ class RunManager:
             self._trim_locked(state)
             state.cond.notify_all()
         if reject:
-            submit_confirmation(reject, False)
+            cancel_confirmation(reject)
         if current != previous:
             self._publish_status(run.chat_id, run.project_id, current)
 

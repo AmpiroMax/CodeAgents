@@ -1302,7 +1302,8 @@ class AgentRequestHandler(
                 self._log_request("POST", payload, 200, started)
                 return
             if self.path == "/chat/confirm":
-                from codeagents.core.orchestrator import submit_confirmation
+                from codeagents.core.routing import decision_status, submit_confirmation
+
                 decision_id = _require_str(payload, "decision_id")
                 approved = bool(payload.get("approved", False))
                 remember = bool(payload.get("remember", False))
@@ -1313,6 +1314,32 @@ class AgentRequestHandler(
                     remember=remember,
                     remember_pattern=pattern if isinstance(pattern, str) else None,
                 )
+                status = "answered" if delivered else decision_status(decision_id)
+                if status in ("cancelled", "expired"):
+                    # The run stopped (or gave up waiting) while the prompt
+                    # showed: the answer can no longer take effect.
+                    message = (
+                        "The run was stopped before this approval was answered."
+                        if status == "cancelled"
+                        else "This approval expired and was rejected."
+                    )
+                    self._send_json(
+                        {"error": "decision_closed", "status": status, "message": message},
+                        status=HTTPStatus.GONE,
+                    )
+                    self._log_request("POST", payload, 410, started, error=f"decision_{status}")
+                    return
+                if status is None:
+                    self._send_json(
+                        {
+                            "error": "decision_not_found",
+                            "message": "No such approval prompt (or the server restarted).",
+                        },
+                        status=HTTPStatus.NOT_FOUND,
+                    )
+                    self._log_request("POST", payload, 404, started, error="decision_not_found")
+                    return
+                # Delivered, or already answered (e.g. from another window).
                 self._send_json({"delivered": delivered})
                 self._log_request("POST", payload, 200, started)
                 return
@@ -1587,8 +1614,9 @@ class AgentRequestHandler(
                 index_new_messages_async(saved, new_messages)
                 self._publish_chat_updated(saved)
 
+        stream = agent.complete_chat_stream(chat, task=task)
         try:
-            for event in agent.complete_chat_stream(chat, task=task):
+            for event in stream:
                 row = stream_event_to_json(event)
                 append_compact(log, row)
                 line = json.dumps(row, ensure_ascii=False) + "\n"
@@ -1615,6 +1643,13 @@ class AgentRequestHandler(
             try:
                 self.wfile.write(err.encode("utf-8"))
                 self.wfile.flush()
+            except Exception:
+                pass
+        finally:
+            # A client that went away mid-run leaves the agent suspended at
+            # its last event (maybe an approval prompt): end it now.
+            try:
+                stream.close()
             except Exception:
                 pass
         _try_persist(final=True)

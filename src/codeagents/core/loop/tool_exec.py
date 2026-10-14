@@ -25,6 +25,7 @@ from codeagents.core.routing import (
     RESEARCH_STAGE_BY_TOOL,
     ConfirmationDecision,
     _PENDING_DECISIONS,
+    close_decision,
     summarize_result,
 )
 from codeagents.core.stream_events import (
@@ -35,6 +36,9 @@ from codeagents.core.stream_events import (
     StreamToolResultEvent,
 )
 from codeagents.tools import ToolSpec
+
+# Seconds an approval prompt waits for the user before it is rejected.
+APPROVAL_TIMEOUT = 300
 
 
 def run_tool_calls(state: RunState, turn: TurnOutput) -> Generator[AgentStreamEvent, None, Flow]:
@@ -138,21 +142,28 @@ def _ask_approval(
     decision_id = uuid.uuid4().hex
     decision_q: queue.Queue = queue.Queue(maxsize=1)
     _PENDING_DECISIONS[decision_id] = decision_q
-    yield StreamToolPendingEvent(
-        decision_id=decision_id,
-        name=name,
-        arguments=str(tc["arguments"]),
-        remember_supported=agent._remember_supported(name, args),
-        remember_pattern=agent._suggested_remember_pattern(name, args),
-        warning=confirm_warning,
-        tool_call_id=tc["_id"],
-    )
+    # The prompt is open from here until the decision arrives. A run closed
+    # or cancelled meanwhile — even while suspended at the yield, before it
+    # waits — ends it as "cancelled", so the entry never leaks.
+    outcome = "cancelled"
     try:
-        decision = decision_q.get(timeout=300)
-    except queue.Empty:
-        decision = ConfirmationDecision(approved=False)
+        yield StreamToolPendingEvent(
+            decision_id=decision_id,
+            name=name,
+            arguments=str(tc["arguments"]),
+            remember_supported=agent._remember_supported(name, args),
+            remember_pattern=agent._suggested_remember_pattern(name, args),
+            warning=confirm_warning,
+            tool_call_id=tc["_id"],
+        )
+        try:
+            decision = decision_q.get(timeout=APPROVAL_TIMEOUT)
+            outcome = "cancelled" if decision.cancelled else "answered"
+        except queue.Empty:
+            decision = ConfirmationDecision(approved=False)
+            outcome = "expired"
     finally:
-        _PENDING_DECISIONS.pop(decision_id, None)
+        close_decision(decision_id, outcome)
     if not decision.approved:
         result_text = json.dumps(
             {"status": "rejected_by_user", "tool": name}

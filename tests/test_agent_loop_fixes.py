@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_agent_loop_characterization import STALL, Scenario, _agent, _run, delta, think
+from test_agent_loop_characterization import STALL, Scenario, _agent, _run, call, delta, think
 
 from codeagents.core.schemas import Chat, TextContent, ThinkingContent, UserMessage
 from codeagents.surfaces.http.persistence import messages_from_events
@@ -90,3 +90,69 @@ def test_retract_that_does_not_match_removes_nothing() -> None:
     ]
     new, _ = messages_from_events(rows, start_index=1)
     assert _blocks(new) == [("thinking", "plan"), ("text", "Hello")]
+
+
+# ── 2. an approval prompt never outlives its run ────────────────────────
+
+
+def _write_needing_approval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    sc = Scenario(
+        "t",
+        [[call("write_file", {"path": "a.txt", "content": "x"})], [delta("spare")]],
+        allow_write=False,
+    )
+    agent, _model, _ = _agent(tmp_path, monkeypatch, sc)
+    return agent
+
+
+def test_closing_the_run_at_the_approval_prompt_releases_it(tmp_path, monkeypatch) -> None:
+    from codeagents.core.routing import _PENDING_DECISIONS
+
+    agent = _write_needing_approval(tmp_path, monkeypatch)
+    chat = Chat(messages=[UserMessage(index=0, content=[TextContent(text="go")])], meta={})
+    stream = agent.complete_chat_stream(chat, task="general")
+    pending = next(e for e in stream if e.type == "tool_pending")
+    assert pending.decision_id in _PENDING_DECISIONS
+    stream.close()  # e.g. the client went away while the prompt showed
+    assert pending.decision_id not in _PENDING_DECISIONS
+
+    from codeagents.core.routing import decision_status
+
+    assert decision_status(pending.decision_id) == "cancelled"
+
+
+def test_late_confirm_after_cancel_is_gone_and_unknown_is_404(tmp_path, monkeypatch) -> None:
+    from sessions_fakes import FakeFactory, wait_for
+    from test_sessions_http import Harness
+
+    from codeagents.core.routing import _PENDING_DECISIONS
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    agent = _write_needing_approval(ws, monkeypatch)
+    h = Harness(tmp_path, FakeFactory(lambda _a, chat, _t: agent.complete_chat_stream(chat)))
+    try:
+        chat = h.store.create(title="t")
+        assert h.request("POST", f"/chats/{chat.id}/messages", {"text": "go"})[0] == 202
+        wait_for(lambda: h.runs.status(chat.id) == "awaiting_approval")
+        assert h.request("POST", f"/chats/{chat.id}/cancel") == (200, {"cancelled": True})
+        assert h.runs.wait_idle(chat.id, timeout=5)
+        pending = next(e for e in h.events(chat.id) if e["type"] == "tool_pending")
+        decision_id = pending["decision_id"]
+        assert decision_id not in _PENDING_DECISIONS
+
+        status, body = h.request(
+            "POST", "/chat/confirm", {"decision_id": decision_id, "approved": True}
+        )
+        assert (status, body.get("error"), body.get("status")) == (
+            410,
+            "decision_closed",
+            "cancelled",
+        )
+        assert not (ws / "a.txt").exists()
+        status, body = h.request(
+            "POST", "/chat/confirm", {"decision_id": "f" * 32, "approved": True}
+        )
+        assert (status, body.get("error")) == (404, "decision_not_found")
+    finally:
+        h.close()
