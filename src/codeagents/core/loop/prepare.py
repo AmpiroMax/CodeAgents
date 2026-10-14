@@ -96,15 +96,18 @@ def prepare_run(
     )
 
 
-def fit_turn_context(state: RunState) -> Generator[AgentStreamEvent, None, None]:
-    """Fit the history into the window before the next request."""
+def fit_turn_context(
+    state: RunState, *, with_tools: bool = True
+) -> Generator[AgentStreamEvent, None, None]:
+    """Fit the history into the window before the next request
+    (``with_tools=False``: a request sent without the tool list)."""
     # Keep the prompt inside the window the runtime really has —
     # otherwise Ollama silently drops the head (system prompt and
     # the user's request) once it overflows.
     try:
         state.messages, notices = state.agent._fit_context(
             state.messages,
-            tool_schemas=state.tool_schemas,
+            tool_schemas=state.tool_schemas if with_tools else None,
             model=state.model,
             model_name=state.model_name,
         )

@@ -16,11 +16,22 @@ from codeagents.core.schemas import Chat, TextContent, ThinkingContent, UserMess
 from codeagents.surfaces.http.persistence import messages_from_events
 
 
-def _go(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, turns: list[list[dict[str, Any]]]):
-    agent, model, _ = _agent(tmp_path, monkeypatch, Scenario("t", turns))
+def _go(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    turns: list[list[dict[str, Any]]],
+    *,
+    files: dict[str, str] | None = None,
+    window: int = 32768,
+    requests: list[dict[str, Any]] | None = None,
+):
+    agent, model, _ = _agent(tmp_path, monkeypatch, Scenario("t", turns, files=files or {}))
+    agent.token_budget.observe_context_window(agent.router.for_task("general").name, window)
     chat = Chat(messages=[UserMessage(index=0, content=[TextContent(text="go")])], meta={})
     run, new = _run(agent, chat, "general", [], start_index=1)
     assert not model.turns, "scripted turns the loop never asked for"
+    if requests is not None:
+        requests.extend(model.requests)
     return run, new
 
 
@@ -156,3 +167,34 @@ def test_late_confirm_after_cancel_is_gone_and_unknown_is_404(tmp_path, monkeypa
         assert (status, body.get("error")) == (404, "decision_not_found")
     finally:
         h.close()
+
+
+# ── 3. the turn-limit summary request is fitted like any other ──────────
+
+
+def test_turn_limit_summary_is_fitted_with_goal_note_and_output_cap(
+    tmp_path, monkeypatch
+) -> None:
+    from test_agent_loop_characterization import _lines
+
+    from codeagents.core.loop import control, driver
+
+    monkeypatch.setattr(driver, "MAX_TURNS", 2)
+    monkeypatch.setattr(control, "MAX_TURNS", 2)
+    files = {"big.txt": _lines("big", 200), **{f"s{i}.txt": f"small {i}\n" for i in range(4)}}
+    turns = [
+        [call("read_file", {"path": "big.txt"})],
+        [call("read_file", {"path": f"s{i}.txt"}) for i in range(4)],
+        [delta("Read five files; nothing left.")],
+    ]
+    requests: list[dict[str, Any]] = []
+    run, _ = _go(tmp_path, monkeypatch, turns, files=files, window=6144, requests=requests)
+    assert run["events"][-1]["stop_reason"] == "max_turns"
+    summary = requests[-1]
+    assert summary["tools"] is False
+    # The window, not the provider default, caps the reply…
+    assert "max_tokens" in summary["kwargs"]
+    # …and the compacted history ends with the task reminder.
+    last = summary["messages"][-1]
+    assert last["role"] == "user" and "maximum number of tool-call iterations" in last["content"]
+    assert "<task-reminder>" in last["content"]
