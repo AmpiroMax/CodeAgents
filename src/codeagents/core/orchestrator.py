@@ -856,7 +856,12 @@ class AgentCore:
             {"role": "user", "content": corpus},
         ]
         try:
-            stream = self.runtime.chat_stream(model=model, messages=msgs)
+            # No thinking and a cap near the target: with the model's default
+            # thinking and the 16k turn cap, qwen3.6 spent 15 and 14.5 min on
+            # two summaries (nightly 2026-10-13, dexterous) and ran out of time.
+            stream = self.runtime.chat_stream(
+                model=model, messages=msgs, reasoning_effort="none", max_tokens=2 * target + 512
+            )
             buf: list[str] = []
             for ev in stream:
                 if ev.get("type") == "delta":

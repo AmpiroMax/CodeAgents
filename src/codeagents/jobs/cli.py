@@ -24,6 +24,12 @@ def _job_args(parser: argparse.ArgumentParser) -> None:
                         help='Kill the job after this long (default 1h; "0" = never).')
     parser.add_argument("--max-delay", metavar="DURATION",
                         help='Skip a cron run caught up later than this ("none" to clear).')
+    parser.add_argument("--require-ac", choices=("yes", "no"),
+                        help="Hold the job back while the Mac runs on battery.")
+    parser.add_argument("--catchup-before", metavar="HH:MM",
+                        help='A late (caught-up) run starts only before this time ("none" to clear).')
+    parser.add_argument("--catchup-idle", metavar="DURATION",
+                        help='...or once the user has been idle this long, e.g. 30m ("none" to clear).')
     parser.add_argument("--cwd", help="Working directory (relative to the repo).")
     parser.add_argument("--env", action="append", default=None, metavar="KEY=VALUE",
                         help="Environment variable (repeatable).")
@@ -101,6 +107,12 @@ def _spec(args: argparse.Namespace) -> dict[str, Any]:
             spec[key] = value
     if getattr(args, "max_delay", None) is not None:
         spec["max_delay"] = None if args.max_delay.lower() in {"none", ""} else args.max_delay
+    for key in ("catchup_before", "catchup_idle"):
+        value = getattr(args, key, None)
+        if value is not None:
+            spec[key] = None if value.lower() in {"none", ""} else value
+    if getattr(args, "require_ac", None) is not None:
+        spec["require_ac"] = args.require_ac == "yes"
     if getattr(args, "env", None) is not None:
         env: dict[str, str] = {}
         for pair in args.env:

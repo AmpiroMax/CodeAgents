@@ -35,6 +35,7 @@ from codeagents.jobs.runner import (
     ensure_jobs_file,
     launch_detached,
     load_state,
+    parse_clock,
     parse_job,
     parse_jobs,
     read_jobs,
@@ -53,8 +54,8 @@ MAX_DESCRIPTION = 300
 MAX_LOG_LINES = 2000
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-_FIELDS = ("name", "description", "command", "every", "cron", "timeout", "max_delay", "cwd",
-           "env", "enabled")
+_FIELDS = ("name", "description", "command", "every", "cron", "timeout", "max_delay",
+           "require_ac", "catchup_before", "catchup_idle", "cwd", "env", "enabled")
 
 HEADER = """\
 # Your scheduled jobs for `codeagents jobs run` (launchd, every 15 min).
@@ -65,8 +66,9 @@ HEADER = """\
 #
 # Keys: name, command (shell string or argv list; a leading `codeagents`
 # resolves to this venv), every = "30m" | cron = "m h dom mon dow" (local
-# time), enabled, timeout (default 1h; "0" = none), max_delay, cwd
-# (relative to the repo), env = { KEY = "value" }, description.
+# time), enabled, timeout (default 1h; "0" = none), max_delay, require_ac,
+# catchup_before = "HH:MM", catchup_idle, cwd (relative to the repo),
+# env = { KEY = "value" }, description.
 # Logs: logs/<name>.log · run state: state.json (next to this file)
 """
 
@@ -285,6 +287,31 @@ def build_item(spec: dict[str, Any], base: dict[str, Any] | None = None) -> dict
             item.pop("max_delay", None)
         else:
             item["max_delay"] = _duration(delay, "max_delay")
+
+    if "require_ac" in spec:
+        if spec["require_ac"] in (None, False):
+            item.pop("require_ac", None)
+        elif spec["require_ac"] is True:
+            item["require_ac"] = True
+        else:
+            raise JobError("require_ac must be true or false", field="require_ac")
+
+    if "catchup_before" in spec:
+        clock = spec["catchup_before"]
+        if _blank(clock):
+            item.pop("catchup_before", None)
+        else:
+            try:
+                item["catchup_before"] = parse_clock(clock)
+            except ValueError as exc:
+                raise JobError(str(exc), field="catchup_before") from None
+
+    if "catchup_idle" in spec:
+        idle = spec["catchup_idle"]
+        if _blank(idle):
+            item.pop("catchup_idle", None)
+        else:
+            item["catchup_idle"] = _duration(idle, "catchup_idle")
 
     if "cwd" in spec:
         cwd = spec["cwd"]

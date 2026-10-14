@@ -13,7 +13,9 @@ Provider quirks:
 * ``max_num_ctx`` — cap for ``num_ctx`` from ``registry/model_params``;
 * ``options`` — extra Ollama options merged into every request
   (``num_gpu``, ``num_batch``, ...);
-* ``send_back_reasoning`` — replay captured thinking as ``message.thinking``.
+* ``send_back_reasoning`` — replay captured thinking as ``message.thinking``;
+* ``activity_probe`` — ``false`` turns off the busy check of a local server
+  (the stall watchdog then cancels any silence, even a long tool call).
 
 Audio (``input_audio`` parts) travels as base64 WAV in the message's
 ``images`` array, like images. Capability comes from ``/api/show``; requests
@@ -37,7 +39,6 @@ from codeagents.core.runtime.providers.base import (
     RuntimeErrorWithHint,
     emit_tool_calls,
     humanize_runtime_error,
-    iter_lines,
     map_think_level,
     parse_embedding_response,
     per_second,
@@ -49,7 +50,11 @@ from codeagents.core.runtime.providers.base import (
     stream_timeouts,
     tool_arguments_to_json,
     tool_arguments_to_object,
+    WatchedStream,
+    busy_wait_notice,
 )
+from codeagents.core.runtime.providers.activity import local_ollama_probe
+from codeagents.core.runtime.providers.tool_quirks import adapt_tool_schemas
 from codeagents.core.schemas import Chat, FunctionSpec
 
 _EFFORT_LEVELS = {"low", "medium", "high"}
@@ -67,6 +72,11 @@ class OllamaNativeProvider(BaseProvider):
         return root
 
     # Payload ───────────────────────────────────────────────────────────
+
+    def _activity_probe(self, model_name: str) -> Any:
+        if self.quirks.get("activity_probe") is False:
+            return None
+        return local_ollama_probe(self._root, model_name)
 
     def _num_ctx(self, params: Any) -> int:
         num_ctx = int(getattr(params, "num_ctx", 0) or 0)
@@ -191,7 +201,7 @@ class OllamaNativeProvider(BaseProvider):
             "options": self._options(params, temperature=temperature, max_tokens=max_tokens),
         }
         if tool_schemas:
-            payload["tools"] = tool_schemas
+            payload["tools"] = adapt_tool_schemas(model.name, tool_schemas)
         think = self._think(model.name, reasoning_effort)
         if audio_sent:
             think = False  # Gemma + audio + thinking produces garbage (#16584)
@@ -235,30 +245,39 @@ class OllamaNativeProvider(BaseProvider):
         request = self._request(f"{self._root}/api/chat", payload)
         timeouts = stream_timeouts(self.config, request.data)
         started = time.perf_counter()
+        # Ollama sends a tool call only once it is complete: ask the local
+        # runner whether it still computes before calling silence a stall.
+        stream = WatchedStream(
+            self.opener,
+            request,
+            timeouts,
+            busy=self._activity_probe(model.name),
+            hard_limit=float(self.config.timeout or 0),
+        )
         try:
-            response = self.opener.open(request, timeout=timeouts.first_byte)
+            stream.open()
         except urllib.error.HTTPError as exc:
+            stream.close()
             detail = exc.read().decode("utf-8", errors="replace")
             yield {"type": "error", "message": humanize_runtime_error(exc.code, detail)}
             return
         except urllib.error.URLError as exc:
+            stream.close()
             if isinstance(exc.reason, TimeoutError) and timeouts.idle is not None:
                 yield stall_event(timeouts.first_byte, before_first_token=True)
             else:
                 yield {"type": "error", "message": f"Runtime unavailable ({self.id}): {exc}"}
             return
         except TimeoutError:
-            yield stall_event(timeouts.first_byte, before_first_token=True)
+            stream.close()
+            yield stall_event(stream.silent_for or timeouts.first_byte, before_first_token=True)
             return
 
         content_len = 0
-        received = False
         final: dict[str, Any] | None = None
         accumulated: dict[int, dict[str, Any]] = {}
         try:
-            lines = iter_lines(response, idle_timeout=timeouts.idle)
-            for event in parse_ollama_stream(lines, accumulated):
-                received = True
+            for event in parse_ollama_stream(stream.lines(), accumulated):
                 if event.get("type") == "_final":
                     final = event["chunk"]
                     continue
@@ -270,18 +289,22 @@ class OllamaNativeProvider(BaseProvider):
             if final and final.get("done_reason") == "length":
                 yield {"type": "error", "message": OUTPUT_LIMIT_MESSAGE}
         except TimeoutError:
-            silent_for = timeouts.idle if received and timeouts.idle else timeouts.first_byte
-            yield stall_event(silent_for, before_first_token=not received)
+            silent_for = stream.silent_for or (
+                timeouts.idle if stream.received and timeouts.idle else timeouts.first_byte
+            )
+            yield stall_event(silent_for, before_first_token=not stream.received)
         except OSError as exc:
             yield {"type": "error", "message": f"Runtime stream interrupted: {exc}"}
         finally:
-            response.close()
+            stream.close()
             self._log(
                 model=model.name,
                 payload={k: v for k, v in payload.items() if k != "stream"},
                 started=started,
                 response={"streamed": True, "content_length": content_len},
             )
+        if stream.waited_busy >= 1:
+            yield busy_wait_notice(stream)
 
         if final is not None:
             prompt_tokens = int(final.get("prompt_eval_count", 0) or 0)

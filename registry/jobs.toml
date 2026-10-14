@@ -7,13 +7,18 @@
 # launchd calls `codeagents jobs run` every 15 minutes (install it with
 # `codeagents jobs install`); each run starts the jobs that are due. Runs
 # missed while the Mac was asleep happen once on wake; `max_delay` drops a
-# catch-up that would be too late. Wake the Mac for night jobs with
+# catch-up that would be too late. A cron job may wait instead of starting:
+# `require_ac = true` holds it while the Mac is on battery, and a catch-up
+# (more than 30 min late) of a job with `catchup_before = "HH:MM"` and/or
+# `catchup_idle = "30m"` starts only before that time, or once nobody has
+# touched keyboard or mouse that long. Wake the Mac for night jobs with
 #   sudo pmset repeat wakeorpoweron MTWRFSU 01:55:00
 #
 # Keys: name, command (shell string or argv list; a leading `codeagents`
 # resolves to this venv), every = "30m" | cron = "m h dom mon dow" (local
-# time), enabled, timeout (default 1h; "0" = none), max_delay, cwd
-# (relative to the repo), env = { KEY = "value" }, description.
+# time), enabled, timeout (default 1h; "0" = none), max_delay, require_ac,
+# catchup_before, catchup_idle, cwd (relative to the repo),
+# env = { KEY = "value" }, description.
 # Logs: .codeagents/jobs/logs/<name>.log · state: .codeagents/jobs/state.json
 
 [[job]]
@@ -50,11 +55,16 @@ timeout = "2h"
 max_delay = "2d"
 enabled = false
 
+# Missed at 02:00 (asleep, on battery): catches up on AC before 09:00, or
+# later that day once the user has been away for 30 min; given up at 18:00.
 [[job]]
 name = "nightly-regression"
 description = "Nightly agent regression suite (refuses to run on battery; pauses when hot)"
 command = "codeagents bench nightly"
 cron = "0 2 * * *"
 timeout = "8h"
-max_delay = "3h"
+max_delay = "16h"
+require_ac = true
+catchup_before = "09:00"
+catchup_idle = "30m"
 enabled = true

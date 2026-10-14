@@ -23,6 +23,12 @@ runtime for ``stall_timeout`` seconds once tokens flow, or for that plus a
 prompt-size allowance before the first one — is closed (which makes Ollama
 cancel the generation) and reported as an ``error`` event with
 ``"stalled": True``; the agent loop retries once (:func:`stream_timeouts`).
+Silence is not always a hang: Ollama sends a tool call only once it is
+complete, so a long ``write_file`` is minutes of silence. Providers that can
+ask the runtime whether it still computes (a local Ollama, see
+:mod:`~codeagents.core.runtime.providers.activity`) read the stream through
+:class:`WatchedStream`, which keeps waiting while the answer is yes, up to
+the provider's ``timeout``.
 
 Audio: messages may carry ``input_audio`` *reference* parts (see
 :mod:`codeagents.core.audio`). Every adapter passes its messages through
@@ -33,13 +39,16 @@ placeholders for the rest.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import queue
+import socket
 import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
@@ -122,11 +131,28 @@ class Provider(Protocol):
 # ── shared helpers ──────────────────────────────────────────────────────
 
 
+class TrackedHTTPHandler(urllib.request.HTTPHandler):
+    """Records each request's connection on the request (``_connection``) so
+    a watchdog on another thread can shut its socket down while the request
+    still waits for the response headers (see :class:`WatchedStream`)."""
+
+    def http_open(self, req: urllib.request.Request) -> Any:
+        def connection(host: str, **kwargs: Any) -> http.client.HTTPConnection:
+            conn = http.client.HTTPConnection(host, **kwargs)
+            try:
+                req._connection = conn  # type: ignore[attr-defined]
+            except AttributeError:
+                pass
+            return conn
+
+        return self.do_open(connection, req)
+
+
 def make_opener(config: ProviderConfig) -> urllib.request.OpenerDirector:
     """Local runtimes bypass HTTP(S)_PROXY; cloud APIs honour it (and NO_PROXY)."""
     if config.locality == "local":
-        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    return urllib.request.build_opener()
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}), TrackedHTTPHandler())
+    return urllib.request.build_opener(TrackedHTTPHandler())
 
 
 def auth_headers(scheme: str, api_key: str | None) -> dict[str, str]:
@@ -370,6 +396,199 @@ def set_read_timeout(response: Any, seconds: float | None) -> None:
         pass
 
 
+class StreamSilent(TimeoutError):
+    """A watched stream stayed silent past its limit and the runtime did not
+    look busy (or the silence outlasted ``hard_limit``)."""
+
+    def __init__(self, seconds: float, *, before_first_token: bool) -> None:
+        where = "before the first token" if before_first_token else "mid-reply"
+        super().__init__(f"no output for {seconds:.0f}s ({where})")
+        self.seconds = seconds
+        self.before_first_token = before_first_token
+
+
+# Item kinds the reader thread of a WatchedStream hands over.
+_OPENED, _LINE, _FAILED, _ENDED = "opened", "line", "failed", "ended"
+
+
+class WatchedStream:
+    """Open and read a streaming HTTP response on a worker thread while the
+    caller watches for silence.
+
+    A socket timeout cannot do this: a urllib response that timed out once
+    cannot be read again, so a pause had to end the request. Here a pause
+    longer than the limit (``timeouts.first_byte`` until the first line,
+    ``timeouts.idle`` after it) asks ``busy()`` whether the runtime is still
+    computing — True keeps waiting (asking again every ``busy_interval``
+    seconds), False or None ends the stream with :class:`StreamSilent`, as
+    does a silence of ``hard_limit`` seconds. Without ``busy`` this is the
+    plain stall watchdog.
+
+    ``open()`` returns the response (raising what ``opener.open`` raised),
+    ``lines()`` yields its decoded, stripped lines, ``close()`` shuts the
+    connection down (Ollama then cancels the generation).
+    """
+
+    def __init__(
+        self,
+        opener: Any,
+        request: urllib.request.Request,
+        timeouts: StreamTimeouts,
+        *,
+        busy: Callable[[], bool | None] | None = None,
+        hard_limit: float | None = None,
+        busy_interval: float = 15.0,
+        tick: float = 1.0,
+    ) -> None:
+        self.timeouts = timeouts
+        self.busy = busy
+        limits = [timeouts.first_byte, timeouts.idle or 0.0]
+        self.hard_limit = max(hard_limit or 0.0, *limits)
+        self.busy_interval = busy_interval
+        self.tick = tick
+        self.response: Any = None
+        self.received = False
+        self.silent_for = 0.0
+        # Longest silence that outlasted the limit because busy() said so.
+        self.waited_busy = 0.0
+        self._request = request
+        self._queue: queue.Queue = queue.Queue()
+        self._abort = threading.Event()
+        if busy is None:
+            # Nobody to ask: the socket times out exactly as before
+            # (first_byte, then idle once a line arrived), which also closes
+            # an HTTPS request that is still waiting for its headers.
+            socket_timeout = timeouts.first_byte or None
+            self._idle_socket_timeout = timeouts.idle
+        else:
+            # The caller decides; the socket timeout is only a safety net.
+            socket_timeout = self.hard_limit + 60 if self.hard_limit > 0 else None
+            self._idle_socket_timeout = None
+        self._thread = threading.Thread(
+            target=self._pump, args=(opener, socket_timeout), name="stream-pump", daemon=True
+        )
+        self._thread.start()
+
+    # Worker ────────────────────────────────────────────────────────────
+
+    def _pump(self, opener: Any, socket_timeout: float | None) -> None:
+        try:
+            response = opener.open(self._request, timeout=socket_timeout)
+        except BaseException as exc:  # handed to the caller
+            self._queue.put((_FAILED, exc))
+            return
+        self.response = response
+        if self._abort.is_set():
+            self._shutdown()
+            return
+        self._queue.put((_OPENED, response))
+        switched = self._idle_socket_timeout is None
+        try:
+            for raw in response:
+                if self._abort.is_set():
+                    return
+                if not switched:
+                    set_read_timeout(response, self._idle_socket_timeout)
+                    switched = True
+                self._queue.put((_LINE, raw))
+        except BaseException as exc:
+            if not self._abort.is_set():
+                self._queue.put((_FAILED, exc))
+            return
+        self._queue.put((_ENDED, None))
+
+    # Caller ────────────────────────────────────────────────────────────
+
+    def _next(self) -> tuple[str, Any]:
+        limit = self.timeouts.first_byte
+        if self.received and self.timeouts.idle is not None:
+            limit = self.timeouts.idle
+        started = time.monotonic()
+        next_check = limit
+        extended = False
+        while True:
+            silent = time.monotonic() - started
+            wait = self.tick if limit <= 0 else max(0.01, min(self.tick, next_check - silent))
+            try:
+                item = self._queue.get(timeout=wait)
+            except queue.Empty:
+                pass
+            else:
+                if extended:
+                    self.waited_busy = max(self.waited_busy, time.monotonic() - started)
+                return item
+            silent = time.monotonic() - started
+            if limit <= 0 or silent < next_check:
+                continue
+            if silent < self.hard_limit and self.busy is not None and self.busy():
+                extended = True
+                next_check = min(silent + self.busy_interval, self.hard_limit)
+                continue
+            self.silent_for = silent
+            raise StreamSilent(silent, before_first_token=not self.received)
+
+    def open(self) -> Any:
+        kind, value = self._next()
+        if kind == _FAILED:
+            raise value
+        return value
+
+    def lines(self) -> Generator[str, None, None]:
+        while True:
+            kind, value = self._next()
+            if kind == _ENDED:
+                return
+            if kind == _FAILED:
+                raise value
+            if kind != _LINE:
+                continue
+            self.received = True
+            if isinstance(value, bytes):
+                yield value.decode("utf-8", errors="replace").strip()
+            else:
+                yield str(value).strip()
+
+    def close(self) -> None:
+        self._abort.set()
+        self._shutdown()
+
+    def _shutdown(self) -> None:
+        """Shut the socket down first: that wakes the worker's blocked read
+        (closing the response would wait for the reader's lock)."""
+        sock = None
+        if self.response is not None:
+            try:
+                sock = self.response.fp.raw._sock
+            except AttributeError:
+                sock = None
+        if sock is None:
+            conn = getattr(self._request, "_connection", None)
+            sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        if self.response is not None:
+            try:
+                self.response.close()
+            except Exception:
+                pass
+
+
+def busy_wait_notice(stream: WatchedStream) -> dict[str, Any]:
+    """Info notice after a silence the watchdog let pass because the runtime
+    was busy (a tool call that Ollama sends only once it is complete)."""
+    return {
+        "type": "notice",
+        "level": "info",
+        "message": (
+            f"The model worked without streaming for {stream.waited_busy:.0f}s "
+            "(a long tool call is sent only when complete); the runtime was busy, so it was not a stall."
+        ),
+    }
+
+
 def stall_event(seconds: float, *, before_first_token: bool) -> dict[str, Any]:
     """The ``error`` event a provider yields when its stream went silent."""
     where = "before the first token" if before_first_token else "mid-reply"
@@ -437,6 +656,11 @@ class BaseProvider:
             headers=self._headers(),
             method=method or ("POST" if payload is not None else "GET"),
         )
+
+    def _activity_probe(self, model_name: str) -> Callable[[], bool | None] | None:
+        """``busy()`` for :class:`WatchedStream`: is the runtime still
+        computing this request? None: cannot tell (silence = stall)."""
+        return None
 
     def _get_json(self, url: str, *, timeout: float = 10) -> Any:
         with self.opener.open(self._request(url), timeout=timeout) as response:

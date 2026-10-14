@@ -5,7 +5,9 @@ confirmation auto-approved (the nightly runner puts the whole process under
 ``sandbox-exec``, see :mod:`codeagents.bench.nightly`). The run stops when the
 model finishes, or at the task's tool-call or wall-clock budget. Adapted from
 ``scripts/agent_bench.py``; on top of it this measures decode speed
-(tokens/sec) and can force a sampling temperature (best-of-n).
+(tokens/sec), can force a sampling temperature (best-of-n), and from half of
+the wall-clock budget on tells the model how much time is left
+(:func:`time_note`).
 
 Outputs in ``run_dir``: ``events.jsonl`` (compact transcript) and
 ``run.json`` (:class:`AttemptRun`).
@@ -47,6 +49,8 @@ class AttemptRun:
     generation_seconds: float = 0.0
     tokens_per_sec: float | None = None
     runtime_errors: int = 0
+    # Requests that carried the harness's time-budget note.
+    time_notes: int = 0
     final_text: str = ""
     # Set when the harness itself failed (crash, killed), not the model.
     error: str = ""
@@ -64,22 +68,74 @@ def slug(model: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", model)
 
 
-class MeteredRuntime:
-    """Wraps the agent's runtime: forces a sampling temperature and times
-    every streamed generation (first token → end of stream) for tokens/sec."""
+# From this share of the wall-clock budget on, agent requests carry a note
+# with the time left (qwen3.8 and qwen3.6 spent whole 45-min Pac-Man runs on
+# maze generators and test rewrites and ended without a playable game).
+TIME_NOTE_FROM = 0.5
+TIME_NOTE_URGENT = 0.8
 
-    def __init__(self, inner: Any, *, temperature: float | None = None) -> None:
+
+def time_note(elapsed_s: float, budget_s: float) -> str | None:
+    """The harness's time-budget reminder, or None before it is due."""
+    if budget_s <= 0 or elapsed_s < budget_s * TIME_NOTE_FROM:
+        return None
+    used, total = int(elapsed_s // 60), int(round(budget_s / 60))
+    left = max(0, total - used)
+    if elapsed_s >= budget_s * TIME_NOTE_URGENT:
+        return (
+            f"[Benchmark harness] Time check: {used} of {total} minutes used, about {left} left; "
+            "the run is stopped at the limit, finished or not. Finish now: make sure every file the "
+            "task asks for is saved and works, then give the final answer. No rewrites."
+        )
+    return (
+        f"[Benchmark harness] Time check: {used} of {total} minutes used, about {left} left; "
+        "the run is stopped at the limit, finished or not. If what the task asks for does not "
+        "exist or work yet, build a simple working version first and improve it afterwards; "
+        "do not start over or rewrite what already works."
+    )
+
+
+class MeteredRuntime:
+    """Wraps the agent's runtime: forces a sampling temperature, times every
+    streamed generation (first token → end of stream) for tokens/sec, and
+    appends :func:`time_note` to agent requests (those that offer tools) once
+    half of ``budget_s`` has passed since ``started``."""
+
+    def __init__(
+        self,
+        inner: Any,
+        *,
+        temperature: float | None = None,
+        budget_s: float | None = None,
+        started: float | None = None,
+    ) -> None:
         self._inner = inner
         self.temperature = temperature
         self.completion_tokens = 0
         self.generation_seconds = 0.0
+        self.budget_s = budget_s
+        self.started = started  # run_agent sets it when the run starts
+        self.notes_sent = 0
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
+    def _with_time_note(self, kwargs: dict[str, Any]) -> None:
+        messages = kwargs.get("messages")
+        if not self.budget_s or self.started is None or not isinstance(messages, list) or not messages:
+            return
+        if not (kwargs.get("tool_schemas") or kwargs.get("tools")):
+            return  # context summaries and other side calls
+        note = time_note(time.monotonic() - self.started, self.budget_s)
+        if note is None:
+            return
+        kwargs["messages"] = [*messages, {"role": "user", "content": note}]
+        self.notes_sent += 1
+
     def chat_stream(self, *args: Any, **kwargs: Any) -> Iterator[dict[str, Any]]:
         if self.temperature is not None and kwargs.get("temperature") is None:
             kwargs["temperature"] = self.temperature
+        self._with_time_note(kwargs)
         first: float | None = None
         tokens = 0
         for event in self._inner.chat_stream(*args, **kwargs):
@@ -151,6 +207,116 @@ def ollama_stop(model: str) -> None:
         pass
 
 
+class TranscriptRecorder:
+    """Turns the agent's stream rows into ``events.jsonl`` rows and the
+    counters of an :class:`AttemptRun`.
+
+    Text deltas are joined into one ``text`` row per stretch; thinking is
+    counted, not kept (``thinking_chars`` on the next ``context_usage`` row
+    tells long reasoning from a long tool call). A ``retract`` row (the loop
+    re-sends a stalled request) takes back the partial reply: its ``text``
+    suffix and its ``tool_calls`` unfinished calls.
+    """
+
+    def __init__(self, result: AttemptRun, emit: Callable[[dict[str, Any]], None], *, max_tool_calls: int) -> None:
+        self.result = result
+        self.emit = emit
+        self.max_tool_calls = max_tool_calls
+        self.text_buf: list[str] = []
+        self.last_text = ""
+        self.thinking_chars = 0
+        # Names of the tool calls of the current turn that have no result yet.
+        self.unanswered: list[str] = []
+
+    def flush_text(self) -> None:
+        if self.text_buf:
+            self.last_text = "".join(self.text_buf)
+            self.emit({"type": "text", "content": self.last_text[-4000:]})
+            self.text_buf.clear()
+
+    def _retract(self, row: dict[str, Any]) -> None:
+        suffix = str(row.get("text") or "")
+        pending = "".join(self.text_buf)
+        if suffix and pending.endswith(suffix):
+            pending = pending[: len(pending) - len(suffix)]
+            self.text_buf[:] = [pending] if pending else []
+        elif suffix and suffix.endswith(pending):
+            rest = suffix[: len(suffix) - len(pending)]
+            self.text_buf.clear()
+            if rest and self.last_text.endswith(rest):
+                self.last_text = self.last_text[: len(self.last_text) - len(rest)]
+        self.thinking_chars = max(0, self.thinking_chars - len(str(row.get("thinking") or "")))
+        dropped = max(0, min(int(row.get("tool_calls") or 0), len(self.unanswered)))
+        for name in self.unanswered[len(self.unanswered) - dropped :]:
+            self.result.tool_calls -= 1
+            left = self.result.tool_counts.get(name, 0) - 1
+            if left > 0:
+                self.result.tool_counts[name] = left
+            else:
+                self.result.tool_counts.pop(name, None)
+        del self.unanswered[len(self.unanswered) - dropped :]
+        self.emit(
+            {
+                "type": "retract",
+                "reason": row.get("reason", ""),
+                "text_chars": len(suffix),
+                "tool_calls": dropped,
+            }
+        )
+
+    def feed(self, row: dict[str, Any]) -> str | None:
+        """Record one stream row; returns a stop reason to end the run."""
+        result = self.result
+        etype = row.get("type")
+        if etype == "delta":
+            self.text_buf.append(str(row.get("content", "")))
+            return None
+        if etype == "thinking":
+            self.thinking_chars += len(str(row.get("content", "")))
+            return None
+        if etype in ("tool_call_start", "tool_call_delta"):
+            return None
+        if etype == "retract":
+            self._retract(row)
+            return None
+        self.flush_text()
+        if etype == "tool_call":
+            result.tool_calls += 1
+            name = str(row.get("name", ""))
+            result.tool_counts[name] = result.tool_counts.get(name, 0) + 1
+            self.unanswered.append(name)
+            limit = 4000 if name in _FULL_ARGUMENT_TOOLS else 1500
+            self.emit({"type": "tool_call", "name": name, "arguments": str(row.get("arguments", ""))[:limit]})
+        elif etype == "tool_result":
+            self.unanswered.clear()
+            res = str(row.get("result", ""))
+            if '"error"' in res[:200]:
+                result.tool_errors += 1
+            self.emit({"type": "tool_result", "name": row.get("name"), "result": res[:1500]})
+            if result.tool_calls >= self.max_tool_calls:
+                return "tool_limit"
+        elif etype == "context_usage":
+            result.llm_requests += 1
+            result.max_prompt_tokens = max(result.max_prompt_tokens, int(row.get("prompt_tokens", 0) or 0))
+            result.completion_tokens += int(row.get("completion_tokens", 0) or 0)
+            if self.thinking_chars:
+                row = {**row, "thinking_chars": self.thinking_chars}
+                self.thinking_chars = 0
+            self.emit(row)
+        elif etype == "done":
+            result.stop_reason = str(row.get("stop_reason", "completed"))
+            self.emit(row)
+        elif etype == "error":
+            result.runtime_errors += 1
+            message = str(row.get("message", ""))
+            if message.startswith("harness crash"):
+                result.error = message[:500]
+            self.emit(row)
+        else:
+            self.emit(row)
+        return None
+
+
 def run_agent(
     task: TaskSpec,
     model: str,
@@ -183,7 +349,7 @@ def run_agent(
         inner = runtime_factory(inner)
     elif is_fake_model(model):
         inner = ScriptedRuntime(task.fake_turns)
-    metered = MeteredRuntime(inner, temperature=temperature)
+    metered = MeteredRuntime(inner, temperature=temperature, budget_s=max_minutes * 60)
     agent.runtime = metered
     chat = Chat(
         id=f"bench-{task.id}-{slug(model)}-{attempt}"[:64].replace(".", "-"),
@@ -212,24 +378,17 @@ def run_agent(
             events_q.put({"type": "__end__"})
 
     started = time.monotonic()
+    metered.started = started
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
     deadline = started + max_minutes * 60
-    text_buf: list[str] = []
-    last_text = ""
     with (run_dir / "events.jsonl").open("w", encoding="utf-8") as log:
 
         def emit(row: dict[str, Any]) -> None:
             log.write(json.dumps({"t": round(time.monotonic() - started, 1), **row}, ensure_ascii=False) + "\n")
             log.flush()
 
-        def flush_text() -> None:
-            nonlocal last_text
-            if text_buf:
-                last_text = "".join(text_buf)
-                emit({"type": "text", "content": last_text[-4000:]})
-                text_buf.clear()
-
+        recorder = TranscriptRecorder(result, emit, max_tool_calls=max_tool_calls)
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -239,47 +398,16 @@ def run_agent(
                 row = events_q.get(timeout=min(remaining, 30))
             except queue.Empty:
                 continue
-            etype = row.get("type")
-            if etype == "__end__":
+            if row.get("type") == "__end__":
                 result.stop_reason = result.stop_reason or "ended"
                 break
-            if etype == "delta":
-                text_buf.append(str(row.get("content", "")))
-                continue
-            if etype in ("thinking", "tool_call_start", "tool_call_delta"):
-                continue
-            flush_text()
-            if etype == "tool_call":
-                result.tool_calls += 1
-                name = str(row.get("name", ""))
-                result.tool_counts[name] = result.tool_counts.get(name, 0) + 1
-                limit = 4000 if name in _FULL_ARGUMENT_TOOLS else 1500
-                emit({"type": "tool_call", "name": name, "arguments": str(row.get("arguments", ""))[:limit]})
-            elif etype == "tool_result":
-                res = str(row.get("result", ""))
-                if '"error"' in res[:200]:
-                    result.tool_errors += 1
-                emit({"type": "tool_result", "name": row.get("name"), "result": res[:1500]})
-                if result.tool_calls >= max_tool_calls:
-                    result.stop_reason = "tool_limit"
-                    break
-            elif etype == "context_usage":
-                result.llm_requests += 1
-                result.max_prompt_tokens = max(result.max_prompt_tokens, int(row.get("prompt_tokens", 0) or 0))
-                result.completion_tokens += int(row.get("completion_tokens", 0) or 0)
-                emit(row)
-            elif etype == "done":
-                result.stop_reason = str(row.get("stop_reason", "completed"))
-                emit(row)
-            elif etype == "error":
-                result.runtime_errors += 1
-                message = str(row.get("message", ""))
-                if message.startswith("harness crash"):
-                    result.error = message[:500]
-                emit(row)
-            else:
-                emit(row)
-        flush_text()
+            stop = recorder.feed(row)
+            if stop:
+                result.stop_reason = stop
+                break
+        recorder.flush_text()
+        last_text = recorder.last_text
+        result.time_notes = metered.notes_sent
 
     stop_flag.set()
     result.wall_seconds = round(time.monotonic() - started, 1)

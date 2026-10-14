@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import difflib
 import importlib
+import json
+import os
 import re
+import sqlite3
 import time
 import unicodedata
 import urllib.error
@@ -22,6 +25,9 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 ARXIV_API = "https://export.arxiv.org/api/query"
@@ -288,22 +294,192 @@ def check_citations(
 
 # ── arXiv API ─────────────────────────────────────────────────────────
 
+# arXiv asks API clients for at most one request every 3 seconds.
+ARXIV_MIN_INTERVAL = 3.0
+# Longest single wait (Retry-After or backoff step).
+ARXIV_MAX_WAIT = 120.0
+ARXIV_CACHE_ENV = "CODEAGENTS_ARXIV_CACHE"
+# A found paper's metadata is kept for a month; "no such ID" only for a day
+# (a brand-new paper can take a day to appear in the API).
+CACHE_TTL_FOUND = 30 * 86400.0
+CACHE_TTL_ABSENT = 86400.0
+
+_last_request = 0.0
+# After the API gave up, later lookups of this process go straight to the
+# abstract pages for this long.
+API_DOWN_SECONDS = 600.0
+_api_down_until = 0.0
+
+
+def _throttle() -> None:
+    """Keep ``ARXIV_MIN_INTERVAL`` between the requests of this process."""
+    global _last_request
+    wait = _last_request + ARXIV_MIN_INTERVAL - time.monotonic()
+    if wait > 0:
+        time.sleep(wait)
+    _last_request = time.monotonic()
+
+
+def retry_after_seconds(value: str | None, *, now: datetime | None = None) -> float | None:
+    """``Retry-After``: delta seconds or an HTTP date; None if absent or bad."""
+    if not value:
+        return None
+    value = value.strip()
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    return max(0.0, (when - now).total_seconds())
+
+
+class ArxivCache:
+    """arXiv lookups kept across runs and nights in a small sqlite file
+    (``~/.cache/codeagents/arxiv.sqlite3``; ``CODEAGENTS_ARXIV_CACHE`` moves
+    it, ``=0`` turns it off), so a rate-limited API on one night does not
+    void a grade for IDs already looked up."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    @classmethod
+    def default(cls) -> "ArxivCache | None":
+        raw = os.environ.get(ARXIV_CACHE_ENV, "").strip()
+        if raw.lower() in {"0", "off", "none", "false"}:
+            return None
+        return cls(Path(raw) if raw else Path.home() / ".cache" / "codeagents" / "arxiv.sqlite3")
+
+    def _connect(self) -> sqlite3.Connection:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.path), timeout=10)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS arxiv (id TEXT PRIMARY KEY, found INTEGER NOT NULL, "
+            "title TEXT, authors TEXT, fetched REAL NOT NULL)"
+        )
+        return conn
+
+    def get(self, ids: Iterable[str], *, now: float | None = None) -> dict[str, ArxivRecord | None]:
+        """Fresh entries for ``ids``: a record, or None for "no such ID"."""
+        ids = list(ids)
+        if not ids:
+            return {}
+        now = time.time() if now is None else now
+        try:
+            conn = self._connect()
+            try:
+                marks = ",".join("?" * len(ids))
+                rows = conn.execute(
+                    f"SELECT id, found, title, authors, fetched FROM arxiv WHERE id IN ({marks})", ids
+                ).fetchall()
+            finally:
+                conn.close()
+        except (OSError, sqlite3.Error):
+            return {}
+        out: dict[str, ArxivRecord | None] = {}
+        for arxiv_id, found, title, authors, fetched in rows:
+            if now - float(fetched) > (CACHE_TTL_FOUND if found else CACHE_TTL_ABSENT):
+                continue
+            out[arxiv_id] = (
+                ArxivRecord(arxiv_id, title or "", tuple(json.loads(authors or "[]"))) if found else None
+            )
+        return out
+
+    def put(self, ids: Iterable[str], records: Mapping[str, ArxivRecord], *, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        rows = []
+        for arxiv_id in ids:
+            record = records.get(arxiv_id)
+            if record is None:
+                rows.append((arxiv_id, 0, None, None, now))
+            else:
+                authors = json.dumps(list(record.authors), ensure_ascii=False)
+                rows.append((arxiv_id, 1, record.title, authors, now))
+        if not rows:
+            return
+        try:
+            conn = self._connect()
+            try:
+                with conn:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO arxiv (id, found, title, authors, fetched) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        rows,
+                    )
+            finally:
+                conn.close()
+        except (OSError, sqlite3.Error):
+            pass
+
+
+_DEFAULT_CACHE: Any = object()
+
 
 def lookup_arxiv(
-    ids: list[str], *, timeout: float = 30.0, retries: int = 2, pause: float = 3.0
+    ids: list[str],
+    *,
+    timeout: float = 30.0,
+    retries: int = 4,
+    pause: float = ARXIV_MIN_INTERVAL,
+    cache: Any = _DEFAULT_CACHE,
 ) -> dict[str, ArxivRecord]:
-    """Metadata for ``ids`` in one ``id_list`` query; unknown IDs are absent."""
+    """Metadata for ``ids``: cached ones from ``cache`` (default
+    :meth:`ArxivCache.default`), the rest in one ``id_list`` query; unknown
+    IDs are absent.
+
+    At most one request per ``ARXIV_MIN_INTERVAL`` seconds. A failed request
+    (HTTP 429/503, network) waits for its ``Retry-After``, else ``pause``
+    doubling per attempt (3, 6, 12, 24 s), and is tried again ``retries``
+    times; then the abstract pages (arxiv.org/abs) are read instead, and
+    only if they fail too is it :class:`ArxivUnavailable`. The 2026-10-11
+    and -12 nights lost the qwen3.8 dexterous grade to one 429 answered with
+    two 3 s retries.
+    """
     ids = sorted(set(ids))
     if not ids:
         return {}
+    store = ArxivCache.default() if cache is _DEFAULT_CACHE else cache
+    known = store.get(ids) if store is not None else {}
+    missing = [i for i in ids if i not in known]
+    fetched: dict[str, ArxivRecord] = {}
+    if missing:
+        global _api_down_until
+        try:
+            if time.monotonic() < _api_down_until:
+                raise ArxivUnavailable("arXiv API unavailable (failed a moment ago)")
+            fetched = _fetch_arxiv(missing, timeout=timeout, retries=retries, pause=pause)
+        except ArxivUnavailable as api_error:
+            # export.arxiv.org rate-limits for long stretches (429/503 with
+            # no Retry-After, 16 s per answer, on 2026-10-14) while the
+            # abstract pages answer at once; skip the API for a while.
+            _api_down_until = max(_api_down_until, time.monotonic() + API_DOWN_SECONDS)
+            try:
+                fetched = _fetch_abs_pages(missing, timeout=timeout)
+            except ArxivUnavailable:
+                raise api_error from None
+    if store is not None and missing:
+        store.put(missing, fetched)
+    records = {i: r for i, r in known.items() if r is not None}
+    records.update({i: fetched[i] for i in missing if i in fetched})
+    return records
+
+
+def _fetch_arxiv(ids: list[str], *, timeout: float, retries: int, pause: float) -> dict[str, ArxivRecord]:
     query = urllib.parse.urlencode({"id_list": ",".join(ids), "max_results": len(ids)})
     request = urllib.request.Request(
         f"{ARXIV_API}?{query}", headers={"User-Agent": "codeagents-bench/1.0"}
     )
     last_error: Exception | None = None
     for attempt in range(retries + 1):
-        if attempt:
-            time.sleep(pause)  # arXiv asks for ~1 request per 3 s
+        _throttle()
+        wait: float | None = None
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 return parse_arxiv_feed(response.read())
@@ -312,17 +488,63 @@ def lookup_arxiv(
                 # A malformed ID fails the whole query: look them up one by one.
                 return _lookup_one_by_one(ids, timeout=timeout, pause=pause) if len(ids) > 1 else {}
             last_error = exc
+            wait = retry_after_seconds(exc.headers.get("Retry-After") if exc.headers is not None else None)
         except (OSError, ET.ParseError) as exc:
             last_error = exc
+        if attempt < retries:
+            time.sleep(min(ARXIV_MAX_WAIT, wait if wait is not None else pause * 2**attempt))
     raise ArxivUnavailable(f"arXiv API unavailable: {last_error}")
+
+
+ARXIV_ABS = "https://arxiv.org/abs/"
+_META_RE = re.compile(
+    r'<meta\s+name="citation_(title|author)"\s+content="([^"]*)"', re.IGNORECASE
+)
+
+
+def parse_abs_page(arxiv_id: str, html_text: str) -> ArxivRecord | None:
+    """Title and authors from an arXiv abstract page's citation meta tags
+    (authors are written "Last, First")."""
+    import html as _html
+
+    title = ""
+    authors: list[str] = []
+    for kind, value in _META_RE.findall(html_text):
+        value = " ".join(_html.unescape(value).split())
+        if kind.lower() == "title" and not title:
+            title = value
+        elif kind.lower() == "author" and value:
+            last, sep, first = value.partition(",")
+            authors.append(f"{first.strip()} {last.strip()}".strip() if sep else value)
+    return ArxivRecord(arxiv_id, title, tuple(authors)) if title else None
+
+
+def _fetch_abs_pages(ids: list[str], *, timeout: float) -> dict[str, ArxivRecord]:
+    """Fallback for a rate-limited API: one abstract page per ID (throttled);
+    a 404 means arXiv has no such paper."""
+    records: dict[str, ArxivRecord] = {}
+    for arxiv_id in ids:
+        _throttle()
+        request = urllib.request.Request(ARXIV_ABS + arxiv_id, headers={"User-Agent": "codeagents-bench/1.0"})
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                page = response.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            raise ArxivUnavailable(f"arXiv abstract pages unavailable: {exc}") from None
+        except OSError as exc:
+            raise ArxivUnavailable(f"arXiv abstract pages unavailable: {exc}") from None
+        record = parse_abs_page(arxiv_id, page)
+        if record is not None:
+            records[arxiv_id] = record
+    return records
 
 
 def _lookup_one_by_one(ids: list[str], *, timeout: float, pause: float) -> dict[str, ArxivRecord]:
     records: dict[str, ArxivRecord] = {}
-    for index, arxiv_id in enumerate(ids):
-        if index:
-            time.sleep(pause)
-        records.update(lookup_arxiv([arxiv_id], timeout=timeout, retries=0, pause=pause))
+    for arxiv_id in ids:
+        records.update(_fetch_arxiv([arxiv_id], timeout=timeout, retries=1, pause=pause))
     return records
 
 

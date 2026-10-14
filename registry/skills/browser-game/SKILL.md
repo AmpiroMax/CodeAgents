@@ -4,6 +4,16 @@ description: Build a small browser game (Tetris, Pac-Man, Snake, Breakout…) wi
 ---
 # Browser canvas game
 
+## Order of work (time is limited)
+1. Write a playable version first: index.html plus the JS files, all of them, then
+   `node --check` and `browser_check`. Keep planning short; the code is the plan.
+2. Only then add node tests (below) and polish. A game that runs beats a test suite
+   for a game that does not exist.
+3. No helper scripts or generators (maze builders, asset tools): hand-write data such
+   as the maze and check it with one `node -e` line.
+4. When browser_check reports ok with `changed_after_keys: true` and no warnings,
+   the game works: finish with the summary instead of rewriting it.
+
 ## Files (no build step, no frameworks, no CDN)
 - `index.html` — a `<canvas id="game" width=… height=…>` and `<script src="game.js"></script>`.
 - `game.js` — the game. If it grows past ~300 lines, split it: `logic.js` (pure rules,
@@ -58,6 +68,8 @@ description: Build a small browser game (Tetris, Pac-Man, Snake, Breakout…) wi
 ## Pitfalls
 - Check collision before moving or rotating; out of bounds counts as a collision.
 - Clearing rows: scan bottom-up and re-check the same row index after shifting down.
-- Pac-Man: maze as an array of strings (`#` wall, `.` pellet, `o` power pellet); turn
-  only at tile centres; ghosts pick a legal direction at each intersection.
+- Pac-Man: maze as an array of strings (`#` wall, `.` pellet, `o` power pellet), typed
+  by hand, every row the same length (check: `node -e "const m=require('./logic.js').MAZE;
+  console.log(new Set(m.map(r=>r.length)))"`); start Pac-Man and the ghosts on open
+  tiles; turn only at tile centres; ghosts pick a legal direction at each intersection.
 - Use integer grid coordinates for logic and multiply by cell size only when drawing.

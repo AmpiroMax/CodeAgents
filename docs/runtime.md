@@ -79,6 +79,21 @@ to a total budget. Results land in `bench_runs/<date>-nightly/`
 (`results.jsonl`, `summary.md`, `summary.html`) with a diff against the
 previous night; a regression posts a macOS notification.
 
+Fairness and noise:
+- The games (`retry = true` in their task files) flip pass/fail night to
+  night on a single sample. A failed game gets one more attempt at the end
+  of the night, at the model's own temperature, if a full 45-min slot of
+  budget is left (`retry_failed` in `bench/nightly.toml`, `--no-retry`). The
+  row shows `attempts` 2 and the better attempt.
+- A fixed `seed` would not help: Ollama 0.40.2 ignores it on the MLX runner
+  (qwen3.8, qwen3.6; same seed, different text, measured 2026-10-14); only
+  GGUF models (gemma4) repeat.
+- From half of a task's time limit on, each agent request ends with a
+  harness note on the minutes used and left (`time_notes` in `run.json`).
+- The citation grader caches arXiv lookups in
+  `~/.cache/codeagents/arxiv.sqlite3` and reads arxiv.org/abs pages when the
+  API rate-limits.
+
 ```bash
 .venv/bin/python scripts/nightly.py --list                    # tasks
 .venv/bin/python scripts/nightly.py --dry-run --tasks bugfix  # fake model, no Ollama
@@ -94,6 +109,22 @@ detached `codeagents jobs exec <name>` processes. A run missed while the Mac
 slept happens once on wake. `max_delay` drops a catch-up that would be too
 late. A cron job that is new, rescheduled or switched back on waits for its
 next slot instead of catching up on earlier ones.
+
+**Waiting instead of starting.** `require_ac = true` holds a due cron run
+while the Mac is on battery (it is not marked failed or missed; the next
+tick asks again). A catch-up — a run more than 30 minutes late — of a job
+with `catchup_before = "HH:MM"` starts only before that local time, and with
+`catchup_idle = "30m"` also later, once nobody has touched keyboard or mouse
+for that long (`ioreg` HIDIdleTime). Until then `jobs run` logs
+`waiting (reason=…)` and `jobs list --json` / `GET /jobs` show `waiting`.
+The shipped `nightly-regression` uses all three with `max_delay = "16h"`: on
+2026-10-14 the Mac slept on battery through 02:00, woke at 07:51, and the
+old `max_delay = "3h"` recorded the night as missed. Now such a morning
+starts the suite on AC before 09:00; after 09:00 it waits until the user has
+been away for 30 minutes, and gives up at 18:00. Existing users keep their
+copy in `.codeagents/jobs/jobs.toml`; apply it with
+`codeagents jobs edit nightly-regression --max-delay 16h --require-ac yes
+--catchup-before 09:00 --catchup-idle 30m`.
 
 **Where things live.** The jobs are in the user's
 `.codeagents/jobs/jobs.toml`, next to `state.json`, `logs/<name>.log` and
@@ -122,6 +153,7 @@ codeagents jobs add backup -c "tar czf ~/b.tgz notes" --cron "30 7 * * *" \
     [-d "description"] [--timeout 20m] [--max-delay 3h] [--env K=V] [--disabled]
 codeagents jobs add ping -c "curl -s localhost:8000/health" --every 30m
 codeagents jobs edit backup --every 2h --timeout 0      # only the options given; 0 = no timeout
+codeagents jobs edit nightly-regression --require-ac yes --catchup-before 09:00 --catchup-idle 30m
 codeagents jobs enable|disable|start|stop|remove backup
 codeagents jobs log backup -n 100
 codeagents jobs exec backup                    # foreground, under the same lock
@@ -151,7 +183,7 @@ field?}`.
 | Method | Path | |
 |---|---|---|
 | GET | `/jobs` | `{jobs, running, launchd, file}`; rows add `status`, `every`/`cron`, `timeout`, `pid`, `running_since` |
-| POST | `/jobs` | `{name, command, every \| cron, description?, timeout?, max_delay?, cwd?, env?, enabled?}` → 201; 400 with `field`, 409 `job_exists` |
+| POST | `/jobs` | `{name, command, every \| cron, description?, timeout?, max_delay?, require_ac?, catchup_before?, catchup_idle?, cwd?, env?, enabled?}` → 201; 400 with `field`, 409 `job_exists` |
 | PATCH | `/jobs/{name}` | any of those fields; the name cannot change |
 | DELETE | `/jobs/{name}` | 409 `job_running` while it runs |
 | POST | `/jobs/{name}/run` | start now (detached); 409 `job_running` |

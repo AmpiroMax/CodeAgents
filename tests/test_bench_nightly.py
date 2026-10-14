@@ -160,6 +160,59 @@ def test_best_of_n_keeps_the_first_passing_attempt(tmp_path: Path) -> None:
     assert sorted(p.name for p in attempts.iterdir()) == ["attempt-1", "attempt-2"]
 
 
+def _retry_tasks(tmp_path: Path) -> Path:
+    tasks_dir = tmp_path / "tasks"
+    tasks_dir.mkdir(parents=True)
+    text = (TASKS_DIR / "loop_trap.toml").read_text(encoding="utf-8")
+    (tasks_dir / "loop_trap.toml").write_text(text.replace("max_tool_calls = 40\n", "max_tool_calls = 40\nretry = true\n"))
+    return tasks_dir
+
+
+def test_a_failed_retry_task_gets_a_second_attempt_at_the_end(tmp_path: Path) -> None:
+    """Games flip pass/fail night to night on one sample; leftover budget
+    buys them a second one, at the model's own temperature."""
+    h = Harness(tmp_path)
+    temperatures: list[Any] = []
+    answers = iter(["Порт 8080.", "Порт не задан: файлы ссылаются друг на друга по кругу."])
+
+    class Recording(ScriptedRuntime):
+        def chat_stream(self, **kwargs: Any):
+            temperatures.append(kwargs.get("temperature"))
+            return super().chat_stream(**kwargs)
+
+    outcome = h.run(
+        ["loop_trap"],
+        tasks_dir=_retry_tasks(tmp_path),
+        runtime_factory=lambda inner: Recording([{"text": next(answers)}]),
+    )
+    (row,) = outcome.rows
+    assert row.status == "passed" and row.chosen_attempt == 2
+    assert [(a["attempt"], a["status"]) for a in row.attempts] == [(1, "failed"), (2, "passed")]
+    assert set(temperatures) == {None}  # no forced temperature
+    attempts = h.runs / NIGHT / "loop_trap" / "fake"
+    assert sorted(p.name for p in attempts.iterdir()) == ["attempt-1", "attempt-2"]
+    log = (h.runs / NIGHT / "nightly.log").read_text(encoding="utf-8")
+    assert "retry loop_trap × fake" in log
+
+
+def test_no_retry_without_a_full_slot_of_budget_or_when_off(tmp_path: Path) -> None:
+    h = Harness(tmp_path)
+    factory = lambda inner: ScriptedRuntime([{"text": "Порт 8080."}])  # noqa: E731
+    outcome = h.run(["loop_trap"], tasks_dir=_retry_tasks(tmp_path), runtime_factory=factory, budget_hours=0.1)
+    assert [a["attempt"] for a in outcome.rows[0].attempts] == [1]
+    assert "no retry for loop_trap" in (h.runs / NIGHT / "nightly.log").read_text(encoding="utf-8")
+    h2 = Harness(tmp_path / "off")
+    outcome = h2.run(["loop_trap"], tasks_dir=_retry_tasks(tmp_path / "off"), runtime_factory=factory,
+                     retry_failed=False)
+    assert [a["attempt"] for a in outcome.rows[0].attempts] == [1]
+
+
+def test_shipped_games_are_retried() -> None:
+    tasks = {task.id: task for task in load_tasks()}
+    assert tasks["pacman"].retry and tasks["tetris"].retry
+    assert not tasks["dexterous"].retry and not tasks["bugfix"].retry
+
+
 def test_no_budget_left_skips_tasks(tmp_path: Path) -> None:
     outcome = Harness(tmp_path).run(["loop_trap"], budget_hours=0)
     assert outcome.rows[0].status == "skipped" and outcome.rows[0].summary == "night budget exhausted"
@@ -211,10 +264,13 @@ def test_subprocess_executor_runs_the_child(tmp_path: Path) -> None:
     assert "WORD_RE.findall" in (spec.workspace / "textstats" / "stats.py").read_text()
     env = executor.environment()
     assert env["CODEAGENTS_CHATS_DIR"] == str(tmp_path / ".state" / "chats")
+    assert "CODEAGENTS_BASH_SANDBOX" not in env or env["CODEAGENTS_BASH_SANDBOX"] != "0"
     sandboxed = SubprocessExecutor(
         tmp_path, tasks_dir=TASKS_DIR, fixtures_dir=FIXTURES_DIR, sandbox_profile=tmp_path / "sandbox.sb"
     )
     assert sandboxed.command(tmp_path / "spec.json")[:3] == ["sandbox-exec", "-f", str(tmp_path / "sandbox.sb")]
+    # No bash sandbox inside the night's sandbox (macOS cannot nest them).
+    assert sandboxed.environment()["CODEAGENTS_BASH_SANDBOX"] == "0"
 
 
 def test_subprocess_executor_kills_a_hung_child(monkeypatch, tmp_path: Path) -> None:

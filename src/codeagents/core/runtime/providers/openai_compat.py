@@ -38,7 +38,6 @@ from codeagents.core.runtime.providers.base import (
     RuntimeErrorWithHint,
     emit_tool_calls,
     humanize_runtime_error,
-    iter_lines,
     map_think_level,
     parse_embedding_response,
     per_second,
@@ -48,7 +47,11 @@ from codeagents.core.runtime.providers.base import (
     resolve_tool_schemas,
     stall_event,
     stream_timeouts,
+    WatchedStream,
+    busy_wait_notice,
 )
+from codeagents.core.runtime.providers.activity import local_ollama_probe
+from codeagents.core.runtime.providers.tool_quirks import adapt_tool_schemas
 from codeagents.core.schemas import Chat, FunctionSpec
 
 
@@ -89,6 +92,12 @@ class OpenAICompatProvider(BaseProvider):
         return root[: -len("/v1")] if root.endswith("/v1") else root
 
     # Payload ───────────────────────────────────────────────────────────
+
+    def _activity_probe(self, model_name: str) -> Any:
+        # Ollama's /v1 also sends a tool call only once it is complete.
+        if not self.is_ollama or self.quirks.get("activity_probe") is False:
+            return None
+        return local_ollama_probe(self._root, model_name)
 
     def _prepare_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Drop the agent's captured reasoning unless the provider needs it
@@ -148,7 +157,7 @@ class OpenAICompatProvider(BaseProvider):
             # Gemma + audio + thinking produces garbage on Ollama (#16584).
             payload["reasoning_effort"] = "none"
         if tool_schemas:
-            payload["tools"] = tool_schemas
+            payload["tools"] = adapt_tool_schemas(model.name, tool_schemas) if self.is_ollama else tool_schemas
             choice = self.quirks.get("tool_choice")
             if choice and self.quirks.get("supports_tool_choice", True):
                 payload["tool_choice"] = choice
@@ -246,24 +255,35 @@ class OpenAICompatProvider(BaseProvider):
         yield from self._audio_notice(model, audio)
         request = self._request(f"{self._base}/chat/completions", payload)
         # Reads keep ticking as long as the runtime emits any byte; silence
-        # longer than the stall timeout closes the request (stream_timeouts).
+        # longer than the stall timeout closes the request (stream_timeouts)
+        # unless the runtime says it is still computing (WatchedStream).
         timeouts = stream_timeouts(self.config, request.data)
 
         started = time.perf_counter()
+        stream = WatchedStream(
+            self.opener,
+            request,
+            timeouts,
+            busy=self._activity_probe(model.name),
+            hard_limit=float(self.config.timeout or 0),
+        )
         try:
-            response = self.opener.open(request, timeout=timeouts.first_byte)
+            stream.open()
         except urllib.error.HTTPError as exc:
+            stream.close()
             detail = exc.read().decode("utf-8", errors="replace")
             yield {"type": "error", "message": humanize_runtime_error(exc.code, detail)}
             return
         except urllib.error.URLError as exc:
+            stream.close()
             if isinstance(exc.reason, TimeoutError) and timeouts.idle is not None:
                 yield stall_event(timeouts.first_byte, before_first_token=True)
             else:
                 yield {"type": "error", "message": f"Runtime unavailable ({self.id}): {exc}"}
             return
         except TimeoutError:
-            yield stall_event(timeouts.first_byte, before_first_token=True)
+            stream.close()
+            yield stall_event(stream.silent_for or timeouts.first_byte, before_first_token=True)
             return
 
         reasoning_field = self.quirks.get("reasoning_field")
@@ -272,11 +292,9 @@ class OpenAICompatProvider(BaseProvider):
         full_content = ""
         usage_block: dict[str, Any] | None = None
         timings: dict[str, Any] = {}  # llama-server reports generation speed
-        received = False
 
         try:
-            for line in iter_lines(response, idle_timeout=timeouts.idle):
-                received = True
+            for line in stream.lines():
                 if not line or line == "data: [DONE]":
                     continue
                 if line.startswith("data:"):
@@ -364,18 +382,22 @@ class OpenAICompatProvider(BaseProvider):
             if last_finish == "length":
                 yield {"type": "error", "message": OUTPUT_LIMIT_MESSAGE}
         except TimeoutError:
-            silent_for = timeouts.idle if received and timeouts.idle else timeouts.first_byte
-            yield stall_event(silent_for, before_first_token=not received)
+            silent_for = stream.silent_for or (
+                timeouts.idle if stream.received and timeouts.idle else timeouts.first_byte
+            )
+            yield stall_event(silent_for, before_first_token=not stream.received)
         except OSError as exc:
             yield {"type": "error", "message": f"Runtime stream interrupted: {exc}"}
         finally:
-            response.close()
+            stream.close()
             self._log(
                 model=model.name,
                 payload={k: v for k, v in payload.items() if k != "stream"},
                 started=started,
                 response={"streamed": True, "content_length": len(full_content)},
             )
+        if stream.waited_busy >= 1:
+            yield busy_wait_notice(stream)
 
         if usage_block is not None:
             usage_event: dict[str, Any] = {

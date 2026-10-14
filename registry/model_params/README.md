@@ -41,8 +41,10 @@ OpenAI-compatible `/v1` endpoint ignores it (the server default applies), which
 is why the default runtime uses the native API.
 
 Ollama allocates the whole window, so keep it within memory: 32768 for the
-27–31B coding models; 65536 for `gemma4:31b`, the long-read model (~24.5 GB with
-weights). New files get the family's native window capped at 32768. A quarter
+27–31B coding models; 65536 for `gemma4:31b`, the long-read model (21.4 GiB of
+Metal memory with weights, measured; Ollama's log predicts 27–29 GiB, a
+conservative estimate). New files get the family's native window capped at
+32768. A quarter
 of the window (at most 16k) is kept free for the reply; the prompt is compacted
 before it eats into that reserve.
 

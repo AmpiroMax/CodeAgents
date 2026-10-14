@@ -890,7 +890,10 @@
     }
    ],
    "tools": false,
-   "kwargs": {}
+   "kwargs": {
+    "reasoning_effort": "none",
+    "max_tokens": 1312
+   }
   },
   {
    "messages": [
@@ -1035,7 +1038,10 @@
     }
    ],
    "tools": false,
-   "kwargs": {}
+   "kwargs": {
+    "reasoning_effort": "none",
+    "max_tokens": 1312
+   }
   },
   {
    "messages": [
