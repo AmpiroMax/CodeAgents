@@ -47,6 +47,7 @@ from codeagents.core.runtime.providers.base import (
     resolve_tool_schemas,
     stall_event,
     stream_timeouts,
+    PROGRESS_EVERY,
     WatchedStream,
     busy_wait_notice,
 )
@@ -97,7 +98,10 @@ class OpenAICompatProvider(BaseProvider):
         # Ollama's /v1 also sends a tool call only once it is complete.
         if not self.is_ollama or self.quirks.get("activity_probe") is False:
             return None
-        return local_ollama_probe(self._root, model_name)
+        root = self._root
+        return local_ollama_probe(
+            root, model_name, show=lambda: self._ollama_show(root, model_name)
+        )
 
     def _prepare_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Drop the agent's captured reasoning unless the provider needs it
@@ -266,9 +270,11 @@ class OpenAICompatProvider(BaseProvider):
             timeouts,
             busy=self._activity_probe(model.name),
             hard_limit=float(self.config.timeout or 0),
+            progress_every=PROGRESS_EVERY,
         )
         try:
-            stream.open()
+            # Progress notices while a busy runtime sends nothing yet.
+            yield from stream.opening()
         except urllib.error.HTTPError as exc:
             stream.close()
             detail = exc.read().decode("utf-8", errors="replace")
@@ -283,8 +289,17 @@ class OpenAICompatProvider(BaseProvider):
             return
         except TimeoutError:
             stream.close()
-            yield stall_event(stream.silent_for or timeouts.first_byte, before_first_token=True)
+            yield stall_event(
+                stream.silent_for or timeouts.first_byte,
+                before_first_token=True,
+                capped=stream.capped,
+            )
             return
+        except BaseException:
+            # GeneratorExit: the caller stopped reading during a progress
+            # notice; end the request too.
+            stream.close()
+            raise
 
         reasoning_field = self.quirks.get("reasoning_field")
         accumulated_tool_calls: dict[int, dict[str, Any]] = {}
@@ -295,6 +310,9 @@ class OpenAICompatProvider(BaseProvider):
 
         try:
             for line in stream.lines():
+                if isinstance(line, dict):  # a progress notice of a busy silence
+                    yield line
+                    continue
                 if not line or line == "data: [DONE]":
                     continue
                 if line.startswith("data:"):
@@ -385,7 +403,9 @@ class OpenAICompatProvider(BaseProvider):
             silent_for = stream.silent_for or (
                 timeouts.idle if stream.received and timeouts.idle else timeouts.first_byte
             )
-            yield stall_event(silent_for, before_first_token=not stream.received)
+            yield stall_event(
+                silent_for, before_first_token=not stream.received, capped=stream.capped
+            )
         except OSError as exc:
             yield {"type": "error", "message": f"Runtime stream interrupted: {exc}"}
         finally:
