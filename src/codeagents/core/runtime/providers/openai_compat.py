@@ -47,6 +47,7 @@ from codeagents.core.runtime.providers.base import (
     resolve_tool_schemas,
     stall_event,
     stream_timeouts,
+    PROGRESS_EVERY,
     WatchedStream,
     busy_wait_notice,
 )
@@ -269,9 +270,11 @@ class OpenAICompatProvider(BaseProvider):
             timeouts,
             busy=self._activity_probe(model.name),
             hard_limit=float(self.config.timeout or 0),
+            progress_every=PROGRESS_EVERY,
         )
         try:
-            stream.open()
+            # Progress notices while a busy runtime sends nothing yet.
+            yield from stream.opening()
         except urllib.error.HTTPError as exc:
             stream.close()
             detail = exc.read().decode("utf-8", errors="replace")
@@ -292,6 +295,11 @@ class OpenAICompatProvider(BaseProvider):
                 capped=stream.capped,
             )
             return
+        except BaseException:
+            # GeneratorExit: the caller stopped reading during a progress
+            # notice; end the request too.
+            stream.close()
+            raise
 
         reasoning_field = self.quirks.get("reasoning_field")
         accumulated_tool_calls: dict[int, dict[str, Any]] = {}
@@ -302,6 +310,9 @@ class OpenAICompatProvider(BaseProvider):
 
         try:
             for line in stream.lines():
+                if isinstance(line, dict):  # a progress notice of a busy silence
+                    yield line
+                    continue
                 if not line or line == "data: [DONE]":
                     continue
                 if line.startswith("data:"):

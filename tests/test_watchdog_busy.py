@@ -212,6 +212,91 @@ def test_a_probe_without_its_own_limit_gets_the_hard_limit() -> None:
     assert caught.value.capped is None
 
 
+class _Segments:
+    """A response of line groups; group i+1 waits for ``gates[i]``."""
+
+    def __init__(self, groups: list[list[str]], gates: list[threading.Event]) -> None:
+        self.groups, self.gates = groups, gates
+
+    def __iter__(self):
+        for i, group in enumerate(self.groups):
+            if i:
+                self.gates[i - 1].wait(10)
+            for line in group:
+                yield (line + "\n").encode()
+
+    def close(self) -> None:
+        pass
+
+
+def test_progress_notices_come_at_most_once_per_interval_and_stop_with_bytes() -> None:
+    gates = [threading.Event(), threading.Event()]
+    every = 0.6
+    stream = _watch(
+        _GatedOpener(_Segments([["a"], ["b"], ["c"]], gates)),
+        busy=lambda: True,
+        hard_limit=10,
+        progress_every=every,
+    )
+    stream.open()
+    got: list[Any] = []
+    stamps: list[float] = []
+    for item in stream.lines():
+        got.append(item)
+        if isinstance(item, dict):
+            stamps.append(time.monotonic())
+            # First silence: bytes right after its first notice. The second
+            # silence passes its limit (0.2 s) well before a minute (0.6 s)
+            # since that notice, so its first notice waits for the minute.
+            gates[len(stamps) - 1].set() if len(stamps) <= 2 else None
+    stream.close()
+    notices = [x for x in got if isinstance(x, dict)]
+    assert [x for x in got if isinstance(x, str)] == ["a", "b", "c"]
+    assert [x if isinstance(x, str) else "N" for x in got] == ["a", "N", "b", "N", "c"]
+    assert stamps[1] - stamps[0] >= every - 0.05
+    first = notices[0]
+    assert first["type"] == "notice" and first["level"] == "info" and first["progress"] is True
+    assert first["message"] == "Модель пишет большой вызов инструмента… 0:00"
+
+
+def test_progress_notices_say_when_the_wait_is_capped() -> None:
+    gate = threading.Event()
+    stream = _watch(
+        _GatedOpener(_GatedLines(["a"], ["b"], gate)), busy=_Vouching(600), hard_limit=1800, progress_every=60
+    )
+    stream.open()
+    lines = stream.lines()
+    assert next(lines) == "a"
+    notice = next(lines)
+    gate.set()
+    assert next(lines) == "b"
+    stream.close()
+    assert "процесс этой модели не опознан, ждём не дольше 10:00" in notice["message"]
+
+
+def test_opening_yields_progress_until_the_headers_arrive() -> None:
+    gate = threading.Event()
+    response = _GatedLines(["x"], [], threading.Event())
+    response.gate.set()
+    stream = _watch(
+        _GatedOpener(response, open_gate=gate), busy=lambda: True, hard_limit=5, progress_every=0.2
+    )
+    notices: list[dict[str, Any]] = []
+    opening = stream.opening()
+    while True:
+        try:
+            notices.append(next(opening))
+        except StopIteration as stop:
+            opened = stop.value
+            break
+        if len(notices) == 2:
+            gate.set()
+    assert opened is response and len(notices) == 2
+    assert notices[0]["message"].startswith("Модель работает без вывода")
+    assert list(stream.lines()) == ["x"]
+    stream.close()
+
+
 # ── the busy probe ──────────────────────────────────────────────────────
 
 
@@ -436,11 +521,45 @@ def test_native_stream_and_a_silent_tool_call(
         assert not errors
         call = next(e for e in events if e["type"] == "tool_call")
         assert call["name"] == "write_file" and "report.md" in call["arguments"]
-        notice = next(e for e in events if e["type"] == "notice")
-        assert "was not a stall" in notice["message"]
+        notices = [e for e in events if e["type"] == "notice"]
+        # One progress notice while it waited (the next is a minute away),
+        # before the tool call; then the summary.
+        assert [n.get("progress", False) for n in notices] == [True, False]
+        assert events.index(notices[0]) < events.index(call)
+        assert "was not a stall" in notices[1]["message"]
     else:
         assert errors[0]["stalled"] is True and "mid-reply" in errors[0]["message"]
         assert not [e for e in events if e["type"] == "tool_call"]
+        assert not [e for e in events if e["type"] == "notice"]
+
+
+def test_stopping_during_a_progress_notice_closes_the_request(
+    fixed_params: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run cancelled while the provider waits for the headers (a reply
+    that starts with a long tool call) must hang up, so Ollama stops."""
+    monkeypatch.setenv(STALL_TIMEOUT_ENV, "0.3")
+    closed: list[int] = []
+    real_close = WatchedStream.close
+
+    def close(self: WatchedStream) -> None:
+        closed.append(1)
+        real_close(self)
+
+    monkeypatch.setattr(WatchedStream, "close", close)
+    headers = threading.Event()
+    provider = OllamaNativeProvider(ProviderConfig(id="p", kind="ollama", base_url="http://127.0.0.1:9"))
+    provider.opener = _GatedOpener(_GatedLines([], [], headers), open_gate=headers)
+    monkeypatch.setattr(provider, "_activity_probe", lambda _name: (lambda: True))
+    events = provider.chat_stream(model=_profile(), messages=[{"role": "user", "content": "x"}])
+    try:
+        first = next(e for e in events if e["type"] == "notice")
+        assert first["progress"] is True and "без вывода" in first["message"]
+        assert not closed
+        events.close()
+        assert closed
+    finally:
+        headers.set()
 
 
 def _gemma() -> ModelProfile:
@@ -471,9 +590,12 @@ def test_native_stream_with_another_models_runner_busy(
     elapsed = time.monotonic() - started
     error = next(e for e in events if e["type"] == "error")
     assert error["stalled"] is True and not [e for e in events if e["type"] == "tool_call"]
+    notices = [e["message"] for e in events if e["type"] == "notice"]
     if show is not None:
         assert probe.attributed is True and probe.pids == ("203",)
         assert elapsed < 1.5 and "could not be told apart" not in error["message"]
+        assert notices == []
     else:
         assert probe.attributed is False
         assert 0.9 <= elapsed < 2.5 and "could not be told apart" in error["message"]
+        assert len(notices) == 1 and "процесс этой модели не опознан" in notices[0]

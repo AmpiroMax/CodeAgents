@@ -50,6 +50,7 @@ from codeagents.core.runtime.providers.base import (
     stream_timeouts,
     tool_arguments_to_json,
     tool_arguments_to_object,
+    PROGRESS_EVERY,
     WatchedStream,
     busy_wait_notice,
 )
@@ -256,9 +257,11 @@ class OllamaNativeProvider(BaseProvider):
             timeouts,
             busy=self._activity_probe(model.name),
             hard_limit=float(self.config.timeout or 0),
+            progress_every=PROGRESS_EVERY,
         )
         try:
-            stream.open()
+            # Progress notices while a busy runtime sends nothing yet.
+            yield from stream.opening()
         except urllib.error.HTTPError as exc:
             stream.close()
             detail = exc.read().decode("utf-8", errors="replace")
@@ -279,6 +282,11 @@ class OllamaNativeProvider(BaseProvider):
                 capped=stream.capped,
             )
             return
+        except BaseException:
+            # GeneratorExit: the caller stopped reading during a progress
+            # notice; end the request too.
+            stream.close()
+            raise
 
         content_len = 0
         final: dict[str, Any] | None = None
@@ -453,9 +461,14 @@ def parse_ollama_stream(
     Tool calls arrive whole (arguments as an object); they are announced
     immediately and collected into ``accumulated`` for the caller to flush.
     The final ``done`` chunk is surfaced as ``{"type": "_final", "chunk": ...}``.
+    Events among the lines (a :class:`WatchedStream`'s progress notices)
+    pass through.
     """
     next_index = len(accumulated)
     for line in lines:
+        if isinstance(line, dict):
+            yield line
+            continue
         if not line:
             continue
         try:

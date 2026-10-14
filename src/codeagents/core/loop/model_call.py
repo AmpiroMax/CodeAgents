@@ -99,7 +99,11 @@ def stream_turn(state: RunState) -> Generator[AgentStreamEvent, None, TurnOutput
             yield StreamErrorEvent(message=msg)
         elif etype == "notice":
             msg = str(event.get("message", ""))
-            if msg and msg not in state.runtime_notices:
+            if msg and event.get("progress"):
+                # Periodic ("still writing… 6:00"): each one counts, even
+                # when an earlier request said the same.
+                yield StreamNoticeEvent(level="info", message=msg)
+            elif msg and msg not in state.runtime_notices:
                 state.runtime_notices.add(msg)
                 level = event.get("level")
                 yield StreamNoticeEvent(

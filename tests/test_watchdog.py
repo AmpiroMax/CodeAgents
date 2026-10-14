@@ -249,6 +249,28 @@ def test_a_stall_after_complete_tool_calls_keeps_the_calls(
     assert rows[-1]["stop_reason"] == "completed"
 
 
+def test_progress_notices_are_relayed_each_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A busy silence's "still writing… 5:00" can repeat word for word in a
+    later request; unlike other runtime notices it is not deduplicated."""
+    (tmp_path / "a.txt").write_text("hello\n", encoding="utf-8")
+    progress = {
+        "type": "notice",
+        "level": "info",
+        "message": "Модель пишет большой вызов инструмента… 5:00",
+        "progress": True,
+    }
+    plain = {"type": "notice", "level": "info", "message": "Said once per run."}
+    read = {"type": "tool_call", "name": "read_file", "arguments": '{"path": "a.txt"}'}
+    agent, requests = _agent(
+        tmp_path, monkeypatch, [[progress, plain, read], [progress, plain, {"type": "delta", "content": "ok"}]]
+    )
+    rows = _run(agent)
+    messages = [r["message"] for r in rows if r["type"] == "notice"]
+    assert len(requests) == 2
+    assert messages.count(progress["message"]) == 2 and messages.count(plain["message"]) == 1
+    assert rows[-1]["stop_reason"] == "completed"
+
+
 def test_runs_that_stall_end_with_error_status() -> None:
     import inspect
 

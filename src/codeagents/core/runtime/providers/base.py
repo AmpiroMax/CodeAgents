@@ -11,7 +11,7 @@ normalized event stream the agent loop consumes::
     {"type": "context_usage", "prompt_tokens": int, "completion_tokens": int,
      "total_tokens": int, "context_window": int,
      "tokens_per_second"?: float, "prompt_tokens_per_second"?: float}
-    {"type": "notice", "level": "info" | "warn", "message": str}
+    {"type": "notice", "level": "info" | "warn", "message": str, "progress"?: True}
     {"type": "error", "message": str, "stalled"?: True}
     {"type": "done"}
 
@@ -29,7 +29,7 @@ ask the runtime whether it still computes (a local Ollama, see
 :mod:`~codeagents.core.runtime.providers.activity`) read the stream through
 :class:`WatchedStream`, which keeps waiting while the answer is yes, up to
 the provider's ``timeout`` (10 min when the busy runner could not be told to
-be this model's).
+be this model's), and streams a ``progress`` notice every minute meanwhile.
 
 Audio: messages may carry ``input_audio`` *reference* parts (see
 :mod:`codeagents.core.audio`). Every adapter passes its messages through
@@ -412,8 +412,12 @@ class StreamSilent(TimeoutError):
         self.capped = capped
 
 
-# Item kinds the reader thread of a WatchedStream hands over.
-_OPENED, _LINE, _FAILED, _ENDED = "opened", "line", "failed", "ended"
+# Item kinds the reader thread of a WatchedStream hands over, and the one
+# the watching side makes itself (a progress notice during a busy silence).
+_OPENED, _LINE, _FAILED, _ENDED, _PROGRESS = "opened", "line", "failed", "ended", "progress"
+# Seconds between progress notices while a busy runtime keeps a silent
+# request alive.
+PROGRESS_EVERY = 60.0
 
 
 @dataclass
@@ -445,7 +449,13 @@ class WatchedStream:
     sets one when it could not tell the requested model's runner from the
     others. A stream that ends there has ``capped`` set to that limit.
 
+    While ``busy()`` keeps a silent stream alive, ``opening()`` and
+    ``lines()`` also yield a progress notice (:func:`silent_progress_notice`)
+    at most every ``progress_every`` seconds (None: never); they stop when
+    bytes arrive.
+
     ``open()`` returns the response (raising what ``opener.open`` raised),
+    ``opening()`` does the same as a generator of progress notices,
     ``lines()`` yields its decoded, stripped lines, ``close()`` shuts the
     connection down (Ollama then cancels the generation).
     """
@@ -460,6 +470,7 @@ class WatchedStream:
         hard_limit: float | None = None,
         busy_interval: float = 15.0,
         tick: float = 1.0,
+        progress_every: float | None = None,
     ) -> None:
         self.timeouts = timeouts
         self.busy = busy
@@ -467,6 +478,7 @@ class WatchedStream:
         self.hard_limit = max(hard_limit or 0.0, *limits)
         self.busy_interval = busy_interval
         self.tick = tick
+        self.progress_every = progress_every
         self.response: Any = None
         self.received = False
         self.silent_for = 0.0
@@ -475,6 +487,7 @@ class WatchedStream:
         # The probe's own limit that ended the stream, if one did.
         self.capped: float | None = None
         self._silence: _Silence | None = None
+        self._last_progress: float | None = None
         self._request = request
         self._queue: queue.Queue = queue.Queue()
         self._abort = threading.Event()
@@ -550,6 +563,12 @@ class WatchedStream:
                 if silent < cap:
                     quiet.extended = True
                     quiet.next_check = min(silent + self.busy_interval, cap)
+                    if self._progress_due():
+                        return _PROGRESS, silent_progress_notice(
+                            silent,
+                            before_first_token=not self.received,
+                            cap=cap if cap < self.hard_limit else None,
+                        )
                     continue
                 if cap < self.hard_limit:
                     self.capped = cap
@@ -563,19 +582,47 @@ class WatchedStream:
             return min(self.hard_limit, float(own))
         return self.hard_limit
 
-    def open(self) -> Any:
-        kind, value = self._next()
-        if kind == _FAILED:
-            raise value
-        return value
+    def _progress_due(self) -> bool:
+        if self.progress_every is None:
+            return False
+        now = time.monotonic()
+        if self._last_progress is not None and now - self._last_progress < self.progress_every:
+            return False
+        self._last_progress = now
+        return True
 
-    def lines(self) -> Generator[str, None, None]:
+    def open(self) -> Any:
+        while True:
+            kind, value = self._next()
+            if kind == _FAILED:
+                raise value
+            if kind != _PROGRESS:
+                return value
+
+    def opening(self) -> Generator[dict[str, Any], None, Any]:
+        """:meth:`open` that yields progress notices while it waits; its
+        return value is the response."""
+        while True:
+            kind, value = self._next()
+            if kind == _PROGRESS:
+                yield value
+                continue
+            if kind == _FAILED:
+                raise value
+            return value
+
+    def lines(self) -> Generator[str | dict[str, Any], None, None]:
+        """The response's lines (str) and, during a busy silence, progress
+        notices (event dicts)."""
         while True:
             kind, value = self._next()
             if kind == _ENDED:
                 return
             if kind == _FAILED:
                 raise value
+            if kind == _PROGRESS:
+                yield value
+                continue
             if kind != _LINE:
                 continue
             self.received = True
@@ -618,6 +665,24 @@ def _minutes(seconds: float) -> str:
     hours, rest = divmod(total, 3600)
     minutes, secs = divmod(rest, 60)
     return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+
+def silent_progress_notice(
+    seconds: float, *, before_first_token: bool, cap: float | None = None
+) -> dict[str, Any]:
+    """The notice a provider streams while a busy runtime keeps a silent
+    request alive (Ollama sends a tool call only once it is complete), so
+    the user can tell a long write from a hang. ``cap``: the silence it will
+    wait out at most, when lower than the provider's timeout. ``progress``
+    marks it as periodic: the agent loop relays each one (no dedup)."""
+    if before_first_token:
+        what = "Модель работает без вывода — вероятно, пишет большой вызов инструмента"
+    else:
+        what = "Модель пишет большой вызов инструмента"
+    message = f"{what}… {_minutes(seconds)}"
+    if cap is not None:
+        message += f" (процесс этой модели не опознан, ждём не дольше {_minutes(cap)})"
+    return {"type": "notice", "level": "info", "message": message, "progress": True}
 
 
 def busy_wait_notice(stream: WatchedStream) -> dict[str, Any]:

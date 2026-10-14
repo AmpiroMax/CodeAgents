@@ -23,6 +23,10 @@
 #   stall_timeout seconds a streaming reply may stay silent before it is cancelled
 #                 and re-sent once (default 300, plus prefill time before the first
 #                 token; 0 = off; CODEAGENTS_STALL_TIMEOUT overrides). Also in [runtime].
+#                 A local Ollama whose runner for the model still computes (a long
+#                 tool call, sent only once complete) is waited for up to `timeout`,
+#                 10 min if that runner cannot be identified, with a progress notice
+#                 every minute.
 #   quirks        per-provider behaviour switches:
 #     server               openai_compat: "ollama" | "llama.cpp" | "generic" (auto: :11434 = ollama)
 #     reasoning_field      delta field with reasoning text ("reasoning_content" / "reasoning")
