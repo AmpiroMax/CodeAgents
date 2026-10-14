@@ -454,8 +454,16 @@ class WatchedStream:
         self._request = request
         self._queue: queue.Queue = queue.Queue()
         self._abort = threading.Event()
-        # The worker's own socket timeout is only a safety net.
-        socket_timeout = self.hard_limit + 60 if self.hard_limit > 0 else None
+        if busy is None:
+            # Nobody to ask: the socket times out exactly as before
+            # (first_byte, then idle once a line arrived), which also closes
+            # an HTTPS request that is still waiting for its headers.
+            socket_timeout = timeouts.first_byte or None
+            self._idle_socket_timeout = timeouts.idle
+        else:
+            # The caller decides; the socket timeout is only a safety net.
+            socket_timeout = self.hard_limit + 60 if self.hard_limit > 0 else None
+            self._idle_socket_timeout = None
         self._thread = threading.Thread(
             target=self._pump, args=(opener, socket_timeout), name="stream-pump", daemon=True
         )
@@ -474,10 +482,14 @@ class WatchedStream:
             self._shutdown()
             return
         self._queue.put((_OPENED, response))
+        switched = self._idle_socket_timeout is None
         try:
             for raw in response:
                 if self._abort.is_set():
                     return
+                if not switched:
+                    set_read_timeout(response, self._idle_socket_timeout)
+                    switched = True
                 self._queue.put((_LINE, raw))
         except BaseException as exc:
             if not self._abort.is_set():
