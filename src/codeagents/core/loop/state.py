@@ -54,6 +54,8 @@ class TurnOutput:
     had_thinking: bool = False
     thinking_parts: list[str] = field(default_factory=list)
     collected_tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    # Calls announced with ``tool_call_start`` (complete or not).
+    tool_call_starts: int = 0
     # Captured runtime error (e.g. HTTP 500 "invalid JSON in tool
     # call"). When set, we feed it back to the model as a
     # corrective nudge instead of stalling the chat.

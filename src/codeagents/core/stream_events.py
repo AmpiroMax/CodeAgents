@@ -111,6 +111,26 @@ class StreamErrorEvent(BaseModel):
     message: str
 
 
+class StreamRetractEvent(BaseModel):
+    """Discard what a cancelled model request streamed; it is being re-sent.
+
+    The stall watchdog cancels a request that went silent and sends it
+    again; the retry streams its whole reply anew. ``text`` / ``thinking``
+    are exactly the ``delta`` / ``thinking`` content the cancelled request
+    streamed, so each is a suffix of the reply text / thinking streamed
+    since the last ``tool_result``. ``tool_calls`` counts the tool calls it
+    opened with ``tool_call_start`` and never completed (a request that
+    completed one is not retried). Clients drop those suffixes and the last
+    ``tool_calls`` unfinished tool cards; persistence drops the same.
+    """
+
+    type: Literal["retract"] = "retract"
+    reason: Literal["stalled"] | str = "stalled"
+    text: str = ""
+    thinking: str = ""
+    tool_calls: int = 0
+
+
 class StreamDoneEvent(BaseModel):
     type: Literal["done"] = "done"
     model: str = ""
@@ -175,6 +195,7 @@ AgentStreamEvent = (
     | StreamToolPendingEvent
     | StreamNoticeEvent
     | StreamErrorEvent
+    | StreamRetractEvent
     | StreamDoneEvent
     | StreamTerminalOutputEvent
     | StreamContextUsageEvent
@@ -201,6 +222,7 @@ def parse_stream_event(data: dict[str, Any]) -> AgentStreamEvent:
         "tool_pending": StreamToolPendingEvent,
         "notice": StreamNoticeEvent,
         "error": StreamErrorEvent,
+        "retract": StreamRetractEvent,
         "done": StreamDoneEvent,
         "terminal_output": StreamTerminalOutputEvent,
         "context_usage": StreamContextUsageEvent,

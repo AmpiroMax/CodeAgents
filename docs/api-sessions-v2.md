@@ -108,6 +108,24 @@ Extra event types:
 - `{"type": "run_end", "run_id", "seq", "status": "completed" | "cancelled" | "error"}` — last event; the stream closes after it.
 - `{"type": "idle", "seq"}` — sent instead of a replay when nothing is running and there is nothing after `seq`; the stream closes.
 
+Agent stream event `retract` (also on the legacy `POST /chat/stream`):
+
+```json
+{"type": "retract", "reason": "stalled", "text": "Hel", "thinking": "Let me", "tool_calls": 0}
+```
+
+The stall watchdog cancelled a model request that went silent and is
+sending it again; the retry streams its whole reply anew. Discard what the
+cancelled request streamed: `text` is exactly its `delta` content and
+`thinking` its `thinking` content, so each is a suffix of the reply text /
+thinking streamed since the last `tool_result` (it may span several blocks
+when thinking and text alternate). `tool_calls` is the number of tool cards
+it opened with `tool_call_start` that never got their `tool_call`; drop the
+last that many unfinished cards. A request that already completed a tool
+call is never retried, so `retract` never removes a `tool_call` or a
+`tool_result`. It is followed by a `notice` ("… Retrying once."). The
+persisted chat never contains the retracted text.
+
 Clients render a run by applying events in `seq` order and reconnect with
 `after=<last seen seq>`. After `run_end` they reload `GET /chats/{id}` for the
 persisted history. `tool_pending` events carry `decision_id`; any window may

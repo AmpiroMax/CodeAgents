@@ -21,6 +21,7 @@ from codeagents.core.stream_events import (
     StreamDoneEvent,
     StreamErrorEvent,
     StreamNoticeEvent,
+    StreamRetractEvent,
     StreamThinkingEvent,
     StreamToolCallDeltaEvent,
     StreamToolCallStartEvent,
@@ -76,6 +77,7 @@ def stream_turn(state: RunState) -> Generator[AgentStreamEvent, None, TurnOutput
         elif etype == "tool_call":
             yield from receive_tool_call(state, turn, event)
         elif etype == "tool_call_start":
+            turn.tool_call_starts += 1
             yield StreamToolCallStartEvent(
                 index=int(event.get("index", 0)),
                 name=str(event.get("name", "")),
@@ -157,6 +159,13 @@ def watch_stall(state: RunState, turn: TurnOutput) -> Generator[AgentStreamEvent
             yield StreamNoticeEvent(level="error", message=_stall_stop_notice(turn.stall_msg))
             yield StreamDoneEvent(model=state.model_name, stop_reason="stalled")
             return Flow.STOP
+        thinking = "".join(turn.thinking_parts)
+        if turn.full_content or thinking or turn.tool_call_starts:
+            # The retry streams its reply anew: clients and persistence drop
+            # this partial one instead of keeping both ("HelHello").
+            yield StreamRetractEvent(
+                text=turn.full_content, thinking=thinking, tool_calls=turn.tool_call_starts
+            )
         yield StreamNoticeEvent(level="warn", message=f"{turn.stall_msg} Retrying once.")
         return Flow.NEXT_TURN
     state.stalls_in_row = 0

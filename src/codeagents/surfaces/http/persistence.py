@@ -29,7 +29,7 @@ from codeagents.core.sessions import INBOX_KEY
 from codeagents.stores.chat import ChatNotFoundError, ChatStore
 
 # Events after which the chat snapshot is stable enough to flush right away.
-BOUNDARY_TYPES = frozenset({"tool_result", "tool_call", "notice", "done", "error"})
+BOUNDARY_TYPES = frozenset({"tool_result", "tool_call", "notice", "done", "error", "retract"})
 # Max seconds between flushes while tokens are streaming.
 FLUSH_INTERVAL = 1.5
 
@@ -99,6 +99,13 @@ def messages_from_events(
                     ),
                 )
             )
+        elif etype == "retract":
+            # A cancelled request is being re-sent: drop what it streamed,
+            # the tail of this message's text and thinking.
+            buf_text = _drop_tail(buf_text, current_content, TextContent, "text", ev.get("text"))
+            buf_thinking = _drop_tail(
+                buf_thinking, current_content, ThinkingContent, "thinking", ev.get("thinking")
+            )
         elif etype == "notice" and TEXT_TOOL_CALL_NOTICE in str(ev.get("message", "")):
             # The text streamed so far was tool calls written as prose; the
             # structured calls follow, so don't keep the raw JSON as a reply.
@@ -119,6 +126,42 @@ def messages_from_events(
 
     _flush_assistant()
     return new_messages, current_model
+
+
+def _drop_tail(
+    buffer: str, blocks: list[Any], block_type: type, attr: str, tail: Any
+) -> str:
+    """Remove ``tail`` from the end of one stream (text or thinking): first
+    the unflushed ``buffer``, then that type's blocks of ``blocks`` from the
+    last one back. Stops at the first mismatch. Returns the new buffer."""
+    left = tail if isinstance(tail, str) else ""
+    if not left:
+        return buffer
+    if buffer.endswith(left):
+        return buffer[: len(buffer) - len(left)]
+    if not left.endswith(buffer):
+        return buffer
+    left = left[: len(left) - len(buffer)]
+    for i in range(len(blocks) - 1, -1, -1):
+        if not left:
+            break
+        block = blocks[i]
+        if not isinstance(block, block_type):
+            continue
+        value = getattr(block, attr)
+        if value.endswith(left):
+            rest = value[: len(value) - len(left)]
+            # Whitespace-only thinking is never kept (see _flush_buffers).
+            if rest.strip() or (rest and block_type is TextContent):
+                blocks[i] = block.model_copy(update={attr: rest})
+            else:
+                del blocks[i]
+            break
+        if not left.endswith(value):
+            break
+        left = left[: len(left) - len(value)]
+        del blocks[i]
+    return ""
 
 
 def append_compact(events: list[dict[str, Any]], row: dict[str, Any]) -> None:
