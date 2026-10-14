@@ -22,6 +22,11 @@ RECORDS = citations.parse_arxiv_feed((FIXTURES / "arxiv.xml").read_bytes())
 (TASK,) = load_tasks(only=["dexterous"])
 
 
+@pytest.fixture(autouse=True)
+def _api_up(monkeypatch) -> None:
+    monkeypatch.setattr(citations, "_api_down_until", 0.0)
+
+
 def _lookup(ids: list[str]) -> dict[str, citations.ArxivRecord]:
     return {i: RECORDS[i] for i in ids if i in RECORDS}
 
