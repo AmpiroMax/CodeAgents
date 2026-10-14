@@ -5,6 +5,9 @@ mode = "agent"
 order = 50
 max_minutes = 45
 max_tool_calls = 150
+# A failed run gets one more attempt at the end of the night if a full
+# 45-min slot of budget is left (one sample flipped pass/fail night to night).
+retry = true
 prompt = """Сделай в текущей папке браузерный Тетрис: index.html и отдельный \
 JavaScript-файл, без внешних библиотек, CDN и сборщиков — игра должна \
 запускаться простым открытием index.html в браузере. Требования: поле \

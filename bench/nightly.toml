@@ -9,6 +9,10 @@ tasks = []
 # workspaces and keeps the first attempt that passes its grader.
 attempts = 1
 temperature = 0.7
+# Tasks with retry = true (the games) that failed get one more attempt at the
+# end of the night, at the model's own temperature, while the budget still
+# holds a full slot. --no-retry turns it off.
+retry_failed = true
 # Wall-clock budget for the whole night; tasks that no longer fit are skipped.
 budget_hours = 8.0
 # Pause between tasks while macOS reports CPU throttling, up to this long.

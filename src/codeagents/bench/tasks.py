@@ -48,6 +48,9 @@ class TaskSpec:
     # The file id before mode expansion (``weather_probe`` for ``weather_probe.ask``).
     family: str = ""
     source: Path | None = None
+    # A failed attempt gets one more at the end of the night if the budget
+    # still holds a full ``max_minutes`` (the game tasks: one sample flips).
+    retry: bool = False
 
     @property
     def grader_kind(self) -> str:
@@ -111,6 +114,7 @@ def load_task_file(path: Path, *, fixtures_dir: Path = FIXTURES_DIR) -> list[Tas
             fake_turns=turns,
             family=family,
             source=path,
+            retry=bool(raw.get("retry", False)),
         )
         for mode in modes
     ]

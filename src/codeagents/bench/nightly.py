@@ -5,7 +5,10 @@ overnight on a laptop.
     .venv/bin/python scripts/nightly.py --dry-run          # fake model, no Ollama
 
 Runs serially, task-major (every model gets the cheap probes first and the
-long research task last), one attempt at a time. Every attempt gets a fresh
+long research task last), one attempt at a time. Tasks marked ``retry =
+true`` (the games) that failed get one more attempt at the end of the night,
+at the model's own temperature, while the budget still holds a full slot;
+the row then shows the better attempt and ``attempts`` 2. Every attempt gets a fresh
 workspace under ``bench_runs/<date>-nightly/<task>/<model>/attempt-<k>/`` and
 its own child process under ``sandbox-exec`` (writes only inside the night's
 directory, temp dirs and caches); grading runs here, outside the sandbox,
@@ -114,6 +117,8 @@ class NightlyOptions:
     thermal_poll_seconds: float = 60.0
     notify: str = "problems"
     require_pinned: bool = False
+    # Second attempt for failed ``retry = true`` tasks from leftover budget.
+    retry_failed: bool = True
 
 
 @dataclass
@@ -194,6 +199,7 @@ def run_task_best_of_n(
     should_continue: Callable[[], bool] | None = None,
     before_attempt: Callable[[int], float] | None = None,
     on_attempt: Callable[[Attempt[AttemptOutcome]], Any] | None = None,
+    first_attempt: int = 1,
 ) -> BestOfN[AttemptOutcome]:
     """Up to ``attempts`` runs of ``task`` in separate workspaces under
     ``out_dir``; keeps the first that passes the task's grader. Reusable by
@@ -203,12 +209,14 @@ def run_task_best_of_n(
     ``time.monotonic()`` value) caps every attempt to the time left.
     ``before_attempt(k)`` runs first (thermal pause; raises
     :class:`StopAttempts` to stop) and returns seconds waited.
+    ``first_attempt`` numbers the attempts from there (a later retry).
     """
     executor = executor or InProcessExecutor()
     grade_context = grade_context or GradeContext()
     temp = attempt_temperature(attempts, temperature)
 
-    def run_attempt(index: int) -> AttemptOutcome:
+    def run_attempt(k: int) -> AttemptOutcome:
+        index = first_attempt + k - 1
         waited = before_attempt(index) if before_attempt is not None else 0.0
         run_dir = attempt_dir(out_dir, task, model, index)
         workspace = task.prepare_workspace(run_dir / "workspace", fixtures_dir=fixtures_dir)
@@ -244,12 +252,17 @@ def run_task_best_of_n(
         )
         return result
 
+    def renumber(attempt: Attempt[AttemptOutcome]) -> None:
+        attempt.index = first_attempt + attempt.index - 1
+        if on_attempt is not None:
+            on_attempt(attempt)
+
     return best_of_n(
         run_attempt,
         grade,
         attempts,
         should_continue=should_continue,
-        on_attempt=on_attempt,
+        on_attempt=renumber,
     )
 
 
@@ -356,6 +369,7 @@ def run_nightly(
         "budget_hours": options.budget_hours,
         "started_at": datetime.now().isoformat(timespec="seconds"),
         "sandbox": options.sandbox and options.isolate,
+        "retry_failed": options.retry_failed,
     }
     try:
         log(
@@ -419,6 +433,7 @@ def run_nightly(
                 log=log,
             )
 
+        first_pass: list[tuple[int, TaskSpec, str, BestOfN[AttemptOutcome]]] = []
         for task in tasks:
             for model in options.models:
                 row = ResultRow(night=night_dir.name, task=task.id, model=model, mode=task.mode, family=task.family)
@@ -451,10 +466,42 @@ def run_nightly(
                         log(f"stopping: {aborted}")
                     if result.attempts:
                         row_from_best_of_n(row, result, night_dir)
+                        first_pass.append((len(rows), task, model, result))
                     else:
                         row.status, row.summary = "skipped", f"stopped: {aborted}"
                 rows.append(row)
                 write_results(night_dir / RESULTS_FILE, rows)
+        if options.retry_failed and not aborted:
+            for index, task, model, result in first_pass:
+                row = rows[index]
+                if not task.retry or row.status != "failed":
+                    continue
+                slot = task.max_minutes if options.max_minutes is None else min(task.max_minutes, options.max_minutes)
+                if deadline - time.monotonic() < slot * 60:
+                    log(f"no retry for {task.id} × {model}: less than {slot:g} min of budget left")
+                    continue
+                log(f"retry {task.id} × {model} (failed: {row.summary})")
+                extra = run_task_best_of_n(
+                    task,
+                    model,
+                    out_dir=night_dir,
+                    attempts=1,
+                    executor=executor,
+                    grade_context=grade_context,
+                    max_minutes=options.max_minutes,
+                    deadline=deadline,
+                    fixtures_dir=options.fixtures_dir,
+                    before_attempt=between_tasks,
+                    on_attempt=lambda attempt, t=task, m=model: _log_attempt(log, t, m, attempt),
+                    first_attempt=len(result.attempts) + 1,
+                )
+                if extra.attempts:
+                    row_from_best_of_n(row, BestOfN(attempts=[*result.attempts, *extra.attempts]), night_dir)
+                    write_results(night_dir / RESULTS_FILE, rows)
+                if extra.stopped:
+                    aborted = extra.stopped
+                    log(f"stopping: {aborted}")
+                    break
     except Exception as exc:  # the report and notification must still go out
         aborted = f"runner crashed: {type(exc).__name__}: {exc}"
         log(aborted + "\n" + traceback.format_exc())
@@ -596,6 +643,11 @@ def add_nightly_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Stop if Ollama or a model digest changed since the previous night.",
     )
+    parser.add_argument(
+        "--no-retry",
+        action="store_true",
+        help="No end-of-night second attempt for failed retry=true tasks (the games).",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Use the scripted fake model (no Ollama).")
     parser.add_argument("--list", action="store_true", help="List the tasks and exit.")
 
@@ -628,6 +680,7 @@ def options_from_args(args: argparse.Namespace, defaults: dict[str, Any] | None 
         thermal_max_wait_minutes=float(pick(args.thermal_max_wait, "thermal_max_wait_minutes", 30)),
         notify=str(pick(args.notify, "notify", "problems")),
         require_pinned=args.require_pinned,
+        retry_failed=bool(defaults.get("retry_failed", True)) and not getattr(args, "no_retry", False),
     )
 
 

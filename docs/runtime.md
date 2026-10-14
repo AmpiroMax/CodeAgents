@@ -79,6 +79,21 @@ to a total budget. Results land in `bench_runs/<date>-nightly/`
 (`results.jsonl`, `summary.md`, `summary.html`) with a diff against the
 previous night; a regression posts a macOS notification.
 
+Fairness and noise:
+- The games (`retry = true` in their task files) flip pass/fail night to
+  night on a single sample. A failed game gets one more attempt at the end
+  of the night, at the model's own temperature, if a full 45-min slot of
+  budget is left (`retry_failed` in `bench/nightly.toml`, `--no-retry`). The
+  row shows `attempts` 2 and the better attempt.
+- A fixed `seed` would not help: Ollama 0.40.2 ignores it on the MLX runner
+  (qwen3.8, qwen3.6; same seed, different text, measured 2026-10-14); only
+  GGUF models (gemma4) repeat.
+- From half of a task's time limit on, each agent request ends with a
+  harness note on the minutes used and left (`time_notes` in `run.json`).
+- The citation grader caches arXiv lookups in
+  `~/.cache/codeagents/arxiv.sqlite3` and reads arxiv.org/abs pages when the
+  API rate-limits.
+
 ```bash
 .venv/bin/python scripts/nightly.py --list                    # tasks
 .venv/bin/python scripts/nightly.py --dry-run --tasks bugfix  # fake model, no Ollama
