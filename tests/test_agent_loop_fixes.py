@@ -52,7 +52,8 @@ def _blocks(messages: list[Any]) -> list[tuple[str, str]]:
 
 
 def test_stall_mid_reply_persists_only_the_retry(tmp_path, monkeypatch) -> None:
-    run, new = _go(tmp_path, monkeypatch, [[think("Let me"), delta("Hel"), STALL], [delta("Hello")]])
+    turns = [[think("Let me"), delta("Hel"), STALL], [delta("Hello")]]
+    run, new = _go(tmp_path, monkeypatch, turns)
     retract = [e for e in run["events"] if e["type"] == "retract"]
     assert retract == [
         {
