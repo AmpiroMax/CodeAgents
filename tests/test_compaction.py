@@ -156,6 +156,23 @@ def test_summary_is_saved_with_the_chat_and_reused(tmp_path: Path, monkeypatch: 
     assert requests[0][:3] == sent[:3]
 
 
+def test_summary_call_skips_thinking_and_is_capped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nightly 2026-10-13: qwen3.6 thought through two summaries for 15 and
+    14.5 min (16k-token turn cap, default thinking) and ran out of time."""
+    agent = AgentCore.from_workspace(tmp_path)
+    calls: list[dict[str, Any]] = []
+
+    def fake_stream(*, model, messages, **kwargs: Any):
+        calls.append(kwargs)
+        yield {"type": "delta", "content": "- goal: build X"}
+        yield {"type": "done"}
+
+    monkeypatch.setattr(agent.runtime, "chat_stream", fake_stream)
+    text = agent._summarise_corpus("corpus", model=agent.router.for_task("general"), target=900)
+    assert text == "- goal: build X"
+    assert calls == [{"reasoning_effort": "none", "max_tokens": 2 * 900 + 512}]
+
+
 def test_saved_summary_is_ignored_when_the_history_changed() -> None:
     messages = [
         {"role": "system", "content": "s"},
