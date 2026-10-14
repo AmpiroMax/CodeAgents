@@ -310,6 +310,25 @@ def js_syntax_errors(files: list[Path], root: Path) -> list[dict[str, str]] | No
     return errors
 
 
+_SCRIPT_SRC_RE = re.compile(r"""<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+
+
+def missing_scripts(index: Path) -> list[str]:
+    """Local ``<script src>`` files that index.html loads but that do not exist."""
+    try:
+        html = index.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    missing = []
+    for src in _SCRIPT_SRC_RE.findall(html):
+        if re.match(r"^(?:[a-z]+:)?//", src, re.IGNORECASE) or src.startswith("data:"):
+            continue
+        rel = src.split("?", 1)[0].split("#", 1)[0]
+        if rel and not (index.parent / rel).is_file() and rel not in missing:
+            missing.append(rel)
+    return missing
+
+
 def feature_checklist(source: str, features: dict[str, Any]) -> dict[str, bool]:
     """Model-free feature check over the game's source (lower-cased).
 
@@ -355,26 +374,42 @@ def grade_game(art: RunArtifacts, context: GradeContext) -> Grade:
         return Grade(False, 0.0, "no index.html", details)
     syntax = js_syntax_errors(scripts, ws)
     details["syntax_errors"] = syntax
+    missing = missing_scripts(index)
+    details["missing_scripts"] = missing
     report = context.browser_check(index, art.run_dir)
     details["browser"] = report
     if report.get("unavailable"):
         return Grade(False, 0.0, "browser check unavailable", details, error=str(report["unavailable"]))
-    shots = [art.run_dir / name for name in ("screen_play.png", "screen_start.png")]
-    blank = next((b for b in (browser.screenshot_is_blank(p) for p in shots if p.is_file()) if b is not None), None)
+    if "blank" in report:
+        blank = bool(report["blank"])
+    else:  # grade_game.mjs: judge its screenshots here
+        shots = [art.run_dir / name for name in ("screen_play.png", "screen_start.png")]
+        blank = next((b for b in (browser.screenshot_is_blank(p) for p in shots if p.is_file()) if b is not None), None)
     details["blank"] = blank
     broken = []
+    if missing:
+        # The run ended before the model wrote it (most "1 console error;
+        # no reaction to keys" verdicts on 2026-10-11..13 were this).
+        broken.append(f"index.html loads missing {', '.join(missing)}")
     if syntax:
         broken.append(f"syntax error in {syntax[0]['file']}")
     if report["exceptions"]:
         broken.append(f"{len(report['exceptions'])} uncaught exception(s): {report['exceptions'][0][:120]}")
-    if report["console_errors"]:
-        broken.append(f"{len(report['console_errors'])} console error(s)")
+    console = report["console_errors"]
+    if missing:  # the 404s of the missing scripts are already reported
+        console = [c for c in console if "ERR_FILE_NOT_FOUND" not in c and "404" not in c]
+    if console:
+        broken.append(f"{len(console)} console error(s): {console[0][:120]}")
+    if report.get("load_error"):
+        broken.append(str(report["load_error"]))
+    if report.get("game_over_at_load"):
+        broken.append("Game Over right after load")
     if report["hung"]:
         broken.append("page hung")
     elif blank:
         broken.append("blank screen")
     elif not report["changed"]:
-        broken.append("no reaction to keys")
+        broken.append("no reaction to keys" + (" (no keydown listener)" if report.get("no_key_listener") else ""))
     problems = list(broken)
     min_features = float(cfg.get("min_features", 0.5))
     if ratio < min_features:

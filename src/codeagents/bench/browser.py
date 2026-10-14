@@ -2,9 +2,14 @@
 
 :func:`check_page` loads a page headless, presses Enter/Space/arrows and
 reports ``{exceptions, console_errors, hung, changed, screenshots}`` (the
-contract of ``scripts/grade_game.mjs``). It prefers the in-process browser
-tool (``codeagents.tools.browser``) when that exists and falls back to the
-Node script. Must run outside ``sandbox-exec``: Chrome brings its own sandbox.
+contract of ``scripts/grade_game.mjs``). It runs the models' own
+``browser_check`` (:func:`codeagents.tools.browser.check_page`: clicks the
+canvas, measures idle vs. input change, sees key listeners, a blank canvas
+and "Game Over" at load) and falls back to the Node script only when that
+cannot start. Until 2026-10-14 the grader looked up ``browser_check(workspace,
+args)`` by mistake, called it as ``(index, out_dir)``, failed and silently
+used the script for every grade. Must run outside ``sandbox-exec``: Chrome
+brings its own sandbox.
 
 ``{"unavailable": "..."}`` means the check could not run at all (no Node, no
 Chrome), which is the grader's problem, not the model's.
@@ -32,26 +37,66 @@ _INFRA_ERRORS = ("chrome-headless-shell not found", "devtools did not come up", 
 
 def check_page(index_html: Path, out_dir: Path) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    api = _browser_tool()
-    if api is not None:
+    tool = _browser_tool()
+    if tool is not None:
         try:
-            return normalize_report(api(index_html, out_dir))
+            raw = tool.check_page(
+                index_html,
+                screenshot_dir=out_dir,
+                screenshot_prefix="screen",
+                display_root=index_html.parent,
+            )
         except Exception:
-            pass  # fall back to the script
+            pass  # no Chrome/Node for the tool, or a tool bug: try the script
+        else:
+            return from_browser_check(raw, root=index_html.parent, formatter=getattr(tool, "_format_error", None))
     return run_grade_game(index_html, out_dir)
 
 
-def _browser_tool() -> Callable[[Path, Path], Any] | None:
-    """The Python browser check from ``codeagents.tools.browser``, if installed."""
+def _browser_tool() -> Any | None:
+    """``codeagents.tools.browser`` (the models' ``browser_check``), if importable."""
     try:
         module = importlib.import_module("codeagents.tools.browser")
     except Exception:
         return None
-    for name in ("browser_check", "check_page"):
-        fn = getattr(module, name, None)
-        if callable(fn):
-            return fn
-    return None
+    return module if callable(getattr(module, "check_page", None)) else None
+
+
+def from_browser_check(
+    raw: dict[str, Any], *, root: Path | None = None, formatter: Callable[..., str] | None = None
+) -> dict[str, Any]:
+    """Map :func:`codeagents.tools.browser.check_page` output onto the
+    grader's report (plus ``blank``, ``no_key_listener``, ``problems``,
+    ``warnings``)."""
+
+    def text(entry: Any) -> str:
+        if isinstance(entry, dict):
+            if formatter is not None:
+                try:
+                    return formatter(entry, root)
+                except Exception:
+                    pass
+            return str(entry.get("text") or entry)
+        return str(entry)
+
+    problems = [str(p) for p in raw.get("problems") or []]
+    warnings = [str(w) for w in raw.get("warnings") or []]
+    report: dict[str, Any] = {
+        "exceptions": [text(e) for e in raw.get("exceptions") or []],
+        "console_errors": [text(e) for e in raw.get("console_errors") or []],
+        "hung": bool(raw.get("hung")),
+        "changed": bool(raw.get("changed_after_keys")),
+        "animates": raw.get("animates"),
+        "blank": any("is blank" in p for p in problems),
+        "no_key_listener": any("no keyboard listener" in w for w in warnings),
+        "game_over_at_load": any("'Game Over' right after load" in p for p in problems),
+        "load_error": next((p for p in problems if p.startswith(("page did not load", "the page never"))), ""),
+        "problems": problems,
+        "warnings": warnings,
+        "screenshots": [Path(str(shot)).name for shot in raw.get("screenshots") or []],
+        "engine": "browser_check",
+    }
+    return report
 
 
 def run_grade_game(
