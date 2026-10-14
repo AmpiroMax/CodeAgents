@@ -73,8 +73,15 @@ def load_events(path: Path) -> list[dict[str, Any]]:
 
 
 def tool_calls(events: Iterable[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
-    calls = []
+    """(name, arguments) of the calls in a transcript; a ``retract`` row (a
+    stalled request sent again) takes back its unfinished calls."""
+    calls: list[tuple[str, dict[str, Any]]] = []
     for row in events:
+        if row.get("type") == "retract":
+            dropped = int(row.get("tool_calls") or 0)
+            if dropped > 0:
+                del calls[-dropped:]
+            continue
         if row.get("type") != "tool_call":
             continue
         raw = row.get("arguments", "")
