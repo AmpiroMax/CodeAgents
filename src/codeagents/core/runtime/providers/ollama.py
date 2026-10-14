@@ -54,6 +54,7 @@ from codeagents.core.runtime.providers.base import (
     busy_wait_notice,
 )
 from codeagents.core.runtime.providers.activity import local_ollama_probe
+from codeagents.core.runtime.providers.tool_quirks import adapt_tool_schemas
 from codeagents.core.schemas import Chat, FunctionSpec
 
 _EFFORT_LEVELS = {"low", "medium", "high"}
@@ -200,7 +201,7 @@ class OllamaNativeProvider(BaseProvider):
             "options": self._options(params, temperature=temperature, max_tokens=max_tokens),
         }
         if tool_schemas:
-            payload["tools"] = tool_schemas
+            payload["tools"] = adapt_tool_schemas(model.name, tool_schemas)
         think = self._think(model.name, reasoning_effort)
         if audio_sent:
             think = False  # Gemma + audio + thinking produces garbage (#16584)

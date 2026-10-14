@@ -51,6 +51,7 @@ from codeagents.core.runtime.providers.base import (
     busy_wait_notice,
 )
 from codeagents.core.runtime.providers.activity import local_ollama_probe
+from codeagents.core.runtime.providers.tool_quirks import adapt_tool_schemas
 from codeagents.core.schemas import Chat, FunctionSpec
 
 
@@ -156,7 +157,7 @@ class OpenAICompatProvider(BaseProvider):
             # Gemma + audio + thinking produces garbage on Ollama (#16584).
             payload["reasoning_effort"] = "none"
         if tool_schemas:
-            payload["tools"] = tool_schemas
+            payload["tools"] = adapt_tool_schemas(model.name, tool_schemas) if self.is_ollama else tool_schemas
             choice = self.quirks.get("tool_choice")
             if choice and self.quirks.get("supports_tool_choice", True):
                 payload["tool_choice"] = choice
