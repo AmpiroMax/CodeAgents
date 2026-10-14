@@ -292,3 +292,13 @@ def test_capability_sections_empty_without_skills_or_agents_md(
 
     monkeypatch.setattr(skills_mod, "BUILTIN_SKILLS_DIR", tmp_path / "none")
     assert capability_prompt_sections(Workspace.from_path(tmp_path)) == ""
+
+
+def test_browser_game_skill_puts_a_playable_game_first(tmp_path: Path) -> None:
+    """Nightly 2026-10-12/13: qwen3.8 spent whole 45-min runs on a maze
+    generator script and on node tests while no playable index.html existed."""
+    skill = {s.name: s for s in discover_skills(tmp_path)}["browser-game"]
+    text = (skill.dir / "SKILL.md").read_text(encoding="utf-8")
+    order = text.index("## Order of work")
+    assert order < text.index("## Files") and "playable version first" in text
+    assert "No helper scripts or generators" in text and "typed\n  by hand" in text
