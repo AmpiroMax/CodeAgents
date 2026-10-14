@@ -28,13 +28,30 @@ def _require_str(args: dict[str, Any], key: str) -> str:
     return value
 
 
+def _not_found(workspace: Workspace, relative: str, what: str = "Path") -> dict[str, Any]:
+    """A not-found error that names the cwd (relative paths start there) and
+    the path the model probably meant."""
+    return {"error": f"{what} not found: {relative} ({workspace.missing_path_hint(relative)[0]})"}
+
+
 # ── Read / list ───────────────────────────────────────────────────────
 
 
 def read_file(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    path = workspace.resolve_for_read(_require_str(args, "path"))
+    relative = _require_str(args, "path")
+    path = workspace.resolve_for_read(relative)
+    note = ""
     if not path.exists():
-        return {"error": f"File not found: {workspace.display_path(path)}"}
+        # Reading is harmless: take the one file the path names from the
+        # workspace root or the cwd's parent, and say so.
+        hint, alternative = workspace.missing_path_hint(relative, exists=Path.is_file)
+        if alternative is None:
+            return {"error": f"File not found: {relative} ({hint})"}
+        path = alternative
+        note = (
+            f"{relative} is not under the cwd ({workspace.display_cwd()}); "
+            f"read {workspace.from_cwd(path)} instead."
+        )
     if not path.is_file():
         return {"error": f"Not a file: {workspace.display_path(path)}"}
     offset = int(args.get("offset", 1))
@@ -44,11 +61,11 @@ def read_file(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     total = len(lines)
     selected = lines[max(offset - 1, 0) : max(offset - 1, 0) + limit]
     numbered = "\n".join(f"{index + offset}|{line}" for index, line in enumerate(selected))
-    return {
-        "path": workspace.display_path(path),
-        "total_lines": total,
-        "content": numbered,
-    }
+    result: dict[str, Any] = {"path": workspace.display_path(path)}
+    if note:
+        result["note"] = note
+    result.update(total_lines=total, content=numbered)
+    return result
 
 
 def pwd(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
@@ -66,7 +83,7 @@ def ls(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     max_results = int(args.get("max_results", 200))
     target = workspace.resolve_for_read(relative)
     if not target.exists():
-        return {"error": f"Path not found: {relative}"}
+        return _not_found(workspace, relative)
     base = target if target.is_dir() else target.parent
     if target.is_file():
         return {"path": relative, "entries": [_ls_entry(target, base, long=long)], "count": 1}
@@ -88,7 +105,7 @@ def grep(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     max_count = int(args.get("max_count", 100))
     target = workspace.resolve_for_read(relative)
     if not target.exists():
-        return {"error": f"Path not found: {relative}"}
+        return _not_found(workspace, relative)
     if shutil.which("rg") is not None:
         argv = ["rg", "--line-number", "--max-count", str(max_count)]
         if ignore_case:
@@ -122,7 +139,7 @@ def rm(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     if not path.exists():
         if force:
             return {"status": "missing", "path": str(rel_path)}
-        return {"error": f"Path not found: {relative}"}
+        return _not_found(workspace, relative)
     # Never delete for good: the Trash (or .codeagents/trash) keeps it.
     is_dir = path.is_dir() and not path.is_symlink()
     if is_dir and not recursive:
@@ -144,14 +161,33 @@ def write_file(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     relative = _require_str(args, "path")
     content = _require_str(args, "content")
     path = workspace.resolve_writable(relative)
+    warning = ""
+    if not path.parent.exists():
+        # A new directory is often a path written from the wrong place
+        # ("app/x.js" after `cd app`). Write where asked, but say so.
+        _hint, alternative = workspace.missing_path_hint(
+            relative, exists=lambda p: p.parent.is_dir()
+        )
+        if alternative is not None:
+            new_dir = path.parent
+            while not new_dir.parent.exists():
+                new_dir = new_dir.parent
+            meant = workspace.from_cwd(alternative)
+            warning = (
+                f"Created the new directory {workspace.display_path(new_dir)}: paths start at "
+                f"the cwd ({workspace.display_cwd()}). Did you mean {meant}?"
+            )
     path.parent.mkdir(parents=True, exist_ok=True)
     existed = path.exists()
     path.write_text(content, encoding="utf-8")
-    return {
+    result: dict[str, Any] = {
         "status": "overwritten" if existed else "created",
         "path": relative,
         "bytes": len(content.encode("utf-8")),
     }
+    if warning:
+        result["warning"] = warning
+    return result
 
 
 def edit_file(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
@@ -162,7 +198,7 @@ def edit_file(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     relative = _require_str(args, "path")
     path = workspace.resolve_writable(relative)
     if not path.exists():
-        return {"error": f"File not found: {relative}"}
+        return _not_found(workspace, relative, "File")
 
     original_text = path.read_text(encoding="utf-8")
     original_lines = original_text.splitlines(keepends=True)
