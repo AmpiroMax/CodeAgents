@@ -234,6 +234,20 @@ describe("appendStreamRow", () => {
     });
   });
 
+  it("updates one progress notice instead of stacking a row per tick", () => {
+    let items = appendStreamRow([], { type: "notice", level: "info", message: "Модель пишет… 0:30", progress: true });
+    items = appendStreamRow(items, { type: "notice", level: "info", message: "Модель пишет… 1:30", progress: true });
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ kind: "notice", message: "Модель пишет… 1:30", progress: true });
+    items = appendStreamRow(items, { type: "notice", level: "warn", message: "Slow" });
+    items = appendStreamRow(items, { type: "notice", level: "info", message: "Модель пишет… 0:30", progress: true });
+    expect(items.map((i) => (i.kind === "notice" ? i.message : i.kind))).toEqual([
+      "Модель пишет… 1:30",
+      "Slow",
+      "Модель пишет… 0:30",
+    ]);
+  });
+
   it("appends terminal output", () => {
     const items = appendStreamRow([], {
       type: "terminal_output",

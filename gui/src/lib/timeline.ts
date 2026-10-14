@@ -58,7 +58,7 @@ export type TimelineItem =
       rememberSupported?: boolean;
       rememberPattern?: string | null;
     }
-  | { id: string; kind: "notice"; level: string; message: string }
+  | { id: string; kind: "notice"; level: string; message: string; progress?: boolean }
   | { id: string; kind: "terminal"; sessionId: string; chunk: string }
   | {
       id: string;
@@ -508,16 +508,22 @@ export function appendStreamRow(
         },
       ];
     }
-    case "notice":
-      return [
-        ...items,
-        {
-          id: `notice-${items.length}`,
-          kind: "notice",
-          level: String(row.level ?? "info"),
-          message: String(row.message ?? ""),
-        },
-      ];
+    case "notice": {
+      const notice: TimelineItem = {
+        id: `notice-${items.length}`,
+        kind: "notice",
+        level: String(row.level ?? "info"),
+        message: String(row.message ?? ""),
+        ...(row.progress ? { progress: true } : {}),
+      };
+      // Progress ticks during a long silent tool call («Модель пишет… 2:30»)
+      // update one row instead of stacking a new row every minute.
+      const last = items[items.length - 1];
+      if (row.progress && last?.kind === "notice" && last.progress) {
+        return [...items.slice(0, -1), { ...notice, id: last.id }];
+      }
+      return [...items, notice];
+    }
     case "terminal_output":
       return [
         ...items,
