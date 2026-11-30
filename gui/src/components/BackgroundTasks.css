@@ -21,10 +21,6 @@
   background: color-mix(in srgb, var(--warn) 6%, transparent);
 }
 .bg-banner-text {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
   font-size: 13px;
 }
 
@@ -84,10 +80,6 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 8px 10px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
-  background: var(--surface);
 }
 .bg-row.disabled .bg-title,
 .bg-row.disabled .bg-cell {
@@ -107,12 +99,6 @@
 .bg-row-main.bg-proc {
   grid-template-columns: minmax(0, 3fr) 132px minmax(0, 1.2fr) minmax(0, 1fr);
 }
-.bg-cell {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
 .bg-label {
   color: var(--text-dim);
   font-size: 10.5px;
@@ -128,12 +114,9 @@
   overflow-wrap: anywhere;
 }
 .bg-command {
-  overflow: hidden;
   color: var(--text-dim);
   font-family: var(--mono);
   font-size: 11.5px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .bg-command.strong {
   color: var(--text);

@@ -15,9 +15,6 @@
 
 .reasoning-picker-value {
   max-width: 12ch;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   color: var(--text);
 }
 

@@ -22,11 +22,7 @@
   --tone: var(--text-dim);
 }
 .stop-banner-text {
-  display: flex;
   flex: 1 1 280px;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
 }
 .stop-banner-title {
   color: var(--tone);
@@ -95,12 +91,9 @@
 }
 .transcript-edit-button {
   padding: 0;
-  border: 0;
-  background: transparent;
   color: var(--text-dim);
   font: inherit;
   font-size: 11.5px;
-  cursor: pointer;
 }
 .transcript-edit-button:hover,
 .transcript-edit-button:focus-visible {
@@ -120,10 +113,6 @@
 .transcript-editor textarea {
   width: 100%;
   min-width: 260px;
-  padding: 6px 8px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--bg);
   color: var(--text);
   font: inherit;
   font-size: 13px;

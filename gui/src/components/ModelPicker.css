@@ -37,13 +37,6 @@
   font-size: 12px;
 }
 
-.model-picker-runtime-row > span {
-  flex: 1;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .model-picker-runtime-row small {
   color: var(--text-dim);
   white-space: nowrap;

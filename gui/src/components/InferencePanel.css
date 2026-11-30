@@ -28,7 +28,7 @@
 .inference-form { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 7px; }
 .inference-form input { width: 92px; min-width: 0; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 5px; padding: 5px; font: inherit; }
 .inference-loaded { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; padding: 4px 0; }
-.inference-loaded p { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.inference-loaded p { margin: 0; }
 .inference-loaded small { color: var(--text-muted); }
 .memory-weights dt { color: #5cb6a8; }
 .memory-kv_cache dt { color: #e1a25a; }

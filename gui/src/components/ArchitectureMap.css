@@ -90,5 +90,4 @@
 .capture-control button[aria-pressed="true"] { color: var(--accent); }
 
 .arch-jump { display: inline-flex; gap: 3px; }
-.arch-jump input { width: 6em; color: var(--text); background: var(--surface); padding: 3px 4px;
-  font: inherit; border: 1px solid var(--border); border-radius: 4px; }
+.arch-jump input { width: 6em; padding: 3px 4px; font: inherit; border-radius: 4px; }

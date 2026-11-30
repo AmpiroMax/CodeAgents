@@ -62,12 +62,6 @@
   color: var(--text-muted);
 }
 
-.dock-grip-title {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
 .dock-move {
   position: relative;
   flex: none;
@@ -108,14 +102,11 @@
   align-items: center;
   width: 100%;
   padding: 6px 8px;
-  border: 0;
   border-radius: 4px;
-  background: transparent;
   color: var(--text);
   font: inherit;
   font-size: 12px;
   text-align: start;
-  cursor: pointer;
 }
 
 .dock-move-options button:hover,
@@ -272,9 +263,6 @@
 
 .dock-compact-picker select,
 .dock-move-options select {
-  background: var(--surface);
-  color: var(--text);
-  border: 1px solid var(--border);
   border-radius: 4px;
   font: inherit;
 }
