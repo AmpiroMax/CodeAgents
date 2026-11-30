@@ -144,6 +144,24 @@ def _http_post_text(
     return status, _decode_http_body(payload, headers=response_headers)
 
 
+def _post_json_body(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    timeout: int,
+    headers: dict[str, str],
+    verify_ssl_certs: bool = True,
+) -> tuple[int, str]:
+    """Send a JSON body. Some providers return plain text instead of JSON."""
+    return _http_post_text(
+        url,
+        headers={"Accept": "application/json", **headers, "Content-Type": "application/json"},
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        timeout=timeout,
+        verify_ssl_certs=verify_ssl_certs,
+    )
+
+
 def _decode_http_body(data: bytes, *, headers: Any) -> str:
     data = _decode_http_bytes(data, headers=headers)
     charset = headers.get_content_charset() if hasattr(headers, "get_content_charset") else None
@@ -332,13 +350,17 @@ def _jina_search(
     status, text = _jina_get_text_with_auth_retry(url, timeout=timeout)
     results = _parse_jina_search(text, limit=limit)
     if not results:
-        results = [{
-            "title": f"Jina Search: {query}",
-            "url": url,
-            "snippet": text[:2000],
-            "content": text,
-        }]
-    return {"query": query, "provider": "jina", "status": status, "results": results[:limit]}
+        results = [_answer_hit(f"Jina Search: {query}", text, url=url)]
+    return _search_response(query, "jina", status, results=results[:limit])
+
+
+def _jina_search_from_args(args: dict[str, Any], *, query: str, limit: int) -> dict[str, Any]:
+    return _jina_search(
+        query=query,
+        limit=limit,
+        timeout=int(args.get("timeout", 30)),
+        time_range=args.get("time_range"),
+    )
 
 
 _JINA_FIELD_RE = re.compile(r"^\[(\d+)\] (Title|URL Source|Description): ?(.*)$", re.MULTILINE)
@@ -363,6 +385,46 @@ def _parse_jina_search(text: str, *, limit: int) -> list[dict[str, Any]]:
         if len(results) >= limit:
             break
     return results
+
+
+def _search_response(
+    query: str, provider: str, status: int, *, results: list[dict[str, Any]], **metadata: Any
+) -> dict[str, Any]:
+    return {"query": query, "provider": provider, "status": status, "results": results, **metadata}
+
+
+def _dated_search_hits(
+    candidates: list[Any],
+    *,
+    limit: int,
+    snippet_field: str,
+    date_field: str,
+    engine: str | None = None,
+    fallback_date_field: str | None = None,
+) -> list[dict[str, Any]]:
+    """Project the first provider slots, counting malformed slots toward the limit."""
+    results = []
+    for item in candidates[:limit]:
+        if not isinstance(item, dict):
+            continue
+        published = item.get(date_field)
+        if not published and fallback_date_field is not None:
+            published = item.get(fallback_date_field)
+        results.append({
+            "title": item.get("title", ""),
+            "url": item.get("url", ""),
+            "snippet": item.get(snippet_field, ""),
+            "engine": engine if engine is not None else item.get("engine", ""),
+            "published": published or "",
+        })
+    return results
+
+
+def _answer_hit(title: str, content: str, *, url: str = "", engine: str | None = None) -> dict[str, Any]:
+    hit = {"title": title, "url": url, "snippet": content[:2000], "content": content}
+    if engine is not None:
+        hit["engine"] = engine
+    return hit
 
 
 # ── SearxNG / Brave / Tavily ──────────────────────────────────────────
@@ -418,24 +480,10 @@ def _searxng_search(args: dict[str, Any], *, query: str, limit: int) -> dict[str
     url = f"{base_url}/search?{urllib.parse.urlencode(params)}"
     status, text = _http_get_text(url, timeout=int(args.get("timeout", 10)))
     raw = json.loads(text)
-    results = []
-    for item in raw.get("results", [])[:limit]:
-        if not isinstance(item, dict):
-            continue
-        results.append({
-            "title": item.get("title", ""),
-            "url": item.get("url", ""),
-            "snippet": item.get("content", ""),
-            "engine": item.get("engine", ""),
-            "published": item.get("publishedDate") or "",
-        })
-    return {
-        "query": query,
-        "provider": "searxng",
-        "status": status,
-        "searxng_url": base_url,
-        "results": results,
-    }
+    results = _dated_search_hits(
+        raw.get("results", []), limit=limit, snippet_field="content", date_field="publishedDate",
+    )
+    return _search_response(query, "searxng", status, results=results, searxng_url=base_url)
 
 
 def _brave_search(args: dict[str, Any], *, query: str, limit: int) -> dict[str, Any]:
@@ -462,18 +510,11 @@ def _brave_search(args: dict[str, Any], *, query: str, limit: int) -> dict[str, 
         timeout=int(args.get("timeout", 30)),
     )
     raw = json.loads(text)
-    results = []
-    for item in raw.get("web", {}).get("results", [])[:limit]:
-        if not isinstance(item, dict):
-            continue
-        results.append({
-            "title": item.get("title", ""),
-            "url": item.get("url", ""),
-            "snippet": item.get("description", ""),
-            "engine": "brave",
-            "published": item.get("page_age") or item.get("age") or "",
-        })
-    return {"query": query, "provider": "brave", "status": status, "results": results}
+    results = _dated_search_hits(
+        raw.get("web", {}).get("results", []), limit=limit, snippet_field="description",
+        date_field="page_age", fallback_date_field="age", engine="brave",
+    )
+    return _search_response(query, "brave", status, results=results)
 
 
 _BRAVE_FRESHNESS = {"day": "pd", "week": "pw", "month": "pm", "year": "py"}
@@ -500,29 +541,18 @@ def _tavily_search(args: dict[str, Any], *, query: str, limit: int) -> dict[str,
     if args.get("time_range"):
         payload["time_range"] = args["time_range"]
         payload["include_published_date"] = True
-    status, text = _http_post_text(
+    status, text = _post_json_body(
         "https://api.tavily.com/search",
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        payload,
+        headers={"Authorization": f"Bearer {api_key}"},
         timeout=int(args.get("timeout", 30)),
     )
     raw = json.loads(text)
-    results = []
-    for item in raw.get("results", [])[:limit]:
-        if not isinstance(item, dict):
-            continue
-        results.append({
-            "title": item.get("title", ""),
-            "url": item.get("url", ""),
-            "snippet": item.get("content", ""),
-            "engine": "tavily",
-            "published": item.get("published_date") or "",
-        })
-    return {"query": query, "provider": "tavily", "status": status, "results": results}
+    results = _dated_search_hits(
+        raw.get("results", []), limit=limit, snippet_field="content",
+        date_field="published_date", engine="tavily",
+    )
+    return _search_response(query, "tavily", status, results=results)
 
 
 # ── GigaChat ──────────────────────────────────────────────────────────
@@ -564,14 +594,10 @@ def _gigachat_search(args: dict[str, Any], *, query: str, limit: int) -> dict[st
         ],
     }
     try:
-        status, text = _http_post_text(
+        status, text = _post_json_body(
             f"{base_url}/chat/completions",
-            headers={
-                "Accept": "application/json",
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {token}",
-            },
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            payload,
+            headers={"Authorization": f"Bearer {token}"},
             timeout=timeout,
             verify_ssl_certs=_gigachat_verify_ssl_certs(),
         )
@@ -583,20 +609,10 @@ def _gigachat_search(args: dict[str, Any], *, query: str, limit: int) -> dict[st
     if isinstance(choices, list) and choices:
         message = choices[0].get("message", {}) if isinstance(choices[0], dict) else {}
         content = str(message.get("content", ""))
-    return {
-        "query": query,
-        "provider": "gigachat",
-        "status": status,
-        "results": [
-            {
-                "title": f"GigaChat answer: {query}",
-                "url": "",
-                "snippet": content[:2000],
-                "content": content,
-                "engine": "gigachat",
-            }
-        ][:limit],
-    }
+    return _search_response(
+        query, "gigachat", status,
+        results=[_answer_hit(f"GigaChat answer: {query}", content, engine="gigachat")][:limit],
+    )
 
 
 def _gigachat_access_token(*, timeout: int) -> str:
@@ -709,10 +725,10 @@ def _rambler_proxy_search(args: dict[str, Any], *, query: str, limit: int) -> di
             _config_value("rambler_proxy", "body_field", "RAMBLER_PROXY_BODY_FIELD") or "query"
         )
         payload = {body_field: query, "limit": limit}
-        status, text = _http_post_text(
+        status, text = _post_json_body(
             endpoint,
-            headers={**headers, "Content-Type": "application/json"},
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            payload,
+            headers=headers,
             timeout=timeout,
             verify_ssl_certs=_rambler_proxy_verify_ssl_certs(),
         )
@@ -758,28 +774,14 @@ def _rambler_proxy_result(*, query: str, status: int, text: str, limit: int) -> 
     try:
         raw = json.loads(text)
     except json.JSONDecodeError:
-        return {
-            "query": query,
-            "provider": "rambler_proxy",
-            "status": status,
-            "results": [{
-                "title": f"Rambler proxy: {query}",
-                "url": "",
-                "snippet": text[:2000],
-                "content": text,
-                "engine": "rambler_proxy",
-            }][:limit],
-        }
-    results = _extract_search_results(raw, limit=limit, engine="rambler_proxy")
+        results = []
+    else:
+        results = _extract_search_results(raw, limit=limit, engine="rambler_proxy")
+        if not results:
+            text = json.dumps(raw, ensure_ascii=False)
     if not results:
-        results = [{
-            "title": f"Rambler proxy: {query}",
-            "url": "",
-            "snippet": json.dumps(raw, ensure_ascii=False)[:2000],
-            "content": json.dumps(raw, ensure_ascii=False),
-            "engine": "rambler_proxy",
-        }]
-    return {"query": query, "provider": "rambler_proxy", "status": status, "results": results[:limit]}
+        results = [_answer_hit(f"Rambler proxy: {query}", text, engine="rambler_proxy")]
+    return _search_response(query, "rambler_proxy", status, results=results[:limit])
 
 
 # ── Yandex Search ─────────────────────────────────────────────────────
@@ -822,14 +824,10 @@ def _yandex_search(args: dict[str, Any], *, query: str, limit: int) -> dict[str,
         "folderId": folder_id,
         "responseFormat": response_format,
     }
-    status, text = _http_post_text(
+    status, text = _post_json_body(
         str(endpoint),
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "Authorization": f"Api-Key {api_key}",
-        },
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        payload,
+        headers={"Authorization": f"Api-Key {api_key}"},
         timeout=int(args.get("timeout", 30)),
     )
     raw = json.loads(text)
@@ -842,21 +840,12 @@ def _yandex_search(args: dict[str, Any], *, query: str, limit: int) -> dict[str,
         if html_results:
             results = html_results
     if not results:
-        results = [{
-            "title": f"Yandex Search: {query}",
-            "url": "",
-            "snippet": content[:2000] if content else json.dumps(raw, ensure_ascii=False)[:2000],
-            "content": content or json.dumps(raw, ensure_ascii=False),
-            "engine": "yandex",
-        }]
-    return {
-        "query": query,
-        "provider": "yandex",
-        "status": status,
-        "results": results[:limit],
-        "content": content[:12000],
-        "cleaned": cleaned["is_html"],
-    }
+        fallback = content or json.dumps(raw, ensure_ascii=False)
+        results = [_answer_hit(f"Yandex Search: {query}", fallback, engine="yandex")]
+    return _search_response(
+        query, "yandex", status, results=results[:limit],
+        content=content[:12000], cleaned=cleaned["is_html"],
+    )
 
 
 def _decode_yandex_raw_data(raw: dict[str, Any]) -> str:
@@ -894,14 +883,10 @@ def _ollama_search(args: dict[str, Any], *, query: str, limit: int) -> dict[str,
         or "https://ollama.com/api/web_search"
     )
     payload = {"query": query, "max_results": max(1, min(limit, 10))}
-    status, text = _http_post_text(
+    status, text = _post_json_body(
         str(endpoint),
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        payload,
+        headers={"Authorization": f"Bearer {api_key}"},
         timeout=int(args.get("timeout", 30)),
     )
     raw = json.loads(text)
@@ -918,14 +903,10 @@ def _ollama_search(args: dict[str, Any], *, query: str, limit: int) -> dict[str,
                 "engine": "ollama",
             }
         )
-    return {
-        "query": query,
-        "provider": "ollama",
-        "status": status,
-        "results": results,
-        "content": "\n\n".join(r.get("snippet", "") for r in results)[:12000],
-        "cleaned": False,
-    }
+    return _search_response(
+        query, "ollama", status, results=results,
+        content="\n\n".join(r.get("snippet", "") for r in results)[:12000], cleaned=False,
+    )
 
 
 def _ollama_fetch_raw(url: str, *, timeout: int) -> tuple[int, str]:
@@ -936,14 +917,10 @@ def _ollama_fetch_raw(url: str, *, timeout: int) -> tuple[int, str]:
         _config_value("ollama_search", "fetch_url", "OLLAMA_FETCH_URL")
         or "https://ollama.com/api/web_fetch"
     )
-    status, text = _http_post_text(
+    status, text = _post_json_body(
         endpoint,
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        data=json.dumps({"url": url}, ensure_ascii=False).encode("utf-8"),
+        {"url": url},
+        headers={"Authorization": f"Bearer {api_key}"},
         timeout=timeout,
     )
     raw = json.loads(text)
@@ -1683,12 +1660,25 @@ def _pdf_fetch_view(
     return out
 
 
-def web_fetch(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    extra = args.get("additional_urls", [])
-    if not isinstance(extra, list) or len(extra) > 7 or not all(
-        isinstance(url, str) and url.strip() for url in extra
+def _batch_inputs(args: dict[str, Any], key: str, label: str) -> list[str]:
+    items = args.get(key, [])
+    if not isinstance(items, list) or len(items) > 7 or not all(
+        isinstance(item, str) and item.strip() for item in items
     ):
-        raise ValueError("additional_urls must contain up to 7 non-empty URLs")
+        raise ValueError(f"{key} must contain up to 7 non-empty {label}")
+    return items
+
+
+def _run_ordered_batch(
+    items: list[str], run_one: Callable[[int, str], dict[str, Any]]
+) -> list[dict[str, Any]]:
+    with ThreadPoolExecutor(max_workers=min(4, len(items))) as pool:
+        pending = [pool.submit(copy_context().run, run_one, i, item) for i, item in enumerate(items)]
+        return [future.result() for future in pending]
+
+
+def web_fetch(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
+    extra = _batch_inputs(args, "additional_urls", "URLs")
     if not extra:
         return _fetch_one(workspace, args)
 
@@ -1713,9 +1703,7 @@ def web_fetch(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         page.pop("links", None)
         return page
 
-    with ThreadPoolExecutor(max_workers=min(4, len(urls))) as pool:
-        pending = [pool.submit(copy_context().run, fetch, i, url) for i, url in enumerate(urls)]
-        return {"pages": [future.result() for future in pending]}
+    return {"pages": _run_ordered_batch(urls, fetch)}
 
 
 def _fetch_one(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
@@ -1877,7 +1865,7 @@ def _duckduckgo_search(query: str, *, limit: int, timeout: int) -> dict[str, Any
             snippet = row.select_one(".result-snippet")
             if snippet is not None:
                 current["snippet"] = snippet.get_text(" ", strip=True)
-    return {"query": query, "provider": "duckduckgo", "status": status, "results": results}
+    return _search_response(query, "duckduckgo", status, results=results)
 
 
 def _auto_search_providers(time_range: str | None) -> list[str]:
@@ -1934,25 +1922,19 @@ def search(
 
 
 def web_search(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    extra = args.get("additional_queries", [])
-    if not isinstance(extra, list) or len(extra) > 7 or not all(
-        isinstance(query, str) and query.strip() for query in extra
-    ):
-        raise ValueError("additional_queries must contain up to 7 non-empty strings")
+    extra = _batch_inputs(args, "additional_queries", "strings")
     if not extra:
         return _run_search(workspace, args)
     queries = list(dict.fromkeys(q.strip() for q in [require_str(args, "query"), *extra]))
     limit = args.get("limit", 3)
 
-    def run(query: str) -> dict[str, Any]:
+    def run(_index: int, query: str) -> dict[str, Any]:
         try:
             return _run_search(workspace, {**args, "query": query, "limit": limit})
         except Exception as exc:
             return {"query": query, "error": str(exc), "results": []}
 
-    with ThreadPoolExecutor(max_workers=min(4, len(queries))) as pool:
-        futures = [pool.submit(copy_context().run, run, query) for query in queries]
-        return {"searches": [future.result() for future in futures]}
+    return {"searches": _run_ordered_batch(queries, run)}
 
 
 def _run_search(workspace: Workspace | None, args: dict[str, Any]) -> dict[str, Any]:
@@ -1995,6 +1977,7 @@ def _run_search(workspace: Workspace | None, args: dict[str, Any]) -> dict[str, 
     providers = _auto_search_providers(time_range) if provider == "auto" else [provider]
 
     backends = {
+        "jina": _jina_search_from_args,
         "searxng": _searxng_search,
         "tavily": _tavily_search,
         "brave": _brave_search,
@@ -2016,17 +1999,6 @@ def _run_search(workspace: Workspace | None, args: dict[str, Any]) -> dict[str, 
         try:
             if candidate == "duckduckgo":
                 result = _duckduckgo_search(query, limit=limit, timeout=int(args.get("timeout", 30)))
-            elif candidate == "jina":
-                result = _call_with_retries(
-                    lambda: _jina_search(
-                        query=query,
-                        limit=limit,
-                        timeout=int(args.get("timeout", 30)),
-                        time_range=time_range,
-                    ),
-                    attempts=retry_attempts,
-                    delay_seconds=retry_delay_seconds,
-                )
             else:
                 backend = backends.get(candidate)
                 if backend is None:
