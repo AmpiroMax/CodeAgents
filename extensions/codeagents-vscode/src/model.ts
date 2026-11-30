@@ -358,12 +358,8 @@ export class SessionsModel implements vscode.Disposable {
             }
             case "chat_updated": {
                 const ref = this.findChat(ev.chat_id);
-                if (ref && ev.title !== null && ref.chat.title !== ev.title) {
-                    ref.chat.title = ev.title;
-                    this._onDidChange.fire();
-                }
                 if (ev.title !== null) {
-                    this._onDidChangeTitle.fire({ chatId: ev.chat_id, title: ev.title });
+                    this.updateTitle(ev.chat_id, ev.title, ref, false);
                 }
                 if (!ref) {
                     if (this.groupForProject(ev.project_id)) {
@@ -408,8 +404,11 @@ export class SessionsModel implements vscode.Disposable {
     }
 
     setTitle(chatId: string, title: string): void {
-        const ref = this.findChat(chatId);
-        if (ref) {
+        this.updateTitle(chatId, title, this.findChat(chatId), true);
+    }
+
+    private updateTitle(chatId: string, title: string, ref: ChatRef | undefined, alwaysNotifyTree: boolean): void {
+        if (ref && (alwaysNotifyTree || ref.chat.title !== title)) {
             ref.chat.title = title;
             this._onDidChange.fire();
         }

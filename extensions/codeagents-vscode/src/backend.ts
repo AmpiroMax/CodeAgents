@@ -5,7 +5,7 @@
  * (so it outlives this window and keeps serving other windows); the file is
  * tailed into the "CodeAgents Backend" output channel.
  */
-import { execFileSync, spawn } from "child_process";
+import { execFileSync, spawn, type SpawnOptions } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -135,7 +135,7 @@ export class BackendMonitor implements vscode.Disposable {
             return;
         }
         const ms = this.up ? 30_000 : Date.now() - this.downSince < 60_000 ? 5_000 : 15_000;
-        this.timer = setTimeout(() => void this.check().finally(() => this.schedule()), ms);
+        this.timer = setTimeout(() => this.start(), ms);
     }
 
     private set(up: boolean, error: string | undefined): void {
@@ -375,10 +375,12 @@ export class BackendManager implements vscode.Disposable {
         let exited: { code: number | null; signal: NodeJS.Signals | null } | undefined;
         let spawnError: Error | undefined;
         try {
-            const child =
-                spec.kind === "shell"
-                    ? spawn(spec.command, { cwd: workspaceFolder, env, shell: true, detached: true, stdio: ["ignore", fd, fd] })
-                    : spawn(spec.file, spec.args, { cwd: workspaceFolder, env, detached: true, stdio: ["ignore", fd, fd] });
+            const options: SpawnOptions = {
+                cwd: workspaceFolder, env, detached: true, stdio: ["ignore", fd, fd],
+            };
+            const child = spec.kind === "shell"
+                ? spawn(spec.command, { ...options, shell: true })
+                : spawn(spec.file, spec.args, options);
             child.on("error", (err) => (spawnError = err));
             child.on("exit", (code, signal) => (exited = { code, signal }));
             child.unref();

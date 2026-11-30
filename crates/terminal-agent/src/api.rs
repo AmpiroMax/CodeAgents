@@ -164,25 +164,22 @@ impl<'de> serde::Deserialize<'de> for ContentBlock {
     where
         D: serde::Deserializer<'de>,
     {
-        let raw: Value = Value::deserialize(deserializer)?;
-        let content_type = raw
-            .get("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("text")
-            .to_string();
-        let text = raw
-            .get("text")
-            .or_else(|| raw.get("thinking"))
-            .or_else(|| raw.get("function"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| {
-                if let Some(fc) = raw.get("function_call") {
-                    serde_json::to_string(fc).unwrap_or_default()
-                } else {
-                    String::new()
-                }
-            });
+        let mut raw = Value::deserialize(deserializer)?;
+        let content_type = match raw.get_mut("type").map(Value::take) {
+            Some(Value::String(kind)) => kind,
+            _ => "text".into(),
+        };
+        // A present field takes precedence even when it isn't a string.
+        let text_field = ["text", "thinking", "function"]
+            .into_iter()
+            .find_map(|key| raw.get_mut(key).map(Value::take));
+        let text = match text_field {
+            Some(Value::String(text)) => text,
+            _ => raw
+                .get("function_call")
+                .and_then(|call| serde_json::to_string(call).ok())
+                .unwrap_or_default(),
+        };
         Ok(ContentBlock { content_type, text })
     }
 }
@@ -446,8 +443,9 @@ impl<R: std::io::Read> Iterator for NdjsonStream<R> {
     type Item = SeqEvent;
 
     fn next(&mut self) -> Option<SeqEvent> {
+        let mut line = String::new();
         loop {
-            let mut line = String::new();
+            line.clear();
             match self.reader.read_line(&mut line) {
                 Ok(0) | Err(_) => return None,
                 Ok(_) => {}
@@ -591,30 +589,23 @@ impl ApiClient {
     /// Create a chat for `workspace`: a project chat on v2 servers, or the
     /// legacy `POST /chats` on older ones.
     pub fn new_chat(&self, title: &str, workspace: &str) -> Result<NewChat> {
-        match self.create_project(workspace) {
+        let (id, server_title, v2) = match self.create_project(workspace) {
             Ok(project) => {
                 let chat = self.create_project_chat(&project.id, title)?;
-                let title = if chat.title.is_empty() {
-                    title.to_string()
-                } else {
-                    chat.title
-                };
-                Ok(NewChat {
-                    id: chat.id,
-                    title,
-                    v2: true,
-                })
+                (chat.id, chat.title, true)
             }
             Err(err) if is_missing_route(&err) => {
                 let chat = self.create_chat(title, workspace)?.chat;
-                Ok(NewChat {
-                    id: chat.id.unwrap_or_default(),
-                    title: title.to_string(),
-                    v2: false,
-                })
+                (chat.id.unwrap_or_default(), String::new(), false)
             }
-            Err(err) => Err(err),
-        }
+            Err(err) => return Err(err),
+        };
+        let title = if server_title.is_empty() {
+            title.to_owned()
+        } else {
+            server_title
+        };
+        Ok(NewChat { id, title, v2 })
     }
 
     /// `POST /chats/{id}/messages` — the server appends the user message and
@@ -643,13 +634,12 @@ impl ApiClient {
 
     /// `POST /chats/{id}/cancel` — true if an active run was asked to stop.
     pub fn cancel_chat(&self, chat_id: &str) -> Result<bool> {
-        let value: Value =
-            decode_response(self.request(&format!("/chats/{chat_id}/cancel"), |url| {
-                self.client
-                    .post(url)
-                    .json(&json!({}))
-                    .timeout(Duration::from_secs(5))
-            })?)?;
+        let value: Value = self.request_json(&format!("/chats/{chat_id}/cancel"), |url| {
+            self.client
+                .post(url)
+                .json(&json!({}))
+                .timeout(Duration::from_secs(5))
+        })?;
         Ok(value
             .get("cancelled")
             .and_then(Value::as_bool)
@@ -664,19 +654,24 @@ impl ApiClient {
         self.post("/index", &json!({ "path": path }))
     }
 
-    fn get<T>(&self, path: &str) -> Result<T>
-    where
-        T: for<'de> Deserialize<'de>,
-    {
-        decode_response(self.request(path, |url| self.client.get(url))?)
+    fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.request_json(path, |url| self.client.get(url))
     }
 
-    fn post<T, B>(&self, path: &str, body: &B) -> Result<T>
-    where
-        T: for<'de> Deserialize<'de>,
-        B: Serialize + ?Sized,
-    {
-        decode_response(self.request(path, |url| self.client.post(url).json(body))?)
+    fn post<T: serde::de::DeserializeOwned>(&self, path: &str, body: &impl Serialize) -> Result<T> {
+        self.request_json(path, |url| self.client.post(url).json(body))
+    }
+
+    fn request_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        build: impl FnOnce(&str) -> RequestBuilder,
+    ) -> Result<T> {
+        let body = self
+            .request(path, build)?
+            .text()
+            .context("failed to read response body")?;
+        serde_json::from_str(&body).context("failed to decode response")
     }
 
     fn request(&self, path: &str, build: impl FnOnce(&str) -> RequestBuilder) -> Result<Response> {
@@ -694,14 +689,6 @@ impl ApiClient {
         }
         .into())
     }
-}
-
-fn decode_response<T>(response: reqwest::blocking::Response) -> Result<T>
-where
-    T: for<'de> Deserialize<'de>,
-{
-    let body = response.text().context("failed to read response body")?;
-    serde_json::from_str(&body).context("failed to decode response")
 }
 
 #[cfg(test)]

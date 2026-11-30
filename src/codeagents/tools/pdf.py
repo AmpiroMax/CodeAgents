@@ -45,7 +45,7 @@ import time
 import xml.etree.ElementTree as ET
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 from urllib.parse import urlparse
 
 from codeagents.core.permissions import Permission
@@ -279,12 +279,16 @@ class _CachedPages:
     def extract(self, number: int) -> str:
         raise NotImplementedError
 
+    @staticmethod
+    def _extract_page(number: int, extract: Callable[[int], str]) -> str:
+        try:
+            return extract(number)
+        except Exception as exc:
+            return f"[error extracting page {number}: {exc}]"
+
     def page(self, number: int) -> str:
         if number not in self._pages:
-            try:
-                self._pages[number] = self.extract(number)
-            except Exception as exc:
-                self._pages[number] = f"[error extracting page {number}: {exc}]"
+            self._pages[number] = self._extract_page(number, self.extract)
             self._dirty = True
         return self._pages[number]
 
@@ -355,11 +359,11 @@ class _MarkdownPageSource(_CachedPages):
 
     def plain(self, number: int) -> str:
         if number not in self._plain:
-            try:
-                self._plain[number] = _tidy(self.doc[number - 1].get_text() or "")
-            except Exception as exc:
-                self._plain[number] = f"[error extracting page {number}: {exc}]"
+            self._plain[number] = self._extract_page(number, self._extract_plain)
         return self._plain[number]
+
+    def _extract_plain(self, number: int) -> str:
+        return _tidy(self.doc[number - 1].get_text() or "")
 
     def extract(self, number: int) -> str:
         import pymupdf4llm

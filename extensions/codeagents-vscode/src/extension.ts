@@ -103,12 +103,16 @@ export function activate(context: vscode.ExtensionContext): void {
     });
     context.subscriptions.push({ dispose: () => stream.stop() });
 
+    const connectSessions = (): void => {
+        void model.refreshAll();
+        stream.kick();
+    };
+
     let wasDown = false;
     context.subscriptions.push(
         monitor.onDidChange((up) => {
             if (up) {
-                void model.refreshAll();
-                stream.kick();
+                connectSessions();
                 if (wasDown) {
                     panels.reloadAll(true); // panels that showed a connection error
                 }
@@ -154,10 +158,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 model.reset();
                 void panels.rerenderAll();
                 void monitor.check().then((up) => {
-                    if (up) {
-                        void model.refreshAll();
-                        stream.kick();
-                    }
+                    if (up) connectSessions();
                 });
             }
         }),

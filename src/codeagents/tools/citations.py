@@ -677,12 +677,13 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
         if not claim.authors_labelled:
             out.cards_without_authors.setdefault(ref, hline + 1)
 
-    # Table rows and bibliography lines.
+    # Table and bibliography claims, plus numeric evidence units.
     for i, line in enumerate(lines):
         line_refs = refs_by_line[i]
-        if i in tables and len(line_refs) == 1:
-            (tcol, acol, ycol), _ = tables[i]
-            cells = _cells(line)
+        table = tables.get(i)
+        cells = None
+        if table and len(line_refs) == 1:
+            (tcol, acol, ycol), _ = table
 
             def cell(col: int | None) -> str | None:
                 if col is None or col >= len(cells):
@@ -690,6 +691,7 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
                 return clean_field(cells[col]) or None
 
             if tcol is not None or acol is not None:
+                cells = _cells(line)
                 year_text = cell(ycol)
                 out.claims.append(
                     Claim(
@@ -702,7 +704,7 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
                         authors_labelled=acol is not None,
                     )
                 )
-        elif i not in tables and i not in table_meta_rows and len(line_refs) == 1 and (
+        elif not table and i not in table_meta_rows and len(line_refs) == 1 and (
             in_refs[i] or _BIB_LINE_RE.match(line)
         ) and not _HEADING_RE.match(line):
             title, authors, year = parse_reference_line(_blank(line, occs[i]))
@@ -712,23 +714,18 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
                           authors=authors, year=year, authors_labelled=authors is not None)
                 )
 
-    # Number units: lines with a citation (or inside a paper card).
-    for i, line in enumerate(lines):
         if in_refs[i] or i in table_meta_rows or _HEADING_RE.match(line):
             continue
         fm = fields[i]
         if fm and fm.group(1).lower() in (_AUTHOR_LABELS | _YEAR_LABELS | _LINK_LABELS):
             continue
-        refs = refs_by_line[i]
-        if i in tables:
-            _, header_refs = tables[i]
-            if any(header_refs):
-                # Comparison table with one source per column.
-                for col, value in enumerate(_cells(line)):
-                    col_refs = header_refs[col] if col < len(header_refs) else []
-                    if col_refs:
-                        out.units.append(_Unit(i + 1, value, col_refs.copy()))
-                continue
+        if table and any(table[1]):
+            # Comparison table with one source per column.
+            for value, col_refs in zip(cells if cells is not None else _cells(line), table[1]):
+                if col_refs:
+                    out.units.append(_Unit(i + 1, value, col_refs.copy()))
+            continue
+        refs = line_refs
         if not refs:
             sec = section_of[i]
             if sec is not None and sec in card_of_section:
@@ -1235,7 +1232,7 @@ def verify_report(
                 "lines": parsed.lines_of.get(ref, [])[:5],
                 **({"title": meta.get("title")} if meta.get("title") else {}),
                 **(
-                    {"opened": ref in opened_set or bool(source_identities(sources.get(ref) or {}) & opened_set)}
+                    {"opened": ref in opened_set or bool(identities.get(ref, set()) & opened_set)}
                     if opened_set is not None
                     else {}
                 ),
@@ -1289,12 +1286,10 @@ def format_reference(key: str, source: Mapping[str, Any]) -> str:
 
 def cited_keys(text: str) -> list[str]:
     """``S#`` keys cited in ``text``, in first-seen order."""
-    keys: list[str] = []
-    for m in _KEY_RE.finditer(text or ""):
-        for key in _expand_keys(m.group(1)):
-            if key not in keys:
-                keys.append(key)
-    return keys
+    return list(dict.fromkeys(
+        key for m in _KEY_RE.finditer(text or "") for key in _expand_keys(m.group(1))
+    ))
+
 
 
 _REFS_SECTION_RE = re.compile(

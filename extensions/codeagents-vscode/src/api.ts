@@ -71,6 +71,15 @@ function isObject(v: unknown): v is Record<string, unknown> {
     return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+function parseEnvelope<T>(
+    body: unknown, key: string, normalize: (value: unknown) => T | undefined, endpoint: string
+): T {
+    const wrapped = isObject(body) ? body[key] : undefined;
+    const value = normalize(isObject(wrapped) ? wrapped : body);
+    if (!value) throw new ApiError(`Unexpected response from ${endpoint}`, 200, body);
+    return value;
+}
+
 function str(v: unknown, fallback = ""): string {
     return typeof v === "string" ? v : fallback;
 }
@@ -152,39 +161,30 @@ export function normalizeChatRecord(raw: unknown): ChatRecord | undefined {
 }
 
 export function parseSessionEvent(raw: unknown): SessionStreamEvent | undefined {
-    if (!isObject(raw) || typeof raw.type !== "string") {
-        return undefined;
-    }
-    switch (raw.type) {
-        case "ping":
-            return { type: "ping" };
+    if (!isObject(raw)) return undefined;
+    const { type } = raw;
+    if (type === "ping") return { type };
+    const { chat_id } = raw;
+    if (typeof chat_id !== "string") return undefined;
+    switch (type) {
         case "session_status":
-            if (typeof raw.chat_id !== "string") {
-                return undefined;
-            }
             return {
-                type: "session_status",
-                chat_id: raw.chat_id,
+                type,
+                chat_id,
                 project_id: optStr(raw.project_id),
                 status: normalizeStatus(raw.status),
             };
         case "inbox":
-            if (typeof raw.chat_id !== "string") {
-                return undefined;
-            }
             return {
-                type: "inbox",
-                chat_id: raw.chat_id,
+                type,
+                chat_id,
                 from_chat_id: optStr(raw.from_chat_id),
                 preview: str(raw.preview),
             };
         case "chat_updated":
-            if (typeof raw.chat_id !== "string") {
-                return undefined;
-            }
             return {
-                type: "chat_updated",
-                chat_id: raw.chat_id,
+                type,
+                chat_id,
                 project_id: optStr(raw.project_id),
                 title: typeof raw.title === "string" ? raw.title : null,
             };
@@ -250,11 +250,7 @@ export class CodeAgentsClient {
     /** `POST /projects {root}` — idempotent per resolved root. */
     async ensureProject(root: string, name?: string): Promise<Project> {
         const body = await this.requestJson<unknown>("POST", "/projects", name ? { root, name } : { root });
-        const project = normalizeProject(isObject(body) && isObject(body.project) ? body.project : body);
-        if (!project) {
-            throw new ApiError("Unexpected response from POST /projects", 200, body);
-        }
-        return project;
+        return parseEnvelope(body, "project", normalizeProject, "POST /projects");
     }
 
     async listProjectChats(projectId: string): Promise<ChatSummary[]> {
@@ -281,20 +277,13 @@ export class CodeAgentsClient {
             payload.model = opts.model;
         }
         const body = await this.requestJson<unknown>("POST", `/projects/${enc(projectId)}/chats`, payload);
-        const chat = normalizeChatSummary(isObject(body) && isObject(body.chat) ? body.chat : body);
-        if (!chat) {
-            throw new ApiError("Unexpected response from POST /projects/{id}/chats", 200, body);
-        }
+        const chat = parseEnvelope(body, "chat", normalizeChatSummary, "POST /projects/{id}/chats");
         return chat.project_id ? chat : { ...chat, project_id: projectId };
     }
 
     async getChat(chatId: string): Promise<ChatRecord> {
         const body = await this.requestJson<unknown>("GET", `/chats/${enc(chatId)}`);
-        const chat = normalizeChatRecord(isObject(body) && isObject(body.chat) ? body.chat : body);
-        if (!chat) {
-            throw new ApiError("Unexpected response from GET /chats/{id}", 200, body);
-        }
-        return chat;
+        return parseEnvelope(body, "chat", normalizeChatRecord, "GET /chats/{id}");
     }
 
     /** Legacy endpoint (`PATCH /chats/{id}` with `{title}`), still served by v2. */

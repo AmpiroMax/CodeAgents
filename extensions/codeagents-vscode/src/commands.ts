@@ -111,12 +111,12 @@ export function registerCommands(context: vscode.ExtensionContext, s: Services):
     registerSession("codeagents.renameSession", "Rename session", (ref) => renameSession(s, ref));
     registerSession("codeagents.deleteSession", "Delete session", (ref) => deleteSession(s, ref));
     registerSession("codeagents.cancelRun", "Stop the run of which session?", (ref) => cancelRun(s, ref),
-        { filter: (chat) => chat.status === "running" || chat.status === "awaiting_approval" });
+        { filter: isRunning });
     register("codeagents.refresh", () => refresh(s));
-    register("codeagents.sendSelection", () => shareSelection(s, "send"));
-    register("codeagents.insertSelection", () => shareSelection(s, "insert"));
+    register("codeagents.sendSelection", () => runSelectionCommand(s, "send"));
+    register("codeagents.insertSelection", () => runSelectionCommand(s, "insert"));
     for (const id of SELECTION_ACTION_IDS) {
-        register(SELECTION_ACTIONS[id].command, (...args) => selectionAction(s, id, args));
+        register(SELECTION_ACTIONS[id].command, (...args) => runSelectionCommand(s, id, args));
     }
     register("codeagents.toggleCompletions", () => toggleCompletions());
     register("codeagents.askAboutFile", (arg) => askAboutFile(s, arg));
@@ -198,7 +198,6 @@ type SessionItem = vscode.QuickPickItem & { ref?: ChatRef; isNew?: boolean };
 
 interface PickSessionOptions {
     title: string;
-    placeHolder?: string;
     /** Put the last focused panel first. */
     preferLastActive?: boolean;
     /** Then the chats of the project containing this file. */
@@ -253,7 +252,7 @@ async function pickSession(s: Services, opts: PickSessionOptions): Promise<ChatR
     }
     const pick = await vscode.window.showQuickPick(items, {
         title: opts.title,
-        placeHolder: opts.placeHolder ?? "Select a session",
+        placeHolder: "Select a session",
         matchOnDescription: true,
         matchOnDetail: true,
     });
@@ -339,11 +338,10 @@ async function deliver(s: Services, ref: ChatRef, text: string, focus: boolean):
             "Add to Composer",
             "Open Session"
         );
-        if (pick === "Add to Composer" || pick === "Open Session") {
+        if (pick === "Add to Composer") {
+            await insertIntoTarget(s, ref, text);
+        } else if (pick === "Open Session") {
             await open();
-            if (pick === "Add to Composer") {
-                s.panels.insertText(ref.chat.id, text);
-            }
         }
         return;
     }
@@ -355,6 +353,11 @@ async function deliver(s: Services, ref: ChatRef, text: string, focus: boolean):
             .showInformationMessage(`CodeAgents: message sent to «${ref.chat.title}».`, "Open Session")
             .then((pick) => (pick ? open() : undefined));
     }
+}
+
+async function insertIntoTarget(s: Services, ref: ChatRef, draft: string): Promise<void> {
+    await s.panels.openInPlaceOrBeside(ref.chat);
+    s.panels.insertText(ref.chat.id, draft);
 }
 
 /** Project-relative path of a document, or its URI when it is not a file. */
@@ -396,14 +399,17 @@ function diagnosticInfo(d: vscode.Diagnostic): DiagnosticInfo {
  * The selection a selection action works on: `(uri, range)` from a code
  * action, otherwise the active editor's selection (context menu, palette).
  */
-async function actionSelection(args: unknown[]): Promise<{ doc: vscode.TextDocument; range: vscode.Range } | undefined> {
+async function actionSelection(args: unknown[]) {
     const [uri, range] = args;
     if (uri instanceof vscode.Uri && range instanceof vscode.Range && !range.isEmpty) {
-        const doc =
-            vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString()) ??
-            (await vscode.workspace.openTextDocument(uri));
+        const doc = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString())
+            ?? (await vscode.workspace.openTextDocument(uri));
         return { doc, range };
     }
+    return activeSelection();
+}
+
+function activeSelection(): { doc: vscode.TextDocument; range: vscode.Range } | undefined {
     const editor = vscode.window.activeTextEditor;
     if (!editor || editor.selection.isEmpty) {
         return undefined;
@@ -469,8 +475,12 @@ async function renameSession(s: Services, ref: ChatRef): Promise<void> {
     s.model.setTitle(ref.chat.id, title.trim());
 }
 
+function isRunning(chat: ChatSummary): boolean {
+    return chat.status === "running" || chat.status === "awaiting_approval";
+}
+
 async function deleteSession(s: Services, ref: ChatRef): Promise<void> {
-    const running = ref.chat.status === "running" || ref.chat.status === "awaiting_approval";
+    const running = isRunning(ref.chat);
     const choice = await vscode.window.showWarningMessage(
         `Delete session «${ref.chat.title}»?`,
         {
@@ -513,67 +523,47 @@ async function refresh(s: Services): Promise<void> {
     }
 }
 
-async function shareSelection(s: Services, action: "send" | "insert"): Promise<void> {
-    const editor = vscode.window.activeTextEditor;
-    if (!editor || editor.selection.isEmpty) {
+async function runSelectionCommand(
+    s: Services, id: "send" | "insert" | SelectionActionId, args: unknown[] = []
+): Promise<void> {
+    const action = id === "send" || id === "insert" ? undefined : SELECTION_ACTIONS[id];
+    const target = action ? await actionSelection(args) : activeSelection();
+    if (!target) {
         void vscode.window.showWarningMessage("CodeAgents: select some code first.");
         return;
     }
-    if (!(await ensureBackend(s))) {
-        return;
-    }
-    const { document: doc, selection } = editor;
+    if (!(await ensureBackend(s))) return;
+
+    const { doc, range } = target;
     const ref = await pickTarget(s, {
-        title: action === "send" ? "Send selection to session" : "Add selection to the composer of…",
+        title: action
+            ? `${action.title} — send to which ${MODE_LABELS[action.mode]} session?`
+            : id === "send" ? "Send selection to session" : "Add selection to the composer of…",
         preferUri: doc.uri,
         preferLastActive: true,
+        ...(action ? {
+            filter: (chat: ChatSummary) => chat.mode === action.mode,
+            newLabel: `New ${MODE_LABELS[action.mode]} session…`,
+            newMode: action.mode,
+        } : {}),
     });
-    if (!ref) {
-        return;
-    }
-    if (action === "send") {
+    if (!ref) return;
+
+    const selection = () => selectedCode(doc, range, ref.group.project.root);
+    if (id === "send") {
         const note = await vscode.window.showInputBox({
             title: `Send to «${ref.chat.title}»`,
             prompt: "Add a question or instruction (optional) — Enter sends, Esc cancels",
             placeHolder: "e.g. Why does this fail on empty input?",
         });
-        if (note === undefined) {
-            return;
-        }
-        await deliver(s, ref, formatSelectionMessage({ ...selectedCode(doc, selection, ref.group.project.root), note }), true);
+        if (note !== undefined) await deliver(s, ref, formatSelectionMessage({ ...selection(), note }), true);
         return;
     }
-    const text = formatSelectionMessage(selectedCode(doc, selection, ref.group.project.root));
-    await s.panels.openInPlaceOrBeside(ref.chat);
-    s.panels.insertText(ref.chat.id, text + "\n\n");
-}
+    if (id === "insert") {
+        await insertIntoTarget(s, ref, formatSelectionMessage(selection()) + "\n\n");
+        return;
+    }
 
-/**
- * Explain (ask session) / Fix / Write tests (agent session): send the
- * selection with an instruction; Fix adds the diagnostics in the selection.
- */
-async function selectionAction(s: Services, id: SelectionActionId, args: unknown[]): Promise<void> {
-    const target = await actionSelection(args);
-    if (!target) {
-        void vscode.window.showWarningMessage("CodeAgents: select some code first.");
-        return;
-    }
-    if (!(await ensureBackend(s))) {
-        return;
-    }
-    const action = SELECTION_ACTIONS[id];
-    const { doc, range } = target;
-    const ref = await pickTarget(s, {
-        title: `${action.title} — send to which ${MODE_LABELS[action.mode]} session?`,
-        preferUri: doc.uri,
-        preferLastActive: true,
-        filter: (c) => c.mode === action.mode,
-        newLabel: `New ${MODE_LABELS[action.mode]} session…`,
-        newMode: action.mode,
-    });
-    if (!ref) {
-        return;
-    }
     const diagnostics =
         id === "fix"
             ? problemsInSpan(vscode.languages.getDiagnostics(doc.uri).map(diagnosticInfo), {
@@ -585,7 +575,7 @@ async function selectionAction(s: Services, id: SelectionActionId, args: unknown
             : undefined;
     const text = formatSelectionActionPrompt({
         action: id,
-        ...selectedCode(doc, range, ref.group.project.root),
+        ...selection(),
         ...(diagnostics ? { diagnostics } : {}),
         unsaved: doc.isDirty && doc.uri.scheme === "file",
     });
@@ -689,7 +679,7 @@ async function forwardMessage(s: Services, arg: unknown): Promise<void> {
 }
 
 async function showStatusMenu(s: Services): Promise<void> {
-    type Action = vscode.QuickPickItem & { run?: () => unknown };
+    type Action = vscode.QuickPickItem & { command?: string; args?: unknown[] };
     const up = s.monitor.up || (await s.monitor.check());
     const items: Action[] = [];
     const sep = (label: string): Action => ({ label, kind: vscode.QuickPickItemKind.Separator });
@@ -697,33 +687,34 @@ async function showStatusMenu(s: Services): Promise<void> {
         const counts = s.model.counts();
         items.push(
             sep(`Backend running · ${counts.running} running · ${counts.awaiting} awaiting approval`),
-            { label: "$(add) New Session…", run: () => vscode.commands.executeCommand("codeagents.newSession") },
-            { label: "$(comment-discussion) Open Session…", run: () => vscode.commands.executeCommand("codeagents.openSession") },
-            { label: "$(mail) Send Message to Session…", run: () => vscode.commands.executeCommand("codeagents.forwardMessage") },
-            { label: "$(refresh) Refresh Sessions", run: () => vscode.commands.executeCommand("codeagents.refresh") },
-            { label: "$(link-external) Open CodeAgents in Browser", run: () => vscode.commands.executeCommand("codeagents.openInApp") }
+            { label: "$(add) New Session…", command: "codeagents.newSession" },
+            { label: "$(comment-discussion) Open Session…", command: "codeagents.openSession" },
+            { label: "$(mail) Send Message to Session…", command: "codeagents.forwardMessage" },
+            { label: "$(refresh) Refresh Sessions", command: "codeagents.refresh" },
+            { label: "$(link-external) Open CodeAgents in Browser", command: "codeagents.openInApp" }
         );
     } else {
         items.push(
             sep(`Backend not reachable at ${serverBase(s)}`),
-            { label: "$(play) Start Backend", run: () => vscode.commands.executeCommand("codeagents.startBackend") },
-            { label: "$(refresh) Retry Connection", run: () => vscode.commands.executeCommand("codeagents.refresh") }
+            { label: "$(play) Start Backend", command: "codeagents.startBackend" },
+            { label: "$(refresh) Retry Connection", command: "codeagents.refresh" }
         );
     }
     items.push(sep("Backend"));
     if (s.backend.ownedPid() !== undefined) {
-        items.push({ label: "$(debug-stop) Stop Backend", run: () => vscode.commands.executeCommand("codeagents.stopBackend") });
+        items.push({ label: "$(debug-stop) Stop Backend", command: "codeagents.stopBackend" });
     }
     items.push(
-        { label: "$(output) Show Backend Log", run: () => vscode.commands.executeCommand("codeagents.showBackendLog") },
-        { label: "$(gear) Configure Backend…", run: () => vscode.commands.executeCommand("codeagents.configureBackend") },
+        { label: "$(output) Show Backend Log", command: "codeagents.showBackendLog" },
+        { label: "$(gear) Configure Backend…", command: "codeagents.configureBackend" },
         {
             label: "$(settings-gear) Open Settings",
-            run: () => vscode.commands.executeCommand("workbench.action.openSettings", "codeagents"),
+            command: "workbench.action.openSettings",
+            args: ["codeagents"],
         }
     );
     const pick = await vscode.window.showQuickPick(items, { title: "CodeAgents" });
-    await pick?.run?.();
+    if (pick?.command) await vscode.commands.executeCommand(pick.command, ...(pick.args ?? []));
 }
 
 // ── GUI → editor ────────────────────────────────────────────────────────

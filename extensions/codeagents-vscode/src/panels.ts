@@ -57,11 +57,9 @@ class SessionPanel {
         }
     }
 
-    flush(): void {
-        const queued = this.outbox.splice(0);
-        for (const m of queued) {
-            void this.panel.webview.postMessage(m);
-        }
+    ready(): void {
+        this.webviewReady = true;
+        for (const message of this.outbox.splice(0)) this.post(message);
     }
 }
 
@@ -171,9 +169,7 @@ export class SessionPanelManager implements vscode.WebviewPanelSerializer, vscod
     async rerenderAll(): Promise<void> {
         for (const p of this.panels.values()) {
             p.panel.webview.options = this.webviewOptions(this.host.serverUrl());
-            p.webviewReady = false;
-            p.guiReady = false;
-            p.panel.webview.html = await this.html(p.panel.webview, p.state);
+            await this.render(p);
         }
     }
 
@@ -195,7 +191,10 @@ export class SessionPanelManager implements vscode.WebviewPanelSerializer, vscod
         };
     }
 
-    private async html(webview: vscode.Webview, state: SessionPanelState): Promise<string> {
+    private async render(entry: SessionPanel): Promise<void> {
+        entry.webviewReady = false;
+        entry.guiReady = false;
+        const { state, panel: { webview } } = entry;
         const serverUrl = this.host.serverUrl().trim().replace(/\/+$/, "");
         // asExternalUri makes localhost reachable in remote / web setups (no-op locally).
         let base = serverUrl;
@@ -205,7 +204,7 @@ export class SessionPanelManager implements vscode.WebviewPanelSerializer, vscod
         } catch (err) {
             this.host.log.warn(`asExternalUri failed for ${serverUrl}: ${String(err)}`);
         }
-        return renderSessionHtml({
+        webview.html = renderSessionHtml({
             frameSrc: buildEmbedUrl(base, state.projectId, state.chatId),
             cspSource: webview.cspSource,
             nonce: makeNonce(),
@@ -244,7 +243,7 @@ export class SessionPanelManager implements vscode.WebviewPanelSerializer, vscod
                 }
             })
         );
-        panel.webview.html = await this.html(panel.webview, state);
+        await this.render(entry);
         this._onDidChangePanels.fire();
     }
 
@@ -255,8 +254,7 @@ export class SessionPanelManager implements vscode.WebviewPanelSerializer, vscod
         const msg = raw as { source?: unknown; type?: unknown; message?: unknown };
         if (msg.source === "webview") {
             if (msg.type === "webviewReady") {
-                entry.webviewReady = true;
-                entry.flush();
+                entry.ready();
             } else if (msg.type === "startBackend") {
                 await vscode.commands.executeCommand("codeagents.startBackend");
             }
