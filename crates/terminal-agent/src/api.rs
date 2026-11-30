@@ -1,6 +1,6 @@
 use crate::auth;
 use anyhow::{Context, Result};
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, RequestBuilder, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
@@ -288,83 +288,115 @@ pub struct InboxItem {
     pub text: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Events from both agent streams, with legacy wire values normalized at decode time.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum StreamEvent {
+    ModelInfo { model: String },
     Delta {
+        #[serde(default)]
         content: String,
     },
     Thinking {
+        #[serde(default)]
         content: String,
     },
-    ToolCall {
-        name: String,
-        arguments: String,
-    },
     ToolCallStart {
+        #[serde(deserialize_with = "legacy_tool_index")]
         index: u32,
+        #[serde(default)]
         name: String,
     },
     ToolCallDelta {
+        #[serde(deserialize_with = "legacy_tool_index")]
         index: u32,
+        #[serde(default)]
         name: String,
+        #[serde(default)]
         delta: String,
+    },
+    ToolCall {
+        name: String,
+        #[serde(default)]
+        arguments: String,
     },
     ToolResult {
         name: String,
+        #[serde(default)]
         result: String,
     },
     ToolPending {
         decision_id: String,
         name: String,
+        #[serde(default)]
         arguments: String,
+        #[serde(default)]
         remember_supported: bool,
-        /// A broader "remember" the server offers (`python3 -m pytest *`).
+        #[serde(default, deserialize_with = "nonblank_pattern")]
         remember_pattern: Option<String>,
+        #[serde(default)]
         warning: String,
     },
-    ModelInfo {
-        model: String,
-    },
     Notice {
+        #[serde(default)]
         level: String,
+        #[serde(default)]
         message: String,
     },
     Done {
+        #[serde(default)]
         model: String,
+        #[serde(default)]
         stop_reason: String,
     },
+    Error { message: String },
     TerminalOutput {
+        #[serde(default)]
         session_id: String,
+        #[serde(default)]
         chunk: String,
     },
-    Error {
-        message: String,
-    },
-    /// Token usage after an LLM turn (purely informational).
     ContextUsage {
+        #[serde(default)]
         prompt_tokens: u64,
+        #[serde(default)]
         total_tokens: u64,
+        #[serde(default)]
         context_window: u64,
     },
-    /// Deep-research progress side channel.
     ResearchProgress {
+        #[serde(default)]
         stage: String,
     },
-    /// v2: first event of every run.
     RunStart {
+        #[serde(default, deserialize_with = "optional_model")]
         model: String,
+        #[serde(default)]
         inbox: Vec<InboxItem>,
     },
-    /// v2: last event of a run; the stream closes after it.
     RunEnd {
+        #[serde(default)]
         status: String,
     },
-    /// v2: nothing running and nothing to replay; the stream closes.
     Idle,
-    /// An event type this client doesn't know (newer server).
-    Unknown {
-        kind: String,
-    },
+    #[serde(skip_deserializing)]
+    Unknown { kind: String },
+    /// Serde's fallback tag. The line parser replaces it with the original kind.
+    #[serde(other)]
+    Unrecognized,
+}
+
+// Older clients narrow the server's unsigned index to their local key width.
+fn legacy_tool_index<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    u64::deserialize(d).map(|index| index as u32)
+}
+
+fn optional_model<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Option::<String>::deserialize(d).map(Option::unwrap_or_default)
+}
+
+fn nonblank_pattern<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(d).map(|pattern| pattern.filter(|p| !p.trim().is_empty()))
 }
 
 /// One NDJSON line: the event plus its v2 `seq` (absent on legacy streams).
@@ -372,184 +404,6 @@ pub enum StreamEvent {
 pub struct SeqEvent {
     pub seq: Option<u64>,
     pub event: StreamEvent,
-}
-
-/// Wire-format NDJSON events from the Python agent (matches `stream_events.py`
-/// plus the Sessions API v2 run events).
-#[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type")]
-pub enum AgentNdjsonEvent {
-    #[serde(rename = "model_info")]
-    ModelInfo { model: String },
-    #[serde(rename = "delta")]
-    Delta {
-        #[serde(default)]
-        content: String,
-    },
-    #[serde(rename = "thinking")]
-    Thinking {
-        #[serde(default)]
-        content: String,
-    },
-    #[serde(rename = "tool_call_start")]
-    ToolCallStart {
-        index: u64,
-        #[serde(default)]
-        name: String,
-    },
-    #[serde(rename = "tool_call_delta")]
-    ToolCallDelta {
-        index: u64,
-        #[serde(default)]
-        name: String,
-        #[serde(default)]
-        delta: String,
-    },
-    #[serde(rename = "tool_call")]
-    ToolCall {
-        name: String,
-        #[serde(default)]
-        arguments: String,
-    },
-    #[serde(rename = "tool_result")]
-    ToolResult {
-        name: String,
-        #[serde(default)]
-        result: String,
-    },
-    #[serde(rename = "tool_pending")]
-    ToolPending {
-        decision_id: String,
-        name: String,
-        #[serde(default)]
-        arguments: String,
-        #[serde(default)]
-        remember_supported: bool,
-        #[serde(default)]
-        remember_pattern: Option<String>,
-        #[serde(default)]
-        warning: String,
-    },
-    #[serde(rename = "notice")]
-    Notice {
-        #[serde(default)]
-        level: String,
-        #[serde(default)]
-        message: String,
-    },
-    #[serde(rename = "done")]
-    Done {
-        #[serde(default)]
-        model: String,
-        #[serde(default)]
-        stop_reason: String,
-    },
-    #[serde(rename = "error")]
-    Error { message: String },
-    #[serde(rename = "terminal_output")]
-    TerminalOutput {
-        #[serde(default)]
-        session_id: String,
-        #[serde(default)]
-        chunk: String,
-    },
-    #[serde(rename = "context_usage")]
-    ContextUsage {
-        #[serde(default)]
-        prompt_tokens: u64,
-        #[serde(default)]
-        total_tokens: u64,
-        #[serde(default)]
-        context_window: u64,
-    },
-    #[serde(rename = "research_progress")]
-    ResearchProgress {
-        #[serde(default)]
-        stage: String,
-    },
-    #[serde(rename = "run_start")]
-    RunStart {
-        #[serde(default)]
-        model: Option<String>,
-        #[serde(default)]
-        inbox: Vec<InboxItem>,
-    },
-    #[serde(rename = "run_end")]
-    RunEnd {
-        #[serde(default)]
-        status: String,
-    },
-    #[serde(rename = "idle")]
-    Idle,
-    #[serde(other)]
-    Unknown,
-}
-
-impl From<AgentNdjsonEvent> for StreamEvent {
-    fn from(ev: AgentNdjsonEvent) -> Self {
-        match ev {
-            AgentNdjsonEvent::ModelInfo { model } => StreamEvent::ModelInfo { model },
-            AgentNdjsonEvent::Delta { content } => StreamEvent::Delta { content },
-            AgentNdjsonEvent::Thinking { content } => StreamEvent::Thinking { content },
-            AgentNdjsonEvent::ToolCallStart { index, name } => StreamEvent::ToolCallStart {
-                index: index as u32,
-                name,
-            },
-            AgentNdjsonEvent::ToolCallDelta { index, name, delta } => StreamEvent::ToolCallDelta {
-                index: index as u32,
-                name,
-                delta,
-            },
-            AgentNdjsonEvent::ToolCall { name, arguments } => {
-                StreamEvent::ToolCall { name, arguments }
-            }
-            AgentNdjsonEvent::ToolResult { name, result } => {
-                StreamEvent::ToolResult { name, result }
-            }
-            AgentNdjsonEvent::ToolPending {
-                decision_id,
-                name,
-                arguments,
-                remember_supported,
-                remember_pattern,
-                warning,
-            } => StreamEvent::ToolPending {
-                decision_id,
-                name,
-                arguments,
-                remember_supported,
-                remember_pattern: remember_pattern.filter(|p| !p.trim().is_empty()),
-                warning,
-            },
-            AgentNdjsonEvent::Notice { level, message } => StreamEvent::Notice { level, message },
-            AgentNdjsonEvent::Done { model, stop_reason } => {
-                StreamEvent::Done { model, stop_reason }
-            }
-            AgentNdjsonEvent::Error { message } => StreamEvent::Error { message },
-            AgentNdjsonEvent::TerminalOutput { session_id, chunk } => {
-                StreamEvent::TerminalOutput { session_id, chunk }
-            }
-            AgentNdjsonEvent::ContextUsage {
-                prompt_tokens,
-                total_tokens,
-                context_window,
-            } => StreamEvent::ContextUsage {
-                prompt_tokens,
-                total_tokens,
-                context_window,
-            },
-            AgentNdjsonEvent::ResearchProgress { stage } => StreamEvent::ResearchProgress { stage },
-            AgentNdjsonEvent::RunStart { model, inbox } => StreamEvent::RunStart {
-                model: model.unwrap_or_default(),
-                inbox,
-            },
-            AgentNdjsonEvent::RunEnd { status } => StreamEvent::RunEnd { status },
-            AgentNdjsonEvent::Idle => StreamEvent::Idle,
-            AgentNdjsonEvent::Unknown => StreamEvent::Unknown {
-                kind: String::new(),
-            },
-        }
-    }
 }
 
 /// Parse one NDJSON line. Blank and non-JSON lines give `None`; unknown event
@@ -567,9 +421,9 @@ pub fn parse_event_line(line: &str) -> Option<SeqEvent> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let event = match serde_json::from_value::<AgentNdjsonEvent>(value) {
-        Ok(AgentNdjsonEvent::Unknown) | Err(_) => StreamEvent::Unknown { kind },
-        Ok(event) => event.into(),
+    let event = match serde_json::from_value(value) {
+        Ok(StreamEvent::Unrecognized) | Err(_) => StreamEvent::Unknown { kind },
+        Ok(event) => event,
     };
     Some(SeqEvent { seq, event })
 }
@@ -714,9 +568,7 @@ impl ApiClient {
             workspace,
         };
         let url = format!("{}/chat/stream", self.base_url);
-        let response = auth::authorize(self.stream_client.post(&url).json(&payload))
-            .send()
-            .with_context(|| format!("cannot reach {url} — {BACKEND_HINT}"))?;
+        let response = send(&url, self.stream_client.post(&url).json(&payload))?;
         Ok(NdjsonStream::new(check_status(response)?))
     }
 
@@ -783,23 +635,20 @@ impl ApiClient {
     /// `run_end` (or a single `idle`).
     pub fn chat_events(&self, chat_id: &str, after: u64) -> Result<NdjsonStream> {
         let url = format!("{}{}", self.base_url, events_path(chat_id, after));
-        let response = auth::authorize(self.stream_client.get(&url))
-            .send()
-            .with_context(|| format!("cannot reach {url} — {BACKEND_HINT}"))?;
+        let response = send(&url, self.stream_client.get(&url))?;
         Ok(NdjsonStream::new(check_status(response)?))
     }
 
     /// `POST /chats/{id}/cancel` — true if an active run was asked to stop.
     pub fn cancel_chat(&self, chat_id: &str) -> Result<bool> {
         let url = format!("{}/chats/{chat_id}/cancel", self.base_url);
-        let response = auth::authorize(
+        let response = send(
+            &url,
             self.client
                 .post(&url)
                 .json(&json!({}))
                 .timeout(Duration::from_secs(5)),
-        )
-        .send()
-        .with_context(|| format!("cannot reach {url} — {BACKEND_HINT}"))?;
+        )?;
         let value: Value = decode_response(response)?;
         Ok(value
             .get("cancelled")
@@ -820,9 +669,7 @@ impl ApiClient {
         T: for<'de> Deserialize<'de>,
     {
         let url = format!("{}{}", self.base_url, path);
-        let response = auth::authorize(self.client.get(&url))
-            .send()
-            .with_context(|| format!("cannot reach {url} — {BACKEND_HINT}"))?;
+        let response = send(&url, self.client.get(&url))?;
         decode_response(response)
     }
 
@@ -832,11 +679,15 @@ impl ApiClient {
         B: Serialize + ?Sized,
     {
         let url = format!("{}{}", self.base_url, path);
-        let response = auth::authorize(self.client.post(&url).json(body))
-            .send()
-            .with_context(|| format!("cannot reach {url} — {BACKEND_HINT}"))?;
+        let response = send(&url, self.client.post(&url).json(body))?;
         decode_response(response)
     }
+}
+
+fn send(url: &str, request: RequestBuilder) -> Result<Response> {
+    auth::authorize(request)
+        .send()
+        .with_context(|| format!("cannot reach {url} — {BACKEND_HINT}"))
 }
 
 /// Pass 2xx responses through; turn others into an [`HttpError`].
@@ -1019,6 +870,24 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn optional_model_and_duplicate_fields_keep_wire_semantics() {
+        let start = parse(r#"{"type":"run_start","seq":0,"model":null}"#);
+        assert_eq!(start.seq, Some(0));
+        assert_eq!(
+            start.event,
+            StreamEvent::RunStart { model: String::new(), inbox: Vec::new() }
+        );
+        assert_eq!(
+            parse(r#"{"type":"delta","content":"first","content":"last"}"#).event,
+            StreamEvent::Delta { content: "last".into() }
+        );
+        assert_eq!(
+            parse(r#"{"type":"model_info","model":null}"#).event,
+            StreamEvent::Unknown { kind: "model_info".into() }
+        );
     }
 
     #[test]

@@ -21,6 +21,7 @@ use ratatui::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     io::{self, Stdout},
     sync::{
         Arc,
@@ -259,12 +260,8 @@ struct PendingResponse {
     assistant_index: Option<usize>,
     /// Currently open thinking block. Same flip semantics as above.
     thinking_index: Option<usize>,
-    /// Map: tool call index (from API) → transcript line index for live updates.
-    tool_lines: std::collections::HashMap<u32, usize>,
-    /// Accumulated args per tool index (raw JSON-as-typed-by-the-model).
-    tool_args: std::collections::HashMap<u32, String>,
-    /// Tool name per tool index.
-    tool_names: std::collections::HashMap<u32, String>,
+    /// In-flight calls keyed by the API's tool index.
+    tools: HashMap<u32, LiveToolCall>,
     /// Tells the worker to stop reading and forward nothing more.
     detach: Arc<AtomicBool>,
     /// When the stream started (for elapsed-time heartbeat in status bar).
@@ -273,6 +270,29 @@ struct PendingResponse {
     last_event_at: std::time::Instant,
     /// Total characters/tokens received in this turn (for status bar).
     total_chars: usize,
+}
+
+struct LiveToolCall {
+    line: usize,
+    name: String,
+    arguments: String,
+}
+
+impl LiveToolCall {
+    fn start(transcript: &mut Vec<ChatLine>, name: String) -> Self {
+        let line = transcript.len();
+        transcript.push(ChatLine {
+            role: Role::Tool,
+            text: format!("→ {name} …"),
+            chat_visible: true,
+            collapsed: false,
+        });
+        Self {
+            line,
+            name,
+            arguments: String::new(),
+        }
+    }
 }
 
 // ─── App ────────────────────────────────────────────────────────────
@@ -773,24 +793,32 @@ impl TuiApp {
             let use_md =
                 role == Role::Assistant && streaming_idx != Some(line_idx) && !item.text.is_empty();
 
-            // Continuation style: thinking gets gray bar, assistant gets space
-            let has_label = !role.label().is_empty();
-            let continuation_span = if role == Role::Thinking {
-                Span::styled(" │ ", Style::default().fg(Color::DarkGray))
-            } else if role == Role::Assistant {
+            let continuation = if role == Role::Assistant {
                 Span::raw("   ")
             } else {
                 Span::styled(" │ ", Style::default().fg(Color::DarkGray))
             };
-
-            let first_sep = if has_label {
-                Span::styled(" > ", role.style())
-            } else {
-                Span::raw("   ")
+            let mut first = true;
+            let mut prefix = |content_len| {
+                let mut spans = Vec::with_capacity(2 + content_len);
+                if std::mem::take(&mut first) {
+                    spans.push(Span::styled(
+                        format!("{:>w$}", role.label(), w = LABEL_WIDTH),
+                        role.style(),
+                    ));
+                    spans.push(if role.label().is_empty() {
+                        Span::raw("   ")
+                    } else {
+                        Span::styled(" > ", role.style())
+                    });
+                } else {
+                    spans.push(Span::raw(" ".repeat(LABEL_WIDTH)));
+                    spans.push(continuation.clone());
+                }
+                spans
             };
 
             let mut in_code_block = false;
-            let mut first = true;
             let logical_lines: Vec<&str> = item.text.lines().collect();
             let mut logical_idx = 0usize;
 
@@ -798,24 +826,12 @@ impl TuiApp {
                 let logical = logical_lines[logical_idx];
                 if use_md && logical.trim_start().starts_with("```") {
                     in_code_block = !in_code_block;
-                    let code_line = Line::from(vec![
-                        if first {
-                            Span::styled(
-                                format!("{:>w$}", role.label(), w = LABEL_WIDTH),
-                                role.style(),
-                            )
-                        } else {
-                            Span::raw(" ".repeat(LABEL_WIDTH))
-                        },
-                        if first {
-                            first_sep.clone()
-                        } else {
-                            continuation_span.clone()
-                        },
-                        Span::styled(logical.to_string(), Style::default().fg(Color::DarkGray)),
-                    ]);
-                    out.push(code_line);
-                    first = false;
+                    let mut spans = prefix(1);
+                    spans.push(Span::styled(
+                        logical.to_string(),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                    out.push(Line::from(spans));
                     logical_idx += 1;
                     continue;
                 }
@@ -825,24 +841,9 @@ impl TuiApp {
                         render_markdown_table(&logical_lines, logical_idx, text_width)
                     {
                         for content_spans in table_lines {
-                            let mut line_spans = vec![
-                                if first {
-                                    Span::styled(
-                                        format!("{:>w$}", role.label(), w = LABEL_WIDTH),
-                                        role.style(),
-                                    )
-                                } else {
-                                    Span::raw(" ".repeat(LABEL_WIDTH))
-                                },
-                                if first {
-                                    first_sep.clone()
-                                } else {
-                                    continuation_span.clone()
-                                },
-                            ];
-                            line_spans.extend(content_spans);
-                            out.push(Line::from(line_spans));
-                            first = false;
+                            let mut spans = prefix(content_spans.len());
+                            spans.extend(content_spans);
+                            out.push(Line::from(spans));
                         }
                         logical_idx += consumed;
                         continue;
@@ -859,24 +860,9 @@ impl TuiApp {
                         vec![Span::styled(seg, role.text_style())]
                     };
 
-                    let mut line_spans = vec![
-                        if first {
-                            Span::styled(
-                                format!("{:>w$}", role.label(), w = LABEL_WIDTH),
-                                role.style(),
-                            )
-                        } else {
-                            Span::raw(" ".repeat(LABEL_WIDTH))
-                        },
-                        if first {
-                            first_sep.clone()
-                        } else {
-                            continuation_span.clone()
-                        },
-                    ];
-                    line_spans.extend(content_spans);
-                    out.push(Line::from(line_spans));
-                    first = false;
+                    let mut spans = prefix(content_spans.len());
+                    spans.extend(content_spans);
+                    out.push(Line::from(spans));
                 }
                 logical_idx += 1;
             }
@@ -1644,9 +1630,7 @@ impl TuiApp {
             events_seen: 0,
             assistant_index: None,
             thinking_index: None,
-            tool_lines: std::collections::HashMap::new(),
-            tool_args: std::collections::HashMap::new(),
-            tool_names: std::collections::HashMap::new(),
+            tools: HashMap::new(),
             detach,
             started_at: now,
             last_event_at: now,
@@ -1834,6 +1818,7 @@ impl TuiApp {
                 StreamEvent::ToolPending { .. }
                     | StreamEvent::ContextUsage { .. }
                     | StreamEvent::Unknown { .. }
+                    | StreamEvent::Unrecognized
             )
         {
             self.pending_confirm = None;
@@ -1858,57 +1843,34 @@ impl TuiApp {
                 // reclassify previous assistant text as reasoning. The model
                 // genuinely answered first.
                 self.close_blocks();
-                let line_idx = self.transcript.len();
-                self.push_live(Role::Tool, format!("→ {name} …"));
-                if let Some(pending) = self.pending_response.as_mut() {
-                    pending.tool_lines.insert(index, line_idx);
-                    pending.tool_args.insert(index, String::new());
-                    pending.tool_names.insert(index, name.clone());
-                }
                 self.status = format!("calling {name}…");
+                if let Some(pending) = self.pending_response.as_mut() {
+                    pending
+                        .tools
+                        .insert(index, LiveToolCall::start(&mut self.transcript, name));
+                }
             }
             StreamEvent::ToolCallDelta { index, name, delta } => {
-                let known = self
-                    .pending_response
-                    .as_ref()
-                    .and_then(|p| p.tool_lines.get(&index).copied());
-                // Lazy start (some streams skip tool_call_start).
-                let line_idx = match known {
-                    Some(i) => i,
-                    None => {
-                        let i = self.transcript.len();
-                        self.push_live(Role::Tool, format!("→ {name} …"));
-                        if let Some(pending) = self.pending_response.as_mut() {
-                            pending.tool_lines.insert(index, i);
-                            pending.tool_args.insert(index, String::new());
-                            pending.tool_names.insert(index, name.clone());
-                        }
-                        i
+                // Some streams skip tool_call_start.
+                if let Some(pending) = self.pending_response.as_mut() {
+                    let call = pending
+                        .tools
+                        .entry(index)
+                        .or_insert_with(|| LiveToolCall::start(&mut self.transcript, name));
+                    call.arguments.push_str(&delta);
+                    if let Some(line) = self.transcript.get_mut(call.line) {
+                        line.text = format_tool_call(&call.name, &call.arguments);
                     }
-                };
-                let rendered = self.pending_response.as_mut().map(|pending| {
-                    let acc = pending.tool_args.entry(index).or_default();
-                    acc.push_str(&delta);
-                    let nm = pending.tool_names.get(&index).cloned().unwrap_or(name);
-                    format_tool_call(&nm, acc)
-                });
-                if let (Some(rendered), Some(line)) = (rendered, self.transcript.get_mut(line_idx))
-                {
-                    line.text = rendered;
                 }
             }
             StreamEvent::ToolCall { name, arguments } => {
-                // Final tool call: re-render the matching live line if we have
-                // one, otherwise create a new line.
+                // Final tool_call events name the tool without its streaming index.
                 let live_line = self.pending_response.as_mut().and_then(|pending| {
-                    let idx = pending
-                        .tool_names
+                    let index = pending
+                        .tools
                         .iter()
-                        .find(|(_, nm)| **nm == name)
-                        .map(|(idx, _)| *idx)?;
-                    pending.tool_args.remove(&idx);
-                    pending.tool_names.remove(&idx);
-                    pending.tool_lines.remove(&idx)
+                        .find_map(|(&index, call)| (call.name == name).then_some(index))?;
+                    pending.tools.remove(&index).map(|call| call.line)
                 });
                 let rendered = format_tool_call(&name, &arguments);
                 match live_line.and_then(|i| self.transcript.get_mut(i)) {
@@ -2082,7 +2044,7 @@ impl TuiApp {
                     }
                 }
             }
-            StreamEvent::Unknown { .. } => {}
+            StreamEvent::Unknown { .. } | StreamEvent::Unrecognized => {}
         }
     }
 
@@ -3521,9 +3483,7 @@ mod tests {
             events_seen: 0,
             assistant_index: None,
             thinking_index: None,
-            tool_lines: Default::default(),
-            tool_args: Default::default(),
-            tool_names: Default::default(),
+            tools: HashMap::new(),
             detach: Arc::new(AtomicBool::new(false)),
             started_at: now,
             last_event_at: now,
@@ -3627,6 +3587,43 @@ mod tests {
                 ),
                 (Role::FunctionResult, "✓ read_file → a.txt".to_string()),
                 (Role::Assistant, "Done.".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn interleaved_tools_keep_their_own_line_and_arguments() {
+        let mut app = test_app();
+        app.transcript.clear();
+        let _tx = start_pending(&mut app, true);
+        for event in [
+            StreamEvent::ToolCallStart { index: 4, name: "read_file".into() },
+            StreamEvent::ToolCallDelta {
+                index: 5,
+                name: "grep".into(),
+                delta: r#"{"query":"needle"}"#.into(),
+            },
+            StreamEvent::ToolCallDelta {
+                index: 4,
+                name: String::new(),
+                delta: r#"{"path":"preview"}"#.into(),
+            },
+            StreamEvent::ToolCall {
+                name: "read_file".into(),
+                arguments: r#"{"path":"final"}"#.into(),
+            },
+            StreamEvent::ToolCall {
+                name: "grep".into(),
+                arguments: r#"{"query":"updated"}"#.into(),
+            },
+        ] {
+            app.handle_stream_event(event);
+        }
+        assert_eq!(
+            roles_and_texts(&app),
+            vec![
+                (Role::Tool, format_tool_call("read_file", r#"{"path":"final"}"#)),
+                (Role::Tool, format_tool_call("grep", r#"{"query":"updated"}"#)),
             ]
         );
     }
