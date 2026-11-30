@@ -36,12 +36,13 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from codeagents.core.config import AppConfig, ProviderConfig, load_app_config, load_toml
-from codeagents.core.runtime.model_usage import RequestModel, model_unload
+from codeagents.core.runtime.model_usage import RequestModel, model_identity, model_unload
 
 GIB = 1024**3
 # Never let a download leave less than this on the disk holding the models.
@@ -393,23 +394,30 @@ class OllamaModelManager:
 
     # ── HTTP plumbing ───────────────────────────────────────────────────
 
-    def _call(
-        self, method: str, path: str, body: dict[str, Any] | None = None, *, timeout: float = 15
-    ) -> Any:
+    def _request(self, method: str, path: str, body: dict[str, Any] | None) -> urllib.request.Request:
         data = json.dumps(body).encode("utf-8") if body is not None else None
-        request = urllib.request.Request(
+        return urllib.request.Request(
             f"{self.root}{path}",
             data=data,
             method=method,
             headers={"Content-Type": "application/json"} if data is not None else {},
         )
+
+    @contextmanager
+    def _request_errors(self) -> Iterator[None]:
         try:
-            with self.opener.open(request, timeout=timeout) as resp:
-                raw = resp.read()
+            yield
         except urllib.error.HTTPError as exc:
             raise ModelManagerError(_http_error_text(exc)) from exc
         except (urllib.error.URLError, OSError) as exc:
             raise ModelManagerError(f"Ollama is not reachable at {self.root} ({exc})") from exc
+
+    def _call(
+        self, method: str, path: str, body: dict[str, Any] | None = None, *, timeout: float = 15
+    ) -> Any:
+        request = self._request(method, path, body)
+        with self._request_errors(), self.opener.open(request, timeout=timeout) as resp:
+            raw = resp.read()
         if not raw:
             return {}
         try:
@@ -483,14 +491,12 @@ class OllamaModelManager:
         loaded = self.loaded()
         payload["loaded"] = loaded
         loaded_by_name = {row["name"]: row for row in loaded}
-        rows = [
-            self._model_row(tag, limit_bytes=int(limit.get("bytes") or 0), num_ctx=num_ctx)
-            for tag in tags
-        ]
-        for row in rows:
+        rows = []
+        for tag in tags:
+            row = self._model_row(tag, limit_bytes=int(limit.get("bytes") or 0), num_ctx=num_ctx)
             row["loaded"] = loaded_by_name.get(row["name"])
-        rows.sort(key=lambda r: r["name"])
-        payload["models"] = rows
+            rows.append(row)
+        payload["models"] = sorted(rows, key=lambda row: row["name"])
         return payload
 
     def _model_row(self, tag: dict[str, Any], *, limit_bytes: int, num_ctx: int | None) -> dict[str, Any]:
@@ -596,20 +602,13 @@ class OllamaModelManager:
             self.check_space(need, free)
         yield {"type": "start", "model": name, "download_bytes": need, "free_bytes": free}
 
-        request = urllib.request.Request(
-            f"{self.root}/api/pull",
-            data=json.dumps({"model": name, "stream": True}).encode("utf-8"),
-            method="POST",
-            headers={"Content-Type": "application/json"},
-        )
+        request = self._request("POST", "/api/pull", {"model": name, "stream": True})
         try:
             # Long timeout: Ollama goes quiet while it verifies big blobs.
-            resp = self.opener.open(request, timeout=900)
-        except urllib.error.HTTPError as exc:
-            yield {"type": "error", "message": _http_error_text(exc)}
-            return
-        except (urllib.error.URLError, OSError) as exc:
-            yield {"type": "error", "message": f"Ollama is not reachable at {self.root} ({exc})"}
+            with self._request_errors():
+                resp = self.opener.open(request, timeout=900)
+        except ModelManagerError as exc:
+            yield {"type": "error", "message": str(exc)}
             return
         layers: dict[str, tuple[int, int]] = {}
         last_check = 0.0
@@ -637,7 +636,9 @@ class OllamaModelManager:
                 new_layer = bool(digest and total and digest not in layers)
                 if digest and total:
                     layers[digest] = (total, min(completed, total))
-                remaining = sum(t - c for t, c in layers.values())
+                overall_total = sum(t for t, _ in layers.values())
+                overall_done = sum(c for _, c in layers.values())
+                remaining = overall_total - overall_done
                 now = time.monotonic()
                 if remaining and (new_layer or now - last_check >= check_interval):
                     last_check = now
@@ -653,8 +654,6 @@ class OllamaModelManager:
                             ),
                         }
                         return
-                overall_total = sum(t for t, _ in layers.values())
-                overall_done = sum(c for _, c in layers.values())
                 yield {
                     "type": "progress",
                     "status": status,
@@ -677,13 +676,12 @@ class OllamaModelManager:
         name = validate_model_name(name)
         target = self._target(name)
         with model_unload(target):
-            for tag in self.installed():
-                if (tag.get("name") or tag.get("model")) == name:
-                    size = int(tag.get("size") or 0)
-                    break
-            else:
+            tag = next((tag for tag in self.installed() if (tag.get("name") or tag.get("model")) == name), None)
+            if tag is None:
                 raise ModelManagerError(f"model '{name}' is not installed")
-            if any(self._target(row["name"]).identity == target.identity for row in self.loaded()):
+            size = int(tag.get("size") or 0)
+            identity = target.identity
+            if any(model_identity(target.backend, row["name"]) == identity for row in self.loaded()):
                 try:
                     self._expire(name)
                 except ModelManagerError:
