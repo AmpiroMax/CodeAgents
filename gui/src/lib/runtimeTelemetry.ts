@@ -1,3 +1,5 @@
+import { createJsonClient, jsonRequest } from "./jsonRequest";
+
 export type RuntimeMetric = {
   value: number | null;
   kind: "exact" | "estimate" | "unknown";
@@ -69,38 +71,55 @@ export type MacTelemetry = {
   source: string | null;
 };
 
-async function runtimeJson<T>(response: Response): Promise<T> {
-  if (response.ok) return (await response.json()) as T;
+const request = createJsonClient(async (response) => {
   const body = (await response.json().catch(() => null)) as {
     message?: string;
     error?: string;
   } | null;
-  throw new Error(body?.message || body?.error || `Runtime API returned HTTP ${response.status}`);
-}
+  return new Error(body?.message || body?.error || `Runtime API returned HTTP ${response.status}`);
+});
 
 export async function fetchRuntimeModels(
   base: string, model?: string | null, signal?: AbortSignal,
 ): Promise<RuntimeModels> {
   const query = model ? `?model=${encodeURIComponent(model)}` : "";
-  return runtimeJson(await fetch(`${base}/runtime/models${query}`, { signal }));
+  return request(`${base}/runtime/models${query}`, { signal });
+}
+
+/** Poll serially and drop responses from a disposed or superseded request. */
+export function pollRuntimeModels(base: string, model: string | null, {
+  interval, onModels, onError, isCurrent,
+}: {
+  interval: number;
+  onModels: (models: RuntimeModels) => void;
+  onError?: (error: unknown) => void;
+  isCurrent?: () => boolean;
+}): () => void {
+  const controller = new AbortController();
+  const active = () => !controller.signal.aborted && (isCurrent?.() ?? true);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  async function poll() {
+    try {
+      const models = await fetchRuntimeModels(base, model, controller.signal);
+      if (active()) onModels(models);
+    } catch (error) {
+      if (active()) onError?.(error);
+    } finally {
+      if (active()) timer = setTimeout(() => void poll(), interval);
+    }
+  }
+  void poll();
+  return () => { controller.abort(); clearTimeout(timer); };
 }
 
 export async function setRuntimeContext(
   base: string, model: string, update: RuntimeContextUpdate,
 ): Promise<RuntimeModel> {
-  return runtimeJson(await fetch(`${base}/runtime/context`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model, ...update }),
-  }));
+  return request(`${base}/runtime/context`, jsonRequest("POST", { model, ...update }));
 }
 
 export async function unloadRuntimeModel(
   base: string, model: string, provider: string,
 ): Promise<{ unloaded: string }> {
-  return runtimeJson(await fetch(`${base}/runtime/unload`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model, provider }),
-  }));
+  return request(`${base}/runtime/unload`, jsonRequest("POST", { model, provider }));
 }

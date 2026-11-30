@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { subscribeMetrics, type MetricsSnapshot } from "../lib/api";
 import {
-  fetchRuntimeModels, MAX_CONTEXT_TOKENS, MIN_CONTEXT_TOKENS, parseContextTokens,
+  pollRuntimeModels, MAX_CONTEXT_TOKENS, MIN_CONTEXT_TOKENS, parseContextTokens,
   setRuntimeContext, unloadRuntimeModel,
-  type MacTelemetry, type RuntimeContextUpdate, type RuntimeMetric, type RuntimeModels,
+  type RuntimeContextUpdate, type RuntimeMetric, type RuntimeModels,
 } from "../lib/runtimeTelemetry";
 
 const formatInteger = new Intl.NumberFormat("ru");
@@ -77,7 +77,7 @@ export function RuntimeResources({
   const mutation = useRef(0);
   const selected = snapshot?.model === model ? inventory?.selected : undefined;
   const actualContext = selected?.context;
-  const mac = (snap as (MetricsSnapshot & { mac?: MacTelemetry }) | null)?.mac;
+  const mac = snap?.mac;
 
   useEffect(() => {
     if (disabled) return;
@@ -86,39 +86,24 @@ export function RuntimeResources({
 
   useEffect(() => {
     if (disabled || working) return;
-    const abort = new AbortController();
     const revision = mutation.current;
-    let timer: number | undefined;
-    async function poll() {
-      try {
-        const info = await fetchRuntimeModels(base, model, abort.signal);
-        if (!abort.signal.aborted && revision === mutation.current) setInventory({ base, model, data: info });
-      } catch {
-        // The last available snapshot stays visible during a reconnect.
-      } finally {
-        if (!abort.signal.aborted && revision === mutation.current) {
-          timer = window.setTimeout(() => void poll(), 1600);
-        }
-      }
-    }
-    void poll();
-    return () => { abort.abort(); window.clearTimeout(timer); };
+    return pollRuntimeModels(base, model, {
+      interval: 1600,
+      isCurrent: () => revision === mutation.current,
+      onModels: (data) => setInventory({ base, model, data }),
+    });
   }, [base, model, disabled, working, refresh]);
 
   useEffect(() => {
     setError(null);
   }, [base, model]);
 
-  const saveContext = async (update: RuntimeContextUpdate) => {
-    if (!selected?.key) return false;
+  const mutate = async (action: () => Promise<unknown>): Promise<boolean> => {
     mutation.current++;
     setError(null);
     setWorking(true);
     try {
-      const updated = await setRuntimeContext(base, selected.key, update);
-      setInventory((current) => current?.base === base && current.model === model
-        ? { base, model, data: { ...current.data, selected: updated } }
-        : current);
+      await action();
       return true;
     } catch (e) {
       setError({ base, model, message: e instanceof Error ? e.message : String(e) });
@@ -128,18 +113,16 @@ export function RuntimeResources({
       setRefresh((version) => version + 1);
     }
   };
-  const unload = async (name: string, provider: string) => {
-    mutation.current++;
-    setError(null);
-    setWorking(true);
-    try {
-      await unloadRuntimeModel(base, name, provider);
-    } catch (e) {
-      setError({ base, model, message: e instanceof Error ? e.message : String(e) });
-    } finally {
-      setWorking(false);
-      setRefresh((version) => version + 1);
-    }
+
+  const saveContext = async (update: RuntimeContextUpdate) => {
+    const key = selected?.key;
+    if (!key) return false;
+    return mutate(async () => {
+      const updated = await setRuntimeContext(base, key, update);
+      setInventory((current) => current?.base === base && current.model === model
+        ? { base, model, data: { ...current.data, selected: updated } }
+        : current);
+    });
   };
 
   const memory = selected?.memory && { ...selected.memory };
@@ -268,7 +251,7 @@ export function RuntimeResources({
                 : !loaded.can_unload ? " · движок не поддерживает выгрузку через приложение" : ""}</small></div>
             <button className="ca-button" type="button"
               disabled={disabled || working || !loaded.can_unload || loaded.active_requests > 0}
-              onClick={() => void unload(loaded.model, loaded.provider)}
+              onClick={() => void mutate(() => unloadRuntimeModel(base, loaded.model, loaded.provider))}
             >Выгрузить</button>
           </div>
         ))}

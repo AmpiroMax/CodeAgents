@@ -178,8 +178,8 @@ describe("slow notices", () => {
   });
 
   it("retains the notice in the run's engine events", () => {
-    expect(feed(runEvents("completed")).inferenceNotices).toContain(SLOW);
-    expect(feed(runEvents("completed").slice(0, 4)).inferenceNotices ?? []).toEqual([]);
+    expect(feed(runEvents("completed")).inferenceNoticeRows?.map(({ message }) => message)).toContain(SLOW);
+    expect(feed(runEvents("completed").slice(0, 4)).inferenceNoticeRows ?? []).toEqual([]);
   });
 });
 

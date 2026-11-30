@@ -1138,6 +1138,7 @@ function AppInner({ params, api, base, mock }: AppProps) {
     />
   );
 
+  const resolvedModel = run?.progress?.model || insights.outcome?.model || undefined;
   const panes = {
     projects: showSidebar ? (
       <Sidebar
@@ -1169,9 +1170,9 @@ function AppInner({ params, api, base, mock }: AppProps) {
         base={base}
         inferenceHistory={insights.inferenceHistory}
         mock={mock}
-        selectedModel={isAutoModel(model) ? (run?.progress?.model || insights.outcome?.model || model) : model}
+        selectedModel={isAutoModel(model) ? (resolvedModel || model) : model}
         budget={budget}
-        model={run?.progress?.model || insights.outcome?.model || pickedModel?.runtimeName || model}
+        model={resolvedModel || pickedModel?.runtimeName || model}
         pending={!!pendingTool}
         run={run}
         running={running}
@@ -1195,7 +1196,7 @@ function AppInner({ params, api, base, mock }: AppProps) {
         key={draftKey}
         modelGroups={catalog.groups}
         onSelectModel={(m) => setModelByKey((cur) => ({ ...cur, [draftKey]: m }))}
-        resolvedModel={run?.progress?.model || insights.outcome?.model || undefined}
+        resolvedModel={resolvedModel}
         samples={run?.activationSamples}
         settled={run?.settled ?? true}
       />

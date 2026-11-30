@@ -9,7 +9,7 @@
  */
 import type { WireMessage } from "./api";
 import type { ChatRunState, RunEndStatus } from "./runState";
-import { blockPreview, contextUsageFromRow, type ContextUsageRow, type TimelineItem } from "./timeline";
+import { blockPreview, usageFromMeta, type ContextUsageRow, type TimelineItem } from "./timeline";
 
 export type RunOutcome = {
   runId: string | null;
@@ -26,11 +26,7 @@ function str(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-/** ``meta.last_run.usage`` → ``ContextUsageRow``. */
-export function usageFromMeta(raw: unknown): ContextUsageRow | null {
-  if (!raw || typeof raw !== "object") return null;
-  return contextUsageFromRow({ ...raw, type: "context_usage" });
-}
+export { usageFromMeta } from "./timeline";
 
 /** ``chat.meta.last_run`` → ``RunOutcome`` (``null`` if absent/malformed). */
 export function outcomeFromMeta(meta: Record<string, unknown> | null | undefined): RunOutcome | null {

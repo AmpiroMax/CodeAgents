@@ -10,7 +10,7 @@ import {
   type PickerModel,
 } from "../lib/models";
 import { IconChevronDown, IconMic } from "./Icons";
-import { fetchRuntimeModels, unloadRuntimeModel, type RuntimeModel } from "../lib/runtimeTelemetry";
+import { pollRuntimeModels, unloadRuntimeModel, type RuntimeModel } from "../lib/runtimeTelemetry";
 import "./ModelPicker.css";
 
 type Option = { id: string; model: PickerModel | null; label: string };
@@ -106,25 +106,16 @@ export function ModelPicker({
 
   useEffect(() => {
     if (!open || runtimeBase === undefined) return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    const poll = async () => {
-      try {
-        const status = await fetchRuntimeModels(runtimeBase, null, controller.signal);
-        if (controller.signal.aborted) return;
-        setLoadedModels(status.models.filter((model) => model.loaded));
+    return pollRuntimeModels(runtimeBase, null, {
+      interval: 2500,
+      onModels: ({ models }) => {
+        setLoadedModels(models.filter((model) => model.loaded));
         setInventoryError("");
-      } catch (error) {
-        if (controller.signal.aborted) return;
+      },
+      onError: (error) => {
         setInventoryError(error instanceof Error ? error.message : "Runtime status unavailable");
-      }
-      timer = setTimeout(poll, 2500);
-    };
-    void poll();
-    return () => {
-      controller.abort();
-      clearTimeout(timer);
-    };
+      },
+    });
   }, [open, refresh, runtimeBase]);
 
   useEffect(() => {

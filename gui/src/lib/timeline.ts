@@ -588,7 +588,7 @@ export type FirstToolTiming = {
   first_tool_event_only?: true;
 };
 
-export function firstToolTiming(row: StreamRow): FirstToolTiming {
+export function firstToolTiming(row: Record<string, unknown>): FirstToolTiming {
   const seconds = row.first_tool_seconds;
   if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return {};
   return {
@@ -647,9 +647,15 @@ export function tokenCounts(value: unknown): Record<string, number> | undefined 
 
 /** Extract a ``context_usage`` row into a typed object, or ``null`` if it isn't one. */
 export function contextUsageFromRow(row: StreamRow): ContextUsageRow | null {
-  if (row.type !== "context_usage") {
-    return null;
-  }
+  return row.type === "context_usage" ? readContextUsage(row) : null;
+}
+
+/** Persisted usage has the same fields as the stream, without the event type. */
+export function usageFromMeta(raw: unknown): ContextUsageRow | null {
+  return raw && typeof raw === "object" ? readContextUsage({ ...raw }) : null;
+}
+
+export function readContextUsage(row: Record<string, unknown>): ContextUsageRow {
   const usage: ContextUsageRow = {
     ...firstToolTiming(row),
     prompt_tokens: Number(row.prompt_tokens ?? 0) || 0,

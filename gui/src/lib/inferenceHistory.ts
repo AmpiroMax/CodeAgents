@@ -1,5 +1,5 @@
 import type { UsageSample } from "./inferenceProgress";
-import { contextUsageFromRow } from "./timeline";
+import { readContextUsage } from "./timeline";
 
 // Match the retention limits in the server's chat persistence.
 export const INFERENCE_USAGE_LIMIT = 512;
@@ -16,10 +16,8 @@ export type InferenceHistory = {
 };
 
 function record(value: unknown): Record<string, unknown> | null {
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    return value as Record<string, unknown>;
-  }
-  return null;
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown> : null;
 }
 
 function string(value: unknown): string | null {
@@ -32,18 +30,19 @@ function rows<T>(
   parse: (row: Record<string, unknown>, seq: number) => T | null,
 ): T[] {
   if (!Array.isArray(value)) return [];
-  return value.slice(-limit).flatMap((value) => {
-    const row = record(value);
-    if (!row || typeof row.seq !== "number" || !Number.isSafeInteger(row.seq) || row.seq < 0) return [];
-    const parsed = parse(row, row.seq);
-    return parsed === null ? [] : [parsed];
-  });
+  const parsed: T[] = [];
+  for (let i = Math.max(0, value.length - limit); i < value.length; i++) {
+    const row = record(value[i]);
+    if (!row || typeof row.seq !== "number" || !Number.isSafeInteger(row.seq) || row.seq < 0) continue;
+    const entry = parse(row, row.seq);
+    if (entry !== null) parsed.push(entry);
+  }
+  return parsed;
 }
 
 function usageRow(row: Record<string, unknown>, seq: number): UsageHistoryRow | null {
-  const raw = record(row.usage);
-  const usage = raw && contextUsageFromRow({ ...raw, type: "context_usage" });
-  return usage ? { runId: string(row.run_id), seq, model: string(row.model), usage } : null;
+  const usage = record(row.usage);
+  return usage ? { runId: string(row.run_id), seq, model: string(row.model), usage: readContextUsage(usage) } : null;
 }
 
 function groupByRun<T extends EventIdentity>(rows: readonly T[]): Map<string | null, T[]> {
@@ -66,9 +65,10 @@ export function appendInferenceRow<T extends EventIdentity>(
   return [...rows, row].slice(-limit);
 }
 
-function mergeRows<T extends EventIdentity>(saved: T[], live: readonly T[], limit: number): T[] {
-  if (!live.length) return saved;
-  const groups = groupByRun(saved);
+function mergeRows<T extends EventIdentity>(
+  saved: ReadonlyMap<string | null, T[]>, live: readonly T[], limit: number,
+): T[] {
+  const groups = new Map(saved);
   const liveGroups = groupByRun(live);
   const order = [...groups.keys()];
   let insertBefore = order.length;
@@ -96,14 +96,26 @@ function mergeRows<T extends EventIdentity>(saved: T[], live: readonly T[], limi
   return order.flatMap((runId) => groups.get(runId)!).slice(-limit);
 }
 
-export function readInferenceHistory(
-  meta: Record<string, unknown> | null | undefined,
-  liveUsage: readonly UsageHistoryRow[] = [],
-  liveNotices: readonly InferenceNoticeRow[] = [],
-): InferenceHistory {
+function historySeries<T extends EventIdentity, R>(saved: T[], limit: number, project: (row: T) => R) {
+  let persisted: R[] | undefined;
+  let groups: Map<string | null, T[]> | undefined;
+  let previous: readonly T[] | undefined;
+  let merged: R[];
+  return (live: readonly T[] | undefined): R[] => {
+    if (!live?.length) return persisted ??= saved.map(project);
+    if (live !== previous) {
+      merged = mergeRows(groups ??= groupByRun(saved), live, limit).map(project);
+      previous = live;
+    }
+    return merged;
+  };
+}
+
+/** One reader per persisted snapshot. Live usage and notices invalidate independently. */
+export function prepareInferenceHistory(meta: Record<string, unknown> | null | undefined) {
   const saved = record(meta?.inference_history);
   const usage = rows(saved?.usage, INFERENCE_USAGE_LIMIT, usageRow);
-  const notices = rows(saved?.notices, INFERENCE_NOTICE_LIMIT, (row, seq) => {
+  const notices = rows<InferenceNoticeRow>(saved?.notices, INFERENCE_NOTICE_LIMIT, (row, seq) => {
     const message = string(row.message);
     return message ? { runId: string(row.run_id), seq, message } : null;
   });
@@ -112,10 +124,18 @@ export function readInferenceHistory(
     const previous = lastRun && usageRow(lastRun, 0);
     if (previous) usage.push(previous);
   }
-  return {
-    usageHistory: mergeRows(usage, liveUsage, INFERENCE_USAGE_LIMIT)
-      .map(({ model, usage }) => ({ model, usage })),
-    inferenceNotices: mergeRows(notices, liveNotices, INFERENCE_NOTICE_LIMIT)
-      .map(({ message }) => message),
-  };
+  const usageHistory = historySeries(usage, INFERENCE_USAGE_LIMIT, ({ model, usage }) => ({ model, usage }));
+  const inferenceNotices = historySeries(notices, INFERENCE_NOTICE_LIMIT, ({ message }) => message);
+  return (liveUsage?: readonly UsageHistoryRow[], liveNotices?: readonly InferenceNoticeRow[]): InferenceHistory => ({
+    usageHistory: usageHistory(liveUsage),
+    inferenceNotices: inferenceNotices(liveNotices),
+  });
+}
+
+export function readInferenceHistory(
+  meta: Record<string, unknown> | null | undefined,
+  liveUsage?: readonly UsageHistoryRow[],
+  liveNotices?: readonly InferenceNoticeRow[],
+): InferenceHistory {
+  return prepareInferenceHistory(meta)(liveUsage, liveNotices);
 }

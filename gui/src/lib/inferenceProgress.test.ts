@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { applyRunEvent, initialRunState } from "./runState";
 import { rollingSpeed } from "./inferenceProgress";
-import { readInferenceHistory } from "./inferenceHistory";
+import { prepareInferenceHistory, readInferenceHistory } from "./inferenceHistory";
 import { contextUsageFromRow } from "./timeline";
 
 it("uses processed prompt tokens rather than total or cached prompt tokens", () => {
@@ -29,7 +29,7 @@ it("puts context notices in the inference panel and keeps ordinary notices in ch
   const contextual = applyRunEvent(started, {
     type: "notice", run_id: "test", seq: 2, message: "context cap hit", category: "inference",
   });
-  expect(contextual.inferenceNotices).toEqual(["context cap hit"]);
+  expect(contextual.inferenceNoticeRows?.map(({ message }) => message)).toEqual(["context cap hit"]);
   expect(contextual.items).toEqual(started.items);
   const ordinary = applyRunEvent(contextual, {
     type: "notice", run_id: "test", seq: 3, message: "Workspace changed.",
@@ -72,4 +72,26 @@ it("keeps first tool timing through live progress and history, scoped to one req
     expect(usage).not.toHaveProperty("first_tool_seconds");
     expect(usage).not.toHaveProperty("first_tool_event_only");
   }
+});
+
+it("reuses unchanged history while reconciling an overlapping run", () => {
+  const stored = {
+    inference_history: {
+      usage: [{ run_id: "r", seq: 2, model: "saved", usage: { completion_tokens: 4 } }],
+      notices: [{ run_id: "r", seq: 3, message: "saved notice" }],
+    },
+  };
+  const read = prepareInferenceHistory(stored);
+  const run = applyRunEvent(initialRunState("fixture"), {
+    type: "context_usage", run_id: "r", seq: 2, completion_tokens: 8,
+  });
+  const first = read(run.usageHistory);
+  expect(first.usageHistory).toMatchObject([{ model: "saved", usage: { completion_tokens: 4 } }]);
+
+  const next = read(run.usageHistory, [
+    { runId: "r", seq: 3, message: "overlapping notice" },
+    { runId: "new", seq: 1, message: "after restart" },
+  ]);
+  expect(next.usageHistory).toBe(first.usageHistory);
+  expect(next.inferenceNotices).toEqual(["saved notice", "after restart"]);
 });

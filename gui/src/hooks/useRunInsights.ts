@@ -1,7 +1,7 @@
 import { useCallback, useMemo } from "react";
 import { agentPermissionPayload, type PermissionLevel } from "../lib/agentPermissions";
 import type { WireChat } from "../lib/api";
-import { readInferenceHistory, type InferenceHistory } from "../lib/inferenceHistory";
+import { prepareInferenceHistory, type InferenceHistory } from "../lib/inferenceHistory";
 import { AUTO_MODEL } from "../lib/models";
 import {
   CONTINUE_PROMPT,
@@ -24,10 +24,8 @@ export function useRunInsights(run: ChatRunState | null, chat: WireChat | null):
   const meta = chat?.meta;
   const liveUsage = run?.usageHistory;
   const liveNotices = run?.inferenceNoticeRows;
-  const inferenceHistory = useMemo(
-    () => readInferenceHistory(meta, liveUsage, liveNotices),
-    [meta, liveUsage, liveNotices],
-  );
+  const readHistory = useMemo(() => prepareInferenceHistory(meta), [meta]);
+  const inferenceHistory = useMemo(() => readHistory(liveUsage, liveNotices), [readHistory, liveUsage, liveNotices]);
   return useMemo(
     () => ({ outcome: lastRunOutcome(run, meta), inferenceHistory }),
     [inferenceHistory, meta, run],

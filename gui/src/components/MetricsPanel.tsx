@@ -7,6 +7,17 @@ import {
 
 const MAX_POINTS = 600;
 
+const charts = [
+  { key: "cpu", color: "#4ea1ff", value: (p: MetricsSnapshot) => p.cpu_percent,
+    label: (value: number) => `CPU ${value.toFixed(0)}%` },
+  { key: "ram", color: "#66d685", value: (p: MetricsSnapshot) => p.ram_used_percent,
+    label: (value: number, latest?: MetricsSnapshot) =>
+      `RAM ${value.toFixed(0)}% · proc ${Math.round(latest?.rss_mb || 0)} MB` },
+  { key: "gpu", color: "#ff9b3d", value: (p: MetricsSnapshot) => p.gpu?.gpus?.[0]?.utilization_percent,
+    label: (value: number, latest?: MetricsSnapshot) =>
+      `GPU ${latest?.gpu?.gpus?.[0]?.name ?? (latest?.gpu?.ok === false ? "n/a" : "—")} ${value.toFixed(0)}%` },
+];
+
 /** Tiny canvas-based sparkline. Avoids pulling chart libs for ~40 lines.
  *  Draws a line from oldest (left) to newest (right); a faint baseline
  *  helps differentiate "no data" from "flat zero". */
@@ -103,18 +114,10 @@ export function MetricsPanel({
     };
   }, [base]);
 
-  const cpu = useMemo(() => points.map((p) => p.cpu_percent || 0), [points]);
-  const rss = useMemo(() => points.map((p) => p.rss_mb || 0), [points]);
-  const ram = useMemo(
-    () => points.map((p) => p.ram_used_percent || 0),
-    [points],
-  );
-  const gpuUtil = useMemo(
-    () => points.map((p) => p.gpu?.gpus?.[0]?.utilization_percent || 0),
-    [points],
-  );
-
-  const latest = points[points.length - 1];
+  const latest = points.at(-1);
+  const series = useMemo(() => charts.map(({ value, ...chart }) => ({
+    ...chart, values: points.map((point) => value(point) || 0),
+  })), [points]);
   const psModels =
     latest?.ollama_ps?.models?.map(
       (m) => m.name || m.model || "(unknown)",
@@ -135,26 +138,12 @@ export function MetricsPanel({
           </button>
         </header>
         <div className="metrics-body">
-          <div className="metrics-row">
-            <div className="metrics-label">CPU {cpu.at(-1)?.toFixed(0) ?? 0}%</div>
-            <Sparkline values={cpu} color="#4ea1ff" max={100} />
-          </div>
-          <div className="metrics-row">
-            <div className="metrics-label">
-              RAM {ram.at(-1)?.toFixed(0) ?? 0}% · proc{" "}
-              {Math.round(rss.at(-1) ?? 0)} MB
+          {series.map(({ key, color, label, values }) => (
+            <div className="metrics-row" key={key}>
+              <div className="metrics-label">{label(values.at(-1) ?? 0, latest)}</div>
+              <Sparkline values={values} color={color} max={100} />
             </div>
-            <Sparkline values={ram} color="#66d685" max={100} />
-          </div>
-          <div className="metrics-row">
-            <div className="metrics-label">
-              GPU{" "}
-              {latest?.gpu?.gpus?.[0]?.name ??
-                (latest?.gpu?.ok === false ? "n/a" : "—")}{" "}
-              {gpuUtil.at(-1)?.toFixed(0) ?? 0}%
-            </div>
-            <Sparkline values={gpuUtil} color="#ff9b3d" max={100} />
-          </div>
+          ))}
           <div className="metrics-row">
             <div className="metrics-label">
               Ollama models loaded ({psModels.length})

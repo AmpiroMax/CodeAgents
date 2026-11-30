@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fetchRuntimeModels, parseContextTokens, setRuntimeContext, type RuntimeContextUpdate } from "./runtimeTelemetry";
+import { fetchRuntimeModels, parseContextTokens, pollRuntimeModels, setRuntimeContext, type RuntimeContextUpdate } from "./runtimeTelemetry";
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 describe("parseContextTokens", () => {
   it("accepts whole tokens within the active ceiling", () => {
@@ -49,4 +52,25 @@ it("reads both legacy inventory and rows with architecture metadata", async () =
     vi.stubGlobal("fetch", vi.fn().mockResolvedValue(Response.json(body)));
     expect(await fetchRuntimeModels("http://api", "demo")).toEqual(body);
   }
+});
+
+
+it("discards a runtime poll superseded by a mutation and stops on disposal", async () => {
+  vi.useFakeTimers();
+  let respond!: (response: Response) => void;
+  const fetch = vi.fn((_url: string, _init: RequestInit) => new Promise<Response>((resolve) => { respond = resolve; }));
+  vi.stubGlobal("fetch", fetch);
+  const onModels = vi.fn();
+  let current = true;
+  const stop = pollRuntimeModels("http://api", "m /", {
+    interval: 1600, onModels, isCurrent: () => current,
+  });
+  const [, init] = fetch.mock.calls[0];
+  current = false;
+  respond(Response.json({ models: [], selected: null }));
+  await vi.advanceTimersByTimeAsync(3200);
+  expect(onModels).not.toHaveBeenCalled();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  stop();
+  expect(init.signal?.aborted).toBe(true);
 });

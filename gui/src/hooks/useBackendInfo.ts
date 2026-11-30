@@ -5,7 +5,6 @@ import {
   fetchModes,
   fetchTools,
   listInferenceModels,
-  subscribeMetrics,
   type BudgetPreview,
   type InferenceModel,
   type ToolsByMode,
@@ -18,8 +17,6 @@ export type BackendInfo = {
   models: InferenceModel[];
   /** Bumps after ``GET /modes`` hydrated the mode colours. */
   modesVersion: number;
-  /** Models currently loaded into Ollama (from ``/metrics/stream``). */
-  loadedOllamaModels: string[];
   toolsByMode: ToolsByMode | null;
   /** Re-read the installed models (after a download or delete). */
   refreshModels: () => void;
@@ -27,7 +24,7 @@ export type BackendInfo = {
 
 /**
  * The pre-v2 endpoints the shell still needs: health, models, mode colours,
- * the metrics stream (for the "loading…" model badge) and the tool list.
+ * and the tool list.
  * All skipped in mock mode.
  */
 export function useBackendInfo(base: string, mock: boolean): BackendInfo {
@@ -35,7 +32,6 @@ export function useBackendInfo(base: string, mock: boolean): BackendInfo {
   const [serverVersion, setServerVersion] = useState(mock ? "mock" : "");
   const [models, setModels] = useState<InferenceModel[]>([]);
   const [modesVersion, setModesVersion] = useState(0);
-  const [loadedOllamaModels, setLoadedOllamaModels] = useState<string[]>([]);
   const [toolsByMode, setToolsByMode] = useState<ToolsByMode | null>(null);
   const [modelsTick, setModelsTick] = useState(0);
   const refreshModels = useCallback(() => setModelsTick((n) => n + 1), []);
@@ -76,18 +72,6 @@ export function useBackendInfo(base: string, mock: boolean): BackendInfo {
     };
   }, [base, healthOk, mock, modelsTick]);
 
-  useEffect(() => {
-    if (mock) return;
-    return subscribeMetrics(base, (snap) => {
-      const names = (snap.ollama_ps?.models || [])
-        .map((m) => (m.name || m.model || "").trim())
-        .filter(Boolean);
-      setLoadedOllamaModels((cur) =>
-        cur.length === names.length && cur.every((n, i) => n === names[i]) ? cur : names,
-      );
-    });
-  }, [base, mock]);
-
   // Tool inventory for the palette; retry until the backend answers.
   useEffect(() => {
     if (toolsByMode || mock) return;
@@ -109,13 +93,12 @@ export function useBackendInfo(base: string, mock: boolean): BackendInfo {
     serverVersion,
     models,
     modesVersion,
-    loadedOllamaModels,
     toolsByMode,
     refreshModels,
   };
 }
 
-/** Token estimate for the status bar, debounced while typing. */
+/** Token estimate for the inference panel, debounced while typing. */
 export function useBudgetPreview(
   base: string,
   mock: boolean,

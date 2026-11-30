@@ -77,7 +77,6 @@ export type ChatRunState = {
   sampleHistory?: SampleHistory;
   usageHistory?: UsageHistoryRow[];
   inferenceNoticeRows?: InferenceNoticeRow[];
-  inferenceNotices?: string[];
   /** True once the persisted history was reloaded after ``run_end``. */
   settled: boolean;
 };
@@ -130,7 +129,6 @@ function freshRun(state: ChatRunState, runId: string | null): ChatRunState {
     progress: null,
     inferenceModel: null,
     activationSamples: undefined,
-    inferenceNotices: [],
     settled: false,
   };
 }
@@ -251,13 +249,8 @@ export function applyRunEvent(
   if (isInferenceNotice(ev) && typeof ev.message === "string" && ev.message.trim()) {
     const message = ev.message.slice(0, INFERENCE_NOTICE_LENGTH);
     const row = { runId: next.runId, seq, message };
-    const inferenceNoticeRows = appendInferenceRow(next.inferenceNoticeRows, row, INFERENCE_NOTICE_LIMIT);
-    return {
-      ...next,
-      inferenceNoticeRows,
-      inferenceNotices: inferenceNoticeRows
-        .filter(({ runId }) => runId === next.runId).map(({ message }) => message),
-    };
+    next.inferenceNoticeRows = appendInferenceRow(next.inferenceNoticeRows, row, INFERENCE_NOTICE_LIMIT);
+    return next;
   }
   const usage = contextUsageFromRow(ev);
   if (usage) {
@@ -265,8 +258,10 @@ export function applyRunEvent(
       usage.tool_schema_names = next.progress.toolSchemaNames;
     }
     const row = { runId: next.runId, seq, model: next.inferenceModel ?? next.model, usage };
-    const history = appendInferenceRow(next.usageHistory, row, INFERENCE_USAGE_LIMIT);
-    return { ...next, usage, progress: null, usageHistory: history };
+    next.usageHistory = appendInferenceRow(next.usageHistory, row, INFERENCE_USAGE_LIMIT);
+    next.usage = usage;
+    next.progress = null;
+    return next;
   }
   if (RETRACT_EVENT_TYPES.has(String(ev.type))) {
     // The loop re-sends a stalled request: what it streamed is void.
