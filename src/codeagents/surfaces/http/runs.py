@@ -83,6 +83,7 @@ from codeagents.surfaces.http.persistence import (
     INFERENCE_NOTICE_LIMIT,
     INFERENCE_USAGE_LIMIT,
     append_compact,
+    estimated_usage,
     first_tool_timing,
     index_new_messages_async,
     inference_notice,
@@ -335,13 +336,8 @@ def _note_outcome(run: _Run, row: dict[str, Any]) -> None:
             # Save the observed timing before arguments or usage arrive.
             # Provider usage will replace this sample for the same request.
             prompt = row.get("estimated_prompt_tokens", 0)
-            output = row.get("estimated_output_tokens", 0)
             run.inference_tool_sample_seq = row["seq"]
-            _remember_usage(run, row["seq"], inference_usage({
-                **timing, "estimated": True,
-                "prompt_tokens": prompt, "completion_tokens": output,
-                "total_tokens": prompt + output, "context_window": row.get("context_window"),
-            }))
+            _remember_usage(run, row["seq"], inference_usage(estimated_usage(row, prompt, timing)))
         run.inference_pending = row if (
             phase in ("waiting", "decoding")
             and (row.get("estimated_prompt_tokens") or row.get("tool_schema_names") or timing)
@@ -761,30 +757,19 @@ class RunManager:
         rerun_index: int | None, lease: ExitStack,
     ) -> None:
         if rerun_index is not None:
-            chat, run = self._prepare_rerun(chat_id, rerun_index, message)
+            chat, run = self._prepare(chat_id, message, rerun_index=rerun_index)
         else:
             chat, run = self._prepare(chat_id, message)
         if self._stopping.is_set():
             raise ChatBusyError(chat_id)
         agent = self.agent_pool.get(run.workspace, chat_id, pin=True)
-        start_row: dict[str, Any] = {
-            "type": "run_start",
-            "user_text": run.user_text,
-            "mode": run.mode,
-            "model": run.model,
-            "permission_level": run.permissions.level,
-        }
-        if run.inbox:
-            start_row["inbox"] = run.inbox
-        if run.attachments:
-            start_row["attachments"] = run.attachments
         run.history = chat
         run.cancel = message.cancel
         with state.cond:
             run.reasoning_updates = message.reasoning_updates
             run.activation_capture = message.activation_capture or ActivationCapture.from_meta(chat.meta)
             state.preparing = None
-            self._record_start_locked(state, run, start_row)
+            self._record_start_locked(state, run)
             self.publish_chat_updated(chat)
 
             thread = threading.Thread(
@@ -796,7 +781,18 @@ class RunManager:
             self._threads[chat_id] = thread
             thread.start()
 
-    def _record_start_locked(self, state: _ChatState, run: _Run, start_row: dict[str, Any]) -> None:
+    def _record_start_locked(self, state: _ChatState, run: _Run) -> None:
+        start_row: dict[str, Any] = {
+            "type": "run_start",
+            "user_text": run.user_text,
+            "mode": run.mode,
+            "model": run.model,
+            "permission_level": run.permissions.level,
+        }
+        if run.inbox:
+            start_row["inbox"] = run.inbox
+        if run.attachments:
+            start_row["attachments"] = run.attachments
         state.active = run
         state.project_id = run.project_id
         state.runs.append(run)
@@ -1005,9 +1001,6 @@ class RunManager:
                 if should_stop is not None and should_stop():
                     return
                 state.cond.wait(poll)
-            caught_up = target is None or (
-                target.end_seq is not None and cursor >= target.end_seq
-            )
             idle_seq = state.seq
         if caught_up or target is None:
             yield {"type": "idle", "seq": idle_seq}
@@ -1049,165 +1042,101 @@ class RunManager:
                 state = self._states[chat_id] = _ChatState()
             return state
 
-    def _prepare(self, chat_id: str, submission: _Submission) -> tuple[Chat, _Run]:
-        """Append inbox mail + the user message to the stored chat (atomically)."""
-        resolved: dict[str, Any] = {}
+    def _prepare(
+        self, chat_id: str, submission: _Submission, *, rerun_index: int | None = None,
+    ) -> tuple[Chat, _Run]:
+        """Atomically save the turn's input and reserve its in-flight marker."""
         directory = chat_attachments_dir(self.chat_store.root, chat_id)
+        run: _Run | None = None
 
         def _apply(chat: Chat) -> Chat:
+            nonlocal run
+            pos = _user_message_position(chat, rerun_index) if rerun_index is not None else None
             meta = dict(chat.meta or {})
-            run_mode = submission.mode or normalize_mode(meta.get("mode", "agent"))
-            run_model = submission.model or meta.get("last_model") or None
-            unread, meta = take_unread_inbox(meta)
-            text = submission.text or ""
-            user_text = text.strip()
-            files = [_load_submitted_audio(directory, a) for a in dict.fromkeys(submission.attachments)]
-            if not unread and not user_text and not files:
-                raise ValueError("text is required")
-            messages = list(chat.messages)
-            previous = meta.get(IN_FLIGHT_RUN_KEY)
-            # This mutation runs under the run lock. A marker left by its
-            # previous holder was never retired by a final history save.
-            if isinstance(previous, dict) and isinstance(previous.get("run_id"), str):
-                resolved["interrupted_run"] = {
-                    "run_id": previous["run_id"], "model": previous.get("model"), "status": "cancelled",
-                }
-                start = previous.get("output_start")
-                if type(start) is int and 0 <= start <= len(messages):
-                    mark_interrupted_thinking(messages[start:])
-            for item in unread:
-                messages.append(
-                    UserMessage(
-                        index=len(messages),
-                        content=[
-                            TextContent(
-                                text=format_inbox_message(item),
-                                meta={
-                                    "inbox": {
-                                        "from_chat_id": item.get("from_chat_id"),
-                                        "from_title": item.get("from_title"),
-                                        "ts": item.get("ts"),
-                                    }
-                                },
-                            )
-                        ],
-                    )
-                )
-            if user_text or files:
-                content: list[Any] = [TextContent(text=text)] if user_text else []
-                content.extend(audio_content_from_attachment(item) for item in files)
-                messages.append(UserMessage(index=len(messages), content=content))
-            # An inbox-only wake-up has no caller selecting permissions.
-            self._prepare_run_meta(
-                submission, meta, resolved, mode=run_mode, model=run_model,
-                output_start=len(messages), keep_minimal=not user_text and not files,
-            )
-            resolved.update(
-                base_len=len(chat.messages),
-                user_text=(
-                    text if user_text or files else format_inbox_message(unread[-1])
-                ),
-                attachments=[public_attachment(item) for item in files],
-                inbox=[
-                    {
-                        "from_chat_id": item.get("from_chat_id"),
-                        "from_title": item.get("from_title"),
-                        "text": item.get("text"),
+            mode = submission.mode or normalize_mode(meta.get("mode", "agent"))
+            model = submission.model or meta.get("last_model") or None
+            unread: list[dict[str, Any]] = []
+            interrupted = None
+            if pos is not None:
+                message = chat.messages[pos]
+                messages = list(chat.messages[: pos + 1])
+                base_len = pos
+                user_text = "\n\n".join(c.text for c in message.content if isinstance(c, TextContent))
+                attachments = [
+                    _public_recording(directory, c)
+                    for c in message.content
+                    if isinstance(c, AudioContent) and c.path and c.attachment_id
+                ]
+                keep_minimal = True  # An implicit retry retains a restriction for the same input.
+            else:
+                unread, meta = take_unread_inbox(meta)
+                text = submission.text or ""
+                files = [_load_submitted_audio(directory, a) for a in dict.fromkeys(submission.attachments)]
+                has_text = bool(text.strip())
+                keep_minimal = not has_text and not files
+                if keep_minimal and not unread:
+                    raise ValueError("text is required")
+                messages = list(chat.messages)
+                base_len = len(messages)
+                previous = meta.get(IN_FLIGHT_RUN_KEY)
+                # The lock's previous owner never finalized this turn.
+                if isinstance(previous, dict) and isinstance(previous.get("run_id"), str):
+                    interrupted = {
+                        "run_id": previous["run_id"], "model": previous.get("model"), "status": "cancelled",
                     }
-                    for item in unread
-                ],
+                    start = previous.get("output_start")
+                    if type(start) is int and 0 <= start <= base_len:
+                        mark_interrupted_thinking(messages[start:])
+                for item in unread:
+                    messages.append(UserMessage(
+                        index=len(messages),
+                        content=[TextContent(
+                            text=format_inbox_message(item),
+                            meta={"inbox": {key: item.get(key) for key in ("from_chat_id", "from_title", "ts")}},
+                        )],
+                    ))
+                if not keep_minimal:
+                    content: list[Any] = [TextContent(text=text)] if has_text else []
+                    content.extend(audio_content_from_attachment(item) for item in files)
+                    messages.append(UserMessage(index=len(messages), content=content))
+                user_text = format_inbox_message(unread[-1]) if keep_minimal else text
+                attachments = [public_attachment(item) for item in files]
+
+            meta["mode"] = mode
+            if model:
+                meta["last_model"] = model
+            workspace = self._workspace_for(meta)
+            meta.setdefault("workspace", str(workspace))
+            requested = submission.permission_level
+            if requested is None and keep_minimal and _previous_minimal(
+                meta, output_start=len(messages) if pos is not None else None,
+            ):
+                requested = "minimal"
+            level = _effective_permission(requested, mode)
+            meta[IN_FLIGHT_RUN_KEY] = _in_flight(submission.run_id, len(messages), level)
+            run = _Run(
+                run_id=submission.run_id,
+                chat_id=chat_id,
+                project_id=meta.get("project_id") or None,
+                workspace=workspace,
+                task=model or str(meta.get("task") or "general"),
+                mode=mode,
+                model=model,
+                user_text=user_text,
+                permissions=LivePermissions(level),
+                output_start=len(messages),
+                base_len=base_len,
+                interrupted_run=interrupted,
+                attachments=attachments,
+                inbox=[{key: item.get(key) for key in ("from_chat_id", "from_title", "text")} for item in unread],
             )
             return Chat(id=chat.id, messages=messages, meta=meta, functions=chat.functions)
 
         chat = self.chat_store.mutate(chat_id, _apply)
-        return chat, self._prepared_run(chat_id, submission, resolved)
-
-    def _prepare_rerun(
-        self,
-        chat_id: str,
-        message_index: int,
-        submission: _Submission,
-    ) -> tuple[Chat, _Run]:
-        """Cut the stored chat right after user message ``message_index``."""
-        resolved: dict[str, Any] = {}
-        directory = chat_attachments_dir(self.chat_store.root, chat_id)
-
-        def _apply(chat: Chat) -> Chat:
-            pos = _user_message_position(chat, message_index)
-            message = chat.messages[pos]
-            meta = dict(chat.meta or {})
-            run_mode = submission.mode or normalize_mode(meta.get("mode", "agent"))
-            run_model = submission.model or meta.get("last_model") or None
-            # An implicit retry retains a restriction for the same input only.
-            self._prepare_run_meta(
-                submission, meta, resolved, mode=run_mode, model=run_model,
-                output_start=pos + 1, keep_minimal=True, previous_output_start=pos + 1,
-            )
-            resolved.update(
-                base_len=pos,
-                user_text="\n\n".join(
-                    c.text for c in message.content if isinstance(c, TextContent)
-                ),
-                attachments=[
-                    _public_recording(directory, c)
-                    for c in message.content
-                    if isinstance(c, AudioContent) and c.path and c.attachment_id
-                ],
-            )
-            return Chat(
-                id=chat.id,
-                messages=list(chat.messages[: pos + 1]),
-                meta=meta,
-                functions=chat.functions,
-            )
-
-        chat = self.chat_store.mutate(chat_id, _apply)
-        _forget_embeddings(self.chat_store.root / chat_id, message_index + 1)
-        return chat, self._prepared_run(chat_id, submission, resolved)
-
-    def _prepare_run_meta(
-        self, submission: _Submission, meta: dict[str, Any], resolved: dict[str, Any],
-        *, mode: str, model: str | None, output_start: int, keep_minimal: bool,
-        previous_output_start: int | None = None,
-    ) -> None:
-        meta["mode"] = mode
-        if model:
-            meta["last_model"] = model
-        workspace = self._workspace_for(meta)
-        meta.setdefault("workspace", str(workspace))
-        requested = submission.permission_level
-        if requested is None and keep_minimal and _previous_minimal(meta, output_start=previous_output_start):
-            requested = "minimal"
-        level = _effective_permission(requested, mode)
-        meta[IN_FLIGHT_RUN_KEY] = _in_flight(submission.run_id, output_start, level)
-        resolved.update(
-            permission_level=level,
-            output_start=output_start,
-            mode=mode,
-            model=model,
-            workspace=workspace,
-            project_id=meta.get("project_id") or None,
-            task=model or str(meta.get("task") or "general"),
-        )
-
-    @staticmethod
-    def _prepared_run(chat_id: str, submission: _Submission, resolved: dict[str, Any]) -> _Run:
-        return _Run(
-            run_id=submission.run_id,
-            chat_id=chat_id,
-            project_id=resolved["project_id"],
-            workspace=resolved["workspace"],
-            task=resolved["task"],
-            mode=resolved["mode"],
-            permissions=LivePermissions(resolved["permission_level"]),
-            output_start=resolved["output_start"],
-            model=resolved["model"],
-            user_text=resolved["user_text"],
-            base_len=resolved["base_len"],
-            interrupted_run=resolved.get("interrupted_run"),
-            inbox=resolved.get("inbox", []),
-            attachments=resolved["attachments"],
-        )
+        if rerun_index is not None:
+            _forget_embeddings(self.chat_store.root / chat_id, rerun_index + 1)
+        assert run is not None
+        return chat, run
 
     def workspace_for_chat(self, chat_id: str) -> Path:
         """Workspace a run of ``chat_id`` would use (raises ChatNotFoundError)."""
@@ -1230,7 +1159,6 @@ class RunManager:
         self, state: _ChatState, run: _Run, chat: Chat, agent: Any, lease: ExitStack
     ) -> None:
         status = "completed"
-        log = run.log
         last_flush = time.monotonic()
         gen = None
 
@@ -1281,7 +1209,7 @@ class RunManager:
                         or (etype == "inference_progress" and run.inference_tool_sample_seq == state.seq)
                         or now - last_flush >= self.flush_interval
                     ):
-                        self._persist(run, chat, log, agent)
+                        self._persist(run, chat, agent)
                         last_flush = now
         except CancelledError:
             status = "cancelled"
@@ -1299,14 +1227,10 @@ class RunManager:
                 status = "cancelled"
             if status != "completed" and (pending := run.inference_pending) is not None:
                 prompt = pending["estimated_prompt_tokens"]
-                output = pending.get("estimated_output_tokens", 0)
                 started_ms = pending.get("request_started_epoch_ms")
                 self._emit(state, run, {
-                    "type": "context_usage", "estimated": True,
-                    **first_tool_timing(pending),
-                    "prompt_tokens": prompt, "completion_tokens": output,
-                    "total_tokens": prompt + output,
-                    "context_window": pending.get("context_window"),
+                    "type": "context_usage",
+                    **estimated_usage(pending, prompt, first_tool_timing(pending)),
                     "request_seconds": max(0, (time.time() * 1000 - started_ms) / 1000) if started_ms else None,
                     "prompt_breakdown": pending.get("prompt_breakdown"),
                     "prompt_change": pending.get("prompt_change"),
@@ -1319,9 +1243,7 @@ class RunManager:
             live_reasoning.reset(reasoning)
             read_activation_capture.reset(capture)
             _set_should_stop(agent, None)
-            saved = self._persist(
-                run, chat, log, agent, final=True, last_run=_last_run(run, status)
-            )
+            saved = self._persist(run, chat, agent, status=status)
             try:
                 self.agent_pool.release(run.workspace, run.chat_id)
             except Exception:
@@ -1333,20 +1255,18 @@ class RunManager:
         self,
         run: _Run,
         chat: Chat,
-        log: list[dict[str, Any]],
         agent: Any,
         *,
-        final: bool = False,
-        last_run: dict[str, Any] | None = None,
+        status: str | None = None,
     ) -> Chat | None:
         extra: dict[str, Any] = {"mode": run.mode}
         if run.model and run.model.strip().lower() in AUTO_ALIASES:
             extra["last_model"] = run.model  # the chat stays on "auto"
-        if last_run:
-            extra["last_run"] = last_run
+        if status is not None:
+            extra["last_run"] = _last_run(run, status)
         try:
             saved, new_messages = persist_run(
-                self.chat_store, chat, log, agent=agent, extra_meta=extra,
+                self.chat_store, chat, run.log, agent=agent, extra_meta=extra,
                 in_flight=_in_flight(
                     run.run_id, run.output_start, run.permissions.level, run.outcome.get("model")
                 ),
@@ -1359,17 +1279,17 @@ class RunManager:
         except Exception:
             # Persistence must never kill a run; the next flush retries.
             return None
-        if (final and saved and last_run and last_run["status"] == "completed" and run.mode == "agent"
+        if (status == "completed" and saved is not None and run.mode == "agent"
                 and new_messages and isinstance(new_messages[-1], AssistantMessage)
                 and not any(e.get("type") == "tool_call" and e.get("name") in PLAN_MUTATIONS
-                            for e in log)):
+                            for e in run.log)):
             try:
                 flat = default_plans_dir()
                 store = PlanStore(root=flat) if flat else PlanStore(chats_dir=self.chat_store.root)
                 save_written_plan(new_messages[-1], store, chat_id=saved.id, workspace=str(run.workspace))
             except (OSError, ValueError, RuntimeError) as exc:
                 logging.getLogger(__name__).warning("Could not save working steps from chat %s: %s", saved.id, exc)
-        if final and saved is not None and self.indexer is not None and not self._stopping.is_set():
+        if status is not None and saved is not None and self.indexer is not None and not self._stopping.is_set():
             try:
                 self.indexer(saved, [*chat.messages[run.base_len :], *new_messages])
             except Exception:
@@ -1430,11 +1350,7 @@ class RunManager:
                     model=message.model, user_text=message.text or "",
                 )
                 with state.cond:
-                    self._record_start_locked(state, failed, {
-                        "type": "run_start", "user_text": failed.user_text,
-                        "mode": failed.mode, "model": failed.model,
-                        "permission_level": failed.permissions.level,
-                    })
+                    self._record_start_locked(state, failed)
                     self._append_locked(state, failed, {"type": "error", "message": str(exc)})
                     self._record_end_locked(state, failed, "error")
                     message = self._reserve_next_locked(state)

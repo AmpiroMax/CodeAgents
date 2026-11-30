@@ -87,6 +87,20 @@ def first_tool_timing(row: dict[str, Any]) -> dict[str, Any]:
     return timing
 
 
+def estimated_usage(
+    progress: dict[str, Any], prompt: int, timing: dict[str, Any]
+) -> dict[str, Any]:
+    output = progress.get("estimated_output_tokens", 0)
+    return {
+        "estimated": True,
+        **timing,
+        "prompt_tokens": prompt,
+        "completion_tokens": output,
+        "total_tokens": prompt + output,
+        "context_window": progress.get("context_window"),
+    }
+
+
 def inference_usage(row: dict[str, Any]) -> dict[str, Any]:
     """Project a usage row onto bounded telemetry fields."""
     usage: dict[str, Any] = {"estimated": True} if row.get("estimated") is True else {}
