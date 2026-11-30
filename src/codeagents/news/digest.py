@@ -35,7 +35,7 @@ from codeagents.news.config import (
     load_news_config,
     load_watchlists,
 )
-from codeagents.news.store import Article, NewsStore
+from codeagents.news.store import Article, NewsStore, open_news_store
 from codeagents.news.views import StoryView, day_start, iso, parse_day, story_views
 from codeagents.platform.fileio import replace_text
 
@@ -605,9 +605,7 @@ def run_digest(
             print(f"news: digest model unavailable ({exc}); writing an extractive digest",
                   file=sys.stderr)
             llm = None
-    own = store is None
-    store = store or NewsStore(paths.db)
-    try:
+    with open_news_store(paths.db, store) as store:
         digest = build_digest(
             store,
             cfg=cfg,
@@ -619,9 +617,6 @@ def run_digest(
             now=now,
             log=log,
         )
-    finally:
-        if own:
-            store.close()
     saved = save_digest(digest, paths.digests_dir)
     if notifier is not None and digest.stories:
         top = digest.stories[0].title

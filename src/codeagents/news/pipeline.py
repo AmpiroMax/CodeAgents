@@ -26,6 +26,7 @@ import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
 from typing import Any, Callable
 
 from codeagents.news.cluster import assign_online, recluster
@@ -48,7 +49,7 @@ from codeagents.news.dedup import (
 from codeagents.news.embed import Embedder, build_embedder
 from codeagents.news.http import PoliteClient, fetch_text
 from codeagents.news.sources import RawItem, feed_url, fetch_source, resolve_google_news_url
-from codeagents.news.store import NewsStore
+from codeagents.news.store import NewsStore, open_news_store
 from codeagents.news.watch import (
     Notifier,
     build_notifier,
@@ -107,12 +108,12 @@ def run_fetch(
     """Run one fetch; raises :class:`LockBusyError` if another fetch is running."""
     paths = paths or default_paths()
     cfg = config or load_news_config(paths.sources)
-    with try_lock(paths.fetch_lock):
-        own_store = store is None
-        own_client = client is None
-        store = store or NewsStore(paths.db)
-        client = client or PoliteClient(host_delay=cfg.settings.host_delay)
-        try:
+    with try_lock(paths.fetch_lock), open_news_store(paths.db, store) as store:
+        client_context = (
+            closing(PoliteClient(host_delay=cfg.settings.host_delay))
+            if client is None else nullcontext(client)
+        )
+        with client_context as client:
             if embedder is _DEFAULT:
                 embedder = build_embedder(None, cfg.settings)
             if notifier is _DEFAULT:
@@ -131,11 +132,6 @@ def run_fetch(
                 now=now or time.time(),
                 log=log,
             )
-        finally:
-            if own_client:
-                client.close()
-            if own_store:
-                store.close()
 
 
 def _collect(cfg: NewsConfig, store: NewsStore, client: PoliteClient, only, report, log):
@@ -207,37 +203,27 @@ def _run(
     report["fetched"] = len(collected)
 
     # ── exact duplicates ────────────────────────────────────────────
-    known_urls = store.known_urls(
-        [canonical_url(i.url) for i in collected] + [i.url for i in collected]
-    )
-    known_guids = store.known_guids([_guid_key(i) for i in collected])
+    candidates = [(item, canonical_url(item.url), _guid_key(item)) for item in collected]
+    known_urls = store.known_urls([canon for _, canon, _ in candidates] + [i.url for i in collected])
+    known_guids = store.known_guids(guid for _, _, guid in candidates)
     seen_urls: set[str] = set()
-    seen_guids: set[str] = set()
-    fresh: list[tuple[RawItem, str]] = []
-
-    def _is_dup(item: RawItem, canon: str) -> bool:
-        guid = _guid_key(item)
-        return (
-            canon in known_urls
-            or item.url in known_urls
-            or canon in seen_urls
-            or (bool(guid) and (guid in known_guids or guid in seen_guids))
-        )
-
-    for item in collected:
-        canon = canonical_url(item.url)
-        if not canon or _is_dup(item, canon):
+    fresh: list[tuple[RawItem, str, str]] = []
+    for item, canon, guid in candidates:
+        if (
+            not canon or canon in known_urls or item.url in known_urls or canon in seen_urls
+            or (guid and guid in known_guids)
+        ):
             report["duplicates"] += 1
             continue
         seen_urls.add(canon)
-        if item.guid:
-            seen_guids.add(_guid_key(item))
-        fresh.append((item, canon))
+        if guid:
+            known_guids.add(guid)
+        fresh.append((item, canon, guid))
 
     # ── Google News links → publisher URLs ──────────────────────────
     budget = settings.max_resolve
-    resolved: list[tuple[RawItem, str]] = []
-    for item, canon in fresh:
+    resolved: list[tuple[RawItem, str, str]] = []
+    for item, canon, guid in fresh:
         if item.extra.get("google_news"):
             item.extra["google_news_url"] = item.url
             target = resolve_google_news_url(item.url, client) if budget > 0 else None
@@ -253,13 +239,13 @@ def _run(
                 item.publisher = item.publisher or url_domain(target)
             else:
                 item.fetch_text = False  # the Google page has no article text
-        resolved.append((item, canon))
+        resolved.append((item, canon, guid))
 
     # ── article text ────────────────────────────────────────────────
     texts: dict[int, str] = {}
     if with_text and settings.max_text_fetch > 0:
         wanted = [
-            n for n, (item, _) in enumerate(resolved)
+            n for n, (item, _, _) in enumerate(resolved)
             if item.fetch_text and len(item.summary) < TEASER_CHARS
         ][: settings.max_text_fetch]
 
@@ -286,7 +272,7 @@ def _run(
     order = sorted(range(len(resolved)), key=lambda n: resolved[n][0].published or now)
     new_ids: list[int] = []
     for n in order:
-        item, canon = resolved[n]
+        item, canon, guid = resolved[n]
         text = texts.get(n, "")
         # Body only: outlets retitle agency copy far more than they edit it.
         mh = minhash(text or item.summary)
@@ -300,7 +286,7 @@ def _run(
             # recognises them without resolving again.
             orig_url=item.extra.get("google_news_url") or (item.url if item.url != canon else None),
             link=display_url(item.url),
-            guid=_guid_key(item) or None,
+            guid=guid or None,
             source=item.source,
             publisher=item.publisher or url_domain(item.url),
             title=item.title,
@@ -409,9 +395,7 @@ def run_recluster(
 ) -> dict[str, Any]:
     paths = paths or default_paths()
     cfg = config or load_news_config(paths.sources)
-    own = store is None
-    store = store or NewsStore(paths.db)
-    try:
+    with open_news_store(paths.db, store) as store:
         model = store.meta_get("embed_model")
         if not model:
             return {"articles": 0, "clusters": 0, "changed": 0, "note": "no embeddings yet"}
@@ -424,9 +408,6 @@ def run_recluster(
             )
         result["model"] = model
         return result
-    finally:
-        if own:
-            store.close()
 
 
 def print_log(message: str) -> None:

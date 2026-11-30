@@ -17,6 +17,7 @@ digests stay stable.
 from __future__ import annotations
 
 from collections import Counter
+from itertools import chain
 from typing import Iterable
 
 import numpy as np
@@ -165,32 +166,22 @@ def recluster(
         else:
             noise += keep
 
-    current = {a.id: a.cluster_id for a in store.articles(ids)}
+    articles = {a.id: a for a in store.articles(ids)}
+    current = {aid: article.cluster_id for aid, article in articles.items()}
     claimed: set[int] = set()
     assignment: dict[int, int] = {}
     created = 0
-    # Biggest groups pick their ids first.
-    for members in sorted(final, key=len, reverse=True):
-        votes = Counter(current.get(ids[m]) for m in members if current.get(ids[m]) is not None)
+    # Biggest groups pick their ids first, then remaining singletons.
+    for members in chain(sorted(final, key=len, reverse=True), ((m,) for m in noise)):
+        votes = Counter(cid for m in members if (cid := current.get(ids[m])) is not None)
         cid = next((c for c, _ in votes.most_common() if c not in claimed), None)
         if cid is None:
-            first = store.articles([ids[members[0]]])[0]
+            first = articles[ids[members[0]]]
             cid = store.create_cluster(title=first.title, centroid=None, model=model, ts=first.ts)
             created += 1
         claimed.add(cid)
         for m in members:
             assignment[ids[m]] = cid
-    for m in noise:
-        aid = ids[m]
-        cid = current.get(aid)
-        if cid is None or cid in claimed:
-            article = store.articles([aid])[0]
-            cid = store.create_cluster(
-                title=article.title, centroid=None, model=model, ts=article.ts
-            )
-            created += 1
-        claimed.add(cid)
-        assignment[aid] = cid
 
     changed = [aid for aid, cid in assignment.items() if current.get(aid) != cid]
     touched = {current.get(aid) for aid in changed} | {assignment[aid] for aid in changed}

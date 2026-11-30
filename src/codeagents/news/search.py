@@ -63,13 +63,14 @@ def search_news(
     limit = max(1, min(int(limit), 50))
     pool = max(limit * 4, 40)
     keyword: list[int] = []
-    match = fts_query(query)
     if store.has_fts:
-        keyword = [aid for aid, _ in store.keyword_search(
-            match, since=since, until=until, lang=lang, limit=pool)]
-        if not keyword:
-            keyword = [aid for aid, _ in store.keyword_search(
-                fts_query(query, any_term=True), since=since, until=until, lang=lang, limit=pool)]
+        for any_term in (False, True):
+            matches = store.keyword_search(
+                fts_query(query, any_term=any_term), since=since, until=until, lang=lang, limit=pool
+            )
+            if matches:
+                keyword = [aid for aid, _ in matches]
+                break
     else:
         terms = [t for t in _TOKEN_RE.findall(query.lower()) if t not in _STOP]
         keyword = store.like_search(terms, since=since, lang=lang, limit=pool)
@@ -90,28 +91,23 @@ def search_news(
 
     scores: dict[int, float] = {}
     how: dict[int, set[str]] = {}
-    for rank, aid in enumerate(keyword):
-        scores[aid] = scores.get(aid, 0.0) + 1.0 / (RRF_K + rank)
-        how.setdefault(aid, set()).add("keyword")
     similarity = dict(semantic)
-    for rank, (aid, _sim) in enumerate(semantic):
-        scores[aid] = scores.get(aid, 0.0) + 1.0 / (RRF_K + rank)
-        how.setdefault(aid, set()).add("semantic")
+    for label, ids in (("keyword", keyword), ("semantic", [aid for aid, _ in semantic])):
+        for rank, aid in enumerate(ids):
+            scores[aid] = scores.get(aid, 0.0) + 1.0 / (RRF_K + rank)
+            how.setdefault(aid, set()).add(label)
     ranked = sorted(scores, key=lambda aid: scores[aid], reverse=True)[:limit]
-    articles = {a.id: a for a in store.articles(ranked)}
-    cluster_sizes: dict[int, int] = {}
+    articles = store.articles(ranked)
+    cluster_sizes = store.cluster_sizes(
+        dict.fromkeys(article.cluster_id for article in articles if article.cluster_id is not None)
+    )
     results = []
-    for aid in ranked:
-        article = articles.get(aid)
-        if article is None:
-            continue
+    for article in articles:
+        aid = article.id
         row = article_dict(article)
         if article.cluster_id is not None:
-            if article.cluster_id not in cluster_sizes:
-                cluster = store.cluster(article.cluster_id)
-                cluster_sizes[article.cluster_id] = cluster.size if cluster else 1
             row["story_id"] = article.cluster_id
-            row["story_size"] = cluster_sizes[article.cluster_id]
+            row["story_size"] = cluster_sizes.get(article.cluster_id, 1)
         row["match"] = "+".join(sorted(how[aid]))
         if aid in similarity:
             row["similarity"] = round(similarity[aid], 3)

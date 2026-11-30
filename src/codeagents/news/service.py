@@ -11,8 +11,8 @@ from __future__ import annotations
 import threading
 import time
 import traceback
-from contextlib import contextmanager
-from typing import Any, Iterator
+from contextlib import AbstractContextManager
+from typing import Any
 
 from codeagents.news.config import (
     NewsConfig,
@@ -25,7 +25,7 @@ from codeagents.news.config import (
     remove_topic,
     upsert_topic,
 )
-from codeagents.news.store import NewsStore
+from codeagents.news.store import NewsStore, open_news_store
 from codeagents.news.views import iso, parse_since, status, story_views
 
 
@@ -39,10 +39,8 @@ class NewsService:
     def topics(self) -> list[WatchTopic]:
         return load_watchlists(self.paths.watchlists, seed=self.paths.watchlists_seed)
 
-    @contextmanager
-    def store(self) -> Iterator[NewsStore]:
-        with NewsStore(self.paths.db) as store:
-            yield store
+    def store(self) -> AbstractContextManager[NewsStore]:
+        return open_news_store(self.paths.db)
 
     def has_data(self) -> bool:
         return self.paths.db.exists()
@@ -154,13 +152,12 @@ class NewsService:
         words = parse_keywords(keywords) if keywords is not None else None
         if threshold is not None and not 0.0 < float(threshold) <= 1.0:
             raise ValueError("threshold must be in (0, 1]")
-        # Fields left out keep their current value when the topic exists.
+        defaults = existing or WatchTopic(name)
         topic = WatchTopic(
             name=name,
-            keywords=words if words is not None else (existing.keywords if existing else ()),
-            threshold=float(threshold) if threshold is not None
-            else (existing.threshold if existing else 0.6),
-            notify=bool(notify) if notify is not None else (existing.notify if existing else True),
+            keywords=words if words is not None else defaults.keywords,
+            threshold=float(threshold) if threshold is not None else defaults.threshold,
+            notify=bool(notify) if notify is not None else defaults.notify,
         )
         upsert_topic(topic, self.paths.watchlists, seed=self.paths.watchlists_seed)
         return {"topic": topic.to_dict(), "updated": existing is not None}

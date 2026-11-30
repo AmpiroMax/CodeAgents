@@ -152,24 +152,18 @@ def story_views(
 ) -> list[StoryView]:
     """Clusters active in ``[since, until)``, ranked by size × source diversity × watchlist."""
     until = until or time.time() + 3600
-    grouped = store.clusters_between(since, until)
-    if lang:
-        grouped = {cid: [a for a in arts if a.lang == lang] for cid, arts in grouped.items()}
-        grouped = {cid: arts for cid, arts in grouped.items() if arts}
+    grouped = store.clusters_between(since, until, lang=lang)
     titles = store.cluster_titles(grouped)
     topics = topics or []
     cached = cached_topic_vectors(store, topics) if topics else {}
     centroids = store.cluster_centroids(grouped) if cached else {}
     views: list[StoryView] = []
     for cid, articles in grouped.items():
-        publishers: list[str] = []
-        for a in sorted(articles, key=lambda a: a.ts):
-            name = _publisher(a)
-            if name and name not in publishers:
-                publishers.append(name)
+        names = (_publisher(a) for a in sorted(articles, key=lambda a: a.ts))
+        publishers = list(dict.fromkeys(filter(None, names)))
+        text = " ".join(f"{a.title} {a.summary or ''}" for a in articles) if topics else ""
         watch: list[str] = []
         for topic in topics:
-            text = " ".join(f"{a.title} {a.summary or ''}" for a in articles)
             hit = bool(keyword_hits(topic, text))
             if not hit and topic.name in cached and cid in centroids:
                 tvec, tmodel = cached[topic.name]

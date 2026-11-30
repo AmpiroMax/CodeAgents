@@ -23,7 +23,9 @@ import json
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from operator import itemgetter
 from pathlib import Path
 from typing import Any, Iterable, Iterator, TypeVar
 
@@ -100,13 +102,6 @@ _FTS = (
     "title, body, tokenize = 'unicode61 remove_diacritics 2')"
 )
 
-# Columns read by ``Article.from_row`` (no blobs unless asked).
-_COLS = (
-    "id, url, orig_url, link, guid, source, publisher, title, summary, text, lang, "
-    "published, fetched, ts, dup_of, cluster_id, embed_model, extra"
-)
-
-
 _Value = TypeVar("_Value")
 
 
@@ -171,26 +166,11 @@ class Article:
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Article":
         extra = row["extra"]
-        return cls(
-            id=row["id"],
-            url=row["url"],
-            orig_url=row["orig_url"],
-            link=row["link"],
-            guid=row["guid"],
-            source=row["source"],
-            publisher=row["publisher"],
-            title=row["title"],
-            summary=row["summary"],
-            text=row["text"],
-            lang=row["lang"],
-            published=row["published"],
-            fetched=row["fetched"],
-            ts=row["ts"],
-            dup_of=row["dup_of"],
-            cluster_id=row["cluster_id"],
-            embed_model=row["embed_model"],
-            extra=json.loads(extra) if extra else {},
-        )
+        values = _article_values(row)
+        decoded = json.loads(extra) if extra else {}
+        if cls is Article:
+            return cls(*values, extra=decoded)
+        return cls(**dict(zip(_ARTICLE_FIELDS, values)), extra=decoded)
 
     @property
     def href(self) -> str:
@@ -201,6 +181,12 @@ class Article:
         """Title + best available body, for embeddings and prompts."""
         body = (self.text or self.summary or "").strip()
         return f"{self.title}\n{body[:limit]}".strip()
+
+
+# The projection follows Article's fields and deliberately excludes storage blobs.
+_ARTICLE_FIELDS = tuple(name for name in Article.__dataclass_fields__ if name != "extra")
+_COLS = ", ".join((*_ARTICLE_FIELDS, "extra"))
+_article_values = itemgetter(*_ARTICLE_FIELDS)
 
 
 @dataclass
@@ -258,22 +244,22 @@ class NewsStore:
         with self._lock:
             return self._conn.execute(sql, tuple(params))
 
-    def transaction(self):
-        store = self
+    def _batch_rows(self, sql: str, values: Iterable[int]) -> Iterator[sqlite3.Row]:
+        """Expand only the placeholder list in a fixed statement; bind every value."""
+        for chunk, marks in _in_batches(values if isinstance(values, list) else list(values)):
+            yield from self._q(sql.format(marks=marks), chunk)
 
-        class _Tx:
-            def __enter__(self_inner):
-                store._lock.acquire()
-                store._conn.execute("BEGIN IMMEDIATE")
-                return store
-
-            def __exit__(self_inner, exc_type, *_):
-                try:
-                    store._conn.execute("ROLLBACK" if exc_type else "COMMIT")
-                finally:
-                    store._lock.release()
-
-        return _Tx()
+    @contextmanager
+    def transaction(self) -> Iterator["NewsStore"]:
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            else:
+                self._conn.execute("COMMIT")
 
     # ── articles ──────────────────────────────────────────────────────
 
@@ -341,12 +327,8 @@ class NewsStore:
 
     def articles(self, ids: Iterable[int]) -> list[Article]:
         ids = list(ids)
-        out: list[Article] = []
-        for chunk, marks in _in_batches(ids):
-            out.extend(
-                Article.from_row(r)
-                for r in self._q(f"SELECT {_COLS} FROM articles WHERE id IN ({marks})", chunk)
-            )
+        rows = self._batch_rows(f"SELECT {_COLS} FROM articles WHERE id IN ({{marks}})", ids)
+        out = [Article.from_row(row) for row in rows]
         order = {aid: n for n, aid in enumerate(ids)}
         out.sort(key=lambda a: order.get(a.id, 0))
         return out
@@ -429,16 +411,8 @@ class NewsStore:
             )
 
     def dups_of(self, article_ids: Iterable[int]) -> list[tuple[int, int]]:
-        ids = list(article_ids)
-        out: list[tuple[int, int]] = []
-        for chunk, marks in _in_batches(ids):
-            out.extend(
-                (r["id"], r["dup_of"])
-                for r in self._q(
-                    f"SELECT id, dup_of FROM articles WHERE dup_of IN ({marks})", chunk
-                )
-            )
-        return out
+        rows = self._batch_rows("SELECT id, dup_of FROM articles WHERE dup_of IN ({marks})", article_ids)
+        return [(row["id"], row["dup_of"]) for row in rows]
 
     def keyword_search(
         self,
@@ -587,12 +561,10 @@ class NewsStore:
     def cluster_members(self, cluster_ids: Iterable[int]) -> dict[int, list[int]]:
         ids = list(cluster_ids)
         out: dict[int, list[int]] = {cid: [] for cid in ids}
-        for chunk, marks in _in_batches(ids):
-            for r in self._q(
-                f"SELECT id, cluster_id FROM articles WHERE cluster_id IN ({marks}) ORDER BY ts",
-                chunk,
-            ):
-                out[r["cluster_id"]].append(r["id"])
+        for row in self._batch_rows(
+            "SELECT id, cluster_id FROM articles WHERE cluster_id IN ({marks}) ORDER BY ts", ids
+        ):
+            out[row["cluster_id"]].append(row["id"])
         return out
 
     def refresh_cluster_stats(self, cluster_ids: Iterable[int]) -> None:
@@ -632,39 +604,41 @@ class NewsStore:
             )
         self.delete_clusters(empty)
 
-    def clusters_between(self, since: float, until: float) -> dict[int, list[Article]]:
-        """Clusters with at least one article in ``[since, until)`` → their in-window articles."""
+    def clusters_between(
+        self, since: float, until: float, *, lang: str | None = None
+    ) -> dict[int, list[Article]]:
+        """Clusters with at least one article in `[since, until)` → their in-window articles."""
         rows = self._q(
             f"SELECT {_COLS} FROM articles WHERE ts >= ? AND ts < ? AND cluster_id IS NOT NULL "
             "ORDER BY ts DESC",
             (since, until),
         )
         out: dict[int, list[Article]] = {}
-        for r in rows:
-            article = Article.from_row(r)
-            out.setdefault(article.cluster_id, []).append(article)  # type: ignore[arg-type]
-        return out
+        for row in rows:
+            # Rank ties use the first appearance of each cluster across all languages.
+            members = out.setdefault(row["cluster_id"], [])
+            if not lang or row["lang"] == lang:
+                members.append(Article.from_row(row))
+        return {cid: members for cid, members in out.items() if members} if lang else out
 
     def cluster_titles(self, ids: Iterable[int]) -> dict[int, str]:
-        ids = list(ids)
-        out: dict[int, str] = {}
-        for chunk, marks in _in_batches(ids):
-            for r in self._q(f"SELECT id, title FROM clusters WHERE id IN ({marks})", chunk):
-                out[r["id"]] = r["title"] or ""
-        return out
+        rows = self._batch_rows("SELECT id, title FROM clusters WHERE id IN ({marks})", ids)
+        return {row["id"]: row["title"] or "" for row in rows}
+
+    def cluster_sizes(self, ids: Iterable[int]) -> dict[int, int]:
+        rows = self._batch_rows("SELECT id, size FROM clusters WHERE id IN ({marks})", ids)
+        return {row["id"]: int(row["size"] or 0) for row in rows}
 
     def cluster_centroids(self, ids: Iterable[int]) -> dict[int, tuple[np.ndarray, str]]:
-        ids = list(ids)
+        rows = self._batch_rows(
+            "SELECT id, centroid, embed_model FROM clusters WHERE id IN ({marks}) AND centroid IS NOT NULL",
+            ids,
+        )
         out: dict[int, tuple[np.ndarray, str]] = {}
-        for chunk, marks in _in_batches(ids):
-            for r in self._q(
-                f"SELECT id, centroid, embed_model FROM clusters WHERE id IN ({marks}) "
-                "AND centroid IS NOT NULL",
-                chunk,
-            ):
-                vec = blob_to_vec(r["centroid"])
-                if vec is not None:
-                    out[r["id"]] = (vec, r["embed_model"])
+        for row in rows:
+            vec = blob_to_vec(row["centroid"])
+            if vec is not None:
+                out[row["id"]] = (vec, row["embed_model"])
         return out
 
     # ── feeds / alerts / topics ───────────────────────────────────────
@@ -686,20 +660,21 @@ class NewsStore:
         keep_validators: bool = False,
     ) -> None:
         now = time.time()
-        previous = self.feed_state(url)
         if keep_validators:
-            etag = etag or previous.get("etag")
-            last_modified = last_modified or previous.get("last_modified")
+            etag, last_modified = etag or None, last_modified or None
         ok = error is None
         self._x(
             "INSERT INTO feeds (url, source, etag, last_modified, last_fetch, last_ok, "
             "last_status, new_items, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
-            "ON CONFLICT(url) DO UPDATE SET source = excluded.source, etag = excluded.etag, "
-            "last_modified = excluded.last_modified, last_fetch = excluded.last_fetch, "
+            "ON CONFLICT(url) DO UPDATE SET source = excluded.source, "
+            "etag = CASE WHEN ? THEN coalesce(excluded.etag, feeds.etag) ELSE excluded.etag END, "
+            "last_modified = CASE WHEN ? THEN coalesce(excluded.last_modified, feeds.last_modified) "
+            "ELSE excluded.last_modified END, last_fetch = excluded.last_fetch, "
             "last_ok = coalesce(excluded.last_ok, feeds.last_ok), "
             "last_status = excluded.last_status, new_items = excluded.new_items, "
             "error = excluded.error",
-            (url, source, etag, last_modified, now, now if ok else None, status, new_items, error),
+            (url, source, etag, last_modified, now, now if ok else None, status, new_items, error,
+             keep_validators, keep_validators),
         )
 
     def feeds(self) -> list[dict[str, Any]]:
@@ -788,6 +763,16 @@ class NewsStore:
             "clusters": int(self._q("SELECT count(*) AS n FROM clusters")[0]["n"] or 0),
             "embedding_models": models,
         }
+
+
+@contextmanager
+def open_news_store(path: Path, store: NewsStore | None = None) -> Iterator[NewsStore]:
+    """Close a store opened here and leave an injected store with its caller."""
+    if store is None:
+        with NewsStore(path) as opened:
+            yield opened
+    else:
+        yield store
 
 
 __all__ = ["Article", "Cluster", "NewsStore", "blob_to_vec", "vec_to_blob"]
