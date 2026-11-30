@@ -501,7 +501,7 @@ def _rotate(log_path: Path) -> None:
         pass
 
 
-def _kill_group(proc: subprocess.Popen, term_grace: float = 10.0) -> None:
+def _kill_group(proc: subprocess.Popen, term_grace: float) -> None:
     """SIGTERM the job's process group, SIGKILL it after ``term_grace``."""
     for sig, grace in ((signal.SIGTERM, term_grace), (signal.SIGKILL, 5.0)):
         try:
@@ -552,18 +552,18 @@ def _wait(proc: subprocess.Popen, timeout: float | None, stop: _StopSignals) -> 
     while True:
         try:
             code = proc.wait(timeout=0.2)
-            break
         except subprocess.TimeoutExpired:
-            pass
+            if stop.requested:
+                status, grace = "stopped", STOP_GRACE
+            elif deadline is not None and time.monotonic() >= deadline:
+                status, grace = "timeout", 10.0
+            else:
+                continue
+            _kill_group(proc, term_grace=grace)
+            return status, proc.returncode
         if stop.requested:
-            _kill_group(proc, term_grace=STOP_GRACE)
-            return "stopped", proc.returncode
-        if deadline is not None and time.monotonic() >= deadline:
-            _kill_group(proc)
-            return "timeout", proc.returncode
-    if stop.requested:
-        return "stopped", code
-    return ("ok" if code == 0 else "failed"), code
+            return "stopped", code
+        return ("ok" if code == 0 else "failed"), code
 
 
 def _inherited_lock_fd(job: Job) -> int | None:
@@ -626,7 +626,6 @@ def _execute_locked(job: Job, paths: JobsPaths) -> dict[str, Any]:
     with _StopSignals() as stop, log_path.open("a", encoding="utf-8") as log:
         log.write(f"\n=== {_iso(_now())} {job.name}: {job.command_text()}\n")
         log.flush()
-        proc: subprocess.Popen | None = None
         if stop.requested:  # stopped before the command started
             status = "stopped"
         else:
@@ -634,9 +633,9 @@ def _execute_locked(job: Job, paths: JobsPaths) -> dict[str, Any]:
                 proc = _spawn_process(command_argv(job, env), cwd, env, log=log)
             except OSError as exc:
                 log.write(f"=== could not start: {exc}\n")
-        if proc is not None:
-            update_state(paths, job.name, child_pid=proc.pid)
-            status, code = _wait(proc, job.timeout, stop)
+            else:
+                update_state(paths, job.name, child_pid=proc.pid)
+                status, code = _wait(proc, job.timeout, stop)
         duration = time.time() - started
         log.write(f"=== {status} (exit {code}) after {duration:.1f}s\n")
     entry = _finish_run(paths, job.name, status, _now(), result=(code, duration))
@@ -729,44 +728,42 @@ def run_due(
             entry = state.get(job.name) or {}
             decision = (Decision(True, now, reason="forced") if force
                         else evaluate(job, entry, now, conditions))
+            name = job.name
             if decision.missed is not None:
-                actions.append({"job": job.name, "action": "missed",
-                                "scheduled": _iso(decision.missed), "reason": decision.reason})
+                scheduled = _iso(decision.missed)
+                action = {"job": name, "action": "missed",
+                          "scheduled": scheduled, "reason": decision.reason}
                 if not dry_run:
-                    update_state(paths, job.name, last_scheduled=_iso(decision.missed),
+                    update_state(paths, job.name, last_scheduled=scheduled,
                                  last_status="missed", waiting=None)
-                continue
-            if decision.waiting:
-                actions.append({"job": job.name, "action": "waiting", "reason": decision.waiting})
+            elif decision.waiting:
+                action = {"job": name, "action": "waiting", "reason": decision.waiting}
                 if not dry_run and entry.get("waiting") != decision.waiting:
                     update_state(paths, job.name, waiting=decision.waiting)
+            elif not decision.due:
                 continue
-            if not decision.due:
-                continue
-            if is_locked(paths.job_lock(job.name)):
-                actions.append({"job": job.name, "action": "busy", "reason": "still running"})
-                continue
-            scheduled = decision.scheduled or now
-            if dry_run:
-                actions.append({"job": job.name, "action": "would_run", "reason": decision.reason,
-                                "scheduled": _iso(scheduled)})
-                continue
-            started = _started_fields(now, scheduled=scheduled)
-            if wait:
-                update_state(paths, job.name, **started)
-                result = execute(job, paths)
-                actions.append({"action": "ran", "reason": decision.reason, **result})
-                continue
-            try:
-                pid = launch_detached(job, paths, spawn=spawn, **started)
-            except LockBusyError:
-                actions.append({"job": job.name, "action": "busy", "reason": "still running"})
-                continue
-            except OSError as exc:
-                actions.append({"job": job.name, "action": "failed", "error": str(exc)})
-                continue
-            actions.append({"job": job.name, "action": "started", "pid": pid,
-                            "reason": decision.reason})
+            elif is_locked(paths.job_lock(job.name)):
+                action = {"job": name, "action": "busy", "reason": "still running"}
+            elif dry_run:
+                action = {"job": name, "action": "would_run", "reason": decision.reason,
+                          "scheduled": _iso(decision.scheduled or now)}
+            else:
+                started = _started_fields(now, scheduled=decision.scheduled or now)
+                if wait:
+                    update_state(paths, job.name, **started)
+                    result = execute(job, paths)
+                    action = {"action": "ran", "reason": decision.reason, **result}
+                else:
+                    try:
+                        pid = launch_detached(job, paths, spawn=spawn, **started)
+                    except LockBusyError:
+                        action = {"job": name, "action": "busy", "reason": "still running"}
+                    except OSError as exc:
+                        action = {"job": name, "action": "failed", "error": str(exc)}
+                    else:
+                        action = {"job": name, "action": "started", "pid": pid,
+                                  "reason": decision.reason}
+            actions.append(action)
     return actions
 
 

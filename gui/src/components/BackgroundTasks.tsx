@@ -1,5 +1,5 @@
 import { OverlayPanel } from "./OverlayPanel";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { Button, Tabs } from "../design-system/primitives";
 import {
   SCHEDULE_KINDS,
@@ -45,38 +45,39 @@ function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
 }
 
-/** Load now and every ``intervalMs`` while mounted (skipped while the page is hidden). */
-function usePoll<T>(load: () => Promise<T>, intervalMs: number) {
+/** Lists ignore stale responses and pause scheduled reads while hidden. Log
+ * tails keep polling while live and display each response as it arrives. */
+function usePoll<T>(load: () => Promise<T>, intervalMs: number | null, log = false) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const loadRef = useRef(load);
   loadRef.current = load;
   const attempt = useRef(0);
+  const generation = useRef(0);
 
   const refresh = useCallback(() => {
     const n = ++attempt.current;
-    return loadRef
-      .current()
-      .then((value) => {
-        if (n !== attempt.current) return;
-        setData(value);
-        setError(null);
-      })
-      .catch((e: unknown) => {
-        if (n === attempt.current) setError(errorText(e));
-      });
-  }, []);
+    const scope = generation.current;
+    const current = () => scope === generation.current && (log || n === attempt.current);
+    return loadRef.current().then((value) => {
+      if (!current()) return;
+      setData(value);
+      setError(null);
+    }).catch((e: unknown) => {
+      if (current()) setError(log ? actionErrorText(e) : errorText(e));
+    });
+  }, [log]);
 
   useEffect(() => {
     void refresh();
-    const timer = window.setInterval(() => {
-      if (typeof document === "undefined" || !document.hidden) void refresh();
+    const timer = intervalMs === null ? undefined : window.setInterval(() => {
+      if (log || typeof document === "undefined" || !document.hidden) void refresh();
     }, intervalMs);
     return () => {
-      attempt.current += 1;
-      window.clearInterval(timer);
+      generation.current += 1;
+      if (timer !== undefined) window.clearInterval(timer);
     };
-  }, [intervalMs, refresh]);
+  }, [intervalMs, log, refresh]);
 
   return { data, error, refresh };
 }
@@ -111,31 +112,8 @@ export function Switch({
 
 /** Tail of a log; re-read every few seconds while ``live``. */
 function LogView({ load, live }: { load: () => Promise<LogTail>; live: boolean }) {
-  const [text, setText] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const { data: text, error } = usePoll(() => load().then((tail) => tail.log), live ? LOG_POLL_MS : null, true);
   const preRef = useRef<HTMLPreElement | null>(null);
-  const loadRef = useRef(load);
-  loadRef.current = load;
-
-  useEffect(() => {
-    let cancelled = false;
-    const read = () =>
-      void loadRef
-        .current()
-        .then((tail) => {
-          if (!cancelled) {
-            setText(tail.log);
-            setError(null);
-          }
-        })
-        .catch((e: unknown) => !cancelled && setError(actionErrorText(e)));
-    read();
-    const timer = live ? window.setInterval(read, LOG_POLL_MS) : undefined;
-    return () => {
-      cancelled = true;
-      if (timer) window.clearInterval(timer);
-    };
-  }, [live]);
 
   useEffect(() => {
     const pre = preRef.current;
@@ -155,21 +133,12 @@ function LogView({ load, live }: { load: () => Promise<LogTail>; live: boolean }
 // ── scheduled jobs ───────────────────────────────────────────────────
 
 function SchedulerBanner({ base, state, onChanged }: { base: string; state: SchedulerState; onChanged: () => void }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { busy, error, run } = useBackgroundAction();
   const on = state.loaded;
   const minutes = Math.round((state.interval ?? 900) / 60);
-  const toggle = (value: boolean) => {
-    setBusy(true);
-    setError(null);
-    void setScheduler(base, value)
-      .then(onChanged)
-      .catch((e: unknown) => setError(actionErrorText(e)))
-      .finally(() => setBusy(false));
-  };
   return (
     <div className={`bg-banner ${on ? "on" : "off"}`} role="status">
-      <Switch checked={on} disabled={busy} label="Расписание" onChange={toggle} />
+      <Switch checked={on} disabled={busy} label="Расписание" onChange={(value) => run(() => setScheduler(base, value).then(onChanged))} />
       <div className="bg-banner-text">
         <strong>{on ? "Расписание включено" : "Расписание выключено"}</strong>
         <span className="news-hint">
@@ -260,6 +229,10 @@ export function JobFormView({
   onSubmit: () => void;
   onCancel: () => void;
 }) {
+  const textField = (
+    key: "name" | "description" | "command" | "timeout",
+    props: Omit<ComponentProps<typeof JobTextField>, "value" | "error" | "onChange">,
+  ) => <JobTextField {...props} value={form[key]} error={errors[key]} onChange={(value) => onChange({ [key]: value })} />;
   const preview = schedulePreview(form);
   const toggleDay = (day: number) =>
     onChange({
@@ -276,34 +249,18 @@ export function JobFormView({
     >
       <div className="bg-form-title">{editing ? `Изменить «${form.name}»` : "Новая задача"}</div>
       <div className="bg-form-grid">
-        <JobTextField
-          label="Имя"
-          value={form.name}
-          error={errors.name}
-          onChange={(value) => onChange({ name: value })}
-          disabled={editing}
-          placeholder="backup-notes"
-          spellCheck={false}
-          inputClass="mono"
-        />
-        <JobTextField
-          label="Описание"
-          value={form.description}
-          error={errors.description}
-          onChange={(value) => onChange({ description: value })}
-          placeholder="Что делает задача"
-        />
-        <JobTextField
-          label="Команда"
-          value={form.command}
-          error={errors.command}
-          onChange={(value) => onChange({ command: value })}
-          placeholder="codeagents news fetch"
-          spellCheck={false}
-          inputClass="mono"
-          help="Выполняется через /bin/sh в папке CodeAgents; «codeagents» в начале — из его окружения."
-          wide
-        />
+        {textField("name", {
+          label: "Имя", disabled: editing, placeholder: "backup-notes", spellCheck: false, inputClass: "mono",
+        })}
+        {textField("description", { label: "Описание", placeholder: "Что делает задача" })}
+        {textField("command", {
+          label: "Команда",
+          placeholder: "codeagents news fetch",
+          spellCheck: false,
+          inputClass: "mono",
+          help: "Выполняется через /bin/sh в папке CodeAgents; «codeagents» в начале — из его окружения.",
+          wide: true,
+        })}
         <div className="field bg-span">
           <span className="field-label">Расписание</span>
           <div className="bg-schedule">
@@ -385,16 +342,13 @@ export function JobFormView({
           ) : null}
           <FieldError message={errors.schedule} />
         </div>
-        <JobTextField
-          label="Тайм-аут"
-          value={form.timeout}
-          error={errors.timeout}
-          onChange={(value) => onChange({ timeout: value })}
-          placeholder="1h"
-          spellCheck={false}
-          inputClass="mono bg-narrow"
-          help="например 20m или 2h; 0 — без ограничения"
-        />
+        {textField("timeout", {
+          label: "Тайм-аут",
+          placeholder: "1h",
+          spellCheck: false,
+          inputClass: "mono bg-narrow",
+          help: "например 20m или 2h; 0 — без ограничения",
+        })}
         <label className="bg-check">
           <input checked={form.enabled} onChange={(e) => onChange({ enabled: e.target.checked })} type="checkbox" />
           включена (запускать по расписанию)
@@ -420,13 +374,15 @@ export function JobFormView({
 function JobFormPanel({
   base,
   job,
-  onDone,
+  onClose,
+  onSaved,
 }: {
   base: string;
-  /** The job to edit; null for a new one. */
   job: Job | null;
-  onDone: (saved: boolean) => void;
+  onClose: () => void;
+  onSaved: () => void;
 }) {
+  const Row = job ? "li" : "div";
   const [form, setForm] = useState<JobForm>(() => (job ? formFromJob(job) : emptyForm()));
   const [errors, setErrors] = useState<FormErrors>({});
   const [busy, setBusy] = useState(false);
@@ -434,35 +390,93 @@ function JobFormPanel({
     setBusy(true);
     void submitJobForm(base, form, job?.name ?? null)
       .then((result) => {
-        if (result.ok) onDone(true);
-        else setErrors(result.errors);
+        if (result.ok) {
+          onClose();
+          onSaved();
+        } else {
+          setErrors(result.errors);
+        }
       })
       .finally(() => setBusy(false));
   };
   return (
-    <JobFormView
-      busy={busy}
-      editing={!!job}
-      errors={errors}
-      form={form}
-      onCancel={() => onDone(false)}
-      onChange={(patch) => {
-        setForm((cur) => ({ ...cur, ...patch }));
-        // An edited field's error is stale; the rest stay until the next submit.
-        setErrors((cur) => {
-          const next = { ...cur };
-          for (const key of Object.keys(patch)) {
-            const field = ["kind", "intervalValue", "intervalUnit", "time", "weekdays", "cron"].includes(key)
-              ? "schedule"
-              : key;
-            delete next[field as keyof FormErrors];
-          }
-          return next;
-        });
-      }}
-      onSubmit={submit}
-    />
+    <Row className="bg-row editing">
+      <JobFormView
+        busy={busy}
+        editing={!!job}
+        errors={errors}
+        form={form}
+        onCancel={onClose}
+        onChange={(patch) => {
+          setForm((cur) => ({ ...cur, ...patch }));
+          // An edited field's error is stale; the rest stay until the next submit.
+          setErrors((cur) => {
+            const next = { ...cur };
+            for (const key of Object.keys(patch)) {
+              const field = ["kind", "intervalValue", "intervalUnit", "time", "weekdays", "cron"].includes(key)
+                ? "schedule"
+                : key;
+              delete next[field as keyof FormErrors];
+            }
+            return next;
+          });
+        }}
+        onSubmit={submit}
+      />
+    </Row>
   );
+}
+
+type TaskRowState = { busy: boolean; logOpen: boolean; error: string | null; onToggleLog: () => void };
+
+function TaskCell({ label, title, children }: { label: string; title?: string; children: ReactNode }) {
+  return (
+    <div className="bg-cell" title={title}>
+      <span className="bg-label">{label}</span>
+      {children}
+    </div>
+  );
+}
+
+function TaskRow({
+  disabled, status, process, controls, confirmation, error, tail, children,
+}: {
+  disabled: boolean;
+  status: string;
+  process?: boolean;
+  controls: ReactNode;
+  confirmation?: ReactNode;
+  error: string | null;
+  tail?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <li className={`bg-row${disabled ? " disabled" : ""}`} data-status={status}>
+      <div className={process ? "bg-row-main bg-proc" : "bg-row-main"}>{children}</div>
+      {confirmation ?? <div className="bg-actions">{controls}</div>}
+      {error ? <div className="modal-error" role="alert">{error}</div> : null}
+      {tail}
+    </li>
+  );
+}
+
+function LogButton({ logOpen, onToggleLog }: Pick<TaskRowState, "logOpen" | "onToggleLog">) {
+  return (
+    <Button aria-expanded={logOpen} onClick={onToggleLog} variant="ghost">
+      {logOpen ? "Скрыть лог" : "Лог"}
+    </Button>
+  );
+}
+
+function RunButton({ running, busy, onStop, onStart }: {
+  running: boolean; busy: boolean; onStop: () => void; onStart?: () => void;
+}) {
+  const action = running ? onStop : onStart;
+  return action ? (
+    <Button disabled={busy} onClick={action} variant={running ? "danger" : undefined}>
+      {running ? "Остановить" : "Запустить сейчас"}
+    </Button>
+  ) : null;
 }
 
 /** One job: what it is, when it runs, how it went, and its buttons. */
@@ -481,47 +495,19 @@ export function JobRowView({
 }: {
   job: Job;
   now: number;
-  busy: boolean;
   confirmingDelete: boolean;
-  logOpen: boolean;
-  error: string | null;
   onAction: (action: JobAction) => void;
   onEdit: () => void;
-  onToggleLog: () => void;
   onConfirmDelete: (open: boolean) => void;
   children?: ReactNode;
-}) {
+} & TaskRowState) {
   const pill = statusPill(job);
   return (
-    <li className={`bg-row${job.enabled ? "" : " disabled"}`} data-status={job.status}>
-      <div className="bg-row-main">
-        <div className="bg-cell bg-name">
-          <span className="bg-title">{job.name}</span>
-          {job.description ? <span className="bg-desc">{job.description}</span> : null}
-          <code className="bg-command" title={job.command}>
-            {job.command}
-          </code>
-        </div>
-        <div className="bg-cell" title={job.cron ? `cron ${job.cron}` : (job.every ?? "")}>
-          <span className="bg-label">расписание</span>
-          {humanSchedule(job)}
-        </div>
-        <div className="bg-cell">
-          <span className="bg-label">статус</span>
-          <span className={`bg-pill tone-${pill.tone}`} title={pill.title || undefined}>
-            {pill.label}
-          </span>
-        </div>
-        <div className="bg-cell" title={job.last_error ?? undefined}>
-          <span className="bg-label">последний запуск</span>
-          {lastRunText(job, now)}
-        </div>
-        <div className="bg-cell">
-          <span className="bg-label">следующий</span>
-          {nextRunText(job, now)}
-        </div>
-      </div>
-      {confirmingDelete ? (
+    <TaskRow
+      disabled={!job.enabled}
+      status={job.status}
+      error={error}
+      confirmation={confirmingDelete ? (
         <div className="bg-confirm" role="alert">
           <span>
             Удалить задачу <strong>{job.name}</strong>? Её лог и история запусков тоже удалятся.
@@ -533,26 +519,17 @@ export function JobRowView({
             Удалить
           </Button>
         </div>
-      ) : (
-        <div className="bg-actions">
+      ) : undefined}
+      controls={
+        <>
           <Switch
             checked={job.enabled}
             disabled={busy}
             label={job.enabled ? "Выключить задачу" : "Включить задачу"}
             onChange={(on) => onAction(on ? "enable" : "disable")}
           />
-          {job.running ? (
-            <Button disabled={busy} onClick={() => onAction("stop")} variant="danger">
-              Остановить
-            </Button>
-          ) : (
-            <Button disabled={busy} onClick={() => onAction("run")}>
-              Запустить сейчас
-            </Button>
-          )}
-          <Button aria-expanded={logOpen} onClick={onToggleLog} variant="ghost">
-            {logOpen ? "Скрыть лог" : "Лог"}
-          </Button>
+          <RunButton running={job.running} busy={busy} onStop={() => onAction("stop")} onStart={() => onAction("run")} />
+          <LogButton logOpen={logOpen} onToggleLog={onToggleLog} />
           <Button disabled={busy} onClick={onEdit} variant="ghost">
             Изменить
           </Button>
@@ -560,19 +537,36 @@ export function JobRowView({
             Удалить
           </Button>
           {job.running && job.pid ? <span className="news-hint">pid {job.pid}</span> : null}
-        </div>
-      )}
-      {error ? (
-        <div className="modal-error" role="alert">
-          {error}
-        </div>
-      ) : null}
-      {children}
-    </li>
+        </>
+      }
+      tail={children}
+    >
+      <div className="bg-cell bg-name">
+        <span className="bg-title">{job.name}</span>
+        {job.description ? <span className="bg-desc">{job.description}</span> : null}
+        <code className="bg-command" title={job.command}>
+          {job.command}
+        </code>
+      </div>
+      <TaskCell label="расписание" title={job.cron ? `cron ${job.cron}` : (job.every ?? "")}>
+        {humanSchedule(job)}
+      </TaskCell>
+      <TaskCell label="статус">
+        <span className={`bg-pill tone-${pill.tone}`} title={pill.title || undefined}>
+          {pill.label}
+        </span>
+      </TaskCell>
+      <TaskCell label="последний запуск" title={job.last_error ?? undefined}>
+        {lastRunText(job, now)}
+      </TaskCell>
+      <TaskCell label="следующий">
+        {nextRunText(job, now)}
+      </TaskCell>
+    </TaskRow>
   );
 }
 
-function useBackgroundAction(onChanged: () => void) {
+function useBackgroundAction(onChanged?: () => void) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const run = (action: () => Promise<unknown>) => {
@@ -582,35 +576,33 @@ function useBackgroundAction(onChanged: () => void) {
       .catch((e: unknown) => setError(actionErrorText(e)))
       .finally(() => {
         setBusy(false);
-        onChanged();
+        onChanged?.();
       });
   };
   return { busy, error, run };
 }
 
-function JobItem({ base, job, now, onChanged }: { base: string; job: Job; now: number; onChanged: () => void }) {
-  const { busy, error, run } = useBackgroundAction(onChanged);
-  const [confirming, setConfirming] = useState(false);
+function useTaskControls(onChanged: () => void) {
   const [logOpen, setLogOpen] = useState(false);
+  return {
+    ...useBackgroundAction(onChanged),
+    logOpen,
+    openLog: () => setLogOpen(true),
+    onToggleLog: () => setLogOpen((value) => !value),
+  };
+}
+
+function JobItem({ base, job, now, onChanged }: { base: string; job: Job; now: number; onChanged: () => void }) {
+  const { busy, error, run, logOpen, openLog, onToggleLog } = useTaskControls(onChanged);
+  const [confirming, setConfirming] = useState(false);
   const [editing, setEditing] = useState(false);
 
   if (editing) {
-    return (
-      <li className="bg-row editing">
-        <JobFormPanel
-          base={base}
-          job={job}
-          onDone={(saved) => {
-            setEditing(false);
-            if (saved) onChanged();
-          }}
-        />
-      </li>
-    );
+    return <JobFormPanel base={base} job={job} onClose={() => setEditing(false)} onSaved={onChanged} />;
   }
   const act = (action: JobAction) => run(() => jobAction(base, action, job.name).then(() => {
     if (action === "delete") setConfirming(false);
-    if (action === "run") setLogOpen(true);
+    if (action === "run") openLog();
   }));
   return (
     <JobRowView
@@ -623,10 +615,27 @@ function JobItem({ base, job, now, onChanged }: { base: string; job: Job; now: n
       onAction={act}
       onConfirmDelete={setConfirming}
       onEdit={() => setEditing(true)}
-      onToggleLog={() => setLogOpen((v) => !v)}
+      onToggleLog={onToggleLog}
     >
       {logOpen ? <LogView live={job.running} load={() => fetchJobLog(base, job.name)} /> : null}
     </JobRowView>
+  );
+}
+
+function TaskList<T>({ items, error, loadError, empty, render }: {
+  items?: T[];
+  error: string | null;
+  loadError: string;
+  empty: string;
+  render: (item: T) => ReactNode;
+}) {
+  return (
+    <>
+      {error ? <div className="modal-error">{loadError}: {error}</div> : null}
+      {items === undefined && !error ? <div className="modal-hint">Загрузка…</div> : null}
+      {items?.length === 0 ? <div className="modal-hint">{empty}</div> : null}
+      {items?.length ? <ul className="overlay-panel-list">{items.map(render)}</ul> : null}
+    </>
   );
 }
 
@@ -657,30 +666,14 @@ function JobsTab({
           </span>
         ) : null}
       </div>
-      {creating ? (
-        <div className="bg-row editing">
-          <JobFormPanel
-            base={base}
-            job={null}
-            onDone={(saved) => {
-              setCreating(false);
-              if (saved) refresh();
-            }}
-          />
-        </div>
-      ) : null}
-      {error ? <div className="modal-error">Не удалось загрузить задачи: {error}</div> : null}
-      {data === null && !error ? <div className="modal-hint">Загрузка…</div> : null}
-      {data && data.jobs.length === 0 ? (
-        <div className="modal-hint">Задач пока нет. Нажмите «Новая задача».</div>
-      ) : null}
-      {data && data.jobs.length > 0 ? (
-        <ul className="overlay-panel-list">
-          {data.jobs.map((job) => (
-            <JobItem base={base} job={job} key={job.name} now={now} onChanged={refresh} />
-          ))}
-        </ul>
-      ) : null}
+      {creating ? <JobFormPanel base={base} job={null} onClose={() => setCreating(false)} onSaved={refresh} /> : null}
+      <TaskList
+        items={data?.jobs}
+        error={error}
+        loadError="Не удалось загрузить задачи"
+        empty="Задач пока нет. Нажмите «Новая задача»."
+        render={(job) => <JobItem base={base} job={job} key={job.name} now={now} onChanged={refresh} />}
+      />
     </section>
   );
 }
@@ -699,77 +692,63 @@ export function ProcessRowView({
 }: {
   proc: AgentProcess;
   now: number;
-  busy: boolean;
-  logOpen: boolean;
-  error: string | null;
   onKill: () => void;
-  onToggleLog: () => void;
   children?: ReactNode;
-}) {
+} & TaskRowState) {
   const tone = proc.running ? "running" : proc.status === "killed" ? "warn" : proc.exit_code ? "error" : "muted";
   return (
-    <li className={`bg-row${proc.running ? "" : " disabled"}`} data-status={proc.status}>
-      <div className="bg-row-main bg-proc">
-        <div className="bg-cell bg-name">
-          <code className="bg-command strong" title={proc.command}>
-            {proc.command}
+    <TaskRow
+      process
+      disabled={!proc.running}
+      status={proc.status}
+      error={error}
+      controls={
+        <>
+          <LogButton logOpen={logOpen} onToggleLog={onToggleLog} />
+          <RunButton running={proc.running} busy={busy} onStop={onKill} />
+        </>
+      }
+      tail={children}
+    >
+      <div className="bg-cell bg-name">
+        <code className="bg-command strong" title={proc.command}>
+          {proc.command}
+        </code>
+        <span className="bg-desc" title={proc.cwd}>
+          {proc.chat_title ? `чат «${proc.chat_title}»` : proc.chat_id ? `чат ${proc.chat_id}` : "без чата"} · {proc.id}
+          {proc.running ? ` · pid ${proc.pid}` : ""}
+        </span>
+        {proc.last_line ? (
+          <code className="bg-command" title={proc.last_line}>
+            {proc.last_line}
           </code>
-          <span className="bg-desc" title={proc.cwd}>
-            {proc.chat_title ? `чат «${proc.chat_title}»` : proc.chat_id ? `чат ${proc.chat_id}` : "без чата"} · {proc.id}
-            {proc.running ? ` · pid ${proc.pid}` : ""}
-          </span>
-          {proc.last_line ? (
-            <code className="bg-command" title={proc.last_line}>
-              {proc.last_line}
-            </code>
-          ) : null}
-        </div>
-        <div className="bg-cell">
-          <span className="bg-label">статус</span>
-          <span className={`bg-pill tone-${tone}`}>{processStatusText(proc)}</span>
-        </div>
-        <div className="bg-cell">
-          <span className="bg-label">порты</span>
-          {proc.ports.length ? (
-            <span className="bg-ports">
-              {proc.ports.map((port) => (
-                <a href={`http://localhost:${port}`} key={port} rel="noreferrer" target="_blank">
-                  localhost:{port}
-                </a>
-              ))}
-            </span>
-          ) : (
-            "—"
-          )}
-        </div>
-        <div className="bg-cell">
-          <span className="bg-label">запущен</span>
-          {whenText(proc.started, now)}
-        </div>
-      </div>
-      <div className="bg-actions">
-        <Button aria-expanded={logOpen} onClick={onToggleLog} variant="ghost">
-          {logOpen ? "Скрыть лог" : "Лог"}
-        </Button>
-        {proc.running ? (
-          <Button disabled={busy} onClick={onKill} variant="danger">
-            Остановить
-          </Button>
         ) : null}
       </div>
-      {error ? (
-        <div className="modal-error" role="alert">
-          {error}
-        </div>
-      ) : null}
-      {children}
-    </li>
+      <TaskCell label="статус">
+        <span className={`bg-pill tone-${tone}`}>{processStatusText(proc)}</span>
+      </TaskCell>
+      <TaskCell label="порты">
+        {proc.ports.length ? (
+          <span className="bg-ports">
+            {proc.ports.map((port) => (
+              <a href={`http://localhost:${port}`} key={port} rel="noreferrer" target="_blank">
+                localhost:{port}
+              </a>
+            ))}
+          </span>
+        ) : (
+          "—"
+        )}
+      </TaskCell>
+      <TaskCell label="запущен">
+        {whenText(proc.started, now)}
+      </TaskCell>
+    </TaskRow>
   );
 }
 
 function ProcessItem({ base, proc, now, onChanged }: { base: string; proc: AgentProcess; now: number; onChanged: () => void }) {
-  const { busy, error, run } = useBackgroundAction(onChanged);
-  const [logOpen, setLogOpen] = useState(false);
+  const { busy, error, run, logOpen, onToggleLog } = useTaskControls(onChanged);
   return (
     <ProcessRowView
       busy={busy}
@@ -777,7 +756,7 @@ function ProcessItem({ base, proc, now, onChanged }: { base: string; proc: Agent
       logOpen={logOpen}
       now={now}
       onKill={() => run(() => killProcess(base, proc.id))}
-      onToggleLog={() => setLogOpen((v) => !v)}
+      onToggleLog={onToggleLog}
       proc={proc}
     >
       {logOpen ? <LogView live={proc.running} load={() => fetchProcessLog(base, proc.id)} /> : null}
@@ -803,18 +782,13 @@ function ProcessesTab({
         Процессы, которые агенты запустили в фоне (bash с background: true) — dev-серверы, watcher’ы.
         Они останавливаются сами, когда чат удаляют или сервер закрывается.
       </p>
-      {error ? <div className="modal-error">Не удалось загрузить процессы: {error}</div> : null}
-      {data === null && !error ? <div className="modal-hint">Загрузка…</div> : null}
-      {data && data.processes.length === 0 ? (
-        <div className="modal-hint">Сейчас агенты не держат фоновых процессов.</div>
-      ) : null}
-      {data && data.processes.length > 0 ? (
-        <ul className="overlay-panel-list">
-          {data.processes.map((proc) => (
-            <ProcessItem base={base} key={proc.id} now={now} onChanged={refresh} proc={proc} />
-          ))}
-        </ul>
-      ) : null}
+      <TaskList
+        items={data?.processes}
+        error={error}
+        loadError="Не удалось загрузить процессы"
+        empty="Сейчас агенты не держат фоновых процессов."
+        render={(proc) => <ProcessItem base={base} key={proc.id} now={now} onChanged={refresh} proc={proc} />}
+      />
     </section>
   );
 }
