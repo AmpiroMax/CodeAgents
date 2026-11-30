@@ -4,14 +4,15 @@ import ast
 import hashlib
 import heapq
 import json
-import math
 import os
 import sqlite3
 import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator, Protocol
+from typing import Any, Callable, Iterator
+
+from codeagents.rag.vectors import EmbeddingClient, cosine_similarity, embedding_batches, missing_chunks, score_vectors
 
 
 DEFAULT_EXCLUDES = {
@@ -121,11 +122,6 @@ class SearchResult:
     end_line: int = 0
     name: str = ""
     preview: str = ""
-
-
-class EmbeddingClient(Protocol):
-    def embed(self, texts: list[str], *, model: str | None = None) -> list[list[float]]:
-        ...
 
 
 class WorkspaceIndexer:
@@ -378,13 +374,9 @@ class WorkspaceIndexer:
         """
         model_key = model or ""
         conn.execute("delete from embeddings where model != ?", (model_key,))
-        rows = _missing_chunks(conn, model_key)
-        batch_size = 32
+        rows = missing_chunks(conn, model_key)
         has_vec: bool | None = None  # decided once the dimensions are known
-        i = 0
-        while i < len(rows):
-            batch = rows[i : i + batch_size]
-            vectors = embedding_client.embed([row[1] for row in batch], model=model)
+        for batch, vectors in embedding_batches(rows, embedding_client, model):
             if has_vec is None and vectors:
                 dims = len(vectors[0])
                 # Same model name, other size: those vectors are stale too.
@@ -420,7 +412,6 @@ class WorkspaceIndexer:
                         )
                     except sqlite3.OperationalError:
                         has_vec = False
-            i += len(batch)
 
     def _symbol_search(
         self, conn: sqlite3.Connection, query: str, *, limit: int
@@ -513,27 +504,17 @@ class WorkspaceIndexer:
             conn.commit()
         rows = conn.execute(
             """
-            select c.path, c.kind, c.start_line, c.end_line, c.preview, e.vector_json
+            select e.vector_json, c.path, c.kind, c.start_line, c.end_line, c.preview
             from embeddings e
             join chunks c on c.id = e.chunk_id
             where e.model = ? and e.dimensions = ?
             """,
             (model or "", len(query_vector)),
         )
-        scored: list[SearchResult] = []
-        for row in rows:
-            vector = json.loads(row["vector_json"])
-            score = cosine_similarity(query_vector, vector)
-            scored.append(
-                SearchResult(
-                    path=row["path"],
-                    kind=row["kind"],
-                    score=score,
-                    start_line=row["start_line"],
-                    end_line=row["end_line"],
-                    preview=row["preview"],
-                )
-            )
+        scored = [
+            SearchResult(path, kind, score, start, end, preview=preview)
+            for score, path, kind, start, end, preview in score_vectors(rows, query_vector)
+        ]
         return sorted(scored, key=lambda item: item.score, reverse=True)[:limit]
 
 
@@ -685,17 +666,6 @@ def _file_chunks(path: Path, rel: str, text: str, tree: ast.Module | None) -> li
     return list(_windows(rel, kind, lines, 1, CHUNK_LINES, CHUNK_OVERLAP))
 
 
-def cosine_similarity(a: list[float], b: list[float]) -> float:
-    if not a or not b or len(a) != len(b):
-        return 0.0
-    dot = sum(x * y for x, y in zip(a, b, strict=True))
-    norm_a = math.sqrt(sum(x * x for x in a))
-    norm_b = math.sqrt(sum(y * y for y in b))
-    if norm_a == 0 or norm_b == 0:
-        return 0.0
-    return dot / (norm_a * norm_b)
-
-
 def _init_db(conn: sqlite3.Connection) -> None:
     """Prepare the schema on a new connection, before any index transaction."""
     conn.executescript(
@@ -741,21 +711,6 @@ def _init_db(conn: sqlite3.Connection) -> None:
         create table if not exists file_fingerprints (path text primary key, stamp text not null);
         create table if not exists index_meta (key text primary key, value text not null);
         """
-    )
-
-
-def _missing_chunks(conn: sqlite3.Connection, model_key: str) -> list[tuple[str, str]]:
-    return list(
-        conn.execute(
-            """
-            select c.id, c.text
-            from chunks c
-            left join embeddings e on e.chunk_id = c.id and e.model = ?
-            where e.chunk_id is null
-            order by c.path, c.start_line
-            """,
-            (model_key,),
-        )
     )
 
 

@@ -28,7 +28,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-from codeagents.rag.workspace_index import _line_chunks, cosine_similarity
+from codeagents.rag.vectors import embedding_batches, missing_chunks, score_vectors
+from codeagents.rag.workspace_index import _line_chunks
 
 
 CHUNK_LINES_CHAT = 20
@@ -170,10 +171,7 @@ class ChatEmbeddingStore:
                 """,
                 (embedding_model or "",),
             )
-            scored = [
-                RecallHit(cosine_similarity(qvec, json.loads(vector)), *fields)
-                for vector, *fields in rows
-            ]
+            scored = [RecallHit(*fields) for fields in score_vectors(rows, qvec)]
             scored.sort(key=lambda h: h.score, reverse=True)
             return scored[:k]
 
@@ -196,7 +194,8 @@ class ChatEmbeddingStore:
 
 
 def _init_chat_db(conn: sqlite3.Connection) -> None:
-    conn.execute(
+    """Prepare the schema before starting the chat index transaction."""
+    conn.executescript(
         """
         create table if not exists chunks (
           id text primary key,
@@ -206,23 +205,17 @@ def _init_chat_db(conn: sqlite3.Connection) -> None:
           end_line integer not null,
           text text not null,
           preview text not null
-        )
-        """
-    )
-    conn.execute(
-        "create index if not exists idx_chunks_msg on chunks(message_index)"
-    )
-    conn.execute(
-        """
+        );
+        create index if not exists idx_chunks_msg on chunks(message_index);
         create table if not exists embeddings (
           chunk_id text not null references chunks(id) on delete cascade,
           model text not null,
           vector_json text not null,
           primary key(chunk_id, model)
-        )
+        );
+        create table if not exists meta (key text primary key, value text not null);
         """
     )
-    conn.execute("create table if not exists meta (key text primary key, value text not null)")
 
 
 # Chunks re-embedded per call after a model switch (the rest follow later).
@@ -258,20 +251,9 @@ def _check_model(conn: sqlite3.Connection, model: str | None, dims: int) -> None
 
 def _embed_missing(conn: sqlite3.Connection, client: Any, model: str | None) -> int:
     """Embed chunks that have no vector for ``model`` yet (bounded)."""
-    rows = conn.execute(
-        """
-        select c.id, c.text from chunks c
-        left join embeddings e on e.chunk_id = c.id and e.model = ?
-        where e.chunk_id is null
-        order by c.message_index desc
-        limit ?
-        """,
-        (model or "", REEMBED_LIMIT),
-    ).fetchall()
+    rows = missing_chunks(conn, model or "", recent_limit=REEMBED_LIMIT)
     done = 0
-    for start in range(0, len(rows), 32):
-        batch = rows[start : start + 32]
-        vectors = client.embed([row[1] for row in batch], model=model)
+    for batch, vectors in embedding_batches(rows, client, model):
         if vectors and done == 0:
             _check_model(conn, model, len(vectors[0]))
         _store_vectors(conn, model, zip((row[0] for row in batch), vectors, strict=False))
