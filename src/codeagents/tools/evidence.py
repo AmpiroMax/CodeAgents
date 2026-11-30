@@ -29,12 +29,14 @@ import re
 import tempfile
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from codeagents.core.permissions import Permission
 from codeagents.core.workspace import Workspace
 from codeagents.stores._files import iter_jsonl
+from codeagents.tools.result_budget import fit_excerpts
 from codeagents.tools._registry import ParamSpec, ToolRegistry, WorkspaceTool
 from codeagents.tools.citations import (
     cited_keys,
@@ -141,10 +143,11 @@ class EvidenceLedger:
             json.dump(sources, fh, ensure_ascii=False, indent=1)
         os.replace(tmp, self.sources_path)
 
-    def resolve(self, ref: str) -> str | None:
+    def resolve(self, ref: str, sources: dict[str, dict[str, Any]] | None = None) -> str | None:
         """Ledger key for ``S3`` / ``[S3]`` / an arXiv id / DOI / URL."""
         ref = str(ref or "").strip()
-        sources = self.sources()
+        if sources is None:
+            sources = self.sources()
         m = _KEY_RE.match(ref)
         if m:
             return m.group(1) if m.group(1) in sources else None
@@ -442,7 +445,8 @@ def note(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     if saved:
         keys = sorted({r["source_id"] for r in saved}, key=lambda k: int(k[1:]))
         out["sources"] = keys
-        out["notes_total"] = {k: len(ledger.notes(k)) for k in keys}
+        counts = Counter(str(row.get("source_id")) for row in ledger.notes())
+        out["notes_total"] = {k: counts[k] for k in keys}
     unverified = [r["verbatim_quote"][:80] for r in saved if r.get("verified") is False]
     if unverified:
         out["not_in_source"] = unverified
@@ -462,7 +466,7 @@ def read_notes(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     sources = ledger.sources()
     only = None
     if args.get("source"):
-        only = ledger.resolve(str(args["source"]))
+        only = ledger.resolve(str(args["source"]), sources)
         if only is None:
             return {"error": f"unknown source {args['source']!r}", "sources": sorted(sources)}
     try:
@@ -472,7 +476,7 @@ def read_notes(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     all_rows = ledger.notes()
     rows = all_rows if only is None else [row for row in all_rows if row.get("source_id") == only]
     matching_count = len(rows)
-    terms = [t for t in re.findall(r"\w{3,}", str(args.get("query") or "").lower())]
+    terms = re.findall(r"\w{3,}", str(args.get("query") or "").lower())
     if terms:
         def score(row: dict[str, Any]) -> int:
             text = " ".join(
@@ -480,19 +484,17 @@ def read_notes(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
             ).lower()
             return sum(1 for t in terms if t in text)
 
-        rows = sorted((r for r in rows if score(r)), key=score, reverse=True)
+        ranked = sorted(((score(row), row) for row in rows), key=lambda pair: pair[0], reverse=True)
+        rows = [row for relevance, row in ranked if relevance]
     rows = rows[:limit]
-    counts: dict[str, int] = {}
-    for row in all_rows:
-        key = str(row.get("source_id"))
-        counts[key] = counts.get(key, 0) + 1
+    counts = Counter(str(row.get("source_id")) for row in all_rows)
     listed = [
         {
             "key": key,
             "title": (src.get("meta") or {}).get("title") or src.get("title") or "",
             **(
-                {"authors": ", ".join(((src.get("meta") or {}).get("authors") or src.get("authors") or [])[:3])}
-                if ((src.get("meta") or {}).get("authors") or src.get("authors"))
+                {"authors": ", ".join(authors[:3])}
+                if (authors := (src.get("meta") or {}).get("authors") or src.get("authors"))
                 else {}
             ),
             "url": src.get("url", ""),
@@ -502,35 +504,22 @@ def read_notes(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         for key, src in sources.items()
         if only is None or key == only
     ]
-    quote_chars = 600
-    truncated = False
-    while True:
-        notes_view = [
-            {
-                "source": r.get("source_id"),
-                **({"where": r["section_or_page"]} if r.get("section_or_page") else {}),
-                "quote": _clip(str(r.get("verbatim_quote") or ""), quote_chars),
-                **({"claim": _clip(str(r["claim"]), quote_chars // 2)} if r.get("claim") else {}),
-                **({"unverified": True} if r.get("verified") is False else {}),
-            }
-            for r in rows
-        ]
-        out: dict[str, Any] = {
-            "sources": listed,
-            "notes": notes_view,
-            "total_notes": len(all_rows),
-        }
-        # Leave room for the hint added below.
-        if len(json.dumps(out, ensure_ascii=False)) <= READ_NOTES_MAX_CHARS - 150 or not rows:
-            break
-        if quote_chars > 200:
-            quote_chars -= 100
-        else:
-            rows = rows[:-1]
-            truncated = True
-    if truncated or (len(notes_view) < matching_count and not terms):
+    out: dict[str, Any] = {"sources": listed, "notes": [], "total_notes": len(all_rows)}
+    view = fit_excerpts(rows, _note_view, envelope=out, field="notes", max_chars=READ_NOTES_MAX_CHARS - 150)
+    out["notes"] = view
+    if len(view) < len(rows) or (len(view) < matching_count and not terms):
         out["hint"] = "Not all notes shown: pass source=S# or query=… to see the rest."
     return out
+
+
+def _note_view(row: dict[str, Any], width: int) -> dict[str, Any]:
+    return {
+        "source": row.get("source_id"),
+        **({"where": row["section_or_page"]} if row.get("section_or_page") else {}),
+        "quote": _clip(str(row.get("verbatim_quote") or ""), width),
+        **({"claim": _clip(str(row["claim"]), width // 2)} if row.get("claim") else {}),
+        **({"unverified": True} if row.get("verified") is False else {}),
+    }
 
 
 def _clip(text: str, limit: int) -> str:

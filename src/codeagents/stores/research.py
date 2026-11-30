@@ -1,25 +1,4 @@
-"""Per-chat deep-research report storage (Phase 2.B.1).
-
-Layout
-------
-.codeagents/chats/<chat_id>/research/<report_id>/
-    report.json     -- structured meta (outline, sections, sources, status,
-                       clarify questions/answers, timestamps)
-    report.md       -- final assembled markdown (written by assemble_report)
-    notes.jsonl     -- extracted facts {claim, source_url, ts, ...} appended
-                       by extract_facts; used by KG ingestion in 2.C
-
-Status state machine
---------------------
-created -> awaiting_clarify -> ready_to_plan -> planning -> researching ->
-drafting -> assembled -> done
-                     ^                                          |
-                     +--------- cancelled / failed -------------+
-
-The store deliberately stays I/O-only: validation of state transitions
-lives in the research tools (``tools_native/research.py``) so we can keep
-the persistence layer trivial and testable.
-"""
+"""File-backed research reports, section drafts and extracted notes for each chat."""
 
 from __future__ import annotations
 
@@ -31,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
+from codeagents.platform.fileio import replace_text
 from codeagents.platform.filelock import wait_lock
 from codeagents.stores._files import document_fields, iter_jsonl, read_json, write_json
 
@@ -144,14 +124,14 @@ class ResearchStore:
 
     # ── CRUD ──────────────────────────────────────────────────────────
 
-    def create(self, *, chat_id: str, query: str) -> ResearchReport:
+    def create(self, *, chat_id: str, query: str, status: str = "created") -> ResearchReport:
         rid = uuid.uuid4().hex[:12]
         now = time.time()
         report = ResearchReport(
             id=rid,
             chat_id=chat_id,
             query=query,
-            status="created",
+            status=status,
             created_ts=now,
             updated_ts=now,
         )
@@ -185,29 +165,27 @@ class ResearchStore:
         return out
 
     def set_status(self, chat_id: str, report_id: str, status: str) -> ResearchReport:
-        with self._edit_report(chat_id, report_id) as report:
+        with self.edit_report(chat_id, report_id) as report:
             report.status = status
         return report
 
     def save_section(
         self, chat_id: str, report_id: str, *, index: int, section: ResearchSection
     ) -> ResearchReport:
-        with self._edit_report(chat_id, report_id) as report:
+        with self.edit_report(chat_id, report_id) as report:
             if index < 0 or index >= len(report.outline):
                 raise IndexError(f"section index {index} out of range")
             report.outline[index] = section
         return report
 
-    def append_note(
-        self,
-        chat_id: str,
-        report_id: str,
-        note: dict[str, Any],
-    ) -> None:
+    def append_note(self, chat_id: str, report_id: str, note: dict[str, Any]) -> None:
+        self.append_notes(chat_id, report_id, [note])
+
+    def append_notes(self, chat_id: str, report_id: str, notes: list[dict[str, Any]]) -> None:
         path = self.notes_path(chat_id, report_id)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(note, ensure_ascii=False) + "\n")
+        with path.open("a", encoding="utf-8") as stream:
+            stream.writelines(json.dumps(note, ensure_ascii=False) + "\n" for note in notes)
 
     def iter_notes(self, chat_id: str, report_id: str) -> Iterator[dict[str, Any]]:
         return iter_jsonl(self.notes_path(chat_id, report_id))
@@ -215,7 +193,7 @@ class ResearchStore:
     def write_markdown(self, chat_id: str, report_id: str, markdown: str) -> Path:
         path = self.report_md_path(chat_id, report_id)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(markdown, encoding="utf-8")
+        replace_text(path, markdown)
         return path
 
     def read_markdown(self, chat_id: str, report_id: str) -> str:
@@ -230,7 +208,7 @@ class ResearchStore:
         return self._report_dir(chat_id, report_id) / "report.json"
 
     @contextmanager
-    def _edit_report(self, chat_id: str, report_id: str) -> Iterator[ResearchReport]:
+    def edit_report(self, chat_id: str, report_id: str) -> Iterator[ResearchReport]:
         path = self._report_path(chat_id, report_id)
         if not path.exists():
             raise FileNotFoundError(f"research report not found: {chat_id}/{report_id}")

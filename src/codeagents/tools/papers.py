@@ -39,6 +39,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from typing import Any, Callable
 
 from codeagents.core.workspace import Workspace
+from codeagents.tools.result_budget import fit_excerpts
 from codeagents.tools import web as _web
 from codeagents.tools.citations import (
     ATOM,
@@ -65,7 +66,6 @@ HF_DAILY_URL = "https://huggingface.co/api/daily_papers"
 CACHE_TTL_SECONDS = 6 * 3600
 META_CACHE_TTL_SECONDS = 30 * 86_400
 MAX_RESULT_CHARS = 8000
-ABSTRACT_CHARS = 600
 HTTP_TIMEOUT = 20
 # Base delay of the S2 backoff on 429/5xx (doubles per retry); tests patch it to 0.
 S2_RETRY_DELAY = 1.5
@@ -974,7 +974,7 @@ def merge_papers(*ranked_lists: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return merged
 
 
-def _compact(paper: dict[str, Any], *, abstract_chars: int) -> dict[str, Any]:
+def _compact(paper: dict[str, Any], abstract_chars: int) -> dict[str, Any]:
     out: dict[str, Any] = {
         "title": paper.get("title", ""),
         "authors": format_authors(paper.get("authors") or [], limit=3),
@@ -997,24 +997,6 @@ def _compact(paper: dict[str, Any], *, abstract_chars: int) -> dict[str, Any]:
         out["pdf_url"] = paper["pdf_url"]
     out["url"] = paper.get("url") or ""
     return out
-
-
-def _fit(papers: list[dict[str, Any]], envelope: dict[str, Any]) -> list[dict[str, Any]]:
-    """Shrink abstracts (then drop tail results) until the JSON fits."""
-    abstract_chars = ABSTRACT_CHARS
-    compact = [_compact(p, abstract_chars=abstract_chars) for p in papers]
-    while True:
-        size = len(json.dumps({**envelope, "results": compact}, ensure_ascii=False))
-        if size <= MAX_RESULT_CHARS:
-            return compact
-        if abstract_chars > 200:
-            abstract_chars -= 100
-            for paper, view in zip(papers, compact):
-                view["abstract"] = _truncate(paper.get("abstract") or "", abstract_chars)
-        elif len(compact) > 1:
-            compact.pop()
-        else:
-            return compact
 
 
 # ── Tool handler ──────────────────────────────────────────────────────
@@ -1119,7 +1101,9 @@ def paper_search(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         return {**envelope, "count": 0, "results": []}
     envelope["next"] = _NEXT_HINT
     envelope["count"] = len(merged)
-    results = _fit(merged, envelope)
+    results = fit_excerpts(
+        merged, _compact, envelope=envelope, field="results", max_chars=MAX_RESULT_CHARS, keep_first=True,
+    )
     envelope["count"] = len(results)
     return {**envelope, "results": results}
 

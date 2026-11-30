@@ -1,22 +1,4 @@
-"""Deep-research tools (Phase 2.B.0–2.B.2).
-
-These are exposed to the model only when ``mode=research`` (see
-``codeagents.core.modes``). Clarifying questions are asked in plain chat;
-then the tools run a pipeline:
-
-    plan_research --> expand_query --> web_search
-                           |               |
-                           v               v
-                    extract_facts <--------+
-                           |
-                           v
-                    draft_section -> assemble_report -> save_report
-
-All persistence goes through :mod:`codeagents.stores.research`. LLM calls
-go through ``RoutedRuntime`` (constructed from ``AppConfig``
-just like ``recall_chat`` does), so the tools are stateless and easy to
-unit-test by patching ``_runtime_factory``.
-"""
+"""Tools for planning research, collecting evidence and drafting cited reports."""
 
 from __future__ import annotations
 
@@ -26,7 +8,7 @@ import time
 from typing import Any, Callable
 
 from codeagents.core.permissions import Permission
-from codeagents.stores.research import ResearchReport, ResearchSection, ResearchStore
+from codeagents.stores.research import ResearchSection, ResearchStore
 from codeagents.tools._registry import ParamSpec, ToolRegistry, WorkspaceTool
 from codeagents.tools.citations import cited_keys, replace_references
 from codeagents.core.workspace import Workspace
@@ -110,8 +92,8 @@ def _sub_call_model(cfg: Any, workspace: Workspace | None) -> Any:
         )
 
 
-def _llm_text(messages: list[dict[str, Any]], workspace: Workspace | None = None) -> str:
-    """Call the runtime once and return concatenated assistant text."""
+def _llm_text(workspace: Workspace, system: str, prompt: str) -> str:
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
     runtime, cfg = _runtime_factory()
     model = _sub_call_model(cfg, workspace)
     if model is None:
@@ -158,6 +140,13 @@ def _extract_json_block(text: str) -> Any | None:
     return None
 
 
+def _json_items(workspace: Workspace, prompt: str, key: str) -> list[Any]:
+    reply = _llm_text(workspace, "Return strict JSON only.", prompt)
+    data = _extract_json_block(reply)
+    items = data.get(key) if isinstance(data, dict) else None
+    return items if isinstance(items, list) else []
+
+
 # ── Tool handlers ────────────────────────────────────────────────────
 
 
@@ -177,20 +166,14 @@ def plan_research(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     report_id = str(args.get("report_id") or "").strip()
     query_arg = str(args.get("query") or "").strip()
     if report_id:
-        rep = store.load(chat_id, report_id)
+        rep = store.set_status(chat_id, report_id, "planning")
     elif query_arg:
-        rep = store.create(chat_id=chat_id, query=query_arg)
-        rep.status = "ready_to_plan"
-        store.save(rep)
+        rep = store.create(chat_id=chat_id, query=query_arg, status="planning")
     else:
         return {
             "error": "missing argument",
             "hint": "pass either query=<text> (new report) or report_id=<id>",
         }
-
-    rep.status = "planning"
-    rep.touch()
-    store.save(rep)
 
     context_lines: list[str] = [f"User query: {rep.query}"]
     if rep.clarify_answers:
@@ -205,17 +188,8 @@ def plan_research(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         "{\"sections\": [{\"title\": \"...\", \"questions\": [\"...\", ...]}, ...]}.\n\n"
         + "\n".join(context_lines)
     )
-    raw = _llm_text(
-        [
-            {"role": "system", "content": "Return strict JSON only."},
-            {"role": "user", "content": prompt},
-        ],
-        workspace=workspace,
-    )
-    data = _extract_json_block(raw) or {}
-    sections_raw = (data.get("sections") if isinstance(data, dict) else None) or []
     outline: list[ResearchSection] = []
-    for s in sections_raw:
+    for s in _json_items(workspace, prompt, "sections"):
         if not isinstance(s, dict):
             continue
         title = str(s.get("title", "")).strip()
@@ -227,9 +201,10 @@ def plan_research(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     if not outline:
         # Fallback: single section so the loop can still run.
         outline = [ResearchSection(title="Findings", questions=[rep.query])]
-    rep.outline = outline[:6]
-    rep.status = "researching"
-    store.save(rep)
+    with store.edit_report(chat_id, rep.id) as rep:
+        if rep.status != "cancelled":
+            rep.outline = outline[:6]
+            rep.status = "researching"
     return {
         "report_id": rep.id,
         "status": rep.status,
@@ -247,22 +222,9 @@ def expand_query(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         "{\"queries\": [\"...\", ...]}.\n\n"
         f"Subgoal: {subgoal}"
     )
-    raw = _llm_text(
-        [
-            {"role": "system", "content": "Return strict JSON only."},
-            {"role": "user", "content": prompt},
-        ],
-        workspace=workspace,
-    )
-    data = _extract_json_block(raw) or {}
-    queries = []
-    if isinstance(data, dict):
-        for q in data.get("queries") or []:
-            if isinstance(q, str) and q.strip():
-                queries.append(q.strip())
-    if not queries:
-        queries = [subgoal]
-    return {"queries": queries[:n]}
+    items = _json_items(workspace, prompt, "queries")
+    queries = [q.strip() for q in items if isinstance(q, str) and q.strip()]
+    return {"queries": queries[:n] or [subgoal]}
 
 
 def extract_facts(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
@@ -286,17 +248,8 @@ def extract_facts(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         "supports the claim.\n\n"
         f"Passage:\n{text[:8000]}"
     )
-    raw = _llm_text(
-        [
-            {"role": "system", "content": "Return strict JSON only."},
-            {"role": "user", "content": prompt},
-        ],
-        workspace=workspace,
-    )
-    data = _extract_json_block(raw) or {}
-    facts_raw = data.get("facts") if isinstance(data, dict) else None
     facts: list[dict[str, Any]] = []
-    for item in facts_raw or []:
+    for item in _json_items(workspace, prompt, "facts"):
         if not isinstance(item, dict):
             continue
         claim = str(item.get("claim", "")).strip()
@@ -315,24 +268,18 @@ def extract_facts(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     if chat_id and report_id and facts:
         store = _store(workspace)
         try:
-            rep = store.load(chat_id, report_id)
-            for f in facts:
-                store.append_note(chat_id, report_id, f)
-            if 0 <= section_idx < len(rep.outline):
-                section = rep.outline[section_idx]
-                section.facts.extend(facts)
-                store.save_section(chat_id, report_id, index=section_idx, section=section)
-            # Best-effort KG ingestion (no-op until Phase 2.C is wired).
+            with store.edit_report(chat_id, report_id) as rep:
+                store.append_notes(chat_id, report_id, facts)
+                if 0 <= section_idx < len(rep.outline):
+                    rep.outline[section_idx].facts.extend(facts)
+                if source_url and not any(s.get("url") == source_url for s in rep.sources):
+                    rep.sources.append({"url": source_url, "ts": time.time()})
             try:
                 from codeagents.tools.kg import kg_ingest_facts
 
                 kg_ingest_facts(workspace, report_id=report_id, facts=facts)
             except Exception:
                 pass
-            # Source bookkeeping.
-            if source_url and not any(s.get("url") == source_url for s in rep.sources):
-                rep.sources.append({"url": source_url, "ts": time.time()})
-                store.save(rep)
         except FileNotFoundError:
             pass
 
@@ -425,20 +372,17 @@ def draft_section(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         f"Guiding questions:\n- " + "\n- ".join(section.questions or ["(none)"]) + "\n\n"
         f"Facts (use exactly these and their citations):\n{facts_block}"
     )
-    body = _llm_text(
-        [
-            {"role": "system", "content": "Return markdown only. No preamble."},
-            {"role": "user", "content": prompt},
-        ],
-        workspace=workspace,
-    )
+    body = _llm_text(workspace, "Return markdown only. No preamble.", prompt)
     if not body or body.startswith("[llm-error]"):
         # Lossy fallback: assemble bullets directly.
         body = facts_block
 
-    section.draft = body
-    section.status = "drafted"
-    store.save_section(chat_id, report_id, index=section_idx, section=section)
+    with store.edit_report(chat_id, report_id) as latest:
+        current = latest.outline[section_idx] if section_idx < len(latest.outline) else None
+        if current is None or current.title != section.title or current.questions != section.questions:
+            return {"error": "report outline changed during drafting; read the updated outline"}
+        current.draft = body
+        current.status = "drafted"
     return {"section_idx": section_idx, "title": section.title, "draft": body}
 
 
@@ -498,12 +442,18 @@ def assemble_report(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any
             parts.append(f"[{i}] {url}")
 
     markdown = "\n".join(parts).rstrip() + "\n"
-    store.write_markdown(chat_id, report_id, markdown)
-    rep.status = "done"
-    store.save(rep)
+    with store.edit_report(chat_id, report_id) as current:
+        if current.status == "cancelled":
+            return {"report_id": report_id, "status": current.status}
+        if (current.outline, current.sources, current.clarify_answers, current.query) != (
+            rep.outline, rep.sources, rep.clarify_answers, rep.query
+        ):
+            return {"error": "report changed during assembly; run assemble_report again"}
+        store.write_markdown(chat_id, report_id, markdown)
+        current.status = "done"
     return {
         "report_id": rep.id,
-        "status": rep.status,
+        "status": current.status,
         "markdown": markdown,
         "sections": len(rep.outline),
         "sources": len(rep.sources),

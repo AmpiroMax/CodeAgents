@@ -335,3 +335,74 @@ def test_agent_exposes_research_tools_and_can_write_files(tmp_path: Path) -> Non
     assert {"save_report", "paper_search", "read_pdf", "web_fetch"} <= names
     assert {"write_file", "edit_file", "bash", "rm"} <= names
     assert allowed <= allowed_permissions_for("agent")
+
+
+def test_drafting_preserves_new_evidence(fake_workspace, monkeypatch):
+    from codeagents.stores.chat import default_chats_dir
+    from codeagents.stores.research import ResearchSection
+
+    store = ResearchStore(default_chats_dir())
+    report = store.create(chat_id="chat-1", query="x")
+    report.outline = [ResearchSection("Results")]
+    store.save(report)
+
+    def stream(**_):
+        latest = store.load(report.chat_id, report.id)
+        latest.outline[0].facts.append({"claim": "New observation"})
+        store.save(latest)
+        yield {"type": "delta", "content": "Draft"}
+
+    runtime = _set_runtime([])
+    monkeypatch.setattr(runtime, "chat_stream", stream)
+    R.draft_section(fake_workspace, {"report_id": report.id, "section_idx": 0})
+    section = store.load(report.chat_id, report.id).outline[0]
+    assert section.draft == "Draft"
+    assert section.facts == [{"claim": "New observation"}]
+
+
+def test_cancel_during_planning_keeps_cancelled_status(fake_workspace, monkeypatch):
+    from codeagents.stores.chat import default_chats_dir
+
+    store = ResearchStore(default_chats_dir())
+    report = store.create(chat_id="chat-1", query="x")
+
+    def stream(**_):
+        store.set_status(report.chat_id, report.id, "cancelled")
+        yield {"type": "delta", "content": '{"sections": [{"title": "Late plan"}]}'}
+
+    runtime = _set_runtime([])
+    monkeypatch.setattr(runtime, "chat_stream", stream)
+    result = R.plan_research(fake_workspace, {"report_id": report.id})
+    assert result["status"] == store.load(report.chat_id, report.id).status == "cancelled"
+    assert result["outline"] == []
+
+
+@pytest.mark.parametrize("change", ["cancel", "edit"])
+def test_assembly_rechecks_report_before_publishing(fake_workspace, monkeypatch, change):
+    from codeagents.stores.chat import default_chats_dir
+    from codeagents.stores.research import ResearchSection
+    from codeagents.tools import kg
+
+    store = ResearchStore(default_chats_dir())
+    report = store.create(chat_id="chat-1", query="x")
+    report.outline = [ResearchSection("Original", draft="Original text")]
+    store.save(report)
+    store.write_markdown(report.chat_id, report.id, "Previous report")
+
+    def change_while_assembling(*_):
+        latest = store.load(report.chat_id, report.id)
+        if change == "cancel":
+            latest.status = "cancelled"
+        else:
+            latest.outline[0].draft = "New draft"
+        store.save(latest)
+        return {}
+
+    monkeypatch.setattr(kg, "kg_resolve_conflicts", change_while_assembling)
+    result = R.assemble_report(fake_workspace, {"report_id": report.id})
+    if change == "cancel":
+        assert result["status"] == "cancelled"
+    else:
+        assert "error" in result
+        assert store.load(report.chat_id, report.id).outline[0].draft == "New draft"
+    assert store.read_markdown(report.chat_id, report.id) == "Previous report"
