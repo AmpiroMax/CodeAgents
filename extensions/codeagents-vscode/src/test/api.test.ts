@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
     ApiError,
+    CHAT_MODES,
+    normalizeMode,
     CodeAgentsClient,
     joinUrl,
     normalizeChatRecord,
@@ -119,4 +121,19 @@ test("ApiError flags", () => {
     assert.equal(new ApiError("x", 0, undefined, "ECONNREFUSED").isNetwork, true);
     assert.equal(new ApiError("x", 404).isNotFound, true);
     assert.equal(new ApiError("x", 500).isBusy, false);
+});
+
+
+test("picker and legacy sessions use the three chat modes", () => {
+    assert.deepEqual(CHAT_MODES, ["ask", "agent", "plan"]);
+    for (const [stored, expected] of Object.entries({
+        quick: "ask", research: "ask", general: "agent", maintain: "agent", custom: "agent",
+        ask: "ask", agent: "agent", plan: "plan",
+    })) {
+        assert.equal(normalizeMode(stored), expected);
+        assert.equal(normalizeChatSummary({ id: "c", mode: stored })?.mode, expected);
+        const rec = normalizeChatRecord({ id: "c", meta: { mode: stored }, messages: [{ role: "user", content: "kept" }] });
+        assert.equal(rec?.meta.mode, expected);
+        assert.deepEqual(rec?.messages[0]?.content, [{ type: "text", text: "kept" }]);
+    }
 });

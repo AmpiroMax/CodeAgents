@@ -24,16 +24,15 @@ description: Literature review of scientific papers on a topic — find them wit
   limitations in ≤150 words."
 
 ## 3. Write report.md
-- First `read_file notes.md` and write the report ONLY from it: anything that is not in
-  the notes (authors, numbers, hardware) is unknown — say so or re-read the paper.
+- Read `notes.md` first. Use it as the evidence for the report. If a detail is missing,
+  mark it as unknown or verify it in the paper.
 - Sections: title; Summary (3-5 sentences); Background; one section per theme or
   approach (not per paper); Comparison table; Open problems; References.
-- Every factual claim cites its source: "… reaches 92% success [3]". Numbers only from
-  what you actually read — never invent results, authors or years.
+- Cite each factual claim with its source number, e.g. "… reaches 92% success [3]".
 - Comparison table:
   `| Paper | Year | Method | Data / setting | Key result | Limitations |`
 - References numbered in order of first citation:
   `[n] Authors (Year). Title. Venue. URL`
-- Save it (write_file report.md; in research mode save_report), then read it back and
+- Save `report.md`, then read it back and
   check: every [n] in the text is in References and vice versa, every table row has the
   same number of `|` columns.

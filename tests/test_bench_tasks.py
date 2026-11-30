@@ -48,7 +48,7 @@ def test_modes_list_expands_into_one_task_per_mode() -> None:
         ("weather_probe.agent", "agent", "weather_probe"),
         ("weather_probe.ask", "ask", "weather_probe"),
         ("weather_probe.plan", "plan", "weather_probe"),
-        ("weather_probe.research", "research", "weather_probe"),
+        ("weather_probe.research", "ask", "weather_probe"),
     ]
     assert probes[0].prompt == "Какая погода в Москве сегодня?"
 

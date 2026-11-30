@@ -1,5 +1,36 @@
 # Local Agent Architecture
 
+<a name="codebase-map"></a>
+
+## Карта структуры CodeAgents
+
+| Область | Откуда читать |
+| --- | --- |
+| UI и HTTP | [Оболочка macOS](../scripts/macos/CodeAgentsApp.swift) и [React-приложение](../gui/src/App.tsx). [Клиент сессий](../gui/src/lib/sessionsApi.ts) отправляет запросы и читает NDJSON. [HTTP-сервер](../src/codeagents/surfaces/http/server.py) принимает запросы, а [RunManager](../src/codeagents/surfaces/http/runs.py) управляет запусками независимо от подключения клиента. Публичные режимы `ask`, `agent`, `plan` объявлены в [реестре режимов](../src/codeagents/core/modes/__init__.py). |
+| Модели | [AppConfig и ModelProfile](../src/codeagents/core/config.py) описывают профили и провайдеров. [ModelRouter](../src/codeagents/core/runtime/router.py) выбирает профиль, [RoutedRuntime](../src/codeagents/core/runtime/providers/registry.py) обращается к его провайдеру, [LocalModelService](../src/codeagents/core/runtime/service.py) управляет локальными движками. |
+| Представление и контекст | [Chat и блоки сообщений](../src/codeagents/core/schemas.py) описывают сохранённый транскрипт в [ChatStore](../src/codeagents/stores/chat.py). [prepare_run](../src/codeagents/core/loop/prepare.py) через `Chat.to_openai_messages()` строит представление для модели и добавляет системные инструкции и контекст запроса, включая [auto recall](../src/codeagents/core/conversation/auto_recall.py), когда он применим. Перед очередным обращением к модели `fit_turn_context` подгоняет это представление под бюджет. |
+| Аналитика | [События потока](../src/codeagents/core/stream_events.py) описывают usage, диагностические сообщения и замеры активаций. [Модули наблюдаемости](../src/codeagents/observability/) собирают метрики и проецируют события в компактную [историю наблюдений](../src/codeagents/observability/observation_history.py). [Персистентность HTTP](../src/codeagents/surfaces/http/persistence.py) сохраняет `meta.inference_history` и `meta.observation_history`. GUI объединяет сохранённые данные с текущим запуском для панелей [инференса](../gui/src/hooks/useRunInsights.ts) и [наблюдений](../gui/src/components/ObservationWidget.tsx). |
+| Индексы | [Индекс рабочей области](../src/codeagents/rag/workspace_index.py) хранит данные о файлах, символах и фрагментах в `.codeagents/index.sqlite3`. [Фоновый индексатор](../src/codeagents/rag/background_worker.py) обновляет индекс. [Индекс сообщений](../src/codeagents/rag/chat_embeddings.py) поддерживает поиск по истории чата для auto recall. |
+| Инструменты | [Схемы встроенных инструментов](../src/codeagents/tools/_native_specs.py), [реестр](../src/codeagents/tools/_registry.py) и [регистрация обработчиков](../src/codeagents/tools/native_code.py). [Цикл исполнения](../src/codeagents/core/loop/tool_exec.py) передаёт вызовы агенту с учётом [политики разрешений](../src/codeagents/core/permissions.py). Например, [`code_context`](../src/codeagents/tools/code_context.py) объединяет результаты LSP и поиска по индексу. Подключение внешних инструментов проходит через [MCP-адаптер](../src/codeagents/surfaces/mcp/adapter.py). |
+
+### Когда сжимается контекст
+
+[Политика сжатия](../src/codeagents/core/conversation/context_fitting.py) задаёт пороги по бюджету входа и стадии запуска. [AgentCore._fit_context](../src/codeagents/core/orchestrator.py) измеряет запрос и применяет решения политики, сохраняя исходные данные при сокращении истории. Порог `needs_summary` составляет 85% бюджета входа. Для вспомогательного запроса к модели нужен стартовый проход с превышением порога до сокращения результатов и решение свернуть историю. Этот запрос допускается один раз и пропускается при восстановлении после переполнения или после отменённого предыдущего запуска. [Суммаризация](../src/codeagents/core/conversation/summarisation.py) использует локальную выжимку, если модель недоступна или вспомогательный запрос превышает бюджет. [Compaction](../src/codeagents/core/conversation/compaction.py) описывает архив исходных данных и контрольные точки для повторного использования резюме.
+
+### Пример пути запроса
+
+1. Пользователь отправляет сообщение из [GUI](../gui/src/lib/sendMessage.ts). Клиент вызывает `POST /chats/{id}/messages`. HTTP-обработчик передаёт запрос в `RunManager.start_run` и возвращает `202` с `chat_id` и `run_id`.
+2. Запуск вызывает `AgentCore.complete_chat_stream`. [Цикл агента](../src/codeagents/core/loop/driver.py) готовит представление истории, подгоняет контекст под бюджет и обращается к [модели](../src/codeagents/core/loop/model_call.py). Если модель запрашивает инструмент, его результат может попасть в следующий запрос к модели.
+3. [GUI подписывается](../gui/src/hooks/useSessionStream.ts) на `GET /chats/{id}/events?after=<seq>` и восстанавливает подписку по номеру события. HTTP сохраняет транскрипт и аналитику по мере работы. При повторном открытии чата сохранённые данные доступны через `GET /chats/{id}`. Форматы описаны в [API сессий](api-sessions-v2.md).
+
+### Что происходит с индексом во время диалога
+
+Пока открыт API, [фоновый индексатор](../src/codeagents/rag/background_worker.py) проверяет файлы раз в 30 секунд. Новые имена, символы и текст становятся доступны для поиска и при занятом движке. Для неизменившихся файлов индекс использует сохранённые метаданные файловой системы.
+
+[Политика автоматических эмбеддингов](../src/codeagents/core/runtime/providers/registry.py) разрешает использовать локальный Ollama, когда загружена сама модель эмбеддингов. [Учёт запросов](../src/codeagents/core/runtime/model_usage.py) отдаёт диалогу приоритет между порциями векторов. Пока загружена модель чата или движок пуст, фоновый поиск использует текстовый индекс. Сохранённые фрагменты без векторов обрабатываются при следующем подходящем проходе. Явная индексация с эмбеддингами по-прежнему может загрузить выбранную модель.
+
+## Исходный дизайн
+
 ## Goals
 
 Build a local agent platform that can run on a MacBook M3 Max with 36 GB unified memory and use models that fit roughly within a 20 GB quantized footprint.

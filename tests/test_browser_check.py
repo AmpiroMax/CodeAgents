@@ -314,5 +314,5 @@ def test_browser_check_spec_examples_and_modes() -> None:
         used |= set(args)
     assert used == declared
     assert "NOT done" in BROWSER_CHECK_SPEC.description
-    assert "browser_check" in whitelist_for("agent")
-    assert "browser_check" in whitelist_for("ask")
+    assert whitelist_for("agent") is None
+    assert "browser_check" not in whitelist_for("ask")

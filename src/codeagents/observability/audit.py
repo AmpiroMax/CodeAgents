@@ -20,6 +20,7 @@ class AuditEvent:
     arguments: dict[str, Any]
     result_summary: str
     confirmation_required: bool
+    elapsed_seconds: float | None = None
 
 
 class AuditLog:
@@ -36,6 +37,7 @@ class AuditLog:
         arguments: dict[str, Any],
         result_summary: str,
         confirmation_required: bool,
+        elapsed_seconds: float | None = None,
     ) -> AuditEvent:
         event = AuditEvent(
             id=str(uuid4()),
@@ -46,6 +48,7 @@ class AuditLog:
             arguments=arguments,
             result_summary=result_summary,
             confirmation_required=confirmation_required,
+            elapsed_seconds=elapsed_seconds,
         )
         append_line(self.path, json.dumps(asdict(event), ensure_ascii=False))
         return event

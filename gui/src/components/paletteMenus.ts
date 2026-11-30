@@ -2,9 +2,11 @@
 import type { ThemeSetting } from "../design-system/ThemeProvider";
 import type { Plan, ResearchReport, ToolInfo, ToolsByMode } from "../lib/api";
 import type { ModelGroup } from "../lib/models";
-import { SESSION_MODES, type SessionMode } from "../lib/sessionsApi";
+import { MODE_LABELS, SESSION_MODES, type SessionMode } from "../lib/sessionModes";
 import type { SidebarGroup } from "../lib/sidebar";
 import type { PaletteCommand } from "./CommandPalette";
+
+const availableToolModes = (data: ToolsByMode) => SESSION_MODES.filter((mode) => Object.hasOwn(data.modes ?? {}, mode));
 
 /** Build the nested palette tree for "Available tools".
  *
@@ -26,12 +28,12 @@ export function buildToolsMenu(data: ToolsByMode | null): PaletteCommand[] {
     // We only land here if the backend is unreachable.
     return [{ id: "tools-loading", label: "tools unavailable — backend offline" }];
   }
-  const modes = Object.keys(data.modes);
+  const modes = availableToolModes(data);
   return modes.map((mode) => {
     const tools = data.modes[mode] ?? [];
     return {
       id: `tools-mode-${mode}`,
-      label: mode,
+      label: MODE_LABELS[mode],
       hint: `${tools.length} tools`,
       children: () =>
         tools.length === 0
@@ -156,7 +158,7 @@ export function buildPlanCommands(
       return {
         id: `plan-${plan.id}`,
         label: plan.title || "(untitled)",
-        hint: `${done}/${plan.steps.length} · ${plan.status}`,
+        hint: `${plan.kind === "checklist" ? "Working steps" : "Plan"} · ${done}/${plan.steps.length} · ${plan.status}`,
         action: () => onView(plan),
       } as PaletteCommand;
     });
@@ -236,11 +238,11 @@ export function buildPaletteCommands(ctx: PaletteContext): PaletteCommand[] {
     {
       id: "switch-mode",
       label: "Switch mode",
-      hint: mode,
+      hint: MODE_LABELS[mode],
       children: () =>
         SESSION_MODES.map((m) => ({
           id: `mode-${m}`,
-          label: m,
+          label: MODE_LABELS[m],
           hint: m === mode ? "current" : undefined,
           action: () => a.setMode(m),
         })),
@@ -324,7 +326,7 @@ export function buildPaletteCommands(ctx: PaletteContext): PaletteCommand[] {
     {
       id: "available-tools",
       label: "Available tools",
-      hint: ctx.toolsByMode ? `${Object.keys(ctx.toolsByMode.modes).length} modes` : "loading…",
+      hint: ctx.toolsByMode ? `${availableToolModes(ctx.toolsByMode).length} modes` : "loading…",
       children: () => buildToolsMenu(ctx.toolsByMode),
     },
     {

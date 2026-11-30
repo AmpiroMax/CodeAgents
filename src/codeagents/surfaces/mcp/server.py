@@ -78,7 +78,7 @@ def main() -> None:
 def _network_refusal(registry, name: str, args: dict) -> str | None:  # type: ignore[no-untyped-def]
     """``[network] policy = "never"`` holds here too (the MCP client asks
     the user before each call, which covers "ask")."""
-    from codeagents.core.permissions import Permission, load_default_policy, network_target
+    from codeagents.core.permissions import Permission, load_default_policy, network_targets
 
     try:
         spec = registry.get(name)
@@ -86,8 +86,8 @@ def _network_refusal(registry, name: str, args: dict) -> str | None:  # type: ig
         return None
     if spec.permission != Permission.NETWORK:
         return None
-    goes_online, host = network_target(name, args)
-    if goes_online and load_default_policy().network.decide(host) == "deny":
+    policy = load_default_policy().network
+    if any(policy.decide(host) == "deny" for host in network_targets(name, args)):
         return "network access is turned off by registry/permissions.toml ([network] policy)"
     return None
 

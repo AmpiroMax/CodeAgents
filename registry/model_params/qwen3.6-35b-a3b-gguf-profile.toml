@@ -1,0 +1,3 @@
+[generation]
+num_ctx = 8192
+temperature = 0.0

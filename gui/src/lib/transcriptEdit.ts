@@ -3,7 +3,8 @@
  * again (``PATCH /chats/{id}/messages/{index}`` then ``…/rerun``,
  * docs/api-sessions-v2.md). The recording stays attached.
  */
-import { ApiError, BusyError, type SendMessageResult, type SessionsApi } from "./sessionsApi";
+import { agentPermissionPayload } from "./agentPermissions";
+import { ApiError, BusyError, type PermissionLevel, type SendMessageResult, type SessionsApi } from "./sessionsApi";
 
 export type TranscriptEditRequest = {
   chatId: string;
@@ -14,6 +15,7 @@ export type TranscriptEditRequest = {
   /** Run the message again (dropping the replies after it), or only save. */
   rerun: boolean;
   mode?: string;
+  permissionLevel?: PermissionLevel;
   model?: string;
 };
 
@@ -38,6 +40,7 @@ export async function submitTranscriptEdit(
   if (!req.rerun) return null;
   return deps.api.rerunMessage(req.chatId, req.messageIndex, {
     ...(req.mode ? { mode: req.mode } : {}),
+    ...agentPermissionPayload(req.mode, req.permissionLevel),
     ...(req.model ? { model: req.model } : {}),
   });
 }

@@ -15,6 +15,16 @@ const EDIT_RESULT = JSON.stringify({
 });
 
 describe("edit_file results → diff cards", () => {
+  it("uses the reported destination even if the result diff is truncated", () => {
+    const path = "/my workspace/build/src/main.cpp";
+    const output = JSON.stringify({
+      status: "edited", path: "src/main.cpp", resolved_path: path,
+      diff: "--- old\n+++ new\n-foo\n+bar\n",
+    });
+    expect(toolJsonDiff(output)?.path).toBe(path);
+    expect(toolJsonDiff(output.slice(0, -4))?.path).toBe(path);
+  });
+
   it("reads the escaped diff, the edit id and the path from the JSON result", () => {
     const diff = extractDiffSummary("edit_file", EDIT_RESULT);
     expect(diff).toMatchObject({

@@ -10,9 +10,21 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from test_agent_loop_characterization import STALL, Scenario, _agent, _run, call, delta, think
+from test_agent_loop_characterization import (
+    STALL,
+    Scenario,
+    _agent,
+    _record,
+    _run,
+    call,
+    delta,
+    think,
+)
 
-from codeagents.core.schemas import Chat, TextContent, ThinkingContent, UserMessage
+from codeagents.core.runtime.providers.base import OUTPUT_CONTEXT_MESSAGE, OUTPUT_LIMIT_MESSAGE
+from codeagents.core.schemas import (
+    AssistantMessage, AudioContent, Chat, ImageContent, TextContent, ThinkingContent, UserMessage,
+)
 from codeagents.surfaces.http.persistence import messages_from_events
 
 
@@ -48,6 +60,125 @@ def _blocks(messages: list[Any]) -> list[tuple[str, str]]:
     return out
 
 
+def test_empty_after_a_tool_is_terminal_even_with_usage(tmp_path, monkeypatch) -> None:
+    requests = []
+    turns = [[call("ls", {"path": "."})], [delta(" \n"), {"type": "context_usage"}]]
+    run, _ = _go(tmp_path, monkeypatch, turns, requests=requests)
+    assert len(requests) == 2
+    assert [e["stop_reason"] for e in run["events"] if e["type"] == "done"] == ["empty_response"]
+    assert not any("Auto-continue" in e.get("message", "") for e in run["events"])
+
+
+def test_runtime_error_without_detail_then_empty_response(tmp_path, monkeypatch) -> None:
+    turns = [[{"type": "error", "message": ""}], [{"type": "context_usage"}]]
+    record = _record(tmp_path, monkeypatch, Scenario("t", turns))
+    assert len(record["requests"]) == 2
+    run = record["runs"][0]
+    notices = [e["message"] for e in run["events"] if e["type"] == "notice"]
+    assert sum("Auto-continue" in n for n in notices) == 1
+    assert run["events"][-1]["stop_reason"] == "empty_response"
+
+
+def test_context_overflow_stops_after_one_request(tmp_path, monkeypatch) -> None:
+    requests = []
+    message = "HTTP 400: 34821 prompt tokens, context window 32768 tokens"
+    turn = [{"type": "error", "code": "context_overflow", "message": message}]
+    run, _ = _go(tmp_path, monkeypatch, [turn], requests=requests)
+    assert len(requests) == 1
+    events = run["events"]
+    assert [e["message"] for e in events if e["type"] == "error"] == [message]
+    assert [e["stop_reason"] for e in events if e["type"] == "done"] == ["error"]
+    assert not any("Auto-continue" in e.get("message", "") for e in events)
+
+
+@pytest.mark.parametrize("code", ["context_overflow", "output_context_exhausted"])
+@pytest.mark.parametrize("succeeds", [True, False])
+def test_context_recovery_retries_a_smaller_prompt_once(tmp_path, monkeypatch, code, succeeds) -> None:
+    failure = {"type": "error", "code": code, "message": OUTPUT_CONTEXT_MESSAGE}
+    turn = [think("discard this attempt"), {"type": "tool_call_start", "name": "ls"}, failure]
+    turns = [turn, [delta("recovered")] if succeeds else [failure]]
+    agent, model, _ = _agent(tmp_path, monkeypatch, Scenario("context", turns))
+    chat = Chat(messages=[
+        UserMessage(index=0, content=[TextContent(text="Previous task")]),
+        AssistantMessage(index=1, content=[TextContent(text="Previous answer. " * 600)]),
+        UserMessage(index=2, content=[TextContent(text="Fresh task.")]),
+    ])
+    run, new = _run(agent, chat, "general", [], start_index=3)
+
+    assert not model.turns
+    first, retried = model.requests
+    assert len(str(retried["messages"])) < len(str(first["messages"]))
+    assert "Fresh task." in str(retried["messages"][-1])
+    assert "discard this attempt" not in str(retried["messages"])
+    assert any(e["type"] == "retract" and e["tool_calls"] == 1 for e in run["events"])
+    assert _blocks(new) == ([("text", "recovered")] if succeeds else [])
+    errors = [event["message"] for event in run["events"] if event["type"] == "error"]
+    assert errors == ([] if succeeds else [OUTPUT_CONTEXT_MESSAGE])
+    expected = "error" if code == "context_overflow" else "output_limit"
+    assert run["events"][-1]["stop_reason"] == ("completed" if succeeds else expected)
+
+
+@pytest.mark.parametrize("required_words", [3, 12_000])
+def test_start_target_preserves_fresh_text_image_and_audio(tmp_path, monkeypatch, required_words) -> None:
+    agent, model, _ = _agent(tmp_path, monkeypatch, Scenario("clean_start", [[delta("Done.")]]))
+    image = "data:image/png;base64,QUJD"
+    instruction = "Fresh instruction: " + "detail " * required_words
+    chat = Chat(messages=[
+        UserMessage(index=0, content=[TextContent(text="Earlier task")]),
+        AssistantMessage(index=1, content=[ThinkingContent(
+            thinking="Incomplete old reasoning. " * 1_600, meta={"interrupted": True},
+        )]),
+        UserMessage(index=2, content=[
+            TextContent(text=instruction), ImageContent(image=image),
+            AudioContent(path="attachments/test.wav", duration_s=3.0),
+        ]),
+    ])
+    run, _ = _run(agent, chat, "general", [], start_index=3)
+    request, = model.requests
+    assert "Incomplete old reasoning. " * 80 not in str(request)
+    parts = request["messages"][-1]["content"]
+    assert any(part.get("text") == instruction for part in parts)
+    assert {"type": "image_url", "image_url": {"url": image}} in parts
+    assert any(part["type"] == "input_audio" for part in parts)
+    assert (agent._last_estimate <= 10_000) == (required_words == 3)
+    assert run["events"][-1]["stop_reason"] == "completed"
+
+
+def test_transient_provider_error_still_retries(tmp_path, monkeypatch) -> None:
+    requests = []
+    message = "HTTP 503: backend unavailable"
+    turns = [[{"type": "error", "message": message}], [delta("recovered")]]
+    run, _ = _go(tmp_path, monkeypatch, turns, requests=requests)
+    assert len(requests) == 2
+    assert run["events"][-1]["stop_reason"] == "completed"
+
+
+def test_thinking_cut_off_by_legacy_output_limit_stops(tmp_path, monkeypatch) -> None:
+    turn = [think("hmm"), {"type": "error", "message": OUTPUT_LIMIT_MESSAGE}]
+    run, _ = _go(tmp_path, monkeypatch, [turn])
+    assert run["events"][-1]["stop_reason"] == "output_limit"
+
+
+def test_output_limit_code_skips_reask_of_truncated_arguments(tmp_path, monkeypatch) -> None:
+    sc = Scenario(
+        "t",
+        [
+            [
+                call("write_file", '{"path": "x", "content": "unfinished'),
+                {"type": "error", "code": "output_limit", "message": "Provider length limit"},
+            ],
+            [delta("Stopped writing.")],
+        ],
+        complete_json=['{"path": "x", "content": "invented"}'],
+    )
+    agent, _, reasks = _agent(tmp_path, monkeypatch, sc)
+    chat = Chat(messages=[UserMessage(index=0, content=[TextContent(text="go")])], meta={})
+    run, _ = _run(agent, chat, "general", [], start_index=1)
+    assert not reasks
+    assert not (tmp_path / "x").exists()
+    assert run["events"][-1]["stop_reason"] == "completed"
+
+
 # ── 1. a stall mid-reply: the retry replaces the partial reply ──────────
 
 
@@ -72,12 +203,12 @@ def test_stall_retract_keeps_earlier_turns_and_drops_interleaved_blocks(
     tmp_path, monkeypatch
 ) -> None:
     turns = [
-        [think("Hmm.")],  # empty turn: auto-continue, its thinking stays
+        [think("Hmm."), call("read_file", {"path": "a.txt"})],
         [think("a"), delta("b"), think("c"), delta("d"), STALL],
         [delta("Hello")],
     ]
     _run_record, new = _go(tmp_path, monkeypatch, turns)
-    assert _blocks(new) == [("thinking", "Hmm."), ("text", "Hello")]
+    assert _blocks(new) == [("thinking", "Hmm."), ("function_call", ""), ("function", ""), ("text", "Hello")]
 
 
 def test_stall_retract_counts_unfinished_tool_calls(tmp_path, monkeypatch) -> None:
@@ -182,7 +313,7 @@ def test_turn_limit_summary_is_fitted_with_goal_note_and_output_cap(
 
     monkeypatch.setattr(driver, "MAX_TURNS", 2)
     monkeypatch.setattr(control, "MAX_TURNS", 2)
-    files = {"big.txt": _lines("big", 200), **{f"s{i}.txt": f"small {i}\n" for i in range(4)}}
+    files = {"big.txt": _lines("big", 200), **{f"s{i}.txt": _lines(f"more-{i}", 100) for i in range(4)}}
     turns = [
         [call("read_file", {"path": "big.txt"})],
         [call("read_file", {"path": f"s{i}.txt"}) for i in range(4)],
@@ -193,12 +324,15 @@ def test_turn_limit_summary_is_fitted_with_goal_note_and_output_cap(
     assert run["events"][-1]["stop_reason"] == "max_turns"
     summary = requests[-1]
     assert summary["tools"] is False
-    # The window, not the provider default, caps the reply…
-    assert "max_tokens" in summary["kwargs"]
-    # …and the compacted history ends with the task reminder.
+    # Prompt fitting must not silently cap an unlimited reply.
+    assert "max_tokens" not in summary["kwargs"]
+    # Fitting keeps the final instruction and places recovery context in the system block.
     last = summary["messages"][-1]
     assert last["role"] == "user" and "maximum number of tool-call iterations" in last["content"]
-    assert "<task-reminder>" in last["content"]
+    system = summary["messages"][0]
+    assert system["role"] == "system" and "<task-reminder>" not in system["content"]
+    assert any(m["role"] == "user" and m["content"].startswith("go") for m in summary["messages"])
+    assert "Compacted history evidence" in system["content"]
 
 
 # ── 5. a stall after complete tool calls is reported ────────────────────

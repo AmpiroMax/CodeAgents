@@ -27,6 +27,7 @@ from codeagents.tools import ToolRegistry
 from codeagents.tools._native_specs import NATIVE_TOOL_SPECS
 from codeagents.tools.capabilities import register_capability_tools
 from codeagents.tools.filesystem import (
+    FileTool,
     edit_file,
     glob_files,
     grep,
@@ -34,7 +35,6 @@ from codeagents.tools.filesystem import (
     pwd,
     read_file,
     rm,
-    with_diagnostics as _with_diagnostics,
     write_file,
 )
 from codeagents.tools.papers import paper_search
@@ -111,8 +111,8 @@ def register_code_tools(
         # Write / shell. write_file/edit_file results gain LSP diagnostics
         # when a language server covers the file.
         "rm": lambda args: rm(workspace, args),
-        "write_file": lambda args: _with_diagnostics(workspace, lsp, args, write_file(workspace, args)),
-        "edit_file": lambda args: _with_diagnostics(workspace, lsp, args, edit_file(workspace, args)),
+        "write_file": FileTool(write_file, workspace, lsp),
+        "edit_file": FileTool(edit_file, workspace, lsp),
         "bash": lambda args: dangerous_shell(workspace, args),
     }
     for name, handler in handlers.items():

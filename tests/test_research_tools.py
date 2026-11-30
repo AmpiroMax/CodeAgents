@@ -284,13 +284,6 @@ def test_save_report_writes_markdown_safely(fake_workspace: Workspace) -> None:
 def test_report_goes_to_the_file_the_user_named(fake_workspace: Workspace) -> None:
     """The dexterous task asks for report.md in the current folder; the
     research prompt and save_report's example used to say reports/<topic>.md."""
-    from codeagents.core.modes.prompts import reload_prompts, resolve_prompt
-
-    reload_prompts()
-    prompt = resolve_prompt("research", "any-model:1b")
-    assert '"report.md in the current folder" means path "report.md"' in prompt
-    assert 'verify_citations {"path": "<the saved path>"}' in prompt
-    assert 'save_report {"path": "reports/' not in prompt
     res =R.save_report(fake_workspace, {"path": "report.md", "content": "# Review\n"})
     assert res["status"] == "saved" and res["path"] == "report.md"
     assert (fake_workspace.root / "report.md").read_text() == "# Review\n"
@@ -326,7 +319,7 @@ def test_save_report_cannot_plant_skills_or_agent_instructions(fake_workspace: W
     ] == "saved"
 
 
-def test_research_mode_exposes_save_report_but_not_write_file(tmp_path: Path) -> None:
+def test_agent_exposes_research_tools_and_can_write_files(tmp_path: Path) -> None:
     from codeagents.core.orchestrator import AgentCore
 
     agent = AgentCore.from_workspace(tmp_path)
@@ -336,9 +329,9 @@ def test_research_mode_exposes_save_report_but_not_write_file(tmp_path: Path) ->
     names = {
         s.name
         for s in agent._agent_tools_as_specs(
-            allowed_permissions=allowed_permissions_for("research"), mode="research"
+            allowed_permissions=allowed_permissions_for("agent"), mode="agent"
         )
     }
     assert {"save_report", "paper_search", "read_pdf", "web_fetch"} <= names
-    assert not names & {"write_file", "edit_file", "bash", "rm"}
-    assert allowed <= allowed_permissions_for("research")
+    assert {"write_file", "edit_file", "bash", "rm"} <= names
+    assert allowed <= allowed_permissions_for("agent")

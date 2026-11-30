@@ -4,7 +4,7 @@
  * workspace and a ``stamp`` (newest mtime in the page's folder); the panel
  * polls the stamp and reloads the frame when it moves.
  */
-import type { TimelineItem } from "./timeline";
+import { FILE_WRITE_TOOLS, fileWriteResult, type TimelineItem } from "./timeline";
 
 export type PreviewInfo = {
   root: string;
@@ -59,13 +59,17 @@ export function frameSrc(base: string, info: PreviewInfo): string | null {
   return `${base}${info.url}${info.stamp !== null ? `?v=${Math.round(info.stamp * 1000)}` : ""}`;
 }
 
-const WRITE_TOOLS = new Set(["write_file", "edit_file", "create_file"]);
-
 /** The newest ``.html`` file the agent wrote in ``items`` (to offer it). */
 export function lastWrittenHtml(items: TimelineItem[]): string | null {
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const item = items[i];
-    if (!item || item.kind !== "tool" || !WRITE_TOOLS.has(item.name) || item.status !== "done") continue;
+    if (!item || item.kind !== "tool" || !FILE_WRITE_TOOLS.has(item.name) || item.status !== "done") continue;
+    const result = fileWriteResult(item.name, item.output);
+    if (result?.needsTarget) continue;
+    if (result?.path) {
+      if (/\.html?$/i.test(result.path)) return result.path;
+      continue;
+    }
     try {
       const args = JSON.parse(item.args || "{}") as { path?: unknown };
       if (typeof args.path === "string" && /\.html?$/i.test(args.path)) return args.path;

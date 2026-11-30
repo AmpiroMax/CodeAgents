@@ -40,7 +40,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from codeagents.core.config import AppConfig, load_app_config
+from codeagents.core.config import AppConfig, ProviderConfig, load_app_config
+from codeagents.core.runtime.model_usage import RequestModel, model_unload
 
 GIB = 1024**3
 # Never let a download leave less than this on the disk holding the models.
@@ -677,25 +678,33 @@ class OllamaModelManager:
 
     def delete(self, name: str) -> dict[str, Any]:
         name = validate_model_name(name)
-        size = 0
-        for tag in self.installed():
-            if (tag.get("name") or tag.get("model")) == name:
-                size = int(tag.get("size") or 0)
-                break
-        else:
-            raise ModelManagerError(f"model '{name}' is not installed")
-        if any(row["name"] == name for row in self.loaded()):
-            try:
-                self.unload(name)
-            except ModelManagerError:
-                pass
-        self._call("DELETE", "/api/delete", {"model": name, "name": name}, timeout=30)
-        return {"deleted": name, "freed_bytes": size}
+        target = self._target(name)
+        with model_unload(target):
+            for tag in self.installed():
+                if (tag.get("name") or tag.get("model")) == name:
+                    size = int(tag.get("size") or 0)
+                    break
+            else:
+                raise ModelManagerError(f"model '{name}' is not installed")
+            if any(self._target(row["name"]).identity == target.identity for row in self.loaded()):
+                try:
+                    self._expire(name)
+                except ModelManagerError:
+                    pass
+            self._call("DELETE", "/api/delete", {"model": name, "name": name}, timeout=30)
+            return {"deleted": name, "freed_bytes": size}
 
     def unload(self, name: str) -> dict[str, Any]:
         name = validate_model_name(name)
-        self._call("POST", "/api/generate", {"model": name, "keep_alive": 0}, timeout=30)
+        with model_unload(self._target(name)):
+            self._expire(name)
         return {"unloaded": name}
+
+    def _target(self, name: str) -> RequestModel:
+        return RequestModel(ProviderConfig(id="ollama", kind="ollama", base_url=self.root), "ollama", name)
+
+    def _expire(self, name: str) -> None:
+        self._call("POST", "/api/generate", {"model": name, "keep_alive": 0}, timeout=30)
 
 
 def _http_error_text(exc: urllib.error.HTTPError) -> str:

@@ -33,18 +33,21 @@ from collections.abc import Generator
 from typing import Any
 from urllib.parse import urlparse
 
+from codeagents.observability.inference_progress import publish_inference_progress
+from codeagents.observability.prompt_metrics import prompt_prepared
 from codeagents.core.audio import AudioCaps
 from codeagents.core.budget.params import load_params
 from codeagents.core.config import ModelProfile
+from codeagents.core.runtime.reasoning import OFF, ON, ReasoningOptions, effort_name
+from codeagents.core.runtime.model_usage import track_model_call
 from codeagents.core.runtime.providers.base import (
     BaseProvider,
     RuntimeErrorWithHint,
     auth_headers,
     emit_tool_calls,
     humanize_runtime_error,
-    iter_lines,
+    WatchedStream,
     pop_reasoning,
-    rechunk_for_animation,
     resolve_messages,
     resolve_tool_schemas,
     stall_event,
@@ -90,10 +93,29 @@ class AnthropicProvider(BaseProvider):
 
     # Payload ───────────────────────────────────────────────────────────
 
-    def _thinking(self, reasoning_effort: str | None) -> dict[str, Any] | None:
-        if reasoning_effort and reasoning_effort.lower() in {"none", "off", "minimal"}:
-            return None
-        mode = str(self.quirks.get("thinking") or "off").lower()
+    def reasoning_options(self, model: ModelProfile) -> ReasoningOptions:
+        extra = self.quirks.get("extra_body") or {}
+        if {"thinking", "output_config"}.intersection(extra):
+            return ReasoningOptions()
+        values = self._configured_reasoning_values(model)
+        mode = self._thinking_mode(values)
+        if mode not in {"adaptive", "enabled"}:
+            return ReasoningOptions()
+        if values is None and mode in {"adaptive", "enabled"}:
+            values = (False, True)
+        if mode != "adaptive":
+            values = tuple(v for v in values or () if effort_name(v) in {OFF, ON})
+        return ReasoningOptions(values or (), True)
+
+    def _thinking_mode(self, values: tuple[bool | str, ...] | None) -> str:
+        configured = self.quirks.get("thinking")
+        if configured is not None:
+            return str(configured).lower()
+        if any(effort_name(v) not in {OFF, ON} for v in values or ()):
+            return "adaptive"
+        return "enabled" if any(effort_name(v) == ON for v in values or ()) else "off"
+
+    def _thinking(self, mode: str) -> dict[str, Any] | None:
         if mode == "adaptive":
             return {"type": "adaptive"}
         if mode == "enabled":
@@ -144,13 +166,22 @@ class AnthropicProvider(BaseProvider):
             last = converted[-1]["content"]
             if last:
                 last[-1] = {**last[-1], "cache_control": dict(_EPHEMERAL)}
-        thinking = self._thinking(reasoning_effort)
-        if thinking is not None:
+        values = self._configured_reasoning_values(model)
+        mode = self._thinking_mode(values)
+        effort = effort_name(reasoning_effort) if reasoning_effort is not None else None
+        if effort == "minimal" and not any(effort_name(v) == effort for v in values or ()):
+            effort = OFF  # Legacy callers used minimal to disable extended thinking.
+        thinking = self._thinking(mode)
+        if thinking is not None and effort == OFF:
+            payload["thinking"] = {"type": "disabled"}
+        elif thinking is not None:
             payload["thinking"] = thinking
+            if mode == "adaptive" and effort not in {None, ON}:
+                payload["output_config"] = {"effort": effort}
             budget = thinking.get("budget_tokens")
             if isinstance(budget, int) and payload["max_tokens"] <= budget:
                 payload["max_tokens"] = budget + 4096
-        else:
+        if thinking is None or effort == OFF:
             # Recent Claude models reject temperature together with top_p,
             # and thinking requires the default temperature — send only this.
             payload["temperature"] = params.temperature if temperature is None else temperature
@@ -185,6 +216,7 @@ class AnthropicProvider(BaseProvider):
 
     # Chat ──────────────────────────────────────────────────────────────
 
+    @track_model_call(stream=True)
     def chat_stream(
         self,
         *,
@@ -207,30 +239,39 @@ class AnthropicProvider(BaseProvider):
             tool_schemas=resolve_tool_schemas(tools, tool_schemas),
         )
         yield from self._audio_notice(model, audio)
+        if publish_inference_progress.get():
+            yield prompt_prepared(payload, self.config.base_url)
         request = self._request(f"{self._api_root}/messages", payload)
         timeouts = stream_timeouts(self.config, request.data)
         started = time.perf_counter()
+        stream = WatchedStream(self.opener, request, timeouts)
         try:
-            response = self.opener.open(request, timeout=timeouts.first_byte)
+            stream.open()
         except urllib.error.HTTPError as exc:
+            stream.close()
             detail = exc.read().decode("utf-8", errors="replace")
             yield {"type": "error", "message": humanize_runtime_error(exc.code, detail)}
             return
         except urllib.error.URLError as exc:
+            stream.close()
             if isinstance(exc.reason, TimeoutError) and timeouts.idle is not None:
                 yield stall_event(timeouts.first_byte, before_first_token=True)
             else:
                 yield {"type": "error", "message": f"Provider '{self.id}' unavailable: {exc}"}
             return
         except TimeoutError:
+            stream.close()
             yield stall_event(timeouts.first_byte, before_first_token=True)
             return
+        except BaseException:
+            stream.close()
+            raise
 
         state = AnthropicStreamState()
         content_len = 0
         received = False
         try:
-            lines = iter_lines(response, idle_timeout=timeouts.idle)
+            lines = stream.lines()
             for event in parse_anthropic_stream(lines, state):
                 received = True
                 if event.get("type") == "delta":
@@ -246,7 +287,7 @@ class AnthropicProvider(BaseProvider):
         except OSError as exc:
             yield {"type": "error", "message": f"Provider stream interrupted: {exc}"}
         finally:
-            response.close()
+            stream.close()
             self._log(
                 model=model.name,
                 payload={k: v for k, v in payload.items() if k != "stream"},
@@ -399,13 +440,12 @@ def parse_anthropic_stream(
                         tool["arguments"] = ""
                     tool["_streamed"] = True
                     tool["arguments"] += piece
-                    for sub in rechunk_for_animation(piece):
-                        yield {
-                            "type": "tool_call_delta",
-                            "index": block["tool_index"],
-                            "delta": sub,
-                            "name": tool["name"],
-                        }
+                    yield {
+                        "type": "tool_call_delta",
+                        "index": block["tool_index"],
+                        "delta": piece,
+                        "name": tool["name"],
+                    }
         elif etype == "message_delta":
             usage = data.get("usage")
             if isinstance(usage, dict):
@@ -446,6 +486,8 @@ def convert_messages(
     thinking_lookup: Any = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """OpenAI-format messages → (system prompt, Anthropic messages)."""
+    from codeagents.core.conversation.tool_images import image_part
+
     system_parts: list[str] = []
     out: list[dict[str, Any]] = []
     seen_conversation = False
@@ -516,7 +558,10 @@ def convert_messages(
             else:
                 push("user", [{"type": "text", "text": f"Tool result:\n{text}"}])
                 continue
-            push("user", [{"type": "tool_result", "tool_use_id": tool_id, "content": text}])
+            content = text
+            if part := image_part(message):
+                content = _content_blocks([{"type": "text", "text": text}, part])
+            push("user", [{"type": "tool_result", "tool_use_id": tool_id, "content": content}])
         else:
             _close_open_tools(out, open_ids)
             push("user", _content_blocks(message.get("content")))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from concurrent.futures import CancelledError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,7 @@ from codeagents.core.config import ModelProfile, ProviderConfig
 from codeagents.core.orchestrator import AgentCore
 from codeagents.core.runtime.providers import ollama as ollama_mod
 from codeagents.core.runtime.providers import openai_compat as openai_mod
-from codeagents.core.runtime.providers.base import STALL_TIMEOUT_ENV, stream_timeouts
+from codeagents.core.runtime.providers.base import STALL_TIMEOUT_ENV, stream_cancelled, stream_timeouts
 from codeagents.core.runtime.providers.ollama import OllamaNativeProvider
 from codeagents.core.runtime.providers.openai_compat import OpenAICompatProvider
 from codeagents.core.schemas import Chat, TextContent, UserMessage
@@ -32,7 +33,7 @@ class _SilentServer:
     def __init__(self, *, first_line: str | None, delay_headers: bool = False) -> None:
         release = threading.Event()
         self.release = release
-        self.requests: list[str] = []
+        self.received_at: float | None = None
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -42,7 +43,7 @@ class _SilentServer:
             def do_POST(self) -> None:  # noqa: N802
                 length = int(self.headers.get("Content-Length") or 0)
                 self.rfile.read(length)
-                outer.requests.append(self.path)
+                outer.received_at = time.monotonic()
                 if delay_headers:
                     release.wait(5)
                     return
@@ -127,6 +128,27 @@ def test_openai_stream_that_never_answers_is_cancelled(
         server.close()
     assert events[0]["type"] == "error" and events[0]["stalled"] is True
     assert "before the first token" in events[0]["message"]
+
+
+@pytest.mark.parametrize("delay_headers", [True, False])
+def test_user_interrupt_wakes_a_silent_provider(fixed_params: None, delay_headers: bool) -> None:
+    server = _SilentServer(first_line=None, delay_headers=delay_headers)
+    # Interrupt during the silent wait even when headers arrive immediately.
+    def should_stop() -> bool:
+        return server.received_at is not None and time.monotonic() >= server.received_at + 0.03
+
+    token = stream_cancelled.set(should_stop)
+    try:
+        provider = OpenAICompatProvider(
+            ProviderConfig(id="p", base_url=f"{server.url}/v1", quirks={"server": "generic"})
+        )
+        with pytest.raises(CancelledError):
+            list(provider.chat_stream(model=_profile(), messages=[{"role": "user", "content": "x"}]))
+        assert server.received_at is not None
+        assert time.monotonic() - (server.received_at + 0.03) < 0.5
+    finally:
+        stream_cancelled.reset(token)
+        server.close()
 
 
 class _Lines:
@@ -271,12 +293,25 @@ def test_progress_notices_are_relayed_each_time(tmp_path: Path, monkeypatch: pyt
     assert rows[-1]["stop_reason"] == "completed"
 
 
-def test_runs_that_stall_end_with_error_status() -> None:
-    import inspect
+def test_runs_that_stall_end_with_error_status(tmp_path: Path) -> None:
+    from sessions_fakes import FakeFactory
+    from test_sessions_http import Harness
+    from codeagents.core.stream_events import StreamDoneEvent
 
-    from codeagents.surfaces.http import runs
+    def stalled(agent, chat, task):
+        yield StreamDoneEvent(model="fake-model", stop_reason="stalled")
 
-    assert '("error", "stalled")' in inspect.getsource(runs.RunManager._run_thread)
+    api = Harness(tmp_path, FakeFactory(stalled))
+    try:
+        chat = api.store.create(title="Stalled run fixture")
+        assert api.request("POST", f"/chats/{chat.id}/messages", {"text": "Test"})[0] == 202
+        assert api.runs.wait_idle(chat.id)
+        end = next(event for event in api.events(chat.id) if event["type"] == "run_end")
+        last = api.store.load(chat.id).meta["last_run"]
+        assert end["status"] == last["status"] == "error"
+        assert last["stop_reason"] == "stalled"
+    finally:
+        api.close()
 
 
 # ── tokens per second ───────────────────────────────────────────────────

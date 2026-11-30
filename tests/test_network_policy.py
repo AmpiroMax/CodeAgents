@@ -185,8 +185,7 @@ def test_web_tools_visible_in_every_mode(tmp_path: Path) -> None:
             )
         }
         assert {"web_search", "web_fetch", "paper_search", "read_pdf"} <= names, mode
-        if mode != "agent":
-            assert "bash" not in names
+        assert ("bash" in names) == (mode in {"agent", "plan"})
 
 
 # ── SSRF guard ────────────────────────────────────────────────────────
@@ -435,3 +434,14 @@ def test_news_article_fetch_is_ssrf_guarded_on_every_hop() -> None:
         # …public redirects are still followed.
         final, _text = fetch_text("https://pub.example/old", client=client)
     assert final == "https://pub.example/new"
+
+
+def test_batch_fetch_checks_each_host_before_dispatch(tmp_path):
+    args = {"url": "https://allowed.example/a", "additional_urls": ["https://other.example/b"]}
+    agent = _agent(tmp_path, NetworkPolicy(mode=NetworkMode.NEVER, allow_domains=("allowed.example",)))
+    assert agent.call_tool("web_fetch", args).result["host"] == "other.example"
+    agent = _agent(tmp_path, NetworkPolicy(mode=NetworkMode.ASK, allow_domains=("allowed.example",)))
+    spec = agent.tools.get("web_fetch")
+    assert agent._confirmation_requirements("web_fetch", args, spec)[0]
+    agent._persist_remembered_approval("web_fetch", args, spec)
+    assert not agent._confirmation_requirements("web_fetch", args, spec)[0]

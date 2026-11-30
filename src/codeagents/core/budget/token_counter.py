@@ -28,6 +28,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from codeagents.core.conversation.tool_images import TOOL_IMAGE
+
 # tiktoken is a hard dep in pyproject; guard against import errors so unit
 # tests that skip it (e.g. minimal CI) still pass.
 try:
@@ -231,8 +233,11 @@ class TokenBudget:
         completions API (``[{role,content}]`` and ``[{type,function:{...}}]``).
         """
         raw = self.estimate_raw(messages=messages, tools=tools, extra_text=extra_text)
-        factor = self._factor(model)
-        return max(0, int(raw * factor))
+        return self.calibrated(model, raw)
+
+    def calibrated(self, model: str, raw: int) -> int:
+        """Apply the observed tokenizer correction to an existing raw count."""
+        return max(0, int(raw * self._factor(model)))
 
     def estimate_raw(
         self,
@@ -242,17 +247,45 @@ class TokenBudget:
         extra_text: str = "",
     ) -> int:
         """Uncalibrated tiktoken estimate — what ``record`` compares against."""
-        raw = 0
+        tool_tokens, other_tokens = self.estimate_raw_parts(messages=messages, tools=tools, extra_text=extra_text)
+        return tool_tokens + other_tokens
+
+    def estimate_raw_parts(
+        self, *, messages: list[dict[str, Any]] | None = None,
+        tools: list[dict[str, Any]] | None = None, extra_text: str = "",
+    ) -> tuple[int, int]:
+        """Estimate tool schemas, calls and results separately from other prompt text."""
+        tool_tokens = 0
+        other_tokens = self._count_tokens(extra_text)
         for msg in messages or []:
-            raw += PER_MESSAGE_OVERHEAD
-            raw += self._count_tokens(self._stringify_message(msg))
-            raw += _audio_tokens(msg)
+            calls = msg.get("tool_calls")
+            text_message = msg
+            if isinstance(calls, list) and calls:
+                text_message = {k: v for k, v in msg.items() if k != "tool_calls"}
+                tool_tokens += sum(self._count_tokens(json.dumps(call, ensure_ascii=False)) for call in calls)
+            tokens = PER_MESSAGE_OVERHEAD + self._count_tokens(self._stringify_message(text_message))
+            tokens += _audio_tokens(msg)
+            if isinstance(msg.get("content"), list):
+                # An image URL or its base64 representation is not prompt text.
+                # Inline images have no dimensions here. Approximate their
+                # provider-specific visual token count and calibrate on usage.
+                tokens += 1024 * sum(
+                    isinstance(part, dict) and part.get("type") == "image_url"
+                    for part in msg["content"]
+                )
+            if image := msg.get(TOOL_IMAGE):
+                # Provider tokenizers vary by image resolution and tiling. Budget
+                # by patch count rather than encoding the Base64 as text.
+                columns = (image["width"] + 27) // 28
+                rows = (image["height"] + 27) // 28
+                tokens += max(256, columns * rows)
+            if msg.get("role") in {"tool", "function"}:
+                tool_tokens += tokens
+            else:
+                other_tokens += tokens
         for tool in tools or []:
-            raw += PER_TOOL_OVERHEAD
-            raw += self._count_tokens(self._stringify_tool(tool))
-        if extra_text:
-            raw += self._count_tokens(extra_text)
-        return raw
+            tool_tokens += PER_TOOL_OVERHEAD + self._count_tokens(self._stringify_tool(tool))
+        return tool_tokens, other_tokens
 
     def record(self, *, model: str, predicted: int, actual: int) -> None:
         """Update the EMA factor for ``model`` from one observed turn.
@@ -324,8 +357,8 @@ class TokenBudget:
             parts.append(content)
         elif isinstance(content, list):
             for chunk in content:
-                if isinstance(chunk, dict) and chunk.get("type") == "input_audio":
-                    continue  # counted by duration in _audio_tokens
+                if isinstance(chunk, dict) and chunk.get("type") in {"input_audio", "image_url"}:
+                    continue  # budgeted separately from text
                 if isinstance(chunk, dict):
                     parts.append(json.dumps(chunk, ensure_ascii=False))
                 elif isinstance(chunk, str):

@@ -25,13 +25,17 @@ restarts; a cursor beyond the latest seq is treated as stale.
 
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
+
+import logging
 import queue
 import threading
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -42,25 +46,59 @@ from codeagents.core.chat_attachments import (
     public_attachment,
     save_attachment_transcript,
 )
+from codeagents.core.permissions import LivePermissions, PermissionLevel
 from codeagents.core.routing import cancel_confirmation
+from codeagents.core.cancellation import run_cancelled
+from codeagents.core.loop.driver import handoff_after_step
+from codeagents.core.runtime.activation_capture import (
+    CHAT_ACTIVATION_CAPTURE_KEY,
+    ActivationCapture,
+    read_activation_capture,
+)
+from codeagents.core.runtime.reasoning import CHAT_REASONING_KEY, live_reasoning
 from codeagents.core.runtime.router import AUTO_ALIASES
-from codeagents.core.schemas import AudioContent, Chat, TextContent, UserMessage
+from codeagents.core.modes import PUBLIC_MODES, normalize_mode
+from codeagents.observability.inference_progress import publish_inference_progress
+from codeagents.observability.observation_history import ObservationHistory
+from codeagents.core.conversation.written_plan import save_written_plan
+from codeagents.tools.plans import PLAN_MUTATIONS
+from codeagents.stores.plan import PlanStore, default_plans_dir
+from codeagents.core.schemas import AssistantMessage, AudioContent, Chat, TextContent, UserMessage
 from codeagents.core.sessions import (
     ChatBusyError,
     format_inbox_message,
     take_unread_inbox,
 )
 from codeagents.core.stream_events import stream_event_to_json
-from codeagents.stores.chat import ChatStore, validate_chat_id
+from codeagents.platform.filelock import LockBusyError, try_lock
+from codeagents.core.workspace import Workspace
+from codeagents.stores.chat import ChatNotFoundError, ChatStore, validate_chat_id
+from codeagents.surfaces.http.followups import fork_chat
 from codeagents.surfaces.http.persistence import (
+    drop_previous_schema_names,
+    messages_from_events,
     BOUNDARY_TYPES,
     FLUSH_INTERVAL,
+    IN_FLIGHT_RUN_KEY,
+    INFERENCE_NOTICE_LIMIT,
+    INFERENCE_USAGE_LIMIT,
     append_compact,
+    first_tool_timing,
     index_new_messages_async,
+    inference_notice,
+    inference_usage,
+    mark_interrupted_thinking,
     persist_run,
 )
 
-VALID_MODES = ("agent", "plan", "ask", "research")
+VALID_MODES = PUBLIC_MODES
+
+
+def _load_submitted_audio(directory: Path, attachment_id: str) -> dict[str, Any]:
+    meta = load_attachment(directory, attachment_id)
+    if meta.get("kind", "audio") != "audio":
+        raise ValueError("Only audio attachments can be submitted with a message.")
+    return meta
 
 
 # ── agent pool ─────────────────────────────────────────────────────────
@@ -205,6 +243,10 @@ def _set_should_stop(agent: Any, check: Callable[[], bool] | None) -> None:
         pass
 
 
+class StaleRunError(RuntimeError):
+    """The run selected by a conditional submission no longer owns the slot."""
+
+
 class MessageNotFoundError(LookupError):
     """No stored message has that ``index`` (HTTP ``404 message_not_found``)."""
 
@@ -259,27 +301,95 @@ def _public_recording(directory: Path, content: AudioContent) -> dict[str, Any]:
     return row
 
 
-_USAGE_KEYS = (
-    "prompt_tokens",
-    "completion_tokens",
-    "total_tokens",
-    "context_window",
-    "tokens_per_second",
-    "prompt_tokens_per_second",
-)
+def _remember_usage(run: _Run, seq: int, usage: dict[str, Any]) -> None:
+    run.outcome["usage"] = usage
+    model = run.inference_model or run.model
+    drop_previous_schema_names(run.inference_usage)
+    run.inference_usage.append({
+        "run_id": run.run_id, "seq": seq,
+        "model": model[:512] if isinstance(model, str) else None,
+        "usage": usage,
+    })
 
 
-def _note_outcome(outcome: dict[str, Any], row: dict[str, Any]) -> None:
-    """Remember what ``meta.last_run`` reports from one stream event."""
+def _note_outcome(run: _Run, row: dict[str, Any]) -> None:
+    """Collect the run outcome and bounded inference events for the next save."""
+    outcome = run.outcome
     etype = row.get("type")
     if etype == "model_info" and row.get("model"):
         outcome["model"] = row["model"]
+        run.inference_model = row["model"]
+    elif etype == "inference_progress" and row.get("model"):
+        previous = run.inference_pending
+        phase = row.get("phase")
+        if phase in ("waiting", "preparing"):
+            run.inference_tool_sample_seq = None
+        run.inference_model = row["model"]
+        started = row.get("request_started_epoch_ms")
+        if (phase == "decoding" and started is not None and previous
+                and previous.get("request_started_epoch_ms") == started and previous.get("model") == row["model"]
+                and previous.get("tool_schema_names")):
+            row = {**row, "tool_schema_names": previous["tool_schema_names"]}
+        timing = first_tool_timing(row)
+        if phase == "decoding" and timing and run.inference_tool_sample_seq is None:
+            # Save the observed timing before arguments or usage arrive.
+            # Provider usage will replace this sample for the same request.
+            prompt = row.get("estimated_prompt_tokens", 0)
+            output = row.get("estimated_output_tokens", 0)
+            run.inference_tool_sample_seq = row["seq"]
+            _remember_usage(run, row["seq"], inference_usage({
+                **timing, "estimated": True,
+                "prompt_tokens": prompt, "completion_tokens": output,
+                "total_tokens": prompt + output, "context_window": row.get("context_window"),
+            }))
+        run.inference_pending = row if (
+            phase in ("waiting", "decoding")
+            and (row.get("estimated_prompt_tokens") or row.get("tool_schema_names") or timing)
+        ) else None
+    elif etype == "error" and row.get("message"):
+        outcome["error_message"] = str(row["message"])[:2000]
     elif etype == "context_usage":
-        outcome["usage"] = {k: row[k] for k in _USAGE_KEYS if row.get(k) is not None}
+        if run.inference_pending and (names := run.inference_pending.get("tool_schema_names")):
+            row = {**row, "tool_schema_names": names}
+        run.inference_pending = None
+        usage = inference_usage(row)
+        if usage:
+            if run.inference_tool_sample_seq is not None:
+                run.inference_usage.pop()
+                run.inference_tool_sample_seq = None
+            _remember_usage(run, row["seq"], usage)
+    elif etype == "notice":
+        message = inference_notice(row)
+        if message:
+            run.inference_notices.append({
+                "run_id": run.run_id, "seq": row["seq"], "message": message,
+            })
     elif etype == "done":
         outcome["stop_reason"] = row.get("stop_reason") or "completed"
         if row.get("model"):
             outcome.setdefault("model", row["model"])
+
+
+def _in_flight(
+    run_id: str, output_start: int, permission_level: str, model: str | None = None
+) -> dict[str, Any]:
+    return {
+        "run_id": run_id, "model": model, "output_start": output_start,
+        "permission_level": permission_level,
+    }
+
+
+def _effective_permission(level: str | None, mode: str) -> str:
+    return (level or "default") if mode == "agent" else "default"
+
+
+def _previous_minimal(meta: dict[str, Any], *, output_start: int | None = None) -> bool:
+    previous = meta.get(IN_FLIGHT_RUN_KEY, meta.get("last_run"))
+    return (
+        isinstance(previous, dict)
+        and previous.get("permission_level") == "minimal"
+        and (output_start is None or previous.get("output_start") == output_start)
+    )
 
 
 def _last_run(run: _Run, status: str) -> dict[str, Any]:
@@ -288,8 +398,12 @@ def _last_run(run: _Run, status: str) -> dict[str, Any]:
     out: dict[str, Any] = {
         "run_id": run.run_id,
         "status": status,
+        "permission_level": run.permissions.level,
+        "output_start": run.output_start,
         "ended_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    if status == "error" and run.outcome.get("error_message"):
+        out["error_message"] = run.outcome["error_message"]
     stop_reason = run.outcome.get("stop_reason")
     if stop_reason:
         out["stop_reason"] = stop_reason
@@ -323,13 +437,20 @@ class _Run:
     mode: str
     model: str | None
     user_text: str
+    reasoning_updates: dict[str, str | None] = field(default_factory=dict)
+    activation_capture: ActivationCapture = field(default_factory=ActivationCapture)
+    permissions: LivePermissions = field(default_factory=lambda: LivePermissions("default"))
+    output_start: int = 0
     # Messages the chat had before this run appended its user/inbox turns.
     base_len: int = 0
+    interrupted_run: dict[str, Any] | None = None
     # Attachments (public metadata) of the new user message.
     attachments: list[dict[str, Any]] = field(default_factory=list)
     # Inbox mail delivered as user messages at the start of this run.
     inbox: list[dict[str, Any]] = field(default_factory=list)
     start_event: dict[str, Any] | None = None
+    history: Chat | None = None
+    log: list[dict[str, Any]] = field(default_factory=list)
     start_seq: int = 0
     end_seq: int | None = None
     status: str | None = None  # completed | cancelled | error, once ended
@@ -337,10 +458,34 @@ class _Run:
     pending_decisions: set[str] = field(default_factory=set)
     # How the run went (model, stop_reason, last usage) → ``meta.last_run``.
     outcome: dict[str, Any] = field(default_factory=dict)
+    observations: ObservationHistory = field(default_factory=ObservationHistory)
+    inference_model: str | None = None
+    inference_pending: dict[str, Any] | None = None
+    inference_tool_sample_seq: int | None = None
+    inference_usage: deque[dict[str, Any]] = field(
+        default_factory=lambda: deque(maxlen=INFERENCE_USAGE_LIMIT)
+    )
+    inference_notices: deque[dict[str, Any]] = field(
+        default_factory=lambda: deque(maxlen=INFERENCE_NOTICE_LIMIT)
+    )
 
     @property
     def ended(self) -> bool:
         return self.end_seq is not None
+
+
+@dataclass
+class _Submission:
+    text: str | None
+    mode: str | None
+    model: str | None
+    attachments: list[str]
+    permission_level: str | None = None
+    after_step_of: str | None = None
+    run_id: str = field(default_factory=lambda: f"r_{uuid.uuid4().hex[:12]}")
+    cancel: threading.Event = field(default_factory=threading.Event)
+    reasoning_updates: dict[str, str | None] = field(default_factory=dict)
+    activation_capture: ActivationCapture | None = None
 
 
 @dataclass
@@ -351,9 +496,15 @@ class _ChatState:
     events: list[dict[str, Any]] = field(default_factory=list)
     runs: list[_Run] = field(default_factory=list)  # oldest first, at most 2
     active: _Run | None = None
-    starting: bool = False  # slot reserved while the run is being prepared
+    queued: deque[_Submission] = field(default_factory=deque)
+    preparing: _Submission | None = None
+    editing: bool = False
     status: str = "idle"
     project_id: str | None = None  # as of the latest run
+
+    @property
+    def starting(self) -> bool:
+        return self.preparing is not None or self.editing
 
 
 class RunManager:
@@ -387,6 +538,7 @@ class RunManager:
         self._states: dict[str, _ChatState] = {}
         self._states_lock = threading.Lock()
         self._idle_buffers: OrderedDict[str, None] = OrderedDict()
+        self._stopping = threading.Event()
         self._threads: dict[str, threading.Thread] = {}
 
     # ── public API ────────────────────────────────────────────────────
@@ -425,6 +577,53 @@ class RunManager:
         with state.cond:
             return state.active is not None or state.starting
 
+    def update_reasoning(self, chat_id: str, key: str, effort: str | None, *, default: str | None) -> None:
+        state = self._state(validate_chat_id(chat_id))
+
+        def apply(chat: Chat) -> Chat:
+            meta = dict(chat.meta)
+            preferences = meta.get(CHAT_REASONING_KEY)
+            preferences = dict(preferences) if isinstance(preferences, dict) else {}
+            if effort is None:
+                preferences.pop(key, None)
+            else:
+                preferences[key] = effort
+            if preferences:
+                meta[CHAT_REASONING_KEY] = preferences
+            else:
+                meta.pop(CHAT_REASONING_KEY, None)
+            return chat.model_copy(update={"meta": meta})
+
+        with state.cond:
+            chat = self.chat_store.mutate(chat_id, apply)
+            for target in (state.preparing, state.active):
+                if target is not None:
+                    target.reasoning_updates[key] = effort if effort is not None else default
+            self._publish_chat_updated(chat)
+
+    def update_activation_capture(self, chat_id: str, **changes: Any) -> Chat:
+        if not self.chat_store.exists(chat_id):
+            raise ChatNotFoundError(chat_id)
+        state = self._state(chat_id)
+
+        def apply(chat: Chat) -> Chat:
+            preference = replace(ActivationCapture.from_meta(chat.meta), **changes)
+            meta = {
+                **chat.meta,
+                CHAT_ACTIVATION_CAPTURE_KEY: {"enabled": preference.enabled, "layer": preference.layer},
+            }
+            return chat.model_copy(update={"meta": meta})
+
+        with state.cond:
+            chat = self.chat_store.mutate(chat_id, apply)
+            preference = ActivationCapture.from_meta(chat.meta)
+            if state.preparing is not None:
+                state.preparing.activation_capture = preference
+            if state.active is not None:
+                state.active.activation_capture = preference
+            self._publish_chat_updated(chat)
+        return chat
+
     def start_run(
         self,
         chat_id: str,
@@ -434,7 +633,10 @@ class RunManager:
         model: str | None = None,
         attachments: list[str] | None = None,
         rerun_index: int | None = None,
-    ) -> dict[str, str]:
+        when_busy: str = "reject",
+        expected_run_id: str | None = None,
+        permission_level: str | None = None,
+    ) -> dict[str, Any]:
         """Append the user message (plus unread inbox mail) and start a run.
 
         ``attachments`` are ids from ``POST /chats/{id}/attachments``; each
@@ -446,15 +648,20 @@ class RunManager:
         appended (``text``/``attachments`` are ignored; unread inbox mail
         waits for the next regular run).
 
-        Raises :class:`ChatBusyError` if the chat has an active run,
+        A busy chat queues ``interrupt`` and stops the current turn,
+        queues ``after_step`` for a tool-batch boundary, accepts ``after``
+        into its in-memory FIFO, or forks a live snapshot for ``parallel``.
+        A mismatched ``expected_run_id`` raises :class:`StaleRunError`.
+
+        Raises :class:`ChatBusyError` for a conflicting request,
         :class:`~codeagents.stores.chat.ChatNotFoundError` if it doesn't
         exist, :class:`MessageNotFoundError` for an unknown ``rerun_index``
         and ``ValueError`` for bad input (unknown mode or attachment,
         nothing to say, ``rerun_index`` not a user message).
         """
         validate_chat_id(chat_id)
-        if mode is not None and mode not in VALID_MODES:
-            raise ValueError(f"mode must be one of {', '.join(VALID_MODES)}")
+        if mode is not None:
+            mode = normalize_mode(mode)
         if text is not None and not isinstance(text, str):
             raise ValueError("text must be a string")
         if model is not None and (not isinstance(model, str) or not model.strip()):
@@ -465,63 +672,159 @@ class RunManager:
             raise ValueError("attachments must be a list of attachment ids")
         if rerun_index is not None and (isinstance(rerun_index, bool) or not isinstance(rerun_index, int)):
             raise ValueError("rerun_index must be an integer")
+        if expected_run_id is not None and (not isinstance(expected_run_id, str) or not expected_run_id.strip()):
+            raise ValueError("expected_run_id must be a non-empty string")
+        if when_busy not in ("parallel", "after", "reject", "interrupt", "after_step"):
+            raise ValueError("unknown when_busy option")
+        if permission_level not in (None, "minimal", "default", "full_access"):
+            raise ValueError("unknown permission_level option")
         state = self._state(chat_id)
+        message = _Submission(text, mode, model, list(attachments or []),
+                              permission_level=permission_level)
+        snapshot = None
         with state.cond:
-            # Reserve the slot before any I/O so two concurrent POSTs can't
-            # both get past this check.
-            if state.active is not None or state.starting:
+            if state.editing or self._stopping.is_set():
                 raise ChatBusyError(chat_id)
-            state.starting = True
-        with self._states_lock:
-            self._idle_buffers.pop(chat_id, None)  # busy chats are never retired
-        try:
-            if rerun_index is not None:
-                chat, run = self._prepare_rerun(chat_id, rerun_index, mode=mode, model=model)
+            active = state.active
+            current = active or state.preparing
+            if expected_run_id is not None and (current is None or current.run_id != expected_run_id):
+                raise StaleRunError(expected_run_id)
+            if current is None:
+                state.preparing = message
+            elif when_busy in {"after", "interrupt", "after_step"} and rerun_index is None:
+                if not (text or "").strip() and not message.attachments:
+                    raise ValueError("text is required")
+                if not self.chat_store.exists(chat_id):
+                    raise ChatNotFoundError(chat_id)
+                directory = chat_attachments_dir(self.chat_store.root, chat_id)
+                for key in dict.fromkeys(message.attachments):
+                    _load_submitted_audio(directory, key)
+                if when_busy == "after_step":
+                    message.after_step_of = current.run_id
+                state.queued.append(message)
+                if when_busy == "interrupt":
+                    # Target the run observed during admission, never its successor.
+                    self.cancel(chat_id, current.run_id)
+                return {"run_id": message.run_id, "chat_id": chat_id, "queued": True}
+            elif when_busy == "parallel" and active and active.history and rerun_index is None:
+                snapshot = active.history, list(active.log)
             else:
-                chat, run = self._prepare(
-                    chat_id, text=text, mode=mode, model=model, attachments=attachments or []
-                )
-            agent = self.agent_pool.get(run.workspace, chat_id, pin=True)
-        except BaseException:
-            with state.cond:
-                state.starting = False
-                state.cond.notify_all()
+                raise ChatBusyError(chat_id)
+        if snapshot is None:
+            with self._states_lock:
+                self._idle_buffers.pop(chat_id, None)
+            try:
+                self._start_reserved(state, chat_id, message, rerun_index)
+            except BaseException:
+                with state.cond:
+                    next_message = self._reserve_next_locked(state)
+                self._start_queued(state, chat_id, next_message)
+                raise
+            return {"run_id": message.run_id, "chat_id": chat_id}
+
+        base, rows = snapshot
+        partial, _ = messages_from_events(rows, start_index=len(base.messages))
+        source = base.model_copy(update={"messages": [*base.messages, *partial]})
+        child = fork_chat(self.chat_store, source, text or "", message.attachments)
+        try:
+            return self.start_run(child.id, text=text, mode=mode, model=model, attachments=attachments,
+                                  permission_level=permission_level)
+        except Exception:
+            self.chat_store.delete(child.id)
             raise
 
+    def _start_reserved(
+        self, state: _ChatState, chat_id: str, message: _Submission, rerun_index: int | None = None
+    ) -> None:
+        lease = ExitStack()
+        try:
+            lease.enter_context(self.lock_chat_run(chat_id))
+            self._launch_reserved(state, chat_id, message, rerun_index, lease)
+        except BaseException:
+            lease.close()
+            raise
+
+    @contextmanager
+    def lock_chat_run(self, chat_id: str) -> Iterator[None]:
+        # Keep the lock inode outside the deletable per-chat directory.
+        # Every API using this store must lock before looking for an orphan.
+        path = self.chat_store.root / ".run-locks" / validate_chat_id(chat_id)
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(try_lock(path))
+            except LockBusyError as exc:
+                raise ChatBusyError(chat_id) from exc
+            yield
+
+    def _launch_reserved(
+        self, state: _ChatState, chat_id: str, message: _Submission,
+        rerun_index: int | None, lease: ExitStack,
+    ) -> None:
+        if rerun_index is not None:
+            chat, run = self._prepare_rerun(chat_id, rerun_index, message)
+        else:
+            chat, run = self._prepare(chat_id, message)
+        if self._stopping.is_set():
+            raise ChatBusyError(chat_id)
+        agent = self.agent_pool.get(run.workspace, chat_id, pin=True)
         start_row: dict[str, Any] = {
             "type": "run_start",
             "user_text": run.user_text,
             "mode": run.mode,
             "model": run.model,
+            "permission_level": run.permissions.level,
         }
         if run.inbox:
             start_row["inbox"] = run.inbox
         if run.attachments:
             start_row["attachments"] = run.attachments
+        run.history = chat
+        run.cancel = message.cancel
         with state.cond:
-            state.starting = False
-            state.active = run
-            state.project_id = run.project_id
-            state.runs.append(run)
-            if len(state.runs) > 2:
-                state.runs = state.runs[-2:]
-            run.start_event = self._append_locked(state, run, start_row)
-            run.start_seq = run.start_event["seq"]
-            self._trim_locked(state)
-            state.status = "running"
-            state.cond.notify_all()
-        self._publish_status(chat_id, run.project_id, "running")
-        self._publish_chat_updated(chat)
+            run.reasoning_updates = message.reasoning_updates
+            run.activation_capture = message.activation_capture or ActivationCapture.from_meta(chat.meta)
+            state.preparing = None
+            self._record_start_locked(state, run, start_row)
+            self._publish_chat_updated(chat)
 
-        thread = threading.Thread(
-            target=self._run_thread,
-            args=(state, run, chat, agent),
-            name=f"run-{run.run_id}",
-            daemon=True,
-        )
-        self._threads[chat_id] = thread
-        thread.start()
-        return {"run_id": run.run_id, "chat_id": chat_id}
+            thread = threading.Thread(
+                target=self._run_thread,
+                args=(state, run, chat, agent, lease),
+                name=f"run-{run.run_id}",
+                daemon=True,
+            )
+            self._threads[chat_id] = thread
+            thread.start()
+
+    def _record_start_locked(self, state: _ChatState, run: _Run, start_row: dict[str, Any]) -> None:
+        state.active = run
+        state.project_id = run.project_id
+        state.runs.append(run)
+        if len(state.runs) > 2:
+            state.runs = state.runs[-2:]
+        run.start_event = self._append_locked(state, run, start_row)
+        run.start_seq = run.start_event["seq"]
+        self._trim_locked(state)
+        state.status = "running"
+        state.cond.notify_all()
+        self._publish_status(run.chat_id, run.project_id, "running")
+
+    def set_run_permissions(self, chat_id: str, run_id: str, level: PermissionLevel) -> None:
+        if level not in ("minimal", "default", "full_access"):
+            raise ValueError("unknown permission_level option")
+        state = self._state(validate_chat_id(chat_id))
+        with state.cond:
+            run = state.active
+            if not run or run.run_id != run_id or run.cancel.is_set():
+                raise StaleRunError(chat_id)
+            if run.mode != "agent":
+                raise ValueError("Only Agent runs have adjustable permissions")
+            run.permissions.set(level)
+            self._append_locked(state, run, {"type": "permissions_changed", "permission_level": level})
+            if run.start_event:
+                run.start_event = {**run.start_event, "permission_level": level}
+            self._trim_locked(state)
+            state.cond.notify_all()
 
     def start_inbox_run(self, chat_id: str) -> dict[str, str]:
         """SessionHost: start a run whose only input is the unread inbox."""
@@ -557,7 +860,7 @@ class RunManager:
         with state.cond:
             if state.active is not None or state.starting:
                 raise ChatBusyError(chat_id)
-            state.starting = True  # hold the slot: no run may start mid-edit
+            state.editing = True
         edited: dict[str, Any] = {}
         try:
 
@@ -577,10 +880,11 @@ class RunManager:
                 edited.update(message=messages[pos], content=items[slot])
                 return Chat(id=chat.id, messages=messages, meta=chat.meta, functions=chat.functions)
 
-            chat = self.chat_store.mutate(chat_id, _apply)
+            with self.lock_chat_run(chat_id):
+                chat = self.chat_store.mutate(chat_id, _apply)
         finally:
             with state.cond:
-                state.starting = False
+                state.editing = False
                 state.cond.notify_all()
         content = edited["content"]
         if content.attachment_id and (content.base or "chat") == "chat":
@@ -605,8 +909,8 @@ class RunManager:
             }
         )
 
-    def cancel(self, chat_id: str) -> bool:
-        """Ask the active run to stop; ``True`` if there was one.
+    def cancel(self, chat_id: str, run_id: str | None = None, *, discard_queue: bool = False) -> bool:
+        """Remove the specified waiting message or ask the selected run to stop.
 
         The run stops at its next event (the generator is closed on the run
         thread). A pending tool approval is rejected so a run blocked on it
@@ -616,8 +920,19 @@ class RunManager:
         if state is None:
             return False
         with state.cond:
+            if discard_queue:
+                state.queued.clear()
+            elif run_id is not None:
+                for message in state.queued:
+                    if message.run_id == run_id:
+                        state.queued.remove(message)
+                        return True
+            preparing = state.preparing
+            if preparing and (run_id is None or preparing.run_id == run_id):
+                preparing.cancel.set()
+                return True
             run = state.active
-            if run is None or run.ended:
+            if run is None or run.ended or (run_id is not None and run.run_id != run_id):
                 return False
             run.cancel.set()
             pending = list(run.pending_decisions)
@@ -642,11 +957,16 @@ class RunManager:
             thread.join(max(0.0, deadline - time.monotonic()))
         return True
 
+    def begin_shutdown(self) -> None:
+        """Close admission and stop queue promotion as soon as the app quits."""
+        self._stopping.set()
+
     def shutdown(self, timeout: float = 5.0) -> None:
+        self.begin_shutdown()
         with self._states_lock:
             chat_ids = list(self._states)
         for chat_id in chat_ids:
-            self.cancel(chat_id)
+            self.cancel(chat_id, discard_queue=True)
         for chat_id in chat_ids:
             self.wait_idle(chat_id, timeout=timeout)
 
@@ -678,7 +998,8 @@ class RunManager:
                     # Stale cursor (server restarted since the client saw it).
                     cursor = 0 if (state.active is not None or state.starting) else state.seq
                 target = self._pick_run_locked(state, cursor)
-                if target is not None or not state.starting:
+                caught_up = target is None or (target.end_seq is not None and cursor >= target.end_seq)
+                if not caught_up or not state.starting:
                     break
                 # A run is being prepared; its run_start is moments away.
                 if should_stop is not None and should_stop():
@@ -728,31 +1049,32 @@ class RunManager:
                 state = self._states[chat_id] = _ChatState()
             return state
 
-    def _prepare(
-        self,
-        chat_id: str,
-        *,
-        text: str | None,
-        mode: str | None,
-        model: str | None,
-        attachments: list[str] | None = None,
-    ) -> tuple[Chat, _Run]:
+    def _prepare(self, chat_id: str, submission: _Submission) -> tuple[Chat, _Run]:
         """Append inbox mail + the user message to the stored chat (atomically)."""
         resolved: dict[str, Any] = {}
         directory = chat_attachments_dir(self.chat_store.root, chat_id)
 
         def _apply(chat: Chat) -> Chat:
             meta = dict(chat.meta or {})
-            run_mode = mode or str(meta.get("mode") or "agent")
-            if run_mode == "general" or run_mode not in VALID_MODES:
-                run_mode = "agent"
-            run_model = model or meta.get("last_model") or None
+            run_mode = submission.mode or normalize_mode(meta.get("mode", "agent"))
+            run_model = submission.model or meta.get("last_model") or None
             unread, meta = take_unread_inbox(meta)
-            user_text = (text or "").strip()
-            files = [load_attachment(directory, a) for a in dict.fromkeys(attachments or [])]
+            text = submission.text or ""
+            user_text = text.strip()
+            files = [_load_submitted_audio(directory, a) for a in dict.fromkeys(submission.attachments)]
             if not unread and not user_text and not files:
                 raise ValueError("text is required")
             messages = list(chat.messages)
+            previous = meta.get(IN_FLIGHT_RUN_KEY)
+            # This mutation runs under the run lock. A marker left by its
+            # previous holder was never retired by a final history save.
+            if isinstance(previous, dict) and isinstance(previous.get("run_id"), str):
+                resolved["interrupted_run"] = {
+                    "run_id": previous["run_id"], "model": previous.get("model"), "status": "cancelled",
+                }
+                start = previous.get("output_start")
+                if type(start) is int and 0 <= start <= len(messages):
+                    mark_interrupted_thinking(messages[start:])
             for item in unread:
                 messages.append(
                     UserMessage(
@@ -772,7 +1094,7 @@ class RunManager:
                     )
                 )
             if user_text or files:
-                content: list[Any] = [TextContent(text=text or "")] if user_text else []
+                content: list[Any] = [TextContent(text=text)] if user_text else []
                 content.extend(audio_content_from_attachment(item) for item in files)
                 messages.append(UserMessage(index=len(messages), content=content))
             meta["mode"] = run_mode
@@ -780,13 +1102,21 @@ class RunManager:
                 meta["last_model"] = run_model
             workspace = self._workspace_for(meta)
             meta.setdefault("workspace", str(workspace))
+            requested = submission.permission_level
+            # An inbox-only wake-up has no caller selecting permissions.
+            if requested is None and not user_text and not files and _previous_minimal(meta):
+                requested = "minimal"
+            level = _effective_permission(requested, run_mode)
+            meta[IN_FLIGHT_RUN_KEY] = _in_flight(submission.run_id, len(messages), level)
             resolved.update(
+                permission_level=level,
+                output_start=len(messages),
                 base_len=len(chat.messages),
                 mode=run_mode,
                 model=run_model,
                 workspace=workspace,
                 user_text=(
-                    (text or "") if user_text or files else format_inbox_message(unread[-1])
+                    text if user_text or files else format_inbox_message(unread[-1])
                 ),
                 attachments=[public_attachment(item) for item in files],
                 inbox=[
@@ -804,15 +1134,18 @@ class RunManager:
 
         chat = self.chat_store.mutate(chat_id, _apply)
         run = _Run(
-            run_id=f"r_{uuid.uuid4().hex[:12]}",
+            run_id=submission.run_id,
             chat_id=chat_id,
             project_id=resolved["project_id"],
             workspace=resolved["workspace"],
             task=resolved["task"],
             mode=resolved["mode"],
+            permissions=LivePermissions(resolved["permission_level"]),
+            output_start=resolved["output_start"],
             model=resolved["model"],
             user_text=resolved["user_text"],
             base_len=resolved["base_len"],
+            interrupted_run=resolved.get("interrupted_run"),
             inbox=resolved["inbox"],
             attachments=resolved["attachments"],
         )
@@ -822,9 +1155,7 @@ class RunManager:
         self,
         chat_id: str,
         message_index: int,
-        *,
-        mode: str | None,
-        model: str | None,
+        submission: _Submission,
     ) -> tuple[Chat, _Run]:
         """Cut the stored chat right after user message ``message_index``."""
         resolved: dict[str, Any] = {}
@@ -834,16 +1165,22 @@ class RunManager:
             pos = _user_message_position(chat, message_index)
             message = chat.messages[pos]
             meta = dict(chat.meta or {})
-            run_mode = mode or str(meta.get("mode") or "agent")
-            if run_mode == "general" or run_mode not in VALID_MODES:
-                run_mode = "agent"
-            run_model = model or meta.get("last_model") or None
+            run_mode = submission.mode or normalize_mode(meta.get("mode", "agent"))
+            run_model = submission.model or meta.get("last_model") or None
             meta["mode"] = run_mode
             if run_model:
                 meta["last_model"] = run_model
             workspace = self._workspace_for(meta)
             meta.setdefault("workspace", str(workspace))
+            requested = submission.permission_level
+            # An implicit retry of the same input must retain its restriction.
+            if requested is None and _previous_minimal(meta, output_start=pos + 1):
+                requested = "minimal"
+            level = _effective_permission(requested, run_mode)
+            meta[IN_FLIGHT_RUN_KEY] = _in_flight(submission.run_id, pos + 1, level)
             resolved.update(
+                permission_level=level,
+                output_start=pos + 1,
                 base_len=pos,
                 mode=run_mode,
                 model=run_model,
@@ -869,12 +1206,14 @@ class RunManager:
         chat = self.chat_store.mutate(chat_id, _apply)
         _forget_embeddings(self.chat_store.root / chat_id, message_index + 1)
         run = _Run(
-            run_id=f"r_{uuid.uuid4().hex[:12]}",
+            run_id=submission.run_id,
             chat_id=chat_id,
             project_id=resolved["project_id"],
             workspace=resolved["workspace"],
             task=resolved["task"],
             mode=resolved["mode"],
+            permissions=LivePermissions(resolved["permission_level"]),
+            output_start=resolved["output_start"],
             model=resolved["model"],
             user_text=resolved["user_text"],
             base_len=resolved["base_len"],
@@ -899,22 +1238,48 @@ class RunManager:
                 return Path(project.root)
         return self.default_workspace
 
-    def _run_thread(self, state: _ChatState, run: _Run, chat: Chat, agent: Any) -> None:
+    def _run_thread(
+        self, state: _ChatState, run: _Run, chat: Chat, agent: Any, lease: ExitStack
+    ) -> None:
         status = "completed"
-        log: list[dict[str, Any]] = []  # compacted events for persistence
+        log = run.log
         last_flush = time.monotonic()
         gen = None
+
+        def handoff_requested() -> bool:
+            with state.cond:
+                return any(message.after_step_of == run.run_id for message in state.queued)
+
+        handoff = handoff_after_step.set(handoff_requested)
+        cancellation = run_cancelled.set(run.cancel.is_set)
+        telemetry = publish_inference_progress.set(True)
+        reasoning = live_reasoning.set(run.reasoning_updates)
+        capture = read_activation_capture.set(lambda: run.activation_capture)
         _set_should_stop(agent, run.cancel.is_set)
         try:
-            if run.cancel.is_set():
+            if run.cancel.is_set() or self._stopping.is_set():
                 status = "cancelled"
             else:
-                gen = agent.complete_chat_stream(chat, task=run.task)
+                grants = {}
+                if run.permissions.level == "minimal":
+                    grants["minimal_access"] = True
+                elif run.permissions.level == "full_access":
+                    grants["full_access"] = True
+                agent_chat = chat
+                if run.interrupted_run is not None:
+                    # Feed the existing cancellation-aware prompt path without
+                    # replacing the last finalized run in stored metadata.
+                    agent_chat = chat.model_copy(
+                        update={"meta": {**chat.meta, "last_run": run.interrupted_run}}
+                    )
+                if isinstance(getattr(agent, "workspace", None), Workspace):
+                    agent.workspace.chat_store_root = self.chat_store.root
+                    if run.mode == "agent":
+                        agent.workspace.live_permissions = run.permissions
+                gen = agent.complete_chat_stream(agent_chat, task=run.task, **grants)
                 for event in gen:
                     row = event if isinstance(event, dict) else stream_event_to_json(event)
-                    append_compact(log, row)
                     self._emit(state, run, row)
-                    _note_outcome(run.outcome, row)
                     etype = row.get("type")
                     if etype == "done" and row.get("stop_reason") in ("error", "stalled"):
                         status = "error"
@@ -922,13 +1287,19 @@ class RunManager:
                         status = "cancelled"
                         break
                     now = time.monotonic()
-                    if etype in BOUNDARY_TYPES or now - last_flush >= self.flush_interval:
+                    if (
+                        etype in BOUNDARY_TYPES
+                        or etype in ("context_usage", "model_info")
+                        or (etype == "inference_progress" and run.inference_tool_sample_seq == state.seq)
+                        or now - last_flush >= self.flush_interval
+                    ):
                         self._persist(run, chat, log, agent)
                         last_flush = now
+        except CancelledError:
+            status = "cancelled"
         except Exception as exc:  # the agent loop itself blew up
             status = "error"
             row = {"type": "error", "message": str(exc) or exc.__class__.__name__}
-            append_compact(log, row)
             self._emit(state, run, row)
         finally:
             if gen is not None:
@@ -936,6 +1307,29 @@ class RunManager:
                     gen.close()  # GeneratorExit inside the agent loop
                 except Exception:
                     pass
+            if run.cancel.is_set():
+                status = "cancelled"
+            if status != "completed" and (pending := run.inference_pending) is not None:
+                prompt = pending["estimated_prompt_tokens"]
+                output = pending.get("estimated_output_tokens", 0)
+                started_ms = pending.get("request_started_epoch_ms")
+                self._emit(state, run, {
+                    "type": "context_usage", "estimated": True,
+                    **first_tool_timing(pending),
+                    "prompt_tokens": prompt, "completion_tokens": output,
+                    "total_tokens": prompt + output,
+                    "context_window": pending.get("context_window"),
+                    "request_seconds": max(0, (time.time() * 1000 - started_ms) / 1000) if started_ms else None,
+                    "prompt_breakdown": pending.get("prompt_breakdown"),
+                    "prompt_change": pending.get("prompt_change"),
+                })
+            if isinstance(getattr(agent, "workspace", None), Workspace):
+                agent.workspace.live_permissions = None
+            handoff_after_step.reset(handoff)
+            run_cancelled.reset(cancellation)
+            publish_inference_progress.reset(telemetry)
+            live_reasoning.reset(reasoning)
+            read_activation_capture.reset(capture)
             _set_should_stop(agent, None)
             saved = self._persist(
                 run, chat, log, agent, final=True, last_run=_last_run(run, status)
@@ -944,6 +1338,7 @@ class RunManager:
                 self.agent_pool.release(run.workspace, run.chat_id)
             except Exception:
                 pass
+            lease.close()
             self._finish(state, run, status, saved)
 
     def _persist(
@@ -963,34 +1358,99 @@ class RunManager:
             extra["last_run"] = last_run
         try:
             saved, new_messages = persist_run(
-                self.chat_store, chat, log, agent=agent, extra_meta=extra
+                self.chat_store, chat, log, agent=agent, extra_meta=extra,
+                in_flight=_in_flight(
+                    run.run_id, run.output_start, run.permissions.level, run.outcome.get("model")
+                ),
+                observation_rows=list(run.observations.rows),
+                inference_history={
+                    "usage": list(run.inference_usage),
+                    "notices": list(run.inference_notices),
+                },
             )
         except Exception:
             # Persistence must never kill a run; the next flush retries.
             return None
-        if final and saved is not None and self.indexer is not None:
+        if (final and saved and last_run and last_run["status"] == "completed" and run.mode == "agent"
+                and new_messages and isinstance(new_messages[-1], AssistantMessage)
+                and not any(e.get("type") == "tool_call" and e.get("name") in PLAN_MUTATIONS
+                            for e in log)):
+            try:
+                flat = default_plans_dir()
+                store = PlanStore(root=flat) if flat else PlanStore(chats_dir=self.chat_store.root)
+                save_written_plan(new_messages[-1], store, chat_id=saved.id, workspace=str(run.workspace))
+            except (OSError, ValueError, RuntimeError) as exc:
+                logging.getLogger(__name__).warning("Could not save working steps from chat %s: %s", saved.id, exc)
+        if final and saved is not None and self.indexer is not None and not self._stopping.is_set():
             try:
                 self.indexer(saved, [*chat.messages[run.base_len :], *new_messages])
             except Exception:
                 pass
         return saved
 
+    def _record_end_locked(self, state: _ChatState, run: _Run, status: str) -> None:
+        run.status = status
+        event = self._append_locked(state, run, {"type": "run_end", "status": status})
+        run.end_seq = event["seq"]
+        run.pending_decisions.clear()
+        run.history = None
+        run.log.clear()
+        run.observations.rows.clear()
+        run.inference_usage.clear()
+        run.inference_notices.clear()
+        state.active = None
+        state.status = "error" if status == "error" else "idle"
+        self._trim_locked(state)
+        state.cond.notify_all()
+        self._publish_status(run.chat_id, run.project_id, state.status)
+
     def _finish(self, state: _ChatState, run: _Run, status: str, saved: Chat | None) -> None:
-        new_status = "error" if status == "error" else "idle"
         with state.cond:
-            run.status = status
-            event = self._append_locked(state, run, {"type": "run_end", "status": status})
-            run.end_seq = event["seq"]
-            run.pending_decisions.clear()
-            if state.active is run:
-                state.active = None
-            state.status = new_status
-            self._trim_locked(state)
-            state.cond.notify_all()
-        self._retire_idle_buffers(run.chat_id)
-        self._publish_status(run.chat_id, run.project_id, new_status)
-        if saved is not None:
-            self._publish_chat_updated(saved)
+            self._record_end_locked(state, run, status)
+            if saved is not None:
+                self._publish_chat_updated(saved)
+            next_message = self._reserve_next_locked(state)
+        self._start_queued(state, run.chat_id, next_message, history_saved=saved is not None)
+
+    def _reserve_next_locked(self, state: _ChatState) -> _Submission | None:
+        """Transfer the slot under the same lock that ended the previous turn."""
+        if self._stopping.is_set():
+            state.queued.clear()
+        state.preparing = state.queued.popleft() if state.queued else None
+        state.cond.notify_all()
+        return state.preparing
+
+    def _start_queued(
+        self, state: _ChatState, chat_id: str, message: _Submission | None, *, history_saved: bool = True
+    ) -> None:
+        while message is not None:
+            if self._stopping.is_set():
+                with state.cond:
+                    self._reserve_next_locked(state)
+                break
+            try:
+                if not history_saved:
+                    raise RuntimeError("Could not save the previous turn")
+                self._start_reserved(state, chat_id, message)
+                return
+            except Exception as exc:
+                # The POST was acknowledged. Report failure under its receipt
+                # and release the slot even if its attachment disappeared.
+                failed = _Run(
+                    run_id=message.run_id, chat_id=chat_id, project_id=state.project_id,
+                    workspace=self.default_workspace, task="general", mode=message.mode or "agent",
+                    model=message.model, user_text=message.text or "",
+                )
+                with state.cond:
+                    self._record_start_locked(state, failed, {
+                        "type": "run_start", "user_text": failed.user_text,
+                        "mode": failed.mode, "model": failed.model,
+                        "permission_level": failed.permissions.level,
+                    })
+                    self._append_locked(state, failed, {"type": "error", "message": str(exc)})
+                    self._record_end_locked(state, failed, "error")
+                    message = self._reserve_next_locked(state)
+        self._retire_idle_buffers(chat_id)
 
     def _retire_idle_buffers(self, chat_id: str) -> None:
         """Mark ``chat_id`` most recently idle; drop the oldest idle buffers."""
@@ -1013,7 +1473,10 @@ class RunManager:
         etype = row.get("type")
         reject = ""
         with state.cond:
-            self._append_locked(state, run, row)
+            if etype not in ("inference_progress", "context_usage", "activation_sample"):
+                append_compact(run.log, row)
+            event = self._append_locked(state, run, row)
+            _note_outcome(run, event)
             previous = state.status
             if etype == "tool_pending":
                 state.status = "awaiting_approval"
@@ -1041,7 +1504,8 @@ class RunManager:
         self, state: _ChatState, run: _Run, row: dict[str, Any]
     ) -> dict[str, Any]:
         state.seq += 1
-        event = {"seq": state.seq, "run_id": run.run_id, **row}
+        event = {**row, "seq": state.seq, "run_id": run.run_id}
+        run.observations.observe(event)
         state.events.append(event)
         return event
 

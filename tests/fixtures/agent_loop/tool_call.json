@@ -45,6 +45,7 @@
      "completion_tokens": 12,
      "total_tokens": 312,
      "context_window": 32768,
+     "first_token_seconds": "<elapsed>",
      "tokens_per_second": 25.0,
      "prompt_tokens_per_second": 400.0
     },
@@ -67,6 +68,7 @@
      "completion_tokens": 0,
      "total_tokens": 380,
      "context_window": 32768,
+     "first_token_seconds": "<elapsed>",
      "tokens_per_second": null,
      "prompt_tokens_per_second": null
     },

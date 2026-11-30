@@ -404,6 +404,26 @@ describe("tool_pending", () => {
     expect(items[0]).toMatchObject({ kind: "tool", status: "pending", decisionId: "d1", warning: "w" });
   });
 
+  it("attaches the reason and result to the requested call among same-name fetches", () => {
+    const name = "web_fetch";
+    let items = appendStreamRow([], { type: "tool_call_start", name, index: 0 });
+    items = appendStreamRow(items, { type: "tool_call_start", name, index: 1 });
+    items = appendStreamRow(items, { type: "tool_call", name, _id: "a", arguments: '{"url":"a"}' });
+    items = appendStreamRow(items, { type: "tool_call", name, _id: "b", arguments: '{"url":"b"}' });
+    items = appendStreamRow(items, {
+      type: "tool_pending", name, _id: "a", decision_id: "once", arguments: '{"url":"a"}',
+      warning: "Verify recipient",
+    });
+    expect(items).toHaveLength(2);
+    expect(pendingToolFromItem(items[0]!)).toMatchObject({
+      decision_id: "once", arguments: '{"url":"a"}', warning: "Verify recipient", remember_supported: false,
+    });
+    expect(items[1]).toMatchObject({ callId: "b", args: '{"url":"b"}', status: "running" });
+    items = appendStreamRow(items, { type: "tool_result", name, _id: "a", result: '{"status":"rejected_by_user"}' });
+    expect(items[0]).toMatchObject({ callId: "a", status: "error" });
+    expect(items[1]).toMatchObject({ callId: "b", status: "running" });
+  });
+
   it("keeps the server's remember offer for the permission dialog", () => {
     let items = appendStreamRow([], { type: "tool_call", name: "bash", arguments: '{"command":"ls"}' }, 1);
     items = appendStreamRow(

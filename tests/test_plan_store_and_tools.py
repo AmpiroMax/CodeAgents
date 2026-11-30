@@ -1,6 +1,7 @@
 """Tests for the Plans subsystem (plan_store + native plan tools)."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from codeagents.tools.native_code import (
 )
 from codeagents.tools import ToolRegistry
 from codeagents.tools.native_code import register_code_tools
+from codeagents.tools.plans import plan_tool_scope
 from codeagents.core.workspace import Workspace
 
 
@@ -288,3 +290,122 @@ def test_plan_markdown_renders_steps(store: PlanStore) -> None:
     assert "# My plan" in md
     assert "1. [ ] **First**" in md
     assert "Do the thing" in md
+
+def test_short_agent_plan_scoped_and_resumable(workspace, store):
+    workspace.chat_id = "current-chat"
+    steps = [{"title": f"Step {i}"} for i in range(7)]
+    assert "error" in create_plan_tool(workspace, {"title": "Too long", "steps": steps * 2})
+    with plan_tool_scope("checklist"):
+        created = create_plan_tool(workspace, {"title": "Build the game", "steps": steps})
+    plan_id = created["id"]
+    assert "error" in patch_plan_tool(workspace, {"plan_id": plan_id, "steps": steps * 2})
+    args = {"plan_id": plan_id, "step_n": 1, "status": "done", "note": "Found SDK in /tmp/sdk"}
+    marked = mark_step_tool(workspace, args)
+    assert "/tmp/sdk" in marked["checklist"] and "[pending] Step 1" in marked["checklist"]
+    from codeagents.core.orchestrator import AgentCore
+    agent = AgentCore.from_workspace(workspace.root)
+    try:
+        agent.workspace.chat_id = workspace.chat_id
+        messages = [{"role": "user", "content": "Continue"}]
+        agent._append_environment_note(messages, mode="agent")
+        assert plan_id in messages[0]["content"] and "/tmp/sdk" in messages[0]["content"]
+        assert "[done]" in agent._active_plan_digest()
+    finally:
+        agent.shutdown()
+    workspace.chat_id = "another-chat"
+    assert "error" in mark_step_tool(workspace, args)
+    assert "error" in patch_plan_tool(workspace, {"plan_id": plan_id, "title": "Other"})
+
+
+def test_versions_survive_restart_and_keep_removed_steps(store):
+    plan = store.create(title="Game", summary="First milestone", steps=[
+        {"title": "Find SDK", "detail": "Locate headers"}, {"title": "Build"},
+    ])
+    store.mark_step(plan.id, 1, "in_progress")
+    store.mark_step(plan.id, 1, "done", note="/lib/sdk")
+    store.mark_step(plan.id, 1, "done", note="/lib/sdk")
+    store.patch(plan.id, title="Game window", steps=[{"title": "Build"}])
+    store.reject(plan.id)
+    reopened = PlanStore(root=store.flat_root)
+    history = reopened.history(plan.id)
+    assert [v["action"] for v in history] == ["created", "step", "step", "edited", "rejected"]
+    assert history[1]["snapshot"]["steps"][0]["status"] == "in_progress"
+    assert history[2]["snapshot"]["steps"][0]["note"] == "/lib/sdk"
+    assert history[2]["snapshot"]["steps"][0]["detail"] == "Locate headers"
+    assert history[2]["step_n"] == 1
+    assert history[3]["snapshot"]["title"] == "Game window"
+    assert [s["title"] for s in history[3]["snapshot"]["steps"]] == ["Build"]
+    assert history[-1]["snapshot"] == reopened.load(plan.id).to_dict()
+    times = [v["snapshot"]["updated_at"] for v in history]
+    assert times == sorted(times) and all(times)
+
+
+def test_legacy_plan_history_starts_at_last_known_state(store):
+    import json
+    plan = store.create(title="Legacy", summary="", steps=[{"title": "A"}])
+    path = store.flat_root / f"{plan.id}.json"
+    path.write_text(json.dumps({k: v for k, v in plan.to_dict().items() if k != "kind"}))
+    assert store.load(plan.id).kind == "plan"
+    original = store.history(plan.id)
+    assert original == [{"action": "baseline", "snapshot": plan.to_dict()}]
+    store.mark_step(plan.id, 1, "done", note="verified")
+    assert store.history(plan.id)[:-1] == original
+
+
+def test_checklist_can_reopen_completed_work_and_clear_steps(workspace, store):
+    workspace.chat_id = "checklist"
+    args = {"title": "Verify output", "steps": [{"title": "Verify"}]}
+    formal_id = create_plan_tool(workspace, args)["id"]
+    with plan_tool_scope("checklist"):
+        checklist = create_plan_tool(workspace, args)
+        checklist_id = checklist["id"]
+        assert checklist_id != formal_id
+        assert create_plan_tool(workspace, args)["id"] == checklist_id
+        assert "error" in patch_plan_tool(workspace, {"plan_id": formal_id, "steps": []})
+        assert mark_step_tool(workspace, {
+            "plan_id": checklist_id, "step_n": 1, "status": "done", "note": "old output verified",
+        })["status"] == "completed"
+        assert mark_step_tool(workspace, {
+            "plan_id": checklist_id, "step_n": 1, "status": "pending",
+        })["status"] == "building"
+        assert store.load(checklist_id).steps[0].note == ""
+        invalid = patch_plan_tool(workspace, {"plan_id": checklist_id, "steps": [
+            {"title": "A", "previous_step_n": 1}, {"title": "B", "previous_step_n": 1},
+        ]})
+        assert "error" in invalid
+        assert store.load(checklist_id).steps[0].title == "Verify"
+        assert patch_plan_tool(workspace, {"plan_id": checklist_id, "steps": []})["status"] == "completed"
+        [listed] = list_plans_tool(workspace, {"status": "completed"})["plans"]
+        assert listed["id"] == checklist_id and listed["total_steps"] == 0
+    with plan_tool_scope("plan"):
+        assert "error" in mark_step_tool(workspace, {"plan_id": checklist_id, "step_n": 1, "status": "done"})
+        assert "error" in patch_plan_tool(workspace, {"plan_id": formal_id, "steps": []})
+        assert [p["id"] for p in list_plans_tool(workspace, {})["plans"]] == [formal_id]
+
+
+def test_concurrent_step_updates_each_get_a_revision(store):
+    from concurrent.futures import ThreadPoolExecutor
+    plan = store.create(title="Build", summary="", steps=[{"title": n} for n in ["A", "B"]])
+    def mark(n):
+        PlanStore(root=store.flat_root).mark_step(plan.id, n, "done")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(mark, (1, 2)))
+    rows = store.history(plan.id)
+    assert {r["step_n"] for r in rows[1:]} == {1, 2}
+    assert rows[-1]["snapshot"]["status"] == "completed"
+
+
+def test_pre_kind_working_steps_reopen_in_agent_with_same_history(store):
+    plan = store.create(title="Working steps", summary="", steps=[{"title": "Build"}],
+                        chat_id="fixture", source_message=12)
+    path = store._find_path(plan.id)
+    raw = json.loads(path.read_text())
+    del raw["kind"]
+    for revision in raw["history"]:
+        revision["snapshot"].pop("kind", None)
+    path.write_text(json.dumps(raw))
+
+    assert store.active(chat_id="fixture")[0].kind == "checklist"
+    store.patch(plan.id, steps=[{"title": "Check cards"}], kind="checklist")
+    assert store.load(plan.id).steps[0].title == "Check cards"
+    assert store.history(plan.id)[0]["message_index"] == 12

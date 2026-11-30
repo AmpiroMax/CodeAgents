@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, List
 
+from codeagents.core.permissions import LivePermissions, PermissionLevel
+
 
 class WorkspaceError(ValueError):
     pass
@@ -18,6 +20,7 @@ class Workspace:
     current working directory and may move freely (including outside `root`).
     When `cwd` is outside `root`, the workspace is in implicit read-only mode:
     write tools refuse because their resolved paths fall outside `root`.
+    A user grant of full access lifts the write boundary for its run.
     """
 
     root: Path
@@ -31,6 +34,25 @@ class Workspace:
     # that make their own LLM sub-calls (research) use it so they run on the
     # chat's model instead of loading — and swapping in — another one.
     chat_model: Any = None
+    chat_store_root: Path | None = field(default=None, init=False)
+    _permission_level: PermissionLevel = field(default="default", init=False)
+    live_permissions: LivePermissions | None = field(default=None, init=False, repr=False)
+
+    @property
+    def permission_level(self) -> PermissionLevel:
+        return self.live_permissions.level if self.live_permissions else self._permission_level
+
+    @permission_level.setter
+    def permission_level(self, value: PermissionLevel) -> None:
+        self._permission_level = value
+
+    @property
+    def full_access(self) -> bool:
+        return self.permission_level == "full_access"
+
+    @full_access.setter
+    def full_access(self, enabled: bool) -> None:
+        self.permission_level = "full_access" if enabled else "default"
 
     def __post_init__(self) -> None:
         self.root = Path(self.root).resolve()
@@ -58,8 +80,8 @@ class Workspace:
 
     @property
     def read_only(self) -> bool:
-        """True when the agent has cd-ed outside its workspace root."""
-        return not self.is_inside_root(self.cwd)
+        """Whether the working directory falls outside the run’s write boundary."""
+        return not self.full_access and not self.is_inside_root(self.cwd)
 
     def resolve_for_read(self, path: Path | str) -> Path:
         """Resolve a path for read operations.
@@ -83,7 +105,10 @@ class Workspace:
         try:
             candidate.relative_to(self.root)
         except ValueError as exc:
-            raise WorkspaceError(f"Path escapes workspace: {path}") from exc
+            raise WorkspaceError(
+                f"Path escapes workspace: {candidate}. Current directory: {self.cwd}. "
+                f"Use a path inside the workspace root: {self.root}."
+            ) from exc
         return candidate
 
     # Agent file tools must never write here: `.codeagents/` holds the
@@ -96,8 +121,8 @@ class Workspace:
 
         The check is case-insensitive because macOS file systems are.
         """
-        candidate = self.resolve_inside(path)
-        rel_parts = candidate.relative_to(self.root).parts
+        candidate = self.resolve_for_read(path) if self.full_access else self.resolve_inside(path)
+        rel_parts = candidate.parts if self.full_access else candidate.relative_to(self.root).parts
         if any(part.casefold() in self.PROTECTED_DIRS for part in rel_parts):
             raise WorkspaceError(
                 f"Refusing to modify protected path (CodeAgents internal state or git metadata): {path}"

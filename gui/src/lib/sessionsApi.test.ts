@@ -8,6 +8,7 @@ import {
   normalizeSummary,
   parseSessionsEvent,
 } from "./sessionsApi";
+import { authFetch } from "./auth";
 import { MockSessionsApi } from "./sessionsMock";
 
 function ndjson(rows: unknown[]): Response {
@@ -18,6 +19,8 @@ function ndjson(rows: unknown[]): Response {
 afterEach(() => {
   vi.unstubAllGlobals();
 });
+
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 
 describe("normalisation", () => {
   it("fills defaults for legacy /chats items", () => {
@@ -45,7 +48,7 @@ describe("normalisation", () => {
       last_model: "qwen",
       inbox_unread: 2,
     });
-    expect(s).toMatchObject({ status: "awaiting_approval", mode: "research", inbox_unread: 2 });
+    expect(s).toMatchObject({ status: "awaiting_approval", mode: "ask", inbox_unread: 2 });
     expect(normalizeSummary({ id: "x", status: "zombie", mode: "yolo" })).toMatchObject({
       status: "idle",
       mode: "agent",
@@ -72,6 +75,29 @@ describe("normalisation", () => {
 });
 
 describe("HTTP client", () => {
+  it("loads the exact reasoning levels and saves the selection before sending", async () => {
+    let completeSave!: (response: Response) => void;
+    const pendingSave = new Promise<Response>((resolve) => { completeSave = resolve; });
+    const options = { key: "code", levels: ["none", "low", "xhigh"], default: "low" };
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(json(options))
+      .mockReturnValueOnce(pendingSave)
+      .mockResolvedValueOnce(json({ run_id: "r1", chat_id: "c1" }, 202));
+    vi.stubGlobal("fetch", fetchMock);
+    const api = createHttpSessionsApi("");
+    await expect(api.reasoningOptions("qwen:next")).resolves.toEqual(options);
+    const save = api.setReasoningEffort("c1", "code", "xhigh");
+    const send = api.sendMessage("c1", { text: "Fixture." });
+    await Promise.resolve();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0]![0]).toBe("/models/reasoning?model=qwen%3Anext");
+    expect(fetchMock.mock.calls[1]![0]).toBe("/chats/c1/reasoning");
+    expect(JSON.parse(fetchMock.mock.calls[1]![1].body)).toEqual({ model: "code", reasoning_effort: "xhigh" });
+    completeSave(json({ key: "code", reasoning_effort: "xhigh" }));
+    await save;
+    await expect(send).resolves.toEqual({ run_id: "r1", chat_id: "c1" });
+  });
+
   it("POSTs messages and maps 409 to BusyError", async () => {
     const fetchMock = vi
       .fn()
@@ -162,7 +188,56 @@ describe("HTTP client — deleted chats", () => {
 });
 
 describe("HTTP client — audio and models", () => {
-  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+  it("POSTs the selected profile key to the inference start endpoint", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(json({ started: true }));
+    vi.stubGlobal("fetch", fetchMock);
+    const api = createHttpSessionsApi("http://h/api/");
+    await expect(api.startLocalModel("qwen35_parallel")).resolves.toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("http://h/api/inference/start");
+    expect(init.method).toBe("POST");
+    expect(new Headers(init.headers).get("Content-Type")).toBe("application/json");
+    expect(JSON.parse(String(init.body))).toEqual({ model: "qwen35_parallel" });
+  });
+
+  it("rejects a successful HTTP response when the model failed to start", async () => {
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(json({ started: false, error: "Executable not found: llama-server" }))
+      .mockResolvedValueOnce(json({ started: false })));
+    const api = createHttpSessionsApi("");
+    await expect(api.startLocalModel("omni")).rejects.toThrow("Executable not found: llama-server");
+    await expect(api.startLocalModel("omni")).rejects.toThrow("Model failed to start.");
+  });
+
+  it("stops the named profile and surfaces an unsuccessful stop", async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(json({ stopped: true }))
+      .mockResolvedValueOnce(json({ stopped: false }));
+    vi.stubGlobal("fetch", fetchMock);
+    const api = createHttpSessionsApi("http://h/api/");
+    await expect(api.stopLocalModel("gemma4_llamacpp")).resolves.toBeUndefined();
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("http://h/api/inference/stop");
+    expect(init.method).toBe("POST");
+    expect(new Headers(init.headers).get("Content-Type")).toBe("application/json");
+    expect(JSON.parse(String(init.body))).toEqual({ model: "gemma4_llamacpp" });
+    await expect(api.stopLocalModel("gemma4_llamacpp")).rejects.toThrow("was not stopped");
+  });
+
+  it("enables local start only for an explicit boolean provider capability", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(json({ providers: [
+      { id: "managed", can_start_local: true, active_model: "gemma4_llamacpp" },
+      { id: "disabled", can_start_local: false, active_model: null },
+      { id: "legacy" },
+      { id: "malformed", can_start_local: "true" },
+    ] })));
+    const providers = await createHttpSessionsApi("").listProviders();
+    expect(providers.map((p) => [p.id, p.canStartLocal])).toEqual([
+      ["managed", true], ["disabled", undefined], ["legacy", undefined], ["malformed", undefined],
+    ]);
+    expect(providers.map((p) => p.activeModel)).toEqual(["gemma4_llamacpp", null, undefined, undefined]);
+  });
 
   it("uploads a recording and sends it as an attachment id", async () => {
     const fetchMock = vi
@@ -237,3 +312,37 @@ describe("HTTP client — audio and models", () => {
     expect(fetchMock.mock.calls[3]![0]).toBe("/providers?health=1");
   });
 });
+
+it("sends after and cancels by the id from the queue receipt", async () => {
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(json({ run_id: "queued", chat_id: "one", queued: true }, 202))
+    .mockResolvedValueOnce(json({ cancelled: true }));
+  vi.stubGlobal("fetch", fetchMock);
+  const api = createHttpSessionsApi("http://h");
+  const receipt = await api.sendMessage("one", { text: "later", when_busy: "after" });
+  expect(receipt.queued).toBe(true);
+  expect(await api.cancelRun("one", receipt.run_id)).toBe(true);
+  expect(fetchMock.mock.calls.map(([url, init]) => [url, JSON.parse(init.body)])).toEqual([
+    ["http://h/chats/one/messages", { text: "later", when_busy: "after" }],
+    ["http://h/chats/one/cancel", { run_id: "queued" }],
+  ]);
+});
+
+it.each(["./снимки/мой график.png", "/workspace/мой график #1+%.png"])(
+  "fetches workspace image %s with header auth and a single encoded path",
+  async (path) => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response("image", {
+      headers: { "Content-Type": "image/png" },
+    }));
+    vi.stubGlobal("fetch", authFetch(fetchMock, "http://local/api", "test-secret", "http://local"));
+    const signal = new AbortController().signal;
+    const blob = await createHttpSessionsApi("http://local/api/").fetchWorkspaceImage("chat/id", path, signal);
+    expect(blob.type).toBe("image/png");
+    const [input, options] = fetchMock.mock.calls[0];
+    const url = new URL(input);
+    expect(url.pathname).toBe("/api/chats/chat%2Fid/workspace-image");
+    expect([...url.searchParams]).toEqual([["path", path]]);
+    expect(options).toMatchObject({ method: "GET", signal, redirect: "error" });
+    expect(options.headers.get("Authorization")).toBe("Bearer test-secret");
+  },
+);

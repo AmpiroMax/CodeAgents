@@ -18,10 +18,10 @@ directory at that path (legacy mode), which keeps the unit tests trivial.
 
 Lifecycle:
 
-    draft      → just created, not yet built
-    building   → user pressed Build / Continue, agent is executing
-    completed  → all steps done
-    rejected   → user dismissed the plan via the X button
+    draft      → saved, with pending steps
+    building   → work has started or a completed checklist was reopened
+    completed  → all steps resolved or an Agent checklist was cleared
+    rejected   → dismissed
 """
 
 from __future__ import annotations
@@ -29,18 +29,24 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from tempfile import NamedTemporaryFile
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterable, Literal
 
 from codeagents import __version__ as CODEAGENTS_VERSION
+from codeagents.platform.filelock import wait_lock
 
 PlanStatus = Literal["draft", "building", "completed", "rejected"]
+PlanKind = Literal["plan", "checklist"]
 StepStatus = Literal["pending", "in_progress", "done", "skipped"]
 
 ACTIVE_STATUSES: frozenset[str] = frozenset({"draft", "building"})
 MAX_ACTIVE_PLANS = 3
+MAX_PLAN_STEPS = 7
 
 ORPHAN_BUCKET = "_orphans"
 
@@ -100,6 +106,7 @@ class Plan:
     created_at: str = ""
     updated_at: str = ""
     codeagents_version: str = CODEAGENTS_VERSION
+    kind: PlanKind = "plan"
 
     @property
     def total_steps(self) -> int:
@@ -125,10 +132,19 @@ class Plan:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "codeagents_version": self.codeagents_version,
+            "kind": self.kind,
         }
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "Plan":
+        kind = raw.get("kind")
+        if kind is None:
+            # Older Agent runs recovered numbered steps from a chat message.
+            # The creation revision identifies these even before kinds existed.
+            history = raw.get("history")
+            from_answer = (isinstance(history, list) and history and isinstance(history[0], dict)
+                           and history[0].get("action") == "from_message")
+            kind = "checklist" if from_answer else "plan"
         return cls(
             id=str(raw["id"]),
             title=str(raw.get("title", "")),
@@ -140,7 +156,26 @@ class Plan:
             created_at=str(raw.get("created_at", "")),
             updated_at=str(raw.get("updated_at", "")),
             codeagents_version=str(raw.get("codeagents_version", CODEAGENTS_VERSION)),
+            kind="checklist" if kind == "checklist" else "plan",
         )
+
+    def update_progress(self) -> None:
+        if self.status == "rejected":
+            return
+        if self.is_complete or (self.kind == "checklist" and not self.steps):
+            self.status = "completed"
+        elif self.status in {"building", "completed"} or any(s.status != "pending" for s in self.steps):
+            self.status = "building"
+
+    def checklist(self) -> str:
+        """Compact, resumable snapshot for the agent, including verified results."""
+        lines = [f"{self.title[:120]} (plan_id={self.id}, {self.done_steps}/{self.total_steps} done)"]
+        for step in self.steps:
+            line = f"{step.n}. [{step.status}] {step.title[:120]}"
+            if step.note:
+                line += f" — {step.note[:220]}"
+            lines.append(line)
+        return "\n".join(lines)
 
     def to_markdown(self) -> str:
         lines: list[str] = [f"# {self.title or 'Untitled plan'}", ""]
@@ -177,6 +212,7 @@ class PlanSummary:
     workspace: str
     chat_id: str
     updated_at: str
+    kind: PlanKind = "plan"
 
     @classmethod
     def from_plan(cls, plan: Plan) -> "PlanSummary":
@@ -189,6 +225,7 @@ class PlanSummary:
             workspace=plan.workspace,
             chat_id=plan.chat_id,
             updated_at=plan.updated_at,
+            kind=plan.kind,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -201,6 +238,7 @@ class PlanSummary:
             "workspace": self.workspace,
             "chat_id": self.chat_id,
             "updated_at": self.updated_at,
+            "kind": self.kind,
         }
 
 
@@ -264,20 +302,10 @@ class PlanStore:
         steps: Iterable[PlanStep | dict[str, Any]],
         workspace: str = "",
         chat_id: str = "",
+        source_message: int | None = None,
+        kind: PlanKind = "plan",
     ) -> Plan:
-        # Active-plan cap is *per chat*, not global: every chat can carry up
-        # to MAX_ACTIVE_PLANS draft/building plans of its own. Plans without a
-        # chat (orphan bucket) share their own slot pool.
-        active_for_chat = [
-            p
-            for p in self.list()
-            if p.status in ACTIVE_STATUSES and (p.chat_id or "") == (chat_id or "")
-        ]
-        if len(active_for_chat) >= MAX_ACTIVE_PLANS:
-            raise PlanLimitError(
-                f"Already have {MAX_ACTIVE_PLANS} active plans in this chat; "
-                "reject one before creating more."
-            )
+        # Formal plans and the current working checklist have separate slots.
         normalized: list[PlanStep] = []
         for idx, step in enumerate(steps, start=1):
             if isinstance(step, PlanStep):
@@ -292,6 +320,8 @@ class PlanStore:
                 )
         if not normalized:
             raise ValueError("Plan must contain at least one step.")
+        if len(normalized) > MAX_PLAN_STEPS:
+            raise PlanLimitError(f"Use at most {MAX_PLAN_STEPS} steps per plan.")
         now = datetime.now(UTC).isoformat()
         plan = Plan(
             id=uuid.uuid4().hex[:24],
@@ -303,8 +333,31 @@ class PlanStore:
             chat_id=chat_id,
             created_at=now,
             updated_at=now,
+            kind=kind,
         )
-        self._write(plan)
+        if source_message is not None:
+            identity = json.dumps([chat_id, source_message, title, [s.to_dict() for s in normalized]], ensure_ascii=False)
+            plan.id = uuid.uuid5(uuid.NAMESPACE_URL, identity).hex[:24]
+        path = self._path(plan)
+        with wait_lock(path.parent / ".plans.lock"):
+            active = [p for p in self.active(chat_id=chat_id) if p.kind == kind]
+            if source_message is not None:
+                if path.exists():
+                    return self.load(plan.id)
+            if kind == "checklist":
+                existing = next((p for p in active if not p.workspace or p.workspace == workspace), None)
+                if existing is not None:
+                    return existing
+            elif source_message is not None and active:
+                return active[0]
+            if len(active) >= MAX_ACTIVE_PLANS:
+                raise PlanLimitError(
+                    f"Already have {MAX_ACTIVE_PLANS} active plans in this chat; reject one before creating more."
+                )
+            revision = {"action": "created", "snapshot": plan.to_dict()}
+            if source_message is not None:
+                revision.update(action="from_message", message_index=source_message)
+            self._write(path, plan, [revision])
         return plan
 
     def load(self, plan_id: str) -> Plan:
@@ -313,15 +366,17 @@ class PlanStore:
             raise PlanNotFoundError(plan_id)
         return Plan.from_dict(json.loads(path.read_text(encoding="utf-8")))
 
-    def list(self) -> list[Plan]:
+    def list(self, *, chat_id: str | None = None) -> list[Plan]:
         out: list[Plan] = []
         for path in sorted(
-            self._iter_plan_files(),
+            self._iter_plan_files(chat_id),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         ):
             try:
-                out.append(Plan.from_dict(json.loads(path.read_text(encoding="utf-8"))))
+                plan = Plan.from_dict(json.loads(path.read_text(encoding="utf-8")))
+                if chat_id is None or plan.chat_id == chat_id:
+                    out.append(plan)
             except (json.JSONDecodeError, KeyError):
                 continue
         return out
@@ -329,16 +384,18 @@ class PlanStore:
     def summaries(self) -> list[PlanSummary]:
         return [PlanSummary.from_plan(p) for p in self.list()]
 
-    def active(self) -> list[Plan]:
-        return [p for p in self.list() if p.status in ACTIVE_STATUSES]
+    def active(self, *, chat_id: str | None = None) -> list[Plan]:
+        return [p for p in self.list(chat_id=chat_id) if p.status in ACTIVE_STATUSES]
 
     def delete(self, plan_id: str) -> bool:
         path = self._find_path(plan_id)
         if path is None:
             return False
-        md = path.with_suffix(".md")
-        path.unlink(missing_ok=True)
-        md.unlink(missing_ok=True)
+        with wait_lock(path.parent / ".plans.lock"):
+            if not path.exists():
+                return False
+            path.unlink()
+            path.with_suffix(".md").unlink(missing_ok=True)
         return True
 
     # ----- Mutations ---------------------------------------------------
@@ -351,31 +408,44 @@ class PlanStore:
         summary: str | None = None,
         steps: list[dict[str, Any]] | None = None,
         status: PlanStatus | None = None,
+        kind: PlanKind | None = None,
     ) -> Plan:
-        plan = self.load(plan_id)
-        if title is not None:
-            plan.title = title.strip() or plan.title
-        if summary is not None:
-            plan.summary = summary.strip()
-        if steps is not None:
-            new_steps: list[PlanStep] = []
-            for idx, step in enumerate(steps, start=1):
-                base = PlanStep.from_dict({**step, "n": idx})
-                existing = next(
-                    (s for s in plan.steps if s.title == base.title),
-                    None,
-                )
-                if existing:
-                    base.status = existing.status
-                    base.note = base.note or existing.note
-                new_steps.append(base)
-            if not new_steps:
-                raise ValueError("Plan must keep at least one step.")
-            plan.steps = new_steps
-        if status is not None:
-            plan.status = status
-        plan.updated_at = datetime.now(UTC).isoformat()
-        self._write(plan)
+        with self._edit(plan_id, "edited") as plan:
+            self._check_mutable(plan, kind)
+            if title is not None:
+                plan.title = title.strip() or plan.title
+            if summary is not None:
+                plan.summary = summary.strip()
+            if steps is not None:
+                if len(steps) > MAX_PLAN_STEPS:
+                    raise PlanLimitError(f"Use at most {MAX_PLAN_STEPS} steps per plan.")
+                previous = {s.n: s for s in plan.steps}
+                referenced = [step["previous_step_n"] for step in steps if "previous_step_n" in step]
+                if any(type(n) is not int or n not in previous for n in referenced):
+                    raise ValueError("previous_step_n must identify an existing step.")
+                if len(set(referenced)) != len(referenced):
+                    raise ValueError("Each previous_step_n can be used only once.")
+                available = {n: step for n, step in previous.items() if n not in referenced}
+                new_steps: list[PlanStep] = []
+                for idx, step in enumerate(steps, start=1):
+                    base = PlanStep.from_dict({**step, "n": idx})
+                    if "previous_step_n" in step:
+                        existing = previous[step["previous_step_n"]]
+                    else:
+                        match = next((n for n, s in available.items() if s.title == base.title), None)
+                        existing = available.pop(match) if match is not None else None
+                    if existing:
+                        base.status = existing.status
+                        base.note = base.note or existing.note
+                        if "detail" not in step:
+                            base.detail = existing.detail
+                    new_steps.append(base)
+                if not new_steps and plan.kind == "plan":
+                    raise ValueError("Plan must keep at least one step.")
+                plan.steps = new_steps
+                plan.update_progress()
+            if status is not None:
+                plan.status = status
         return plan
 
     def mark_step(
@@ -385,27 +455,33 @@ class PlanStore:
         status: StepStatus,
         *,
         note: str = "",
+        kind: PlanKind | None = None,
     ) -> Plan:
-        plan = self.load(plan_id)
-        target = next((s for s in plan.steps if s.n == step_n), None)
-        if target is None:
-            raise ValueError(f"step {step_n} not found in plan {plan_id}")
-        target.status = status
-        if note:
-            target.note = note
-        if plan.status == "draft" and any(s.status != "pending" for s in plan.steps):
-            plan.status = "building"
-        if plan.is_complete:
-            plan.status = "completed"
-        plan.updated_at = datetime.now(UTC).isoformat()
-        self._write(plan)
+        with self._edit(plan_id, "step", step_n=step_n) as plan:
+            self._check_mutable(plan, kind)
+            target = next((s for s in plan.steps if s.n == step_n), None)
+            if target is None:
+                raise ValueError(f"step {step_n} not found in plan {plan_id}")
+            target.status = status
+            if note:
+                target.note = note
+            elif status == "pending" and plan.kind == "checklist":
+                target.note = ""
+            plan.update_progress()
         return plan
 
+    @staticmethod
+    def _check_mutable(plan: Plan, kind: PlanKind | None) -> None:
+        if kind is not None and plan.kind != kind:
+            raise ValueError("Use a checklist in Agent mode or a formal plan in Plan mode.")
+        if kind is not None and plan.status == "rejected":
+            raise ValueError("This checklist or plan was dismissed.")
+        if kind == "plan" and plan.status == "completed":
+            raise ValueError("This plan is completed.")
+
     def reject(self, plan_id: str) -> Plan:
-        plan = self.load(plan_id)
-        plan.status = "rejected"
-        plan.updated_at = datetime.now(UTC).isoformat()
-        self._write(plan)
+        with self._edit(plan_id, "rejected") as plan:
+            plan.status = "rejected"
         return plan
 
     # ----- Internals ---------------------------------------------------
@@ -426,6 +502,8 @@ class PlanStore:
 
     def _find_path(self, plan_id: str) -> Path | None:
         """Locate an existing plan file across chat buckets."""
+        if not plan_id or Path(plan_id).name != plan_id:
+            return None
         if self.flat_root is not None:
             candidate = self.flat_root / f"{plan_id}.json"
             return candidate if candidate.exists() else None
@@ -434,11 +512,16 @@ class PlanStore:
                 return path
         return None
 
-    def _iter_plan_files(self) -> Iterable[Path]:
+    def _iter_plan_files(self, chat_id: str | None = None) -> Iterable[Path]:
         if self.flat_root is not None:
             yield from self.flat_root.glob("*.json")
             return
         assert self.chats_dir is not None
+        if chat_id is not None:
+            bucket = chat_id.strip() or ORPHAN_BUCKET
+            if bucket != ".." and Path(bucket).name == bucket:
+                yield from (self.chats_dir / bucket / "plans").glob("*.json")
+            return
         if not self.chats_dir.exists():
             return
         for chat_dir in self.chats_dir.iterdir():
@@ -449,13 +532,57 @@ class PlanStore:
                 continue
             yield from plans_dir.glob("*.json")
 
-    def _write(self, plan: Plan) -> None:
-        plan.codeagents_version = CODEAGENTS_VERSION
-        path = self._path(plan)
-        path.write_text(
-            json.dumps(plan.to_dict(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+    def history(self, plan_id: str) -> list[dict[str, Any]]:
+        path = self._find_path(plan_id)
+        if path is None:
+            raise PlanNotFoundError(plan_id)
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return self._versions(raw)
+
+    @staticmethod
+    def _versions(raw: dict[str, Any]) -> list[dict[str, Any]]:
+        if "history" in raw:
+            return raw["history"]
+        # Older files record their last update, but no individual transitions.
+        return [{"action": "baseline", "snapshot": Plan.from_dict(raw).to_dict()}]
+
+    @contextmanager
+    def _edit(self, plan_id: str, action: str, *, step_n: int | None = None) -> Iterator[Plan]:
+        path = self._find_path(plan_id)
+        if path is None:
+            raise PlanNotFoundError(plan_id)
+        with wait_lock(path.parent / ".plans.lock"):
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError as exc:
+                raise PlanNotFoundError(plan_id) from exc
+            plan = Plan.from_dict(raw)
+            before = plan.to_dict()
+            yield plan
+            if plan.to_dict() == before:
+                return
+            plan.updated_at = datetime.now(UTC).isoformat()
+            plan.codeagents_version = CODEAGENTS_VERSION
+            history = self._versions(raw)
+            revision = {"action": action, "snapshot": plan.to_dict()}
+            if step_n is not None:
+                revision["step_n"] = step_n
+            history.append(revision)
+            self._write(path, plan, history)
+
+    def _write(self, path: Path, plan: Plan, history: list[dict[str, Any]]) -> None:
+        # The revision and the resumable current state commit together.
+        document = {**plan.to_dict(), "history": history}
+        out = NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8")
+        tmp = Path(out.name)
+        try:
+            with out:
+                json.dump(document, out, ensure_ascii=False)
+                out.flush()
+                os.fsync(out.fileno())
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
         try:
             path.with_suffix(".md").write_text(plan.to_markdown(), encoding="utf-8")
         except OSError:

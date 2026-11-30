@@ -10,9 +10,9 @@ import { NdjsonReader, NdjsonParseError } from "./ndjson";
 // ── Data shapes (contract) ──────────────────────────────────────────────
 
 export type SessionStatus = "idle" | "running" | "awaiting_approval" | "error";
-export type ChatMode = "agent" | "plan" | "ask" | "research";
-
-export const CHAT_MODES: readonly ChatMode[] = ["agent", "plan", "ask", "research"];
+export const CHAT_MODES = ["ask", "agent", "plan"] as const;
+export type ChatMode = (typeof CHAT_MODES)[number];
+export const MODE_LABELS: Record<ChatMode, string> = { ask: "Ask", agent: "Agent", plan: "Plan" };
 const SESSION_STATUSES: readonly SessionStatus[] = ["idle", "running", "awaiting_approval", "error"];
 
 export interface Project {
@@ -81,7 +81,9 @@ export function normalizeStatus(v: unknown): SessionStatus {
 }
 
 export function normalizeMode(v: unknown): ChatMode {
-    return CHAT_MODES.includes(v as ChatMode) ? (v as ChatMode) : "agent";
+    const mode = typeof v === "string" ? v.trim().toLowerCase() : v;
+    if (mode === "ask" || mode === "quick" || mode === "research") return "ask";
+    return mode === "plan" ? "plan" : "agent";
 }
 
 export function normalizeProject(raw: unknown): Project | undefined {
@@ -141,7 +143,9 @@ export function normalizeChatRecord(raw: unknown): ChatRecord | undefined {
             messages.push({ role: m.role, content });
         }
     }
-    return { id: raw.id, messages, meta: isObject(raw.meta) ? raw.meta : {} };
+    const meta = isObject(raw.meta) ? { ...raw.meta } : {};
+    if ("mode" in meta) meta.mode = normalizeMode(meta.mode);
+    return { id: raw.id, messages, meta };
 }
 
 export function parseSessionEvent(raw: unknown): SessionStreamEvent | undefined {
@@ -324,7 +328,7 @@ export class CodeAgentsClient {
         if (opts.title) {
             payload.title = opts.title;
         }
-        if (opts.mode) {
+        if (opts.mode !== undefined) {
             payload.mode = opts.mode;
         }
         if (opts.model) {

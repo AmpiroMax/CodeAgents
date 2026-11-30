@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import os
+import shutil
 import socket
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -23,6 +25,31 @@ os.environ.setdefault("CODEAGENTS_DISABLE_MCP", "1")
 # The stall watchdog's busy check looks at the machine's real Ollama
 # processes; tests that cover it inject their own probe.
 os.environ.setdefault("CODEAGENTS_ACTIVITY_PROBE", "0")
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    # Set before test collection. Child Python processes inherit the same isolated log.
+    directory = tempfile.TemporaryDirectory(prefix="codeagents-pytest-runtime-")
+    config.add_cleanup(directory.cleanup)
+    env = pytest.MonkeyPatch()
+    env.setenv("CODEAGENTS_RUNTIME_LOG_PATH", str(Path(directory.name) / "runtime_requests.jsonl"))
+    config.add_cleanup(env.undo)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_model_params(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory,
+) -> None:
+    """Keep runtime-created presets and migrations out of the checkout."""
+    from codeagents.core.budget import params
+
+    directory = tmp_path_factory.mktemp("model_params")
+    # Tests exercising the configured model lineup still need its preset values.
+    for source in params.list_param_files():
+        shutil.copyfile(source, directory / source.name)
+    # Spawned API processes import params afresh, outside this monkeypatch.
+    monkeypatch.setenv("CODEAGENTS_MODEL_PARAMS_DIR", str(directory))
+    monkeypatch.setattr(params, "PARAMS_DIR", directory)
 
 
 @pytest.fixture(autouse=True)

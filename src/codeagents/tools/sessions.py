@@ -22,7 +22,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from codeagents.core.modes import MODE_REGISTRY, allowed_permissions_for
+from codeagents.core.modes import allowed_permissions_for, normalize_mode
 from codeagents.core.schemas import (
     AssistantMessage,
     Chat,
@@ -75,17 +75,17 @@ def _resolve_root(raw: Any) -> str:
 
 def _run_mode(meta: dict[str, Any]) -> str:
     """The mode a run of this chat uses (same fallback as the run manager)."""
-    mode = str(meta.get("mode") or "agent")
-    return mode if mode in MODE_REGISTRY else "agent"
+    return normalize_mode(meta.get("mode"), fallback="agent")
 
 
 def _may_start_run_in(caller_mode: str, target_mode: str) -> bool:
     """A session may only start runs that can do no more than it can itself.
 
-    Otherwise a plan/research session (e.g. steered by a prompt injection in
-    a web page it read) could make an ``agent`` session write files or run
-    shell commands on its behalf.
+    Agent also has tools outside Plan’s whitelist, even when both modes
+    allow the same permission classes.
     """
+    if target_mode == "agent" and caller_mode != "agent":
+        return False
     mine = allowed_permissions_for(caller_mode)
     if mine is None:
         return True
@@ -189,13 +189,12 @@ def list_sessions(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         except (ChatNotFoundError, ValueError):
             continue
         last = conversation[-1] if conversation else None
-        mode = (item.meta or {}).get("mode") or "agent"
         sessions.append(
             {
                 "chat_id": item.id,
                 "title": item.title,
                 "status": _status(item.id),
-                "mode": "agent" if mode == "general" else mode,
+                "mode": _run_mode(item.meta or {}),
                 "last_message_preview": (
                     f"{last[0]}: {_clip(last[1], PREVIEW_CHARS)}" if last else ""
                 ),

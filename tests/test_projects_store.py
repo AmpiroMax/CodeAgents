@@ -124,3 +124,16 @@ def test_concurrent_create_same_root(tmp_path: Path) -> None:
         t.join()
     assert len({p.id for p in results}) == 1
     assert len(store.list()) == 1
+
+
+def test_standalone_workspaces_are_unique_and_reusable(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    store = ProjectStore(tmp_path / "projects.json")
+    first, second = (store.create_workspace("Same name") for _ in range(2))
+    assert first.root != second.root
+    assert first.id != second.id
+    for project in (first, second):
+        folder = Path(project.root)
+        assert folder.is_dir()
+        assert folder.parent == tmp_path / "Documents" / "CodeAgents"
+        assert store.create(folder) == project

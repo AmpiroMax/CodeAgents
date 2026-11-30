@@ -1,11 +1,8 @@
 """Workspace navigation tools (``cd`` and ``change_workspace``).
 
-These mutate :class:`codeagents.core.workspace.Workspace` state and are
-the only path the model has to either:
-
-* move the working directory inside the current workspace (``cd``), or
-* switch the trust boundary entirely to a new root
-  (``change_workspace`` — re-prompts for approvals).
+``cd`` changes the working directory, as does a directory change in a
+foreground Bash command. ``change_workspace`` switches the project root
+and its approval scope.
 """
 
 from __future__ import annotations
@@ -27,19 +24,25 @@ def cd(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     raw = _require_str(args, "path")
     target = Path(raw).expanduser()
     try:
-        new_cwd = workspace.change_cwd(target)
+        workspace.change_cwd(target)
     except WorkspaceError as exc:
         return {"error": str(exc)}
-    inside = workspace.is_inside_root(new_cwd)
+    return directory_status(workspace)
+
+
+def directory_status(workspace: Workspace) -> dict[str, Any]:
+    """Explain where subsequent file operations resolve after a directory change."""
+    inside = workspace.is_inside_root()
     return {
-        "cwd": str(new_cwd),
+        "cwd": str(workspace.cwd),
         "workspace_root": str(workspace.root),
         "inside_workspace": inside,
-        "read_only": not inside,
+        "read_only": workspace.read_only,
         "notice": (
-            "Inside workspace — full permissions in effect."
+            "Relative paths start in this directory."
             if inside
-            else "Outside workspace — read-only mode. Use change_workspace to switch trust boundary."
+            else "Relative paths now start outside the project. Use an absolute project path "
+                 "or cd back to workspace_root for project edits."
         ),
     }
 

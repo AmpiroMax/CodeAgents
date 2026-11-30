@@ -4,11 +4,13 @@ import ast
 import hashlib
 import json
 import math
+import os
 import sqlite3
+import stat
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Iterator, Protocol
 
 
 DEFAULT_EXCLUDES = {
@@ -146,13 +148,15 @@ class WorkspaceIndexer:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(self.db_path) as conn:
             _init_db(conn)
-            records = self._scan_records()
-            self._delete_removed(conn, {record.path for record in records})
-            changed = [record for record in records if self._upsert_file_if_changed(conn, record)]
-            for record in changed:
-                self._replace_file_details(conn, record)
+            conn.execute("BEGIN IMMEDIATE")
+            records = self._refresh_files(conn)
             if embeddings and embedding_client is not None:
-                self._embed_missing(conn, embedding_client=embedding_client, model=embedding_model)
+                from codeagents.core.runtime.model_usage import BackgroundEmbeddingDeferred
+
+                try:
+                    self._embed_missing(conn, embedding_client=embedding_client, model=embedding_model)
+                except BackgroundEmbeddingDeferred:
+                    pass
             conn.commit()
         return WorkspaceIndex(root=str(self.root), files=records)
 
@@ -197,9 +201,17 @@ class WorkspaceIndexer:
         query = query.strip()
         if not query:
             return []
-        with sqlite3.connect(self.db_path) as conn:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(self.db_path, timeout=30) as conn:
             conn.row_factory = sqlite3.Row
             _init_db(conn)
+            # New or previously empty index. Concurrent first requests share
+            # the completed transaction and later searches only read it.
+            if conn.execute("select 1 from files limit 1").fetchone() is None:
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute("select 1 from files limit 1").fetchone() is None:
+                    self._refresh_files(conn)
+                conn.commit()
             results = self._symbol_search(conn, query, limit=limit)
             results.extend(self._chunk_lexical_search(conn, query, limit=limit))
             if semantic and embedding_client is not None:
@@ -214,40 +226,90 @@ class WorkspaceIndexer:
                 )
         return _dedupe_results(sorted(results, key=lambda item: item.score, reverse=True))[:limit]
 
-    def _scan_records(self) -> list[FileRecord]:
+    def _refresh_files(self, conn: sqlite3.Connection) -> list[FileRecord]:
+        previous = {
+            row[0]: FileRecord(*row)
+            for row in conn.execute("select path, language, size_bytes, sha256, mtime_ns from files")
+        }
+        fingerprints = dict(conn.execute("select path, stamp from file_fingerprints"))
+        seen: set[str] = set()
         records: list[FileRecord] = []
-        for path in sorted(self.root.rglob("*")):
-            if not path.is_file() or self.ignore_rules.ignores(path) or _is_excluded(self.root, path):
-                continue
-            stat = path.stat()
-            if stat.st_size > self.max_file_bytes:
-                continue
-            content = _read_bytes_if_text(path)
-            if content is None:
-                continue
-            records.append(
-                FileRecord(
-                    path=str(path.relative_to(self.root)),
-                    language=_language_for(path),
-                    size_bytes=stat.st_size,
-                    sha256=hashlib.sha256(content).hexdigest(),
-                    mtime_ns=stat.st_mtime_ns,
+        root_fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            for path in sorted(self._candidate_paths()):
+                rel = path.relative_to(self.root).as_posix()
+                try:
+                    target = path.resolve(strict=True)
+                    if not target.is_relative_to(self.root) or target == self.root:
+                        continue
+                    info = target.stat()
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > self.max_file_bytes:
+                        continue
+                    stamp = _file_stamp(info)
+                    old = previous.get(rel)
+                    if fingerprints.get(rel) == stamp:
+                        seen.add(rel)
+                        if old is not None:
+                            records.append(old)
+                        continue
+                    content = _read_snapshot(root_fd, target.relative_to(self.root), info)
+                    if (
+                        content is None
+                        or path.resolve(strict=True) != target
+                        or _file_stamp(target.stat()) != stamp
+                    ):
+                        continue
+                except (OSError, RuntimeError):
+                    # Gone, inaccessible, replaced during the read, or a symlink loop.
+                    continue
+
+                seen.add(rel)
+                conn.execute(
+                    "insert or replace into file_fingerprints(path, stamp) values (?, ?)",
+                    (rel, stamp),
                 )
-            )
-        return records
+                text = _decode_text(content)
+                if text is None:
+                    continue
+                record = FileRecord(
+                    path=rel,
+                    language=_language_for(path),
+                    size_bytes=info.st_size,
+                    sha256=hashlib.sha256(content).hexdigest(),
+                    mtime_ns=info.st_mtime_ns,
+                )
+                if record != old:
+                    self._upsert_file(conn, record)
+                    self._replace_file_details(conn, record, text)
+                records.append(record)
+        finally:
+            os.close(root_fd)
 
-    def _delete_removed(self, conn: sqlite3.Connection, current_paths: set[str]) -> None:
-        existing = {row[0] for row in conn.execute("select path from files")}
-        for path in sorted(existing - current_paths):
-            conn.execute("delete from files where path = ?", (path,))
+        current = {record.path for record in records}
+        conn.executemany("delete from files where path = ?", ((path,) for path in previous.keys() - current))
+        conn.executemany(
+            "delete from file_fingerprints where path = ?",
+            ((path,) for path in fingerprints.keys() - seen),
+        )
+        return sorted(records, key=lambda record: record.path)
 
-    def _upsert_file_if_changed(self, conn: sqlite3.Connection, record: FileRecord) -> bool:
-        row = conn.execute(
-            "select sha256, size_bytes, mtime_ns from files where path = ?",
-            (record.path,),
-        ).fetchone()
-        if row and row[0] == record.sha256 and row[1] == record.size_bytes and row[2] == record.mtime_ns:
-            return False
+    def _candidate_paths(self) -> Iterator[Path]:
+        # A negated ignore rule can re-include a descendant. Only prune
+        # user-ignored trees when no such exception is present.
+        allow_reinclude = any(p.startswith("!") for p in self.ignore_rules.patterns)
+        for directory, dirs, names in os.walk(self.root):
+            base = Path(directory)
+            dirs[:] = [
+                name for name in dirs if name not in DEFAULT_EXCLUDES
+                and (allow_reinclude or not self.ignore_rules.ignores(base / name))
+            ]
+            for name in names:
+                path = base / name
+                if name in DEFAULT_EXCLUDES or self.ignore_rules.ignores(path):
+                    continue
+                yield path
+
+    def _upsert_file(self, conn: sqlite3.Connection, record: FileRecord) -> None:
         conn.execute(
             """
             insert into files(path, language, size_bytes, mtime_ns, sha256, indexed_at)
@@ -261,13 +323,11 @@ class WorkspaceIndexer:
             """,
             (record.path, record.language, record.size_bytes, record.mtime_ns, record.sha256, time.time()),
         )
-        return True
 
-    def _replace_file_details(self, conn: sqlite3.Connection, record: FileRecord) -> None:
+    def _replace_file_details(self, conn: sqlite3.Connection, record: FileRecord, text: str) -> None:
         conn.execute("delete from symbols where path = ?", (record.path,))
         conn.execute("delete from chunks where path = ?", (record.path,))
         path = self.root / record.path
-        text = path.read_text(encoding="utf-8")
         for symbol in extract_symbols(path, text=text, root=self.root):
             conn.execute(
                 """
@@ -438,6 +498,8 @@ class WorkspaceIndexer:
         model: str | None,
         limit: int,
     ) -> list[SearchResult]:
+        if conn.execute("select 1 from embeddings where model = ? limit 1", (model or "",)).fetchone() is None:
+            return []
         query_vector = embedding_client.embed([query], model=model)[0]
         # Only vectors of this model and size compare. The model now answers
         # with another size (re-pulled under the same name): drop the stale
@@ -486,9 +548,23 @@ class IgnoreRules:
         # precedence over the user's ``.gitignore`` when listed last.
         for name in (".gitignore", ".cursorignore", ".codeagentsignore"):
             path = root / name
-            if not path.exists():
+            try:
+                target = path.resolve(strict=True)
+                if not target.is_relative_to(root) or target == root:
+                    continue
+                info = target.stat()
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    content = _read_snapshot(root_fd, target.relative_to(root), info)
+                finally:
+                    os.close(root_fd)
+            except (OSError, RuntimeError):
                 continue
-            for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if content is None:
+                continue
+            for raw in content.decode("utf-8", errors="replace").splitlines():
                 line = raw.strip()
                 if not line or line.startswith("#"):
                     continue
@@ -655,6 +731,11 @@ def _init_db(conn: sqlite3.Connection) -> bool:
         )
         """
     )
+    # Legacy rows have no fingerprint and are verified on the next refresh.
+    # Keep fingerprints for binary files too, so they need only one probe per version.
+    conn.execute(
+        "create table if not exists file_fingerprints (path text primary key, stamp text not null)"
+    )
     conn.execute("create table if not exists index_meta (key text primary key, value text not null)")
     # ``vec_chunks`` (the k-NN mirror) is created by _ensure_vec_table once
     # the embedding dimensions are known.
@@ -727,16 +808,41 @@ def _ensure_vec_table(conn: sqlite3.Connection, model_key: str, dims: int) -> bo
     return True
 
 
-def _is_excluded(root: Path, path: Path) -> bool:
-    relative_parts = path.relative_to(root).parts
-    return any(part in DEFAULT_EXCLUDES for part in relative_parts)
+def _file_stamp(info: os.stat_result) -> str:
+    return f"{info.st_dev}:{info.st_ino}:{info.st_ctime_ns}:{info.st_mtime_ns}:{info.st_size}"
 
 
-def _read_bytes_if_text(path: Path) -> bytes | None:
-    content = path.read_bytes()
+def _read_snapshot(root_fd: int, target: Path, expected: os.stat_result) -> bytes | None:
+    """Read a resolved target without following links swapped in after resolution."""
+    directory_fd = os.dup(root_fd)
+    try:
+        for part in target.parts[:-1]:
+            child_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory_fd)
+            os.close(directory_fd)
+            directory_fd = child_fd
+        # Nonblocking open avoids hanging on a file replaced with a FIFO.
+        fd = os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+        with os.fdopen(fd, "rb") as stream:
+            before = os.fstat(stream.fileno())
+            stamp = _file_stamp(expected)
+            if not stat.S_ISREG(before.st_mode) or _file_stamp(before) != stamp:
+                return None
+            content = stream.read(expected.st_size + 1)
+            if len(content) == expected.st_size and _file_stamp(os.fstat(stream.fileno())) == stamp:
+                return content
+            return None
+    finally:
+        os.close(directory_fd)
+
+
+def _decode_text(content: bytes) -> str | None:
     if b"\x00" in content:
         return None
-    return content
+    try:
+        # Match the universal-newline behaviour of Path.read_text.
+        return content.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError:
+        return None
 
 
 def _language_for(path: Path) -> str:
@@ -819,7 +925,14 @@ def _python_chunks(rel: str, text: str) -> list[ChunkRecord]:
     if not chunks and text.strip():
         # Fall through to plain line windows for top-level scripts.
         return _line_chunks(rel, "module", text, max_lines=CHUNK_LINES, overlap=CHUNK_OVERLAP)
-    return chunks
+
+    seen_ids: set[str] = set()
+    final_chunks: list[ChunkRecord] = []
+    for chunk in chunks:
+        if chunk.id not in seen_ids:
+            seen_ids.add(chunk.id)
+            final_chunks.append(chunk)
+    return final_chunks
 
 
 def _line_chunks(

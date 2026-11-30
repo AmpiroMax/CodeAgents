@@ -2,7 +2,7 @@
  * Presentation helpers: status → icon mapping, tree descriptions and the text
  * of messages the extension sends on the user's behalf. Pure: no vscode.
  */
-import type { ChatMode, ChatRecord, ChatSummary, SessionStatus } from "./api";
+import { MODE_LABELS, type ChatMode, type ChatRecord, type ChatSummary, type SessionStatus } from "./api";
 
 export interface StatusPresentation {
     /** Codicon id, e.g. `sync~spin`. */
@@ -54,7 +54,7 @@ export function sessionDescription(chat: Pick<ChatSummary, "mode" | "last_model"
     if (chat.inbox_unread > 0) {
         parts.push(`✉ ${chat.inbox_unread}`);
     }
-    parts.push(chat.mode);
+    parts.push(MODE_LABELS[chat.mode]);
     if (chat.last_model) {
         parts.push(chat.last_model);
     }
@@ -65,7 +65,6 @@ export const MODE_DESCRIPTIONS: Record<ChatMode, string> = {
     agent: "Edits files and runs tools",
     plan: "Explores and writes a plan before building",
     ask: "Answers questions, read-only",
-    research: "Multi-step research with a report",
 };
 
 /** "just now", "5 min ago", "3 h ago", "2 d ago", or a date. */

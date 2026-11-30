@@ -16,6 +16,8 @@ the first non-empty match of
 
   1. ``models[<exact name with tag>]``
   2. ``models[<family>]`` — family is the part of the name before ``':'``
+  3. The repository basename, then its longest configured hyphen-delimited
+     family (e.g. ``org/Qwen3.6-35B-A3B:latest`` matches ``qwen3.6``).
 
 and just ``default`` when no entry matches.
 """
@@ -72,8 +74,9 @@ def _family(model_name: str) -> str:
 
 
 def _mode_key(mode: str | None) -> str:
-    key = (mode or "agent").lower()
-    return key if key in {"agent", "plan", "ask", "research"} else "agent"
+    from codeagents.core.modes import normalize_mode
+
+    return normalize_mode(mode, fallback="agent")
 
 
 def _model_appendix(data: dict[str, Any], model: str | None) -> str:
@@ -84,16 +87,25 @@ def _model_appendix(data: dict[str, Any], model: str | None) -> str:
         value = models.get(key) if key else None
         if isinstance(value, str) and value.strip():
             return value.strip()
+    basename = _family(name.rsplit("/", 1)[-1])
+    while basename:
+        value = models.get(basename)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        basename = basename.rpartition("-")[0]
     return ""
 
 
-def resolve_prompt(mode: str, model: str | None) -> str:
+def resolve_prompt(mode: str, model: str | None, *, permission_level: str = "default") -> str:
     """Return the full system prompt for ``mode`` and ``model``.
 
     ``mode`` defaults to ``'agent'`` if empty/unknown.
     """
     data = _load_mode_file(_mode_key(mode))
     default = data.get("default") or ""
+    permissions = data.get("permissions")
+    if isinstance(permissions, dict) and isinstance(instruction := permissions.get(permission_level), str):
+        default = f"{default}\n\n{instruction}" if default else instruction
     addendum = system_prompt_addendum(model, mode)
     if not addendum:
         return default

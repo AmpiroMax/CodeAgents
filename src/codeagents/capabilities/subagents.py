@@ -16,24 +16,23 @@ scripted fake; :func:`run_task` binds it to an :class:`AgentCore`.
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable, Generator, Iterable
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
-from codeagents.core.stream_events import StreamNoticeEvent
+from codeagents.core.stream_events import AgentStreamEvent, StreamNoticeEvent
 
 MAX_ANSWER_CHARS = 2000
 # A child result lives in a fresh, small context; keep single tool results
 # well below the parent's 12k cap so ~10 of them still fit.
 CHILD_TOOL_RESULT_MAX_CHARS = 6000
-# Turns allowed after the budget is spent / after empty replies before the
-# child is stopped without an answer.
+# Turns allowed after the tool budget is spent.
 _GRACE_TURNS = 2
-_MAX_EMPTY_TURNS = 2
 
 ChatStreamFn = Callable[[list[dict[str, Any]], list[dict[str, Any]] | None], Iterable[dict[str, Any]]]
-ExecuteFn = Callable[[str, dict[str, Any]], str]
+ExecuteFn = Callable[[str, dict[str, Any]], str | Generator[AgentStreamEvent, None, str]]
 
 
 @dataclass(frozen=True)
@@ -86,10 +85,6 @@ _BUDGET_SPENT_NUDGE = (
     "You have used your whole tool budget ({max_tool_calls} calls). Do not call any more "
     "tools. Answer now with what you found, and say what is still unknown."
 )
-_EMPTY_TURN_NUDGE = (
-    "Your previous reply was empty. Either call a tool or, if you are done, reply with "
-    "the final answer now."
-)
 
 
 def _notice(message: str, *, level: str = "info") -> StreamNoticeEvent:
@@ -128,7 +123,7 @@ def run_subagent(
     fit_messages: Callable[[list[dict[str, Any]]], None] | None = None,
     recover_text_calls: Callable[[str, set[str]], list[dict[str, str]]] | None = None,
     should_stop: Callable[[], bool] | None = None,
-) -> Generator[StreamNoticeEvent, None, dict[str, Any]]:
+) -> Generator[AgentStreamEvent, None, dict[str, Any]]:
     """Drive one isolated agent loop; yield progress notices, return the result.
 
     ``chat_stream(messages, tool_schemas)`` yields runtime events (``delta``,
@@ -159,11 +154,10 @@ def run_subagent(
         str(s.get("function", {}).get("name", "")) for s in tool_schemas if isinstance(s, dict)
     }
     used = 0
-    empty_turns = 0
     grace_turns = 0
     budget_spent = False
     last_error = ""
-    max_turns = max_tool_calls + _GRACE_TURNS + _MAX_EMPTY_TURNS + 2
+    max_turns = max_tool_calls + _GRACE_TURNS + 2
 
     for turn in range(max_turns):
         if stopped():
@@ -191,7 +185,7 @@ def run_subagent(
                         {"name": str(event.get("name", "")), "arguments": event.get("arguments", "")}
                     )
                 elif etype == "error":
-                    error = str(event.get("message", ""))
+                    error = str(event.get("message") or "Model runtime error.")
         finally:
             # Stopping mid-generation must also end the runtime request.
             close = getattr(stream, "close", None)
@@ -213,13 +207,14 @@ def run_subagent(
                     "answer": _cap_answer(content, max_answer_chars),
                     "tool_calls": used,
                 }
-            empty_turns += 1
-            if empty_turns > _MAX_EMPTY_TURNS:
-                break
-            messages.append({"role": "assistant", "content": ""})
-            messages.append({"role": "user", "content": _EMPTY_TURN_NUDGE})
-            continue
-        empty_turns = 0
+            return {
+                "status": "error" if error else "empty_response",
+                "answer": _cap_answer(
+                    error or "The sub-agent finished without an answer or a tool call.",
+                    max_answer_chars,
+                ),
+                "tool_calls": used,
+            }
 
         tool_calls = []
         for i, call in enumerate(calls):
@@ -253,7 +248,8 @@ def run_subagent(
                 args = json.loads(tc["function"]["arguments"] or "{}")
                 yield _notice(f"[task] {name} {_arg_summary(args)}".rstrip())
                 try:
-                    result = execute_tool(name, args)
+                    output = execute_tool(name, args)
+                    result = output if isinstance(output, str) else (yield from output)
                 except Exception as exc:  # a tool bug must not kill the parent turn
                     result = json.dumps({"error": str(exc)}, ensure_ascii=False)
             messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result})
@@ -347,8 +343,8 @@ def build_system_prompt(agent: Any, mode: SubagentMode) -> str:
 
 
 def run_task(
-    agent: Any, args: dict[str, Any], *, model: Any
-) -> Generator[StreamNoticeEvent, None, dict[str, Any]]:
+    agent: Any, args: dict[str, Any], *, model: Any, execute_with_approval: ExecuteFn | None = None
+) -> Generator[AgentStreamEvent, None, dict[str, Any]]:
     """Run the ``task`` tool for ``agent``; stream progress as notice events.
 
     Returns the dict the parent model sees as the tool result.
@@ -361,6 +357,7 @@ def run_task(
     )
 
     mode_name = str(args.get("mode") or "explore").strip().lower()
+    started = time.monotonic()
     mode = SUBAGENT_MODES.get(mode_name)
     if mode is None:
         return {
@@ -411,7 +408,7 @@ def run_task(
         system_prompt=build_system_prompt(agent, mode),
         prompt=prompt.strip(),
         tool_schemas=schemas,
-        execute_tool=execute_tool,
+        execute_tool=execute_with_approval or execute_tool,
         max_tool_calls=mode.max_tool_calls,
         fit_messages=fit_messages,
         recover_text_calls=_parse_text_tool_calls,
@@ -430,6 +427,7 @@ def run_task(
             arguments={"description": description, "mode": mode.name},
             result_summary=f"{result.get('status')} after {result.get('tool_calls')} tool calls",
             confirmation_required=False,
+            elapsed_seconds=round(time.monotonic() - started, 4),
         )
     except Exception:
         pass

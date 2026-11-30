@@ -43,6 +43,7 @@ BUILTIN_SKILLS_DIR = PROJECT_ROOT / "registry" / "skills"
 MAX_SKILLS_IN_PROMPT = 30
 MAX_SKILLS_SECTION_CHARS = 1500
 MAX_DESCRIPTION_CHARS = 160
+MAX_SKILL_MATCHES = 8
 # What use_skill returns per call (a SKILL.md is meant to be short; this is
 # a guard against a huge one flooding a 32k window).
 MAX_BODY_CHARS = 8000
@@ -330,14 +331,13 @@ def skills_prompt_section(skills: list[Skill]) -> str:
     used = 0
     for skill in skills[:MAX_SKILLS_IN_PROMPT]:
         line = f"- {skill.name} — {_clip(skill.description, MAX_DESCRIPTION_CHARS)}"
-        if used + len(line) > MAX_SKILLS_SECTION_CHARS:
+        if used + len(line) + 1 > MAX_SKILLS_SECTION_CHARS:
             break
         entries.append(line)
         used += len(line) + 1
-    hidden = skills[len(entries) :]
+    hidden = len(skills) - len(entries)
     if hidden:
-        names = ", ".join(s.name for s in hidden)
-        entries.append(f"- (+{len(hidden)} more, load by exact name: {_clip(names, 200)})")
+        entries.append(f"Search {hidden} more skills with use_skill and a query.")
     return "\n".join([*header, *entries])
 
 
@@ -369,10 +369,24 @@ def _cap(text: str, limit: int, hint: str) -> tuple[str, bool]:
 
 
 def use_skill(workspace_root: Path | str | None, args: dict[str, Any]) -> dict[str, Any]:
-    """Tool handler: return a skill's instructions (or one of its files)."""
-    skills = discover_skills(workspace_root)
+    """Search skill metadata or load a skill's instructions or supporting file."""
+    if "query" in args:
+        query = args["query"]
+        if not isinstance(query, str) or not query.strip() or set(args) != {"query"}:
+            return {"error": "Pass a non-empty query by itself to search skills."}
+        query = query.strip().casefold()
+        matches = [
+            {"name": s.name, "description": _clip(s.description, MAX_DESCRIPTION_CHARS)}
+            for s in discover_skills(workspace_root)
+            if query in s.name.casefold() or query in s.description.casefold()
+        ]
+        return {"matches": matches[:MAX_SKILL_MATCHES], "total": len(matches)}
+
     name = args.get("name")
-    skill = find_skill(skills, name if isinstance(name, str) else "")
+    if not isinstance(name, str) or not name.strip():
+        return {"error": "Pass a skill name to load it or a query to search."}
+    skills = discover_skills(workspace_root)
+    skill = find_skill(skills, name)
     if skill is None:
         return {
             "error": f"Unknown skill {name!r}.",

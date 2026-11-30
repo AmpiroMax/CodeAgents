@@ -34,6 +34,19 @@ from typing import Any
 REPO = Path(__file__).resolve().parents[1]
 
 TASKS: dict[str, dict[str, str]] = {
+    "pacman-sfml": {
+        "kind": "cpp",
+        "prompt": (
+            "Write a small playable Pac-Man in C++17 using SFML 2.6 on this Mac, in main.cpp. "
+            "Use shapes, no assets. Arrow keys, wall collisions, pellets, power pellets, two ghosts, "
+            "vulnerable ghosts, lives, win/loss and R to restart; score/lives may go in the window title. "
+            "Implement a deterministic --self-test without opening a window that exercises real game logic, "
+            "including a wall, eating a pellet, and reset. Build with clang++ -std=c++17 -F/Library/Frameworks "
+            "main.cpp -framework sfml-graphics -framework sfml-window -framework sfml-system "
+            "-Wl,-rpath,/Library/Frameworks -o pacman and run ./pacman --self-test. "
+            "Avoid running the interactive game in the shell. Keep it compact, verify and finish."
+        ),
+    },
     "pacman": {
         "kind": "game",
         "prompt": (
@@ -88,6 +101,8 @@ class RunResult:
     model: str
     stop_reason: str = ""
     wall_seconds: float = 0.0
+    first_model_event_seconds: float | None = None
+    first_text_seconds: float | None = None
     tool_calls: int = 0
     tool_counts: dict[str, int] = field(default_factory=dict)
     tool_errors: int = 0
@@ -167,6 +182,8 @@ def run_one(task: str, model: str, out_dir: Path, max_tool_calls: int, max_minut
     deadline = started + max_minutes * 60
     text_buf: list[str] = []
     last_text = ""
+    last_progress = 0.0
+    thinking_chars = 0
     with (run_dir / "events.jsonl").open("w", encoding="utf-8") as log:
 
         def emit(row: dict[str, Any]) -> None:
@@ -194,10 +211,24 @@ def run_one(task: str, model: str, out_dir: Path, max_tool_calls: int, max_minut
             if etype == "__end__":
                 result.stop_reason = result.stop_reason or "ended"
                 break
+            if result.first_model_event_seconds is None and etype in {
+                "delta", "thinking", "tool_call_start", "tool_call_delta", "tool_call"
+            }:
+                result.first_model_event_seconds = round(time.monotonic() - started, 3)
+                emit({"type": "generation_started", "event": etype})
             if etype == "delta":
+                if result.first_text_seconds is None:
+                    result.first_text_seconds = round(time.monotonic() - started, 3)
                 text_buf.append(str(row.get("content", "")))
                 continue
-            if etype in ("thinking", "tool_call_start", "tool_call_delta"):
+            if etype == "thinking":
+                thinking_chars += len(row.get("content") or "")
+                now = time.monotonic()
+                if now - last_progress >= 30:
+                    emit({"type": "thinking_progress", "total_chars": thinking_chars})
+                    last_progress = now
+                continue
+            if etype in ("tool_call_start", "tool_call_delta"):
                 continue
             flush_text()
             if etype == "tool_call":
@@ -260,6 +291,8 @@ def list_files(root: Path) -> list[dict[str, Any]]:
 def check_task(task: str, ws: Path, run_dir: Path) -> dict[str, Any]:
     kind = TASKS[task]["kind"]
     checks: dict[str, Any] = {}
+    if kind == "cpp":
+        return check_sfml_game(ws, run_dir)
     if kind == "game":
         js_files = [p for p in ws.rglob("*.js") if "node_modules" not in p.parts]
         html = sorted(ws.rglob("index.html"), key=lambda p: len(p.parts))
@@ -287,6 +320,29 @@ def check_task(task: str, ws: Path, run_dir: Path) -> dict[str, Any]:
             checks["has_table"] = "|---" in text or "| ---" in text
         else:
             checks["report_words"] = 0
+    return checks
+
+
+def check_sfml_game(ws: Path, run_dir: Path) -> dict[str, Any]:
+    """Grade a fresh build, independent of any binary left by the agent."""
+    checks = {"compiled": False, "self_test": False}
+    if not (ws / "main.cpp").is_file():
+        return {**checks, "error": "missing main.cpp"}
+    # Require the same outer sandbox for the compiler and the generated binary.
+    if not os.environ.get("CODEAGENTS_BENCH_SANDBOXED"):
+        return {**checks, "error": "run the SFML benchmark with --sandbox"}
+    binary = run_dir.resolve() / "graded-pacman"
+    build = ["clang++", "-std=c++17", "-F/Library/Frameworks", "main.cpp",
+             "-framework", "sfml-graphics", "-framework", "sfml-window",
+             "-framework", "sfml-system", "-Wl,-rpath,/Library/Frameworks", "-o", str(binary)]
+    for key, command, timeout in (("compiled", build, 60), ("self_test", [str(binary), "--self-test"], 10)):
+        try:
+            out = subprocess.run(command, cwd=ws, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {**checks, "error": str(exc)}
+        checks[key] = out.returncode == 0
+        if not checks[key]:
+            return {**checks, "error": (out.stderr or out.stdout)[-1000:]}
     return checks
 
 
@@ -346,6 +402,8 @@ def write_summary(out_dir: Path, results: list[RunResult]) -> None:
                     f" js_exceptions={len(browser.get('exceptions', []))}"
                     f" reacts_to_keys={'✓' if browser.get('changed') else '✗'}"
                 )
+        elif TASKS[r.task]["kind"] == "cpp":
+            check = f"compiled={c.get('compiled')} self_test={c.get('self_test')}"
         else:
             check = f"words={c.get('report_words', 0)} links={c.get('report_links', 0)} arxiv={c.get('arxiv_refs', 0)}"
         lines.append(
@@ -387,7 +445,7 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     if args.sandbox and not os.environ.get("CODEAGENTS_BENCH_SANDBOXED"):
         profile = sandbox_profile(out_dir)
-        env = {**os.environ, "CODEAGENTS_BENCH_SANDBOXED": "1"}
+        env = {**os.environ, "CODEAGENTS_BENCH_SANDBOXED": "1", "CODEAGENTS_BASH_SANDBOX": "0"}
         argv = [a for a in sys.argv if a != "--sandbox"]
         return subprocess.call(["sandbox-exec", "-f", str(profile), sys.executable, *argv], env=env)
 

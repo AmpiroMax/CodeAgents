@@ -16,7 +16,6 @@ from collections.abc import Generator
 from typing import Any
 
 from codeagents.core.loop.state import RunState, TurnOutput
-from codeagents.core.runtime.providers.base import OUTPUT_LIMIT_MESSAGE
 from codeagents.core.stream_events import (
     AgentStreamEvent,
     StreamNoticeEvent,
@@ -89,9 +88,12 @@ def receive_tool_call(
     # Repair first, so the announced, persisted and executed
     # arguments are the same; unparsable ones are announced
     # after the re-ask below.
-    repaired = state.agent._repair_call_arguments(event)
-    if repaired:
-        yield StreamNoticeEvent(level="info", message=repaired)
+    # Looking up an unpublished MCP name to repair its arguments can start
+    # the server. Unauthorized calls go straight to the normal rejection.
+    if event.get("name") in state.allowed_tool_names:
+        repaired = state.agent._repair_call_arguments(event)
+        if repaired:
+            yield StreamNoticeEvent(level="info", message=repaired)
     if not event.get("_unparsable"):
         yield StreamToolCallEvent(
             name=str(event.get("name", "")),
@@ -142,8 +144,8 @@ def _reask_unparsable(
     # would just regenerate a too-long body).
     for call in turn.collected_tool_calls:
         if call.get("_unparsable"):
-            if turn.stream_error_msg != OUTPUT_LIMIT_MESSAGE:
-                yield from state.agent._reask_call_arguments(call, model=state.model)
+            if not turn.output_limit_reached:
+                yield from state.agent._reask_call_arguments(call, model=state.model, mode=state.mode)
             yield StreamToolCallEvent(
                 name=str(call.get("name", "")),
                 arguments=str(call.get("arguments", "")),

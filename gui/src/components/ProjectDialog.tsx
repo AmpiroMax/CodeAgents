@@ -14,7 +14,7 @@ export function ProjectDialog({
   pickFolder,
 }: {
   onClose: () => void;
-  onCreate: (root: string, name?: string) => Promise<void>;
+  onCreate: (root: string | null, name?: string) => Promise<void>;
   pickFolder: (() => Promise<string | null>) | null;
 }) {
   const [root, setRoot] = useState("");
@@ -23,6 +23,8 @@ export function ProjectDialog({
   const [browsing, setBrowsing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const trimmedRoot = root.trim();
+
+  const canSubmit = !!(name.trim() || trimmedRoot) && !busy && !browsing;
 
   const browse = async () => {
     if (!pickFolder) return;
@@ -40,11 +42,11 @@ export function ProjectDialog({
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!trimmedRoot || busy) return;
+    if (!canSubmit) return;
     setBusy(true);
     setError(null);
     try {
-      await onCreate(trimmedRoot, name.trim() || undefined);
+      await onCreate(trimmedRoot || null, name.trim() || undefined);
       onClose();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -55,18 +57,26 @@ export function ProjectDialog({
   return (
     <Modal onClose={onClose} title="New project" width={520}>
       <form className="modal-form" onSubmit={(e) => void submit(e)}>
-        <p className="modal-hint">
-          A project is a working directory. Every chat in it runs its own agent in that folder, so
-          several agents can work on different tasks side by side.
-        </p>
         <label className="field">
-          <span className="field-label">Folder</span>
+          <span className="field-label">Project name</span>
+          <input
+            autoFocus
+            autoComplete="off"
+            className="field-input"
+            onChange={(e) => setName(e.target.value)}
+            placeholder={basename(trimmedRoot) || "My project"}
+            spellCheck={false}
+            value={name}
+          />
+        </label>
+        <label className="field">
+          <span className="field-label">Custom folder (optional)</span>
           <div className="field-row">
             <input
               autoComplete="off"
               className="field-input mono"
               onChange={(e) => setRoot(e.target.value)}
-              placeholder="~/CodeAgents/my-project"
+              placeholder="Choose a different location…"
               spellCheck={false}
               value={root}
             />
@@ -82,26 +92,15 @@ export function ProjectDialog({
             ) : null}
           </div>
           <span className="field-help">
-            Absolute path or <code>~/…</code>. A missing folder is created if its parent exists.
+            Leave blank to create a folder named after your project in <code>~/Documents/CodeAgents/</code>.
           </span>
-        </label>
-        <label className="field">
-          <span className="field-label">Name (optional)</span>
-          <input
-            autoComplete="off"
-            className="field-input"
-            onChange={(e) => setName(e.target.value)}
-            placeholder={basename(trimmedRoot) || "defaults to the folder name"}
-            spellCheck={false}
-            value={name}
-          />
         </label>
         {error ? <div className="modal-error">{error}</div> : null}
         <div className="modal-actions">
           <Button onClick={onClose} type="button" variant="ghost">
             Cancel
           </Button>
-          <Button disabled={!trimmedRoot || busy} type="submit" variant="primary">
+          <Button disabled={!canSubmit} type="submit" variant="primary">
             {busy ? "Creating…" : "Create project"}
           </Button>
         </div>

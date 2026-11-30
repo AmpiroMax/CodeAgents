@@ -13,6 +13,7 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 from codeagents import __version__ as CODEAGENTS_VERSION
+from codeagents.core.modes import normalize_mode
 from codeagents.core.schemas import AssistantMessage, Chat, TextContent
 
 _GLOBAL_DIR = Path.home() / ".codeagents"
@@ -82,6 +83,13 @@ def _lock_for(key: str) -> threading.RLock:
         if lock is None:
             lock = _CHAT_LOCKS[key] = threading.RLock()
         return lock
+
+
+def _stored_meta(raw: dict[str, Any]) -> dict[str, Any]:
+    meta = raw.get("meta") or {}
+    if "mode" in meta:
+        return {**meta, "mode": normalize_mode(meta["mode"], fallback="agent")}
+    return meta
 
 
 class ChatSummary(BaseModel):
@@ -197,7 +205,9 @@ class ChatStore:
             text = path.read_text(encoding="utf-8")
         except FileNotFoundError as exc:
             raise ChatNotFoundError(chat_id) from exc
-        return Chat.model_validate(json.loads(text))
+        raw = json.loads(text)
+        raw["meta"] = _stored_meta(raw)
+        return Chat.model_validate(raw)
 
     def exists(self, chat_id: str) -> bool:
         return self._path(chat_id).is_file()
@@ -235,7 +245,7 @@ class ChatStore:
                 raw = json.loads(path.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError):
                 continue
-            meta = raw.get("meta", {})
+            meta = _stored_meta(raw)
             summaries.append(
                 ChatSummary(
                     id=raw["id"],

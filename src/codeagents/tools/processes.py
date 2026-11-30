@@ -132,9 +132,51 @@ class BackgroundProcess:
         if self.exit_code is None:
             code = self.popen.poll()
             if code is not None:
+                # A shell launcher can exit while its game or server keeps
+                # running in the session we own. Keep the same task visible.
+                if self._has_remaining_group():
+                    return None
+                self.group_gone = True
                 self.exit_code = code
                 self.ended_at = self.ended_at or time.time()
         return self.exit_code
+
+    def _has_remaining_group(self) -> bool:
+        if self.group_gone or not _group_alive(self.pid):
+            return False
+        # poll() has reaped our leader. A process now bearing that PID
+        # belongs to a later launch.
+        try:
+            os.getpgid(self.pid)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        return False
+
+    def member_pids(self) -> list[int]:
+        import psutil
+
+        if self.popen.poll() is None:
+            try:
+                parent = psutil.Process(self.pid)
+                return [parent.pid, *(child.pid for child in parent.children(recursive=True))]
+            except psutil.NoSuchProcess:
+                pass
+            except psutil.AccessDenied:
+                return []
+        if not self.running:
+            return []
+        # After reparenting, the original process group identifies the
+        # remaining children even though their parent is gone.
+        members = []
+        for pid in psutil.pids():
+            try:
+                if os.getpgid(pid) == self.pid:
+                    members.append(pid)
+            except (ProcessLookupError, PermissionError):
+                continue
+        return members if self.running else []
 
     @property
     def running(self) -> bool:
@@ -153,9 +195,9 @@ class BackgroundProcess:
         try:
             import psutil
 
-            root = psutil.Process(self.pid)
             ports: set[int] = set()
-            for proc in [root, *root.children(recursive=True)]:
+            for pid in self.member_pids():
+                proc = psutil.Process(pid)
                 conns = getattr(proc, "net_connections", None) or proc.connections
                 for conn in conns(kind="tcp"):
                     if conn.status == psutil.CONN_LISTEN and conn.laddr:
@@ -393,6 +435,8 @@ class ProcessManager:
             return
         pgid = proc.pid
         was_running = proc.running
+        if proc.group_gone:
+            return
         if not _group_alive(pgid):
             proc.group_gone = True
             return

@@ -23,18 +23,17 @@ USE_SKILL_SPEC = ToolSpec(
     kind="native",
     permission=Permission.READ_ONLY,
     description=(
-        "Load a skill (a how-to guide listed under ## Skills): returns its instructions and "
-        "the other files in its folder. Call it before starting a task that matches a "
-        "skill. Params: name (required), file (optional: read one of the skill's files).\n\n"
-        'Example: use_skill {"name": "browser-game"}'
+        "Load a skill by name, optionally reading a supporting file. "
+        "Pass query alone to search installed skill names and descriptions."
     ),
     params=(
-        ParamSpec(name="name", description="Skill name as listed under ## Skills."),
+        ParamSpec(name="name", description="Skill name to load.", required=False),
         ParamSpec(
             name="file",
             description="A file inside the skill folder to read instead.",
             required=False,
         ),
+        ParamSpec(name="query", description="Search term for skills.", required=False),
     ),
 )
 

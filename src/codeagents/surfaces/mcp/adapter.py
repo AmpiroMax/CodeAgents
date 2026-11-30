@@ -5,6 +5,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from codeagents.core.modes import normalize_mode
 from codeagents.core.permissions import Permission
 
 # Modes that see a server's tools when registry/mcp.toml gives no ``modes``.
@@ -48,7 +49,7 @@ def load_mcp_specs(path: Path) -> list[MCPServerSpec]:
         cwd_s = str(cwd) if cwd else None
         modes_raw = value.get("modes")
         modes = (
-            tuple(str(m).strip().lower() for m in modes_raw if str(m).strip())
+            tuple(dict.fromkeys(normalize_mode(m) for m in modes_raw if str(m).strip()))
             if isinstance(modes_raw, list)
             else DEFAULT_MCP_MODES
         )

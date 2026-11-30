@@ -108,6 +108,21 @@ def test_failing_background_command_reports_exit_and_output(tmp_path: Path) -> N
     assert "exited at once" in out["error"]
 
 
+def test_owned_child_stays_visible_after_launcher_exits(tmp_path: Path) -> None:
+    ws = _workspace(tmp_path)
+    started = _bash(ws, 'sleep 30 & echo "$!" > child.pid')
+    child = int((tmp_path / "child.pid").read_text())
+    proc = PROCESS_MANAGER.get(started["id"])
+    assert proc is not None and proc.popen.poll() == 0
+    assert started["status"] == "running"
+    assert child in proc.member_pids()
+    assert proc.snapshot()["ended"] is None
+    assert process_tool(ws, {"action": "list"})["running"] == 1
+    assert process_tool(ws, {"action": "kill", "id": proc.id})["status"] == "killed"
+    assert _wait(lambda: not _alive(child))
+    assert not proc.member_pids()
+
+
 def test_kill_reaches_the_whole_process_group(tmp_path: Path) -> None:
     import psutil
 
@@ -201,6 +216,68 @@ def test_bash_background_through_agent(tmp_path: Path) -> None:
     assert PROCESS_MANAGER.get(out["id"]).status == "killed"
 
 
+@pytest.mark.parametrize(("background", "command", "refused"), [
+    (True, 'cd build && ./game 2>&1 & echo "PID=$!"', True),
+    (True, "./game&", True),
+    (True, 'cd build && ./game >game.log 2>&1 & echo "PID=$!"; # started', True),
+    (True, "./game & # launched", True),
+    (True, "echo start\n./game &\necho done", False),
+    (True, "cmd1 & cmd2 & wait", False),
+    (True, 'worker & echo "PID=$!"; wait "$!"', False),
+    (True, "if [[ -x ./game ]]; then ./game & fi; wait", False),
+    (True, "if ready; then worker & fi; exec supervisor", False),
+    (True, "{ ./game & echo $!; } >log", True),
+    (True, "{ cmd1 & cmd2 & wait; } >log", False),
+    (True, "{ worker & echo $!; } >pidfile; run_server", False),
+    (True, "for job in a b; do worker \"$job\" & done; wait", False),
+    (True, "worker & echo 'PID=$!'", False),
+    (True, "build | tee log &", True),
+    (True, "cat <<'END'\ngame &\nEND\n./game &", True),
+    (True, './game 2>&1 && echo "&" && echo \\&', False),
+    (True, "./game &>log && echo ok |& cat # &", False),
+    (True, "(( bits & 3 )); ./game", False),
+    (True, "bash -c 'worker & wait $!'", False),
+    (True, "bash -c './game & echo $!'", True),
+    (True, '(./game & echo "PID=$!")', True),
+    (True, 'sh -c "echo $variable &"', False),
+    (True, '(worker & wait); echo "$(worker & wait)"', False),
+    (True, "cat <<'END'\n./game & echo $!\nEND", False),
+    (False, 'nohup ./game > /tmp/my.log 2>&1 & echo "PID=$!"', True),
+    (False, 'nohup ./game >/tmp/my.log 2>&1 &', True),
+    (False, './game & echo "$!"', True),
+    (False, 'cmd & wait $!', False),
+    (False, 'cmd & echo "PID=$!"; wait $!', False),
+    (False, 'cmd & echo \'PID=$!\'', False),
+    (False, "cmd & echo PID=\"$!\";", True),
+    (False, "cmd | tee log &", False),
+    (False, 'prepare && ./game & echo "PID=$!"', False),
+    (False, 'cmd "$(prepare)" & echo "PID=$!"', False),
+    (False, 'cmd & echo "PID=$!" >pidfile', False),
+    (False, "bash -c 'worker & wait $!'", False),
+])
+def test_bash_detached_launch(tmp_path, monkeypatch, background, command, refused):
+    from unittest.mock import Mock
+
+    from codeagents.tools import shell
+
+    ws = _workspace(tmp_path)
+    spawn = Mock(return_value={"id": "p1"})
+    run = Mock(return_value={"exit_code": 0})
+    monkeypatch.setattr(processes, "start_background", spawn)
+    monkeypatch.setattr(shell, "_run", run)
+    result = shell.dangerous_shell(ws, {"command": command, "background": background, "sandbox": False})
+    if refused:
+        assert 'bash(command="./game", background=true)' in result["error"]
+        assert 'screenshot(process_id="p1")' in result["error"]
+        spawn.assert_not_called()
+        run.assert_not_called()
+    elif background:
+        spawn.assert_called_once_with(ws, ["/bin/bash", "-c", command], command=command, cwd=ws.cwd)
+    else:
+        run.assert_called_once()
+        assert run.call_args.args[0][-1].startswith(command + "\n")
+
+
 def test_deleting_a_chat_kills_its_processes(tmp_path: Path) -> None:
     from codeagents.core.runtime.service import LocalModelService
     from codeagents.observability.request_log import ServiceRequestLogger
@@ -258,7 +335,7 @@ def test_process_spec_examples_match_params() -> None:
 def test_process_and_bash_background_are_exposed_in_agent_mode(tmp_path: Path) -> None:
     from codeagents.core.modes import whitelist_for
 
-    assert {"process", "browser_check", "bash"} <= whitelist_for("agent")
+    assert whitelist_for("agent") is None
     assert "process" not in whitelist_for("ask")
     agent = AgentCore.from_workspace(tmp_path)
     bash = agent.tools.get("bash")

@@ -19,12 +19,13 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from codeagents.core.config import PROJECT_ROOT
+from codeagents.core.modes import PUBLIC_MODES, normalize_mode
 
 BENCH_DIR = PROJECT_ROOT / "bench"
 TASKS_DIR = BENCH_DIR / "tasks"
 FIXTURES_DIR = BENCH_DIR / "fixtures"
 
-MODES = ("agent", "ask", "plan", "research")
+MODES = PUBLIC_MODES
 GRADER_KINDS = ("game", "citations", "probe", "loop", "pytest")
 _FIXTURE_IGNORE = shutil.ignore_patterns("__pycache__", ".pytest_cache", "*.pyc", ".DS_Store")
 
@@ -96,15 +97,16 @@ def load_task_file(path: Path, *, fixtures_dir: Path = FIXTURES_DIR) -> list[Tas
         modes = [raw.get("mode", "agent")]
     if not isinstance(modes, list) or not modes:
         raise TaskError(f"{path.name}: modes must be a non-empty list")
-    for mode in modes:
-        if mode not in MODES:
-            raise TaskError(f"{path.name}: unknown mode {mode!r} (expected {', '.join(MODES)})")
+    try:
+        canonical = [normalize_mode(mode) for mode in modes]
+    except ValueError as exc:
+        raise TaskError(f"{path.name}: unknown mode ({exc})") from exc
     expand = "modes" in raw
     return [
         TaskSpec(
             id=f"{family}.{mode}" if expand else family,
             prompt=prompt,
-            mode=str(mode),
+            mode=public_mode,
             title=str(raw.get("title", "")),
             order=int(raw.get("order", 100)),
             max_minutes=float(raw.get("max_minutes", 30)),
@@ -116,7 +118,7 @@ def load_task_file(path: Path, *, fixtures_dir: Path = FIXTURES_DIR) -> list[Tas
             source=path,
             retry=bool(raw.get("retry", False)),
         )
-        for mode in modes
+        for mode, public_mode in zip(modes, canonical, strict=True)
     ]
 
 

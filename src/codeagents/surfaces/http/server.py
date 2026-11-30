@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+from codeagents.core.workspace import Workspace
+from codeagents.core.modes import normalize_mode
 from codeagents.core.orchestrator import AgentCore
 from codeagents.core.audio import (
     ModelCannotListenError,
@@ -38,6 +40,7 @@ from codeagents.stores.projects import ProjectNotFoundError, ProjectStore
 from codeagents.surfaces.http.persistence import (
     BOUNDARY_TYPES,
     FLUSH_INTERVAL,
+    IN_FLIGHT_RUN_KEY,
     append_compact,
     index_new_messages_async,
     persist_client_chat,
@@ -47,9 +50,11 @@ from codeagents.surfaces.http.background_api import BackgroundApiMixin
 from codeagents.surfaces.http.edits_api import EditsApiMixin
 from codeagents.surfaces.http.messages_api import MessagesApiMixin
 from codeagents.surfaces.http.models_api import ModelsApiMixin
+from codeagents.core.runtime.activation_capture import ActivationCapture, read_activation_capture
+from codeagents.core.runtime.reasoning import CHAT_REASONING_KEY
 from codeagents.surfaces.http.news_routes import NewsRoutesMixin
 from codeagents.surfaces.http.preview import PREVIEW_PREFIX, PreviewApiMixin
-from codeagents.surfaces.http.runs import VALID_MODES, RunManager, default_agent_pool
+from codeagents.surfaces.http.runs import VALID_MODES, AgentPool, RunManager, StaleRunError
 from codeagents.stores.plan import (
     PlanLimitError,
     PlanNotFoundError,
@@ -59,6 +64,8 @@ from codeagents.core.config import SttConfig, load_app_config
 from codeagents.core.stt import SttError, describe as describe_stt, transcribe_file as stt_transcribe_file
 from codeagents.rag.workspace_index import build_index, index_summary, search_index
 from codeagents.observability.inference_log import InferenceLogger
+from codeagents.core.runtime.llama_server import ModelPortConflict
+from codeagents.core.runtime.model_usage import RuntimeModelBusy
 from codeagents.core.runtime.service import LocalModelService, RegisteredModel
 from codeagents.observability.request_log import ServiceRequestLogger, ServiceRequestLogEntry
 from codeagents.observability.resource_metrics import collect_resource_snapshot
@@ -73,28 +80,25 @@ from codeagents.tools.processes import (
 )
 
 
-def _agent_for(workspace: Path, chat_id: str) -> AgentCore:
-    """One long-lived AgentCore per (workspace, chat).
-
-    The agent's cwd, LSP servers and tool state survive between messages of
-    the same chat instead of being rebuilt (and leaked) on every request.
-    Shares the pool with server-owned runs (see :mod:`.runs`).
-    """
-    return default_agent_pool().get(workspace, chat_id)
+def make_chat_agent(workspace: Path, service: LocalModelService) -> AgentCore:
+    return AgentCore(
+        workspace=Workspace.from_path(workspace),
+        config=service.app_config,
+        prepare_model=service.prepare_chat_model,
+    )
 
 
 def chat_summary_payload(
     *, chat_id: str, title: str, updated_at: str, meta: dict[str, Any], status: str
 ) -> dict[str, Any]:
     """``ChatSummary`` as defined in ``docs/api-sessions-v2.md``."""
-    mode = meta.get("mode")
     return {
         "id": chat_id,
         "project_id": meta.get("project_id") or None,
         "title": title,
         "updated_at": updated_at,
         "status": status,
-        "mode": mode if mode in VALID_MODES else "agent",
+        "mode": normalize_mode(meta.get("mode", "agent")),
         "last_model": meta.get("last_model") or None,
         "inbox_unread": unread_inbox_count(meta),
     }
@@ -423,8 +427,16 @@ class AgentRequestHandler(
         self._log_request("GET", {}, 200, self._req_started)
 
     def _get_models(self) -> None:
+        from codeagents.core.runtime.providers import build_provider
+
         config = load_app_config()
         default_provider = config.runtime.default_provider
+        # Activation providers list only local files. Listing chat choices must
+        # never load weights or probe the network providers.
+        profiling_models = {
+            p.id: set(build_provider(p).list_models())
+            for p in config.providers.values() if p.kind == "llama_activations"
+        }
         self._send_json(
             {
                 "models": [
@@ -439,6 +451,8 @@ class AgentRequestHandler(
                         "fallback": list(model.fallback),
                     }
                     for model in config.models.values()
+                    if ((provider_id := model.provider or default_provider) not in profiling_models
+                        or model.name in profiling_models[provider_id])
                 ]
             }
         )
@@ -453,19 +467,29 @@ class AgentRequestHandler(
 
         query = parse_qs(urlparse(self.path).query)
         health = (query.get("health") or ["0"])[0].lower() in {"1", "true", "yes"}
-        self._send_json({"providers": describe_providers(load_app_config(), health=health)})
+        providers = describe_providers(load_app_config(), health=health)
+        active = self.model_service.llama_server.active_models()
+        for provider in providers:
+            provider["active_model"] = active.get((provider["id"], provider["base_url"]))
+        self._send_json({"providers": providers})
         self._log_request("GET", {}, 200, self._req_started)
 
     def _get_tools(self) -> None:
         # Returns BOTH:
         #   ``tools``: flat list of every registered tool (legacy
         #             diagnostic shape, includes disabled ones).
-        #   ``modes``: per-mode view (agent / plan / ask / research) of the
+        #   ``modes``: per-mode view (ask / agent / plan) of the
         #             exact tool surface the model sees, with parameter
         #             schemas. Consumed by the GUI command palette to
         #             render "Available tools" → mode → tool → details.
         from codeagents.core.orchestrator import _allowed_permissions_for_mode
 
+        # The desktop requests this during boot. Show the same published
+        # catalog to every section; explicit refresh waits for rediscovery.
+        refresh = (parse_qs(urlsplit(self.path).query).get("refresh") or [""])[0] == "1"
+        remote = self.agent.tools.remote_tools(discover=refresh, refresh=refresh)
+        inventory = {t.name: t for t in self.agent.tools.native_tools(include_disabled=True)}
+        inventory.update((name, tool.spec) for name, tool in remote.items())
         payload: dict[str, Any] = {
             "tools": [
                 {
@@ -475,18 +499,18 @@ class AgentRequestHandler(
                     "enabled": tool.enabled,
                     "description": tool.description,
                 }
-                for tool in self.agent.tools.list(include_disabled=True)
+                for tool in sorted(inventory.values(), key=lambda t: t.name)
             ],
             "modes": {},
         }
-        for mode_name in ("agent", "plan", "ask", "research"):
+        for mode_name in VALID_MODES:
             allowed = _allowed_permissions_for_mode(mode_name)
             specs = self.agent._agent_tools_as_specs(
-                allowed_permissions=allowed, mode=mode_name
+                allowed_permissions=allowed, mode=mode_name, mcp_snapshot=remote
             )
             tools_payload: list[dict[str, Any]] = []
             for spec in specs:
-                ts = self.agent.tools.get(spec.name)
+                ts = inventory[spec.name]
                 tools_payload.append(
                     {
                         "name": spec.name,
@@ -744,12 +768,21 @@ class AgentRequestHandler(
     def _post_projects(self) -> None:
         payload = self._payload
         root = payload.get("root")
-        if not isinstance(root, str) or not root.strip():
-            raise ValueError("Missing required string field: root")
+        standalone = payload.get("new_workspace") is True
+        if standalone and root is not None:
+            raise ValueError("Specify either root or new_workspace")
         name = payload.get("name")
         if name is not None and not isinstance(name, str):
             raise ValueError("name must be a string")
-        project = self._projects().create(root, name=name)
+        store = self._projects()
+        if standalone:
+            project = store.create_workspace(name)
+        elif root is None and name and name.strip():
+            project = store.create_workspace(name, named=True)
+        elif isinstance(root, str) and root.strip():
+            project = store.create(root, name=name)
+        else:
+            raise ValueError("Supply a project name or folder path")
         self._respond(project.to_dict())
 
     def _patch_project(self, project_id: str) -> None:
@@ -791,8 +824,8 @@ class AgentRequestHandler(
         title, mode, model = payload.get("title"), payload.get("mode"), payload.get("model")
         if title is not None and not isinstance(title, str):
             raise ValueError("title must be a string")
-        if mode is not None and mode not in VALID_MODES:
-            raise ValueError(f"mode must be one of {', '.join(VALID_MODES)}")
+        if mode is not None:
+            mode = normalize_mode(mode)
         if model is not None and not isinstance(model, str):
             raise ValueError("model must be a string")
         meta: dict[str, Any] = {
@@ -802,6 +835,9 @@ class AgentRequestHandler(
         }
         if model:
             meta["last_model"] = model
+        if payload.get(CHAT_REASONING_KEY) is not None:
+            key, effort = self._reasoning_preference(payload)
+            meta[CHAT_REASONING_KEY] = {key: effort}
         chat = self.chat_store.create(title=(title or "").strip() or "New chat", meta=meta)
         self._publish_chat_updated(chat)
         self._respond(
@@ -813,6 +849,15 @@ class AgentRequestHandler(
                 status="idle",
             )
         )
+
+    def _patch_run_permissions(self, chat_id: str, run_id: str) -> None:
+        level = self._payload.get("permission_level")
+        try:
+            self._runs().set_run_permissions(chat_id, run_id, level)
+        except StaleRunError:
+            self._respond_error(HTTPStatus.CONFLICT, "stale_run")
+            return
+        self._respond({"permission_level": level})
 
     def _post_chat_messages(self, chat_id: str) -> None:
         payload = self._payload
@@ -835,7 +880,13 @@ class AgentRequestHandler(
                 mode=mode,
                 model=model or None,
                 attachments=attachments or None,
+                when_busy=payload.get("when_busy", "reject"),
+                expected_run_id=payload.get("expected_run_id"),
+                permission_level=payload.get("permission_level", "default"),
             )
+        except StaleRunError:
+            self._respond_error(HTTPStatus.CONFLICT, "stale_run")
+            return
         except ChatBusyError:
             self._respond_error(HTTPStatus.CONFLICT, "busy")
             return
@@ -888,6 +939,39 @@ class AgentRequestHandler(
         self.end_headers()
         self.wfile.write(body)
         self._log_request("GET", {}, int(status), self._req_started)
+
+    def _get_chat_workspace_image(self, chat_id: str) -> None:
+        from codeagents.tools.vision import render_workspace_image
+
+        root = self._runs().workspace_for_chat(chat_id)
+        paths = parse_qs(urlsplit(self.path).query, keep_blank_values=True).get("path", [])
+        if len(paths) != 1 or not paths[0].strip():
+            self._respond_error(HTTPStatus.BAD_REQUEST, "workspace_image_path_required")
+            return
+        # The reader's descriptor-relative open protects against symlink swaps.
+        if os.open not in os.supports_dir_fd:
+            self._respond_error(HTTPStatus.SERVICE_UNAVAILABLE, "workspace_image_unavailable")
+            return
+        try:
+            workspace = Workspace.from_path(root)
+            if workspace.root != root:
+                raise ValueError("Workspace root changed")
+            _, _, mime, data = render_workspace_image(workspace, paths[0])
+        except (OSError, ValueError, RuntimeError) as exc:
+            if isinstance(exc.__cause__, FileNotFoundError):
+                self._respond_error(HTTPStatus.NOT_FOUND, "workspace_image_not_found")
+            else:
+                self._respond_error(HTTPStatus.BAD_REQUEST, "workspace_image_unreadable")
+            return
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "private, no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
+        self._log_request("GET", {}, 200, self._req_started)
 
     def _post_audio_transcribe(self) -> None:
         payload = self._payload
@@ -1007,7 +1091,10 @@ class AgentRequestHandler(
 
     def _post_chat_cancel(self, chat_id: str) -> None:
         validate_chat_id(chat_id)
-        self._respond({"cancelled": self._runs().cancel(chat_id)})
+        run_id = self._payload.get("run_id")
+        if "run_id" in self._payload and (not isinstance(run_id, str) or not run_id):
+            raise ValueError("run_id must be a non-empty string")
+        self._respond({"cancelled": self._runs().cancel(chat_id, run_id)})
 
     def _publish_chat_updated(self, chat: Chat) -> None:
         meta = chat.meta or {}
@@ -1089,6 +1176,15 @@ class AgentRequestHandler(
 
     def _get_plan_one(self) -> None:
         tail = self.path.removeprefix("/plans/").strip("/")
+        if tail.endswith("/history"):
+            plan_id = tail.removesuffix("/history")
+            try:
+                versions = self.plan_store.history(plan_id)
+            except PlanNotFoundError:
+                self._respond_error(HTTPStatus.NOT_FOUND, "plan_not_found")
+                return
+            self._respond({"versions": versions})
+            return
         if tail.endswith("/markdown"):
             plan_id = tail[: -len("/markdown")].strip("/")
             try:
@@ -1141,9 +1237,11 @@ class AgentRequestHandler(
                     workspace = payload.get("workspace")
                     agent = self.agent
                     if workspace:
-                        agent = AgentCore.from_workspace(Path(str(workspace)))
-                    answer = agent.complete_chat(chat, task=str(task))
-                    self.chat_store.save_assistant_reply(chat, answer)
+                        agent = make_chat_agent(Path(str(workspace)), self.model_service)
+                    with self._runs().lock_chat_run(chat.id):
+                        answer = agent.complete_chat(chat, task=str(task))
+                        chat.meta.pop(IN_FLIGHT_RUN_KEY, None)
+                        self.chat_store.save_assistant_reply(chat, answer)
                     self._send_json({"answer": answer, "chat_id": chat.id})
                     self._log_request("POST", payload, 200, started)
                     return
@@ -1152,7 +1250,7 @@ class AgentRequestHandler(
                 workspace = payload.get("workspace")
                 agent = self.agent
                 if workspace:
-                    agent = AgentCore.from_workspace(Path(str(workspace)))
+                    agent = make_chat_agent(Path(str(workspace)), self.model_service)
                 answer = agent.chat(prompt, task=str(task))
                 self._send_json({"answer": answer})
                 self._log_request("POST", payload, 200, started)
@@ -1213,7 +1311,9 @@ class AgentRequestHandler(
                 return
             if self.path == "/chats/save":
                 chat = Chat.model_validate(payload["chat"])
-                self.chat_store.save(chat)
+                with self._runs().lock_chat_run(chat.id):
+                    chat.meta.pop(IN_FLIGHT_RUN_KEY, None)
+                    self.chat_store.save(chat)
                 self._send_json({"chat": chat.model_dump(mode="json", exclude_none=True)})
                 self._log_request("POST", payload, 200, started)
                 return
@@ -1224,11 +1324,17 @@ class AgentRequestHandler(
                 prompt = _require_str(payload, "prompt")
                 model_name = payload.get("model")
                 # A voice message is titled by what was said, not "Voice message".
-                prompt = _title_source(self.chat_store, chat_id) or prompt
-                title = self._generate_chat_title(
-                    prompt,
-                    model_name if isinstance(model_name, str) else None,
-                )
+                chat = self.chat_store.load(chat_id)
+                prompt = _title_source(chat) or prompt
+                last_run = chat.meta.get("last_run")
+                if isinstance(last_run, dict) and last_run.get("status") in {"cancelled", "error"}:
+                    # Naming an interrupted chat must not start another inference request.
+                    title = _normalize_title(prompt[:500]) or "New chat"
+                else:
+                    title = self._generate_chat_title(
+                        prompt,
+                        model_name if isinstance(model_name, str) else None,
+                    )
                 patched = self.chat_store.update_meta(chat_id, title=title)
                 self._publish_chat_updated(patched)
                 self._send_json({
@@ -1249,9 +1355,18 @@ class AgentRequestHandler(
                 self._send_json(response.model_dump(mode="json", exclude_none=True))
                 self._log_request("POST", payload, 200, started)
                 return
+            if self.path == "/inference/stop":
+                key = _require_str(payload, "model")
+                self._respond(self.model_service.stop(key))
+                return
             if self.path == "/inference/start":
                 key = _require_str(payload, "model")
-                self._send_json(self.model_service.start(key))
+                try:
+                    result = self.model_service.start(key)
+                except ModelPortConflict as exc:
+                    self._respond_error(HTTPStatus.CONFLICT, str(exc))
+                    return
+                self._send_json(result)
                 self._log_request("POST", payload, 200, started)
                 return
             if self.path == "/inference/download":
@@ -1271,9 +1386,9 @@ class AgentRequestHandler(
                 if "chat" not in payload:
                     raise ValueError("Missing 'chat' field")
                 chat = Chat.model_validate(payload["chat"])
-                if "mode" in payload and isinstance(payload["mode"], str):
+                if "mode" in payload:
                     chat = chat.model_copy(
-                        update={"meta": {**chat.meta, "mode": payload["mode"]}}
+                        update={"meta": {**chat.meta, "mode": normalize_mode(payload["mode"])}}
                     )
                 task = payload.get("task", "general")
                 # Workspace precedence: explicit request → the chat's own
@@ -1289,8 +1404,9 @@ class AgentRequestHandler(
                 if chat.id and self._runs().is_active(chat.id):
                     self._respond_error(HTTPStatus.CONFLICT, "busy")
                     return
-                agent = _agent_for(Path(str(workspace)), chat.id)
-                self._stream_ndjson(agent, chat, str(task))
+                with self._runs().lock_chat_run(chat.id):
+                    agent = self._runs().agent_pool.get(Path(str(workspace)), chat.id)
+                    self._stream_ndjson(agent, chat, str(task))
                 self._log_request("POST", payload, 200, started)
                 return
             if self.path == "/chat/upload":
@@ -1322,7 +1438,7 @@ class AgentRequestHandler(
                 from codeagents.core.routing import decision_status, submit_confirmation
 
                 decision_id = _require_str(payload, "decision_id")
-                approved = bool(payload.get("approved", False))
+                approved = payload.get("approved") is True
                 remember = bool(payload.get("remember", False))
                 pattern = payload.get("remember_pattern")
                 delivered = submit_confirmation(
@@ -1365,6 +1481,20 @@ class AgentRequestHandler(
                 arguments = payload.get("arguments", {})
                 if not isinstance(arguments, dict):
                     raise ValueError("arguments must be an object")
+                if "mode" in payload:
+                    from codeagents.core.modes import allowed_permissions_for
+
+                    mode = normalize_mode(payload["mode"])
+                    allowed = allowed_permissions_for(mode)
+                    remote = self.agent.tools.remote_tools(
+                        mode=mode, permissions=allowed, name=name,
+                    ) if name.startswith("mcp__") else {}
+                    specs = self.agent._agent_tools_as_specs(
+                        mode=mode, allowed_permissions=allowed, mcp_snapshot=remote,
+                    )
+                    if not any(spec.name == name for spec in specs):
+                        self._respond_error(HTTPStatus.FORBIDDEN, f"{name} is unavailable in {mode}")
+                        return
                 result = self.agent.call_tool(name, arguments)
                 self._send_json(
                     {
@@ -1440,6 +1570,10 @@ class AgentRequestHandler(
             self._log_request("POST", payload, 404, started, error="not_found")
         except (ChatNotFoundError, ProjectNotFoundError) as exc:
             self._respond_error(HTTPStatus.NOT_FOUND, str(exc))
+        except ChatBusyError:
+            self._respond_error(HTTPStatus.CONFLICT, "busy")
+        except RuntimeModelBusy as exc:
+            self._respond_coded(HTTPStatus.CONFLICT, "model_busy", str(exc))
         except RuntimeErrorWithHint as exc:
             self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_GATEWAY)
             self._log_request("POST", payload, 502, started, error=str(exc))
@@ -1519,7 +1653,7 @@ class AgentRequestHandler(
                 if not chat_id:
                     raise ValueError("Missing chat id in path")
                 # Stop a run first; its final flush skips deleted chats.
-                self._runs().cancel(validate_chat_id(chat_id))
+                self._runs().cancel(validate_chat_id(chat_id), discard_queue=True)
                 kill_chat_processes(chat_id)
                 workspaces = self._chat_workspaces(chat_id)  # needs the chat's meta
                 removed = self.chat_store.delete(chat_id)
@@ -1634,6 +1768,15 @@ class AgentRequestHandler(
                 index_new_messages_async(saved, new_messages)
                 self._publish_chat_updated(saved)
 
+        def current_capture() -> ActivationCapture:
+            if chat.id:
+                try:
+                    return ActivationCapture.from_meta(self.chat_store.load(chat.id).meta)
+                except ChatNotFoundError:
+                    pass
+            return ActivationCapture.from_meta(chat.meta)
+
+        capture = read_activation_capture.set(current_capture)
         stream = agent.complete_chat_stream(chat, task=task)
         try:
             for event in stream:
@@ -1672,6 +1815,7 @@ class AgentRequestHandler(
                 stream.close()
             except Exception:
                 pass
+            read_activation_capture.reset(capture)
         _try_persist(final=True)
 
     def _stream_metrics_ndjson(self, started: float) -> None:
@@ -1757,10 +1901,12 @@ AgentRequestHandler._GET_ROUTES = (  # type: ignore[attr-defined]
     _Route("GET", "_get_health", path="/health"),
     _Route("GET", "_get_version", path="/version"),
     _Route("GET", "_get_models", path="/models"),
+    _Route("GET", "_get_models_reasoning", path="/models/reasoning"),
     _Route("GET", "_get_providers", path="/providers"),
     _Route("GET", "_get_tools", path="/tools"),
     _Route("GET", "_get_modes", path="/modes"),
     _Route("GET", "_get_inference_models", path="/inference/models"),
+    _Route("GET", "_get_runtime_models", path="/runtime/models"),
     _Route("GET", "_get_inference_logs", path="/inference/logs"),
     _Route("GET", "_get_service_logs", path="/service/logs"),
     _Route("GET", "_get_metrics_resources", path="/metrics/resources"),
@@ -1773,11 +1919,13 @@ AgentRequestHandler._GET_ROUTES = (  # type: ignore[attr-defined]
         "GET", "_get_chat_attachment", pattern="/chats/{chat_id}/attachments/{attachment_id}"
     ),
     _Route("GET", "_get_chat_one", pattern="/chats/{chat_id}"),
+    _Route("GET", "_get_chat_activation_capture", pattern="/chats/{chat_id}/activation-capture"),
     _Route("GET", "_get_audio_models", path="/audio/models"),
     _Route("GET", "_get_plans_list", path="/plans"),
     _Route("GET", "_get_plan_one", prefix="/plans/"),
     _Route("GET", "_get_models_local", path="/models/local"),
     _Route("GET", "_get_chat_edits", pattern="/chats/{chat_id}/edits"),
+    _Route("GET", "_get_chat_workspace_image", pattern="/chats/{chat_id}/workspace-image"),
     _Route("GET", "_get_chat_preview", pattern="/chats/{chat_id}/preview"),
     _Route("GET", "_get_preview_file", prefix=PREVIEW_PREFIX),
 )
@@ -1793,12 +1941,17 @@ AgentRequestHandler._POST_ROUTES = (  # type: ignore[attr-defined]
     _Route("POST", "_post_models_pull", path="/models/pull"),
     _Route("POST", "_post_models_delete", path="/models/delete"),
     _Route("POST", "_post_models_unload", path="/models/unload"),
+    _Route("POST", "_post_runtime_context", path="/runtime/context"),
+    _Route("POST", "_post_runtime_unload", path="/runtime/unload"),
     _Route("POST", "_post_chat_edit_accept", pattern="/chats/{chat_id}/edits/{edit_id}/accept"),
     _Route("POST", "_post_chat_edit_reject", pattern="/chats/{chat_id}/edits/{edit_id}/reject"),
 )
 
 AgentRequestHandler._PATCH_ROUTES = (  # type: ignore[attr-defined]
+    _Route("PATCH", "_patch_run_permissions", pattern="/chats/{chat_id}/runs/{run_id}/permissions"),
     _Route("PATCH", "_patch_project", pattern="/projects/{project_id}"),
+    _Route("PATCH", "_patch_chat_reasoning", pattern="/chats/{chat_id}/reasoning"),
+    _Route("PATCH", "_patch_chat_activation_capture", pattern="/chats/{chat_id}/activation-capture"),
     _Route("PATCH", "_patch_chat_message", pattern="/chats/{chat_id}/messages/{index}"),
 )
 
@@ -1871,13 +2024,14 @@ def serve(
     workspace: Path,
     gui_dir: Path | None = None,
 ) -> None:
-    agent = AgentCore.from_workspace(workspace)
+    service = LocalModelService()
+    agent = make_chat_agent(workspace, service)
 
     class Handler(AgentRequestHandler):
         pass
 
     Handler.agent = agent
-    Handler.model_service = LocalModelService()
+    Handler.model_service = service
     # Single global library — shared between TUI / GUI / SDK regardless of
     # the agent's workspace. Override via ``CODEAGENTS_CHATS_DIR`` env var.
     Handler.chat_store = ChatStore.global_default()
@@ -1893,6 +2047,7 @@ def serve(
         chat_store=Handler.chat_store,
         default_workspace=agent.workspace.root,
         projects=Handler.project_store,
+        agent_pool=AgentPool(factory=lambda path: make_chat_agent(path, service)),
     )
     set_session_host(Handler.run_manager)
     leftover_roots = [agent.workspace.root]
@@ -1937,6 +2092,8 @@ def serve(
         )
     except Exception as exc:
         print(f"Warning: metrics sampler did not start: {exc}")
+    server = ReusableThreadingHTTPServer((host, port), Handler)
+    index_worker = None
     try:
         from codeagents.rag.background_worker import WorkspaceIndexWorker
 
@@ -1945,7 +2102,6 @@ def serve(
         Handler.index_worker = index_worker  # type: ignore[attr-defined]
     except Exception as exc:
         print(f"Warning: background indexer did not start: {exc}")
-    server = ReusableThreadingHTTPServer((host, port), Handler)
     print(f"CodeAgents API listening on http://{host}:{port}")
     if host.strip().lower() in _WILDCARD_HOSTS:
         print(
@@ -1970,6 +2126,7 @@ def serve(
 
     def stop(signum: int, _frame: Any) -> None:
         print(f"\nReceived signal {signum}; shutting down CodeAgents API...")
+        Handler.run_manager.begin_shutdown()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
     previous_sigint = signal.signal(signal.SIGINT, stop)
@@ -1977,6 +2134,13 @@ def serve(
     try:
         server.serve_forever()
     finally:
+        from codeagents.surfaces.mcp.bridge import close_mcp_host
+
+        if index_worker is not None:
+            index_worker.stop()
+        Handler.model_service.close()
+        # Release MCP waiters and stdio children before waiting on active runs.
+        close_mcp_host()
         # Cancel in-flight runs so their final flush lands on disk.
         Handler.run_manager.shutdown(timeout=3.0)
         kill_all_processes()
@@ -2024,16 +2188,12 @@ def _require_str(payload: dict[str, Any], key: str) -> str:
     return value
 
 
-def _title_source(store: ChatStore, chat_id: str) -> str:
+def _title_source(chat: Chat) -> str:
     """Typed text plus transcripts of the chat's first user message when it
     carries a transcribed recording; "" otherwise (the client's prompt is
     used then)."""
     from codeagents.core.schemas import AudioContent, TextContent, UserMessage
 
-    try:
-        chat = store.load(chat_id)
-    except Exception:
-        return ""
     first = next((m for m in chat.messages if isinstance(m, UserMessage)), None)
     if first is None:
         return ""

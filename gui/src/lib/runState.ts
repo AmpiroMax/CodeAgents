@@ -15,7 +15,20 @@
  *   anything else: the agent blocks while waiting for the decision, so any
  *   further progress means some window approved or rejected it.
  */
+import { readActivationSample, SAMPLE_LIMIT, type ActivationSample } from "./activationSample";
+import { trackSampleHistory, type SampleHistory } from "./sampleHistory";
 import type { WireMessage } from "./api";
+import {
+  INFERENCE_NOTICE_LENGTH,
+  INFERENCE_NOTICE_LIMIT,
+  INFERENCE_USAGE_LIMIT,
+  appendInferenceRow,
+  type InferenceNoticeRow,
+  type UsageHistoryRow,
+} from "./inferenceHistory";
+import { inferenceProgress, isInferenceNotice, type InferenceProgress } from "./inferenceProgress";
+import { normalizePermissionLevel, type PermissionLevel } from "./agentPermissions";
+import { normalizeMode } from "./sessionModes";
 import type { RunEvent } from "./sessionsApi";
 import {
   appendStreamRow,
@@ -55,8 +68,16 @@ export type ChatRunState = {
   audio: AudioRef[];
   mode: string | null;
   model: string | null;
+  permissionLevel?: PermissionLevel;
   items: TimelineItem[];
   usage: ContextUsageRow | null;
+  progress?: InferenceProgress | null;
+  inferenceModel?: string | null;
+  activationSamples?: ActivationSample[];
+  sampleHistory?: SampleHistory;
+  usageHistory?: UsageHistoryRow[];
+  inferenceNoticeRows?: InferenceNoticeRow[];
+  inferenceNotices?: string[];
   /** True once the persisted history was reloaded after ``run_end``. */
   settled: boolean;
 };
@@ -105,6 +126,11 @@ function freshRun(state: ChatRunState, runId: string | null): ChatRunState {
     model: null,
     items: [],
     usage: null,
+    permissionLevel: undefined,
+    progress: null,
+    inferenceModel: null,
+    activationSamples: undefined,
+    inferenceNotices: [],
     settled: false,
   };
 }
@@ -154,6 +180,8 @@ export function applyRunEvent(
   }
   let next: ChatRunState = seq !== null ? { ...state, lastSeq: seq } : { ...state };
 
+  const sample = ev.type === "activation_sample" ? readActivationSample(ev) : null;
+  next.sampleHistory = trackSampleHistory(state.sampleHistory, ev, runId ?? state.runId, seq, sample);
   if (ev.type === "ping") {
     return next;
   }
@@ -165,8 +193,9 @@ export function applyRunEvent(
     next.userText = str(ev.user_text) || null;
     const audio = audioRefsFromAttachments(ev.attachments);
     next.audio = audio.length ? audio : NO_AUDIO;
-    next.mode = str(ev.mode) || null;
+    next.mode = ev.mode == null ? null : normalizeMode(ev.mode);
     next.model = str(ev.model) || null;
+    next.permissionLevel = normalizePermissionLevel(ev.permission_level);
     return next;
   }
   // An event of a run we never saw start (e.g. we connected mid-run with a
@@ -175,6 +204,10 @@ export function applyRunEvent(
     next = freshRun(next, runId);
   } else if (next.phase !== "running" && ev.type !== "run_end") {
     next = { ...next, phase: "running", settled: false };
+  }
+
+  if (ev.type === "permissions_changed") {
+    return { ...next, permissionLevel: normalizePermissionLevel(ev.permission_level) };
   }
 
   if (ev.type === "run_end") {
@@ -204,9 +237,36 @@ export function applyRunEvent(
     return { ...next, phase: "ended", endStatus, items };
   }
 
+  if (ev.type === "activation_sample") {
+    if (sample) {
+      next.activationSamples = [...(next.activationSamples ?? []), sample].slice(-SAMPLE_LIMIT);
+    }
+    return next;
+  }
+  const progress = inferenceProgress(ev, now, next.progress ?? null);
+  if (progress) return { ...next, progress, inferenceModel: progress.model };
+  if (ev.type === "model_info" && typeof ev.model === "string" && ev.model) {
+    next.inferenceModel = ev.model;
+  }
+  if (isInferenceNotice(ev) && typeof ev.message === "string" && ev.message.trim()) {
+    const message = ev.message.slice(0, INFERENCE_NOTICE_LENGTH);
+    const row = { runId: next.runId, seq, message };
+    const inferenceNoticeRows = appendInferenceRow(next.inferenceNoticeRows, row, INFERENCE_NOTICE_LIMIT);
+    return {
+      ...next,
+      inferenceNoticeRows,
+      inferenceNotices: inferenceNoticeRows
+        .filter(({ runId }) => runId === next.runId).map(({ message }) => message),
+    };
+  }
   const usage = contextUsageFromRow(ev);
   if (usage) {
-    return { ...next, usage };
+    if (!usage.tool_schema_names && next.progress?.toolSchemaNames) {
+      usage.tool_schema_names = next.progress.toolSchemaNames;
+    }
+    const row = { runId: next.runId, seq, model: next.inferenceModel ?? next.model, usage };
+    const history = appendInferenceRow(next.usageHistory, row, INFERENCE_USAGE_LIMIT);
+    return { ...next, usage, progress: null, usageHistory: history };
   }
   if (RETRACT_EVENT_TYPES.has(String(ev.type))) {
     // The loop re-sends a stalled request: what it streamed is void.

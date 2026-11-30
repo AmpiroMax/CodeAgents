@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from codeagents.core.workspace import Workspace
+from codeagents.core.workspace import Workspace, WorkspaceError
 from codeagents.tools import browser
 from codeagents.tools.filesystem import edit_file, read_file, rm, write_file
 
@@ -56,6 +56,81 @@ def test_write_goes_where_asked_with_a_warning(ws: Workspace) -> None:
     )
     plain = write_file(ws, {"path": "lib/util.js", "content": "y"})
     assert "warning" not in plain
+    assert plain["path"] == "lib/util.js"
+    assert plain["resolved_path"] == str(ws.cwd / "lib/util.js")
+
+
+def test_write_collision_saves_a_draft_before_selecting_a_target(tmp_path: Path) -> None:
+    original = tmp_path / "src/main.cpp"
+    original.parent.mkdir()
+    original.write_text("original")
+    build = tmp_path / "build"
+    build.mkdir()
+    workspace = Workspace.from_path(tmp_path)
+    workspace.chat_id = "test-chat"
+    workspace.change_cwd("build")
+    content = "x" * 6_900
+
+    draft = write_file(workspace, {"path": "src/main.cpp", "content": content})
+    assert draft["status"] == "target_selection_required"
+    assert draft["path"] == "src/main.cpp"
+    assert not (build / "src").exists()
+    assert original.read_text() == "original"
+    assert len(str(draft)) < len(content)
+    assert draft["targets"] == {"cwd": str(build / "src/main.cpp"), "workspace_root": str(original)}
+
+    choice = {"path": str(original), "draft_id": draft["draft_id"]}
+    assert write_file(workspace, choice, review="routine")["status"] == "confirmation_required"
+    assert original.read_text() == "original"
+    assert write_file(workspace, {"path": str(build / "other.cpp"), "draft_id": draft["draft_id"]})["error"]
+    assert not (build / "other.cpp").exists()
+    workspace.chat_id = "other-chat"
+    assert write_file(workspace, choice)["error"]
+    workspace.chat_id = "test-chat"
+    workspace.change_cwd(workspace.root)
+    assert write_file(workspace, choice)["status"] == "overwritten"
+    assert original.read_text() == content
+    assert not (build / "src").exists()
+
+
+def test_external_sdk_cwd_offers_only_the_project_copy(tmp_path: Path) -> None:
+    project, sdk = tmp_path / "game", tmp_path / "sdk"
+    project.mkdir()
+    sdk.mkdir()
+    config, vendor = project / "CMakeLists.txt", sdk / "CMakeLists.txt"
+    config.write_text("project version")
+    vendor.write_text("sdk version")
+    workspace = Workspace.from_path(project)
+    workspace.change_cwd(sdk)
+
+    args = {"path": config.name, "content": "new project version"}
+    assert write_file(workspace, args, review="preview") == {}
+    draft = write_file(workspace, args, review="routine")
+    assert draft["targets"] == {"workspace_root": str(config)}
+    assert config.read_text() == "project version"
+    with pytest.raises(WorkspaceError) as error:
+        write_file(workspace, {"path": str(vendor), "draft_id": draft["draft_id"]})
+    assert str(sdk) in str(error.value) and str(project) in str(error.value)
+
+    selected = {"path": str(config), "draft_id": draft["draft_id"]}
+    assert write_file(workspace, selected, review="routine")["status"] == "confirmation_required"
+    assert write_file(workspace, selected, review="approved")["status"] == "overwritten"
+    assert config.read_text() == args["content"] and vendor.read_text() == "sdk version"
+
+
+def test_explicit_nested_project_keeps_cwd_relative_writes(tmp_path: Path) -> None:
+    original = tmp_path / "src/main.cpp"
+    original.parent.mkdir()
+    original.write_text("original")
+    (tmp_path / "nested").mkdir()
+    workspace = Workspace.from_path(tmp_path)
+    workspace.change_cwd("nested")
+    result = write_file(workspace, {"path": "./src/main.cpp", "content": "nested"}, review="routine")
+    nested = workspace.cwd / "src/main.cpp"
+    assert result["status"] == "created"
+    assert result["path"] == "./src/main.cpp"
+    assert result["resolved_path"] == str(nested)
+    assert nested.read_text() == "nested" and original.read_text() == "original"
 
 
 def test_two_candidates_are_not_guessed(tmp_path: Path) -> None:

@@ -16,6 +16,7 @@ import pytest
 from codeagents.core.config import PROJECT_ROOT, AppConfig, ModelProfile, load_app_config
 from codeagents.core.runtime.autoroute import classify_text, latest_turn, parse_classifier_answer
 from codeagents.core.runtime.providers.base import map_think_level
+from codeagents.core.runtime.reasoning import ReasoningOptions
 from codeagents.core.runtime.providers.registry import RoutedRuntime
 from codeagents.core.runtime.router import ModelRouter, model_installed
 from codeagents.core.schemas import (
@@ -149,7 +150,7 @@ def test_profile_keys_parse(tmp_path: Path) -> None:
 
 def test_bad_effort_and_stt_engine_are_rejected(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="reasoning_effort"):
-        _config(tmp_path, LINEUP.replace('reasoning_effort = "medium"', 'reasoning_effort = "max"'))
+        _config(tmp_path, LINEUP.replace('reasoning_effort = "medium"', 'reasoning_effort = "not-a-level"'))
     with pytest.raises(ValueError, match=r"\[stt\]\.engine"):
         _config(tmp_path, extra='\n[stt]\nengine = "whisper"\n')
 
@@ -165,7 +166,7 @@ def test_shipped_lineup() -> None:
     assert cfg.models["reasoning"].name == "qwen3.8:27b-mlx"
     assert cfg.models["reasoning"].reasoning_effort in {"high", "xhigh"}
     assert cfg.models["fast"].name == cfg.models["titles"].name == "qwen3.5:2b-q4_K_M"
-    assert cfg.models["fast"].reasoning_effort == "none"
+    assert cfg.models["fast"].reasoning_effort == "low"
     assert cfg.models["fim"].name == "qwen2.5-coder:1.5b-base"
     assert cfg.models["vision"].name == "qwen3.8:27b-mlx"
     assert cfg.runtime.embedding_model == "qwen3-embedding:0.6b"
@@ -306,6 +307,23 @@ def test_auto_follow_up_stays_on_the_previous_model(tmp_path: Path) -> None:
     assert decision.route != "follow-up"
 
 
+def test_profiling_requires_an_explicit_choice(tmp_path: Path) -> None:
+    cfg = _config(tmp_path, extra="""
+[providers.probe]
+kind = "llama_activations"
+[models.profile]
+name = "sampled-model"
+provider = "probe"
+context_tokens = 8192
+""")
+    # Even when this is the only installed model and it answered the last turn.
+    router = ModelRouter(cfg, runtime=FakeRuntime(installed=["sampled-model"]))
+    history = [AssistantMessage(index=0, content=[_text("Готово.")], model="sampled-model")]
+    for text in ("ок, давай", "Fix the bug in main.py"):
+        assert router.route("auto", chat=_chat(_text(text), history=history)).profile.key != "profile"
+    assert router.route("profile").profile.provider == "probe"
+
+
 def test_auto_unclear_text_asks_the_classifier(tmp_path: Path) -> None:
     runtime = FakeRuntime(answer="reasoning")
     router = ModelRouter(_config(tmp_path), runtime=runtime)
@@ -332,10 +350,10 @@ def test_auto_without_classifier_uses_rules_only(tmp_path: Path) -> None:
     assert decision.profile.key == "general" and runtime.chats == []
 
 
-def test_auto_research_mode_uses_general(tmp_path: Path) -> None:
+def test_auto_research_mode_matches_ask(tmp_path: Path) -> None:
     router = ModelRouter(_config(tmp_path), runtime=FakeRuntime())
     decision = router.route("auto", chat=_chat(_text("refactor the parser"), mode="research"))
-    assert decision.profile.key == "general" and decision.reason == "research mode"
+    assert decision == router.route("auto", chat=_chat(_text("refactor the parser"), mode="ask"))
 
 
 def test_auto_falls_back_to_an_installed_model(tmp_path: Path) -> None:
@@ -472,7 +490,7 @@ def test_shipped_lineup_think_levels_and_windows_on_native_ollama(
 
     levels = {"qwen3.8:27b-mlx": ("low", "medium", "xhigh"), "qwen3.5:2b-q4_K_M": (False, True)}
     monkeypatch.setattr(
-        OllamaNativeProvider, "_ollama_think_values", lambda self, root, name: levels.get(name)
+        OllamaNativeProvider, "_ollama_reasoning_options", lambda self, root, name: ReasoningOptions(levels.get(name, ()))
     )
     sent: list[dict[str, Any]] = []
 
@@ -491,5 +509,22 @@ def test_shipped_lineup_think_levels_and_windows_on_native_ollama(
         assert sent[-1]["options"]["num_ctx"] == windows[key]
     # Qwen3.8 has low/medium/xhigh: "high" is sent as "xhigh".
     assert think == {
-        "code": "medium", "reasoning": "xhigh", "vision": "low", "fast": False, "titles": False,
+        "code": "low", "reasoning": "xhigh", "vision": "low", "fast": True, "titles": False,
     }
+
+
+def test_maintenance_selects_local_coder_and_falls_back_without_classifying(tmp_path):
+    cfg = _config(tmp_path, extra='''
+[models.maintenance]
+name = "qwen3.5:9b-q4_K_M"
+reasoning_effort = "low"
+fallback = ["code"]
+''')
+    chat = _chat(_text("Inspect this repository"), mode="agent")
+    for installed, expected in [
+        (["qwen3.5:9b-q4_K_M", *INSTALLED], "maintenance"), (INSTALLED, "code"),
+    ]:
+        runtime = FakeRuntime(installed)
+        selected = ModelRouter(cfg, runtime=runtime).route("maintenance", chat=chat)
+        assert selected.profile.key == expected
+        assert not runtime.chats

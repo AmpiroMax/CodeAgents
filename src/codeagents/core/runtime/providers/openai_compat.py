@@ -23,27 +23,33 @@ off for requests that carry audio (Gemma + audio + thinking, ollama#16584).
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 from collections.abc import Generator
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
+from codeagents.observability.inference_progress import publish_inference_progress
+from codeagents.observability.prompt_metrics import prompt_prepared
 from codeagents.core.budget.params import load_params
 from codeagents.core.config import ModelProfile, ProviderConfig, RuntimeConfig
+from codeagents.core.runtime.model_usage import model_identity, track_model_call
+from codeagents.core.runtime.reasoning import OFF, ON, ReasoningOptions, effort_name
 from codeagents.core.runtime.providers.base import (
-    OUTPUT_LIMIT_MESSAGE,
+    output_limit_event,
     BaseProvider,
     ChatResult,
     RuntimeErrorWithHint,
+    collect_tool_call_deltas,
     emit_tool_calls,
     humanize_runtime_error,
     map_think_level,
     parse_embedding_response,
     per_second,
     pop_reasoning,
-    rechunk_for_animation,
     resolve_messages,
+    single_system_prompt,
     resolve_tool_schemas,
     stall_event,
     stream_timeouts,
@@ -56,7 +62,53 @@ from codeagents.core.runtime.providers.tool_quirks import adapt_tool_schemas
 from codeagents.core.schemas import Chat, FunctionSpec
 
 
-def _detect_server(config: ProviderConfig) -> str:
+_OVERFLOW_CODES = ("exceed_context_size_error", "context_length_exceeded")
+# Some servers only describe the overflow in the HTTP 400 message.
+_OVERFLOW_MESSAGE = re.compile(
+    r"\b(?:exceeds the (?:available context size|(?:maximum )?context length|context window)"
+    r"|maximum context length is \d+ tokens|context length exceeded|prompt (?:is )?too long)\b",
+    re.IGNORECASE,
+)
+
+
+def _context_error_event(error: Any, detail: str) -> dict[str, Any]:
+    event: dict[str, Any] = {"type": "error", "message": detail}
+    fields = error if isinstance(error, dict) else {}
+    message = error if isinstance(error, str) else fields.get("message")
+    # llama-server uses type, OpenAI uses code.
+    if not (
+        fields.get("type") in _OVERFLOW_CODES
+        or fields.get("code") in _OVERFLOW_CODES
+        or (isinstance(message, str) and _OVERFLOW_MESSAGE.search(message))
+    ):
+        return event
+
+    event["code"] = "context_overflow"
+    # llama-server can report measurements separately from its prose.
+    sizes = []
+    for key, label in (("n_prompt_tokens", "prompt"), ("n_ctx", "context window")):
+        count = fields.get(key)
+        if type(count) is int and count >= 0:
+            sizes.append(f"{label}: {count} tokens")
+            event["prompt_tokens" if key == "n_prompt_tokens" else "context_window"] = count
+    if sizes:
+        event["message"] += " (" + ", ".join(sizes) + ")"
+    return event
+
+
+def _http_error_event(status: int, body: str) -> dict[str, Any]:
+    detail = humanize_runtime_error(status, body)
+    if status != 400:
+        return {"type": "error", "message": detail}
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        parsed = body
+    error = parsed.get("error", parsed) if isinstance(parsed, dict) else parsed
+    return _context_error_event(error, detail)
+
+
+def detect_server(config: ProviderConfig) -> str:
     server = str(config.quirks.get("server") or "").strip().lower()
     if server in {"ollama", "llama.cpp", "generic"}:
         return server
@@ -69,6 +121,21 @@ def _detect_server(config: ProviderConfig) -> str:
     return "ollama" if port == 11434 else "generic"
 
 
+def history_reasoning_model(config: ProviderConfig, model: ModelProfile) -> str | None:
+    if (config.kind == "openai_compat" and detect_server(config) == "llama.cpp"
+            and model.key in config.quirks.get("preserve_reasoning_models", ())):
+        return model.name
+    return None
+
+
+def can_start_local(config: ProviderConfig) -> bool:
+    return (
+        config.locality == "local" and config.kind == "openai_compat"
+        and detect_server(config) == "llama.cpp"
+        and urlparse(config.base_url).hostname in {"localhost", "127.0.0.1", "::1"}
+    )
+
+
 class OpenAICompatProvider(BaseProvider):
     kind = "openai_compat"
 
@@ -76,7 +143,7 @@ class OpenAICompatProvider(BaseProvider):
         if isinstance(config, RuntimeConfig):
             config = ProviderConfig.from_runtime(config)
         super().__init__(config)
-        self.server = _detect_server(config)
+        self.server = detect_server(config)
 
     @property
     def is_ollama(self) -> bool:
@@ -92,6 +159,46 @@ class OpenAICompatProvider(BaseProvider):
         root = self._base
         return root[: -len("/v1")] if root.endswith("/v1") else root
 
+    def _ollama_metadata(self, model_name: str) -> dict[str, Any] | None:
+        if self.is_ollama:
+            return self._ollama_show(self._root, model_name, timeout=0.5) or {}
+        return None
+
+    def reasoning_options(self, model: ModelProfile) -> ReasoningOptions:
+        raw_extra = self.quirks.get("extra_body")
+        extra = raw_extra if isinstance(raw_extra, dict) else {}
+        if self.quirks.get("supports_reasoning_effort") is False or "reasoning_effort" in extra:
+            return ReasoningOptions()
+        if self.is_ollama and "reasoning" in extra:
+            return ReasoningOptions()
+        template = extra.get("chat_template_kwargs")
+        if self.server == "llama.cpp" and isinstance(template, dict) and "enable_thinking" in template:
+            return ReasoningOptions()
+        configured = self._configured_reasoning_values(model)
+        if configured is None and self.is_ollama:
+            return self._ollama_reasoning_options(self._root, model.name)
+        if configured is None and self.server == "llama.cpp" and self.config.locality == "local":
+            return self._llama_reasoning_options(model.name)
+        values = configured or ()
+        if not (self.is_ollama or self.server == "llama.cpp" or self.quirks.get("reasoning_effort_on")):
+            values = tuple(value for value in values if value is not True)
+        return ReasoningOptions(values)
+
+    def _llama_reasoning_options(self, model_name: str) -> ReasoningOptions:
+        query = urlencode({"model": model_name, "autoload": "false"})
+        try:
+            raw = self._get_json(f"{self._root}/props?{query}", timeout=0.5)
+        except Exception:
+            return ReasoningOptions()
+        # A single-model server may ignore the query, so verify its alias.
+        if not isinstance(raw, dict) or raw.get("model_alias") != model_name:
+            return ReasoningOptions()
+        caps = raw.get("chat_template_caps")
+        if not isinstance(caps, dict):
+            return ReasoningOptions()
+        levels = caps.get("reasoning_effort_levels")
+        return ReasoningOptions.from_metadata({"values": levels})
+
     # Payload ───────────────────────────────────────────────────────────
 
     def _activity_probe(self, model_name: str) -> Any:
@@ -103,10 +210,17 @@ class OpenAICompatProvider(BaseProvider):
             root, model_name, show=lambda: self._ollama_show(root, model_name)
         )
 
-    def _prepare_messages(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _prepare_messages(
+        self, messages: list[dict[str, Any]], *, preserve_reasoning: bool = False,
+    ) -> list[dict[str, Any]]:
         """Drop the agent's captured reasoning unless the provider needs it
         back (DeepSeek thinking + tools, some OpenRouter models)."""
-        send_back = bool(self.quirks.get("send_back_reasoning", False))
+        from codeagents.core.conversation.tool_images import images_as_user_content
+
+        messages = images_as_user_content(messages)
+        if self.server in {"llama.cpp", "ollama"}:
+            messages = single_system_prompt(messages)
+        send_back = preserve_reasoning or bool(self.quirks.get("send_back_reasoning", False))
         field = str(self.quirks.get("reasoning_field") or "reasoning_content")
         out: list[dict[str, Any]] = []
         for message in messages:
@@ -132,7 +246,9 @@ class OpenAICompatProvider(BaseProvider):
         params = load_params(model.name, default_temperature=model.temperature)
         payload: dict[str, Any] = {
             "model": model.name,
-            "messages": self._prepare_messages(messages),
+            "messages": self._prepare_messages(
+                messages, preserve_reasoning=history_reasoning_model(self.config, model) is not None,
+            ),
         }
         if stream:
             payload["stream"] = True
@@ -142,7 +258,11 @@ class OpenAICompatProvider(BaseProvider):
                 payload["stream_options"] = {"include_usage": True}
         fragment = params.openai_payload()
         options = fragment.pop("options", {})
+        if self.is_ollama or self.server == "llama.cpp":
+            fragment["max_tokens"] = options["num_predict"]
         if self.is_ollama:
+            if max_tokens is not None:
+                options["num_predict"] = max_tokens
             fragment["options"] = options
         elif self.server == "llama.cpp":
             for key in ("top_k", "min_p", "repeat_penalty", "repeat_last_n"):
@@ -154,9 +274,9 @@ class OpenAICompatProvider(BaseProvider):
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
         if reasoning_effort and self.quirks.get("supports_reasoning_effort", True):
-            # Thinking models accept "none" / "low" / "medium" / "high";
-            # non-thinking models ignore it.
-            payload["reasoning_effort"] = self._effort_for(model.name, reasoning_effort)
+            effort = self._effort_for(model, reasoning_effort)
+            if effort is not None:
+                payload["reasoning_effort"] = effort
         if audio_sent and self.is_ollama and self.quirks.get("supports_reasoning_effort", True):
             # Gemma + audio + thinking produces garbage on Ollama (#16584).
             payload["reasoning_effort"] = "none"
@@ -168,19 +288,41 @@ class OpenAICompatProvider(BaseProvider):
         extra = self.quirks.get("extra_body")
         if isinstance(extra, dict):
             payload.update(extra)
+        if self.server == "llama.cpp" and reasoning_effort in {OFF, ON}:
+            # Bonsai/Qwen templates use this switch. A summary that spends its
+            # entire budget thinking produces no reusable summary text.
+            payload["chat_template_kwargs"] = {
+                **payload.get("chat_template_kwargs", {}), "enable_thinking": reasoning_effort == ON,
+            }
         return payload, params
 
-    def _effort_for(self, model_name: str, effort: str) -> str:
+    def _effort_for(self, model: ModelProfile, effort: str) -> str | None:
         """On Ollama, a level the model lacks becomes its nearest level
         (Ollama would use the model default instead, see map_think_level)."""
-        level = effort.strip().lower()
-        if not self.is_ollama or level in {"none", "off"}:
-            return effort
-        mapped = map_think_level(level, self._ollama_think_values(self._root, model_name))
-        return mapped if isinstance(mapped, str) else effort
+        level = effort_name(effort)
+        configured = self._configured_reasoning_values(model)
+        if level == OFF:
+            return OFF
+        if level == ON:
+            if self.is_ollama:
+                return "low"  # Ollama's compatibility API converts this to true on boolean models.
+            if self.server == "llama.cpp":
+                return None  # Render the template with enable_thinking instead.
+            on = self.quirks.get("reasoning_effort_on")
+            return on if isinstance(on, str) else None
+        if self.is_ollama:
+            mapped = map_think_level(level, self.reasoning_options(model).values)
+            if isinstance(mapped, str):
+                return mapped
+        elif configured:
+            mapped = map_think_level(level, configured)
+            if isinstance(mapped, str):
+                return mapped
+        return effort
 
     # Chat ──────────────────────────────────────────────────────────────
 
+    @track_model_call()
     def chat_with_metrics(
         self,
         *,
@@ -190,7 +332,9 @@ class OpenAICompatProvider(BaseProvider):
         max_tokens: int | None = None,
         reasoning_effort: str | None = None,
     ) -> ChatResult:
-        messages, audio = self._prepare_audio(model, chat.to_openai_messages())
+        messages, audio = self._prepare_audio(
+            model, chat.to_openai_messages(reasoning_model=history_reasoning_model(self.config, model))
+        )
         payload, _ = self._build_payload(
             model=model,
             messages=messages,
@@ -227,6 +371,7 @@ class OpenAICompatProvider(BaseProvider):
             raise RuntimeErrorWithHint(f"Unexpected runtime response: {raw}") from exc
         return ChatResult(content=content or "", elapsed_seconds=elapsed, raw=raw)
 
+    @track_model_call(stream=True)
     def chat_stream(
         self,
         *,
@@ -244,7 +389,8 @@ class OpenAICompatProvider(BaseProvider):
         Pass either `chat` or `messages` (raw OpenAI-format dicts).
         Pass either `tools` (FunctionSpec list) or `tool_schemas` (raw JSON).
         """
-        messages, audio = self._prepare_audio(model, resolve_messages(chat, messages))
+        messages = resolve_messages(chat, messages, reasoning_model=history_reasoning_model(self.config, model))
+        messages, audio = self._prepare_audio(model, messages)
         resolved_schemas = resolve_tool_schemas(tools, tool_schemas)
         payload, params = self._build_payload(
             model=model,
@@ -257,6 +403,8 @@ class OpenAICompatProvider(BaseProvider):
             audio_sent=audio.sent,
         )
         yield from self._audio_notice(model, audio)
+        if publish_inference_progress.get():
+            yield prompt_prepared(payload, self.config.base_url)
         request = self._request(f"{self._base}/chat/completions", payload)
         # Reads keep ticking as long as the runtime emits any byte; silence
         # longer than the stall timeout closes the request (stream_timeouts)
@@ -278,7 +426,7 @@ class OpenAICompatProvider(BaseProvider):
         except urllib.error.HTTPError as exc:
             stream.close()
             detail = exc.read().decode("utf-8", errors="replace")
-            yield {"type": "error", "message": humanize_runtime_error(exc.code, detail)}
+            yield _http_error_event(exc.code, detail)
             return
         except urllib.error.URLError as exc:
             stream.close()
@@ -326,7 +474,10 @@ class OpenAICompatProvider(BaseProvider):
                 if isinstance(chunk.get("error"), (dict, str)):
                     err = chunk["error"]
                     msg = err.get("message", json.dumps(err)) if isinstance(err, dict) else err
-                    yield {"type": "error", "message": str(msg)}
+                    failure = _context_error_event(err, str(msg))
+                    yield failure
+                    if failure.get("code") == "context_overflow":
+                        return
                     continue
 
                 # Final chunk in streaming mode carries usage but no choices.
@@ -354,41 +505,8 @@ class OpenAICompatProvider(BaseProvider):
                     full_content += content
                     yield {"type": "delta", "content": content}
 
-                for tc in delta.get("tool_calls") or []:
-                    i = tc.get("index", 0)
-                    fn = tc.get("function") or {}
-                    is_new = i not in accumulated_tool_calls
-                    if is_new:
-                        accumulated_tool_calls[i] = {
-                            "name": fn.get("name", ""),
-                            "arguments": "",
-                        }
-                    if fn.get("name"):
-                        accumulated_tool_calls[i]["name"] = fn["name"]
-                    arg_chunk = fn.get("arguments", "") or ""
-                    if not isinstance(arg_chunk, str):
-                        arg_chunk = json.dumps(arg_chunk, ensure_ascii=False)
-                    accumulated_tool_calls[i]["arguments"] += arg_chunk
-
-                    if is_new:
-                        yield {
-                            "type": "tool_call_start",
-                            "index": i,
-                            "name": accumulated_tool_calls[i]["name"],
-                        }
-                    if arg_chunk:
-                        # Some runtimes (Ollama harmony parser for gpt-oss) hand us
-                        # the entire tool-call arguments in one chunk after the model
-                        # finishes generating. Re-chunk into smaller pieces so the
-                        # client sees a typing animation instead of a sudden blob.
-                        nm = accumulated_tool_calls[i]["name"]
-                        for sub in rechunk_for_animation(arg_chunk):
-                            yield {
-                                "type": "tool_call_delta",
-                                "index": i,
-                                "delta": sub,
-                                "name": nm,
-                            }
+                if tool_deltas := delta.get("tool_calls"):
+                    yield from collect_tool_call_deltas(tool_deltas, accumulated_tool_calls)
 
                 # Some runtimes finish a tool-calling turn with "stop" instead
                 # of "tool_calls"; flush on any finish reason.
@@ -397,8 +515,6 @@ class OpenAICompatProvider(BaseProvider):
             # ...and on streams that end without any finish_reason at all.
             if accumulated_tool_calls:
                 yield from emit_tool_calls(accumulated_tool_calls)
-            if last_finish == "length":
-                yield {"type": "error", "message": OUTPUT_LIMIT_MESSAGE}
         except TimeoutError:
             silent_for = stream.silent_for or (
                 timeouts.idle if stream.received and timeouts.idle else timeouts.first_byte
@@ -420,14 +536,14 @@ class OpenAICompatProvider(BaseProvider):
             yield busy_wait_notice(stream)
 
         if usage_block is not None:
+            runtime_window = self.loaded_context_length(model.name)
             usage_event: dict[str, Any] = {
                 "type": "context_usage",
                 "prompt_tokens": int(usage_block.get("prompt_tokens", 0) or 0),
                 "completion_tokens": int(usage_block.get("completion_tokens", 0) or 0),
                 "total_tokens": int(usage_block.get("total_tokens", 0) or 0),
-                "context_window": self.loaded_context_length(model.name)
-                or self.context_window_hint(model)
-                or int(getattr(params, "num_ctx", 0) or 0),
+                "runtime_context_window": runtime_window,
+                "context_window": runtime_window or self.context_window_hint(model) or int(getattr(params, "num_ctx", 0) or 0),
             }
             for key, timing in (
                 ("tokens_per_second", "predicted_per_second"),
@@ -436,10 +552,29 @@ class OpenAICompatProvider(BaseProvider):
                 rate = per_second(timings.get(timing), 1)
                 if rate is not None:
                     usage_event[key] = rate
+            details = usage_block.get("prompt_tokens_details") or {}
+            cached = timings.get("cache_n", details.get("cached_tokens") if isinstance(details, dict) else None)
+            evaluated = timings.get("prompt_n")
+            if type(cached) is int and cached >= 0:
+                usage_event["cached_prompt_tokens"] = cached
+                if evaluated is None:
+                    evaluated = max(0, usage_event["prompt_tokens"] - cached)
+            if type(evaluated) is int and evaluated >= 0:
+                usage_event["prompt_processed_tokens"] = evaluated
+            prefill_ms = timings.get("prompt_ms")
+            if isinstance(prefill_ms, (int, float)) and prefill_ms >= 0:
+                usage_event["prefill_seconds"] = prefill_ms / 1000
+            if last_finish == "length":
+                yield output_limit_event(
+                    usage_event["prompt_tokens"], usage_event["completion_tokens"], usage_event["context_window"],
+                )
             yield usage_event
+        elif last_finish == "length":
+            yield output_limit_event(0, 0, 0)
 
         yield {"type": "done"}
 
+    @track_model_call()
     def complete_json(
         self,
         *,
@@ -480,6 +615,7 @@ class OpenAICompatProvider(BaseProvider):
 
     # Embeddings / discovery ────────────────────────────────────────────
 
+    @track_model_call(embedding=True)
     def embed(self, texts: list[str], *, model: str | None = None) -> list[list[float]]:
         if not texts:
             return []
@@ -542,6 +678,13 @@ class OpenAICompatProvider(BaseProvider):
         names = [item.get("id") for item in models if isinstance(item, dict) and item.get("id")]
         return sorted(names)
 
+    def context_window_hint(self, model: ModelProfile) -> int | None:
+        hint = super().context_window_hint(model)
+        if hint is None and self.server == "llama.cpp":
+            # Managed llama-server allocates this many tokens per slot.
+            return model.context_tokens or None
+        return hint
+
     def loaded_context_length(self, model_name: str) -> int | None:
         """Context window the runtime really allocated for ``model_name``.
 
@@ -563,8 +706,10 @@ class OpenAICompatProvider(BaseProvider):
             raw = self._get_json(f"{root}/api/ps", timeout=2)
         except Exception:
             return None
-        for item in raw.get("models", []) if isinstance(raw, dict) else []:
-            if item.get("name") == model_name or item.get("model") == model_name:
+        key = model_identity("ollama", model_name)
+        for item in (raw.get("models") or []) if isinstance(raw, dict) else []:
+            name = (item.get("name") or item.get("model")) if isinstance(item, dict) else None
+            if isinstance(name, str) and model_identity("ollama", name) == key:
                 n = item.get("context_length")
                 return int(n) if isinstance(n, int) and n > 0 else None
         return None

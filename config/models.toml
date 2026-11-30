@@ -9,11 +9,13 @@
 # the agent budgets for. Only cloud profiles state `context_tokens` here.
 #
 # Profile keys besides name/role/temperature:
-#   reasoning_effort  thinking level when the caller asks for none:
-#                     "none" | "low" | "medium" | "high" | "xhigh" (also `think = false`);
-#                     mapped to the levels the model reports in Ollama /api/show
+#   reasoning_effort  default reasoning level when the chat uses Default
+#   reasoning_values  optional supported values for this profile, such as
+#                     [false, true] or ["low", "medium", "high"]. Ollama
+#                     discovers them through /api/show when unspecified.
 #   fallback          profile keys or model names tried in order when this
 #                     model is not installed (ollama list)
+#   caps              ["vision"] exposes view_image on a multimodal chat backend.
 #
 # Sampling lives in registry/model_params/<model>.toml as well.
 
@@ -26,6 +28,31 @@ api_key_env = "CODEAGENTS_API_KEY"
 default_model = "general"
 # 1024-dim vectors (embeddinggemma had 768): indexes re-embed on first use.
 embedding_model = "qwen3-embedding:0.6b"
+
+# Start one local GGUF at a time from Providers in the app.
+[providers.llamacpp]
+kind = "openai_compat"
+base_url = "http://127.0.0.1:18089/v1"
+auth_scheme = "none"
+[providers.llamacpp.quirks]
+server = "llama.cpp"
+# Its GGUF template renders historical reasoning inside the original think block.
+preserve_reasoning_models = ["bonsai25_mtp"]
+chat_templates = { gemma4_llamacpp = "gemma4.jinja", gpt_oss_llamacpp = "gpt-oss.jinja" }
+# The installed Gemma GGUF marks its string delimiter as a control token.
+# Keep it in the decoder output so llama.cpp can parse tool arguments.
+special_token_output = ["gemma4_llamacpp"]
+
+# Explicit GGUF profiling profiles. Resolve an installed Ollama tag or a
+# local GGUF path. Discovery reads the manifest without loading weights.
+[providers.gguf_profile]
+kind = "llama_activations"
+auth_scheme = "none"
+[providers.gguf_profile.quirks]
+device = "auto" # Use GPU offload when supported. Set "cpu" to force CPU.
+[providers.gguf_profile.quirks.models]
+"qwen3.6-35b-a3b-gguf-profile" = "ollama:rafw007/Qwen3.6-35B-A3B-mlx-claude-coder-abliterated:latest"
+"sage-a1.5-35b-gguf-profile" = "ollama:maternion/sage-a1.5:35b"
 
 # "Авто" in the model picker (task "auto"): mode + attachments + keywords pick
 # a profile below; the classifier only breaks ties the rules can't.
@@ -50,17 +77,49 @@ language = ""
 [models.general]
 name = "gemma4:31b"
 role = "general"
+caps = ["vision"]
 temperature = 0.4
 notes = "General knowledge, Russian, world questions and fact checking."
+
+[models.qwen35b_profile]
+name = "qwen3.6-35b-a3b-gguf-profile"
+provider = "gguf_profile"
+role = "profiling"
+temperature = 0.0
+
+[models.sage35b_profile]
+name = "sage-a1.5-35b-gguf-profile"
+provider = "gguf_profile"
+role = "profiling"
+temperature = 0.0
+
+[models.gemma4_llamacpp]
+name = "registry.ollama.ai/library/gemma4:31b"
+provider = "llamacpp"
+role = "general"
+context_tokens = 4096
+reasoning_values = [false, true]
+reasoning_effort = "on"
+notes = "Gemma 4 31B IT, Q4_K_M. Text and tools through local llama.cpp."
+
+[models.gpt_oss_llamacpp]
+name = "gpt-oss-20b-llamacpp"
+provider = "llamacpp"
+role = "coding"
+context_tokens = 4096
+reasoning_effort = "low"
+reasoning_values = ["low", "medium", "high"]
+notes = "gpt-oss-20b, MXFP4. Local llama.cpp with the Harmony tool template."
 
 [models.code]
 name = "qwen3.8:27b-mlx"
 role = "coding"
+caps = ["vision"]
 temperature = 0.6
 # Qwen3.8 thinks very long by default (~67k tokens per task at xhigh).
-reasoning_effort = "medium"
+reasoning_effort = "low"
 fallback = ["code_prev"]
-notes = "Primary coding agent — Qwen 3.8 27B (MLX), medium reasoning."
+notes = "Primary coding agent — Qwen 3.8 27B (MLX), low reasoning."
 
 # Keep until the nightly suite confirms qwen3.8 (then `ollama rm` it).
 [models.code_prev]
@@ -72,6 +131,7 @@ notes = "Previous coding model — fallback for `code`."
 [models.reasoning]
 name = "qwen3.8:27b-mlx"
 role = "reasoning"
+caps = ["vision"]
 temperature = 0.6
 reasoning_effort = "high"
 fallback = ["code_prev"]
@@ -80,6 +140,7 @@ notes = "Hard questions: Qwen 3.8 with high reasoning effort."
 [models.vision]
 name = "qwen3.8:27b-mlx"
 role = "vision"
+caps = ["vision"]
 temperature = 0.6
 reasoning_effort = "low"
 fallback = ["general"]
@@ -89,7 +150,7 @@ notes = "Screenshots, mockups, charts (Qwen 3.8 sees images; so does Gemma 4)."
 name = "qwen3.5:2b-q4_K_M"
 role = "fast"
 temperature = 0.7
-reasoning_effort = "none"
+reasoning_effort = "low"
 fallback = ["general"]
 notes = "Small talk and quick answers; also the auto-router's classifier."
 
@@ -106,3 +167,44 @@ name = "qwen2.5-coder:1.5b-base"
 role = "fim"
 temperature = 0.2
 notes = "Fill-in-the-middle autocomplete (base model: no chat template)."
+
+[models.maintenance]
+name = "qwen3.5:9b-q4_K_M"
+role = "coding"
+reasoning_effort = "low"
+fallback = ["code"]
+
+[models.muse_glimmer_q4]
+name = "muse-glimmer-30b-q4_k_m"
+provider = "llamacpp"
+role = "coding"
+context_tokens = 16384
+temperature = 1.0
+notes = "Meta Muse Glimmer 30B Q4_K_M, text and tools."
+
+[models.bonsai25_mtp]
+name = "bonsai-2.5-27b-mtp"
+provider = "llamacpp"
+role = "coding"
+context_tokens = 16384
+temperature = 1.0
+reasoning_effort = "low"
+reasoning_values = [false, "low", "medium", "xhigh"]
+notes = "PrismML Ternary Bonsai 2.5 27B, text and tools on Apple Metal."
+
+[models.bonsai25_mtp.llama_server]
+binary = "~/.codeagents/runtimes/prism-b12232-f702476/llama-server"
+mtp_draft_tokens = 1
+mtp_min_probability = 0.6
+
+[models.inkling_2_mini_3d_coder]
+name = "inkling-2-mini-3d-coder-q4_k_m"
+provider = "llamacpp"
+role = "coding"
+context_tokens = 8192
+reasoning_effort = "low"
+# llama.cpp strips "none" before rendering. "max" is an alias for "xhigh".
+reasoning_values = ["minimal", "low", "medium", "high", "xhigh"]
+
+[models.inkling_2_mini_3d_coder.llama_server]
+binary = "~/.codeagents/runtimes/inkling-b12600/llama-server"

@@ -95,6 +95,16 @@ def test_declared_names_are_never_aliased(tools) -> None:
     assert args == {"name": "pdf", "file": "a.md"} and fixes == []
 
 
+def test_shell_query_heredoc_repair_preserves_approval_and_contents(tools):
+    payload = "cat > game.cpp <<'CPP'\n" + "/* Дудлик */\n" * 1000 + "CPP\n"
+    args = {"query": payload, "ask_user_reason": "Replace the complete file?"}
+    repaired, changes = coerce_arguments(tools.get("bash"), args)
+    assert changes == ["query → command"]
+    assert repaired == {"command": payload, "ask_user_reason": args["ask_user_reason"]}
+    conflicting = {**args, "command": "pwd"}
+    assert coerce_arguments(tools.get("bash"), conflicting)[0] == conflicting
+
+
 def test_schema_problems_and_example_calls(tools) -> None:
     edit = tools.get("edit_file")
     missing, wrong = schema_problems(edit, {"edits": [{"line": 1, "path": "a"}]})
@@ -270,6 +280,16 @@ def test_no_reask_when_the_reply_was_cut_off(tmp_path: Path, monkeypatch: pytest
 # ── providers ───────────────────────────────────────────────────────────
 
 
+def test_reasoning_exhausting_output_budget_does_not_repeat_generation(tmp_path, monkeypatch):
+    agent, _ = _agent(tmp_path, monkeypatch, [[
+        {"type": "thinking", "content": "planning"},
+        {"type": "error", "code": "output_limit", "message": "Output limit reached"},
+    ]])
+    rows = _rows(agent)
+    assert rows[-1]["stop_reason"] == "output_limit"
+    assert not any(row["type"] == "notice" and "Auto-continue" in row["message"] for row in rows)
+
+
 class _Response:
     def __init__(self, body: Any) -> None:
         self.body = body
@@ -326,3 +346,17 @@ def test_openai_compat_constrains_with_response_format(fixed_params: None) -> No
         ProviderConfig(id="p", base_url="http://x/v1", quirks={"supports_json_schema": False})
     )
     assert off.complete_json(model=PROFILE, messages=[], schema=SCHEMA) is None
+
+
+def test_edit_schema_describes_nested_lines_for_generation_and_repair(tools, tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEAGENTS_DISABLE_MCP", "1")
+    agent = AgentCore.from_workspace(tmp_path)
+    try:
+        edit = next(tool for tool in agent._agent_tools_as_specs(mode="maintain") if tool.name == "edit_file")
+        schema = edit.to_json_schema()["function"]["parameters"]
+        items = schema["properties"]["edits"]["items"]
+        assert items == tool_json_schema(tools.get("edit_file"))["properties"]["edits"]["items"]
+        assert set(items["required"]) == {"line", "old_lines", "new_lines"}
+        assert items["properties"]["new_lines"] == {"type": "array", "items": {"type": "string"}}
+    finally:
+        agent.shutdown()

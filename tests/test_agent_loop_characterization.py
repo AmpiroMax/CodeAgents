@@ -108,6 +108,7 @@ class Scenario:
     followup: str | None = None
     followup_turns: list[list[dict[str, Any]]] = field(default_factory=list)
     setup: Callable[[AgentCore], None] | None = None
+    verify: Callable[[dict[str, Any], Path], None] | None = None
 
 
 def _lines(prefix: str, n: int, width: int = 72) -> str:
@@ -121,6 +122,42 @@ def _fake_research_tool(agent: AgentCore) -> None:
         "count": 2,
         "queries": [f"{args.get('subgoal')} 2026", f"{args.get('subgoal')} review"],
     }
+
+
+def _verify_elision(record: dict[str, Any], workspace: Path) -> None:
+    _, after_read, after_batch, after_followup = record["requests"]
+    original = after_read["messages"][-1]
+    assert original in after_batch["messages"]
+    stub = next(
+        m for m in after_followup["messages"] if m.get("tool_call_id") == original["tool_call_id"]
+    )
+    pointer = re.search(r'Full text saved: read_file (\{[^}]+\})', stub["content"])
+    assert pointer and pointer.group() in original["content"]
+    assert f"older tool output elided ({len(original['content'])} chars)" in stub["content"]
+    path = workspace / json.loads(pointer[1])["path"]
+    # A line from the omitted middle must still be pageable after elision.
+    line = "101|" + (workspace / "big.txt").read_text(encoding="utf-8").splitlines()[100]
+    assert line not in original["content"] and line in path.read_text(encoding="utf-8").splitlines()
+    assert after_followup["messages"][-1]["content"] == record["runs"][0]["events"][
+        max(i for i, e in enumerate(record["runs"][0]["events"]) if e["type"] == "tool_result")
+    ]["result"]
+
+
+def _verify_saved_summary(record: dict[str, Any], workspace: Path) -> None:
+    first, followup = record["runs"]
+    summary = first["context_summary"]
+    assert summary["text"].startswith("[summary v1]")
+    answer, final = record["requests"][-2:]
+    assert answer["tools"] and summary["text"] in answer["messages"][0]["content"]
+    assert any("reused" in e.get("message", "") for e in followup["events"])
+    system = final["messages"][0]
+    assert system["role"] == "system" and summary["text"] in system["content"]
+    assert all(message["role"] != "system" for message in final["messages"][1:])
+    assert summary["evidence"] in system["content"]
+    assert Path(summary["evidence"]).is_relative_to(workspace) and Path(summary["evidence"]).is_file()
+    assert "<task-reminder>" not in system["content"]
+    assert final["messages"][1]["content"].startswith("read every file")
+    assert "thanks, what was in m0?" in final["messages"][-1]["content"]
 
 
 SCENARIOS: list[Scenario] = [
@@ -204,11 +241,11 @@ SCENARIOS: list[Scenario] = [
             [
                 delta("Writing the file."),
                 call("write_file", '{"path": "big.js", "content": "line1\\nline2'),
-                {"type": "error", "message": OUTPUT_LIMIT_MESSAGE},
+                {"type": "error", "code": "output_limit", "message": OUTPUT_LIMIT_MESSAGE},
             ],
             [
                 delta("A long answer that was cut"),
-                {"type": "error", "message": OUTPUT_LIMIT_MESSAGE},
+                {"type": "error", "code": "output_limit", "message": OUTPUT_LIMIT_MESSAGE},
             ],
         ],
         complete_json=['{"path": "big.js", "content": "never asked"}'],
@@ -276,10 +313,10 @@ SCENARIOS: list[Scenario] = [
         files={"a.txt": "hello\n"},
     ),
     Scenario(
-        "empty_turn_auto_continue",
-        [[think("Hmm.")], [], [delta("Here is the answer.")]],
+        "thinking_without_answer",
+        [[think("Hmm.")]],
     ),
-    Scenario("empty_turns_exhausted", [[think("Hmm.")], [], [], []]),
+    Scenario("empty_response", [[]]),
     Scenario(
         "runtime_error_auto_continue",
         [
@@ -313,34 +350,47 @@ SCENARIOS: list[Scenario] = [
         "elision_and_spill_small_window",
         [
             [call("read_file", {"path": "big.txt"})],
-            [call("read_file", {"path": f"s{i}.txt"}) for i in range(4)],
+            # Two recent batches remain available together. The following
+            # call lets the oldest result be elided under pressure.
+            [call("read_file", {"path": f"s{i}.txt"}) for i in range(5)],
+            [call("read_file", {"path": "extra.txt"})],
             [delta("Summarised the big file.")],
         ],
-        files={"big.txt": _lines("big", 200), **{f"s{i}.txt": f"small {i}\n" for i in range(4)}},
+        files={
+            "big.txt": _lines("big", 200),
+            "extra.txt": _lines("extra", 28),
+            **{f"s{i}.txt": _lines(f"s{i}", 28) for i in range(5)},
+        },
         window=6144,
+        verify=_verify_elision,
     ),
     Scenario(
         "summary_goal_note_and_saved_summary",
         [
             *[[call("read_file", {"path": f"s{i}.txt"})] for i in range(5)],
-            [call("read_file", {"path": f"m{i}.txt"}) for i in range(4)],
-            [delta("summary of the older messages")],
+            # A partial report plus four fresh, individually uncapped reads
+            # pressure both the live prompt and its persisted replay.
+            [
+                delta(_lines("partial report", 125)),
+                *[call("read_file", {"path": f"m{i}.txt"}) for i in range(4)],
+            ],
             [delta("All files read.")],
         ],
         files={
             **{f"s{i}.txt": f"small {i}\n" for i in range(5)},
-            **{f"m{i}.txt": _lines(f"m{i}", 50) for i in range(4)},
+            **{f"m{i}.txt": _lines(f"m{i}", 37) for i in range(4)},
         },
-        window=6144,
+        window=8192,
         text="read every file",
         followup="thanks, what was in m0?",
-        # The follow-up reuses the saved summary, then rolls it into a v2.
-        followup_turns=[[delta("summary v2 of the older messages")], [delta("Lines of x.")]],
+        # Replay the local checkpoint without another summarisation call.
+        followup_turns=[[delta("Lines of x.")]],
+        verify=_verify_saved_summary,
     ),
     Scenario(
         "research_progress",
         [[call("expand_query", {"subgoal": "solar"})], [delta("Queries ready.")]],
-        mode="research",
+        mode="agent",
         setup=_fake_research_tool,
     ),
     Scenario(
@@ -386,7 +436,7 @@ class _ScriptedModel:
         yield {"type": "done"}
 
 
-def _fake_system_prompt(chat: Chat, *, mode: str = "agent", model_name: str | None = None) -> Chat:
+def _fake_system_prompt(chat: Chat, *, mode: str = "agent", **kwargs: Any) -> Chat:
     sys_msg = SystemMessage(index=0, content=[TextContent(text=f"<system prompt for {mode} mode>")])
     return Chat(
         id=chat.id, messages=[sys_msg, *chat.messages], meta=chat.meta, functions=chat.functions
@@ -422,16 +472,27 @@ def _agent(
     monkeypatch.setattr(agent, "_ensure_system_prompt", _fake_system_prompt)
 
     def estimate_raw(*, messages=None, tools=None, extra_text: str = "") -> int:
-        return len(json.dumps(messages or [], ensure_ascii=False)) // 4
+        # Temp directory names also occur in the environment and spill pointers.
+        prompt = json.dumps(messages or [], ensure_ascii=False).replace(str(tmp_path), "<ws>")
+        return len(prompt) // 4
 
     def estimate(*, model: str, messages=None, tools=None, extra_text: str = "") -> int:
         return estimate_raw(messages=messages)
 
     monkeypatch.setattr(agent.token_budget, "estimate_raw", estimate_raw)
+    monkeypatch.setattr(agent.token_budget, "estimate_raw_parts", lambda **kwargs: (0, estimate_raw(**kwargs)))
     monkeypatch.setattr(agent.token_budget, "estimate", estimate)
     if sc.setup is not None:
         sc.setup(agent)
     return agent, model, reasks
+
+
+# These optional fields are absent on the wire when the UI telemetry is off.
+_OPTIONAL_TELEMETRY_FIELDS = {
+    "category", "prompt_processed_tokens", "cached_prompt_tokens", "prefill_seconds",
+    "model_load_seconds", "first_text_seconds", "request_seconds",
+    "context_fit_seconds", "model_prepare_seconds", "prompt_breakdown", "prompt_change",
+}
 
 
 def _run(
@@ -455,7 +516,14 @@ def _run(
     return (
         {
             "events": [
-                {"event": type(e).__name__, **e.model_dump(mode="json", by_alias=True)}
+                {
+                    "event": type(e).__name__,
+                    **{
+                        key: value
+                        for key, value in e.model_dump(mode="json", by_alias=True).items()
+                        if value is not None or key not in _OPTIONAL_TELEMETRY_FIELDS
+                    },
+                }
                 for e in events
             ],
             "persisted": [m.model_dump(mode="json", exclude={"id"}) for m in new],
@@ -478,6 +546,7 @@ def _record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sc: Scenario) -> di
         saved = [first_user, *new]
         followup = UserMessage(index=len(saved), content=[TextContent(text=sc.followup)])
         chat2 = Chat(
+            id=chat.id,
             messages=[*saved, followup],
             meta={"mode": sc.mode, "context_summary": agent.context_summary_meta},
         )
@@ -500,11 +569,24 @@ def _record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sc: Scenario) -> di
         "spilled": sorted(str(p.relative_to(spill_root)) for p in spill_root.rglob("*.txt")),
     }
     served = next(e["model"] for e in runs[0]["events"] if e["type"] == "model_info")
+    if sc.verify:
+        sc.verify(record, tmp_path)
     return _normalize(record, tmp_path=tmp_path, model_name=served)
 
 
 def _normalize(record: dict[str, Any], *, tmp_path: Path, model_name: str) -> dict[str, Any]:
+    for run in record["runs"]:
+        for event in run["events"]:
+            if event.get("first_token_seconds") is not None:
+                assert event["first_token_seconds"] >= 0
+                event["first_token_seconds"] = "<elapsed>"
     text = json.dumps(record, ensure_ascii=False)
+    # The length embedded in an elided stub includes the absolute spill path.
+    # _verify_elision checks the exact count against the original tool result.
+    text = re.sub(
+        r"older tool output elided \(\d+ chars\)", "older tool output elided (<length> chars)", text
+    )
+    text = re.sub(r"elided ~\d+ chars", "elided ~<length> chars", text)
     for path in sorted({str(tmp_path.resolve()), str(tmp_path)}, key=len, reverse=True):
         text = text.replace(path, "<ws>")
     text = text.replace(model_name, "<model>").replace(date.today().isoformat(), "<today>")
@@ -514,6 +596,8 @@ def _normalize(record: dict[str, Any], *, tmp_path: Path, model_name: str) -> di
         return lambda m: seen.setdefault(m.group(0), f"{prefix}{len(seen) + 1}")
 
     text = re.sub(r"call_[0-9a-f]{16}", number("call_#"), text)
+    text = re.sub(r"history-[0-9a-f]{64}\.jsonl", number("history_#"), text)
+    text = re.sub(r'(?<=")[0-9a-f]{64}(?=")', number("fingerprint_#"), text)
     text = re.sub(r'(?<="decision_id": ")[0-9a-f]{32}', number("decision_#"), text)
     text = re.sub(r'(?<=pending_edit_id\\": \\")[0-9a-f]{16}', number("edit_#"), text)
     # The mode's toolbox changes with every new tool; the loop only joins it.

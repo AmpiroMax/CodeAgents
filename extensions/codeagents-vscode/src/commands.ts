@@ -4,7 +4,7 @@
  */
 import * as path from "path";
 import * as vscode from "vscode";
-import { ApiError, CHAT_MODES, ChatMode, ChatSummary, CodeAgentsClient } from "./api";
+import { ApiError, CHAT_MODES, MODE_LABELS, ChatMode, ChatSummary, CodeAgentsClient } from "./api";
 import { BackendManager, BackendMonitor, Settings } from "./backend";
 import { SessionPanelState } from "./embed";
 import {
@@ -47,7 +47,6 @@ const MODE_ICONS: Record<ChatMode, string> = {
     agent: "tools",
     plan: "checklist",
     ask: "question",
-    research: "search",
 };
 
 export function registerCommands(context: vscode.ExtensionContext, s: Services): void {
@@ -267,7 +266,7 @@ async function pickProject(s: Services, preferUri?: vscode.Uri): Promise<Project
 async function pickMode(title: string): Promise<ChatMode | undefined> {
     const pick = await vscode.window.showQuickPick(
         CHAT_MODES.map((mode) => ({
-            label: `$(${MODE_ICONS[mode]}) ${mode}`,
+            label: `$(${MODE_ICONS[mode]}) ${MODE_LABELS[mode]}`,
             description: MODE_DESCRIPTIONS[mode],
             mode,
         })),
@@ -607,11 +606,11 @@ async function selectionAction(s: Services, id: SelectionActionId, args: unknown
     const action = SELECTION_ACTIONS[id];
     const { doc, range } = target;
     const ref = await pickTarget(s, {
-        title: `${action.title} — send to which ${action.mode} session?`,
+        title: `${action.title} — send to which ${MODE_LABELS[action.mode]} session?`,
         preferUri: doc.uri,
         ...(s.panels.lastActiveChatId ? { preferChatId: s.panels.lastActiveChatId } : {}),
         filter: (c) => c.mode === action.mode,
-        newLabel: `New ${action.mode} session…`,
+        newLabel: `New ${MODE_LABELS[action.mode]} session…`,
         newMode: action.mode,
     });
     if (!ref) {

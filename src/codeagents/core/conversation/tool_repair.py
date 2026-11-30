@@ -27,6 +27,8 @@ import json
 import re
 from typing import TYPE_CHECKING, Any
 
+from codeagents.core.model_confirmation import ASK_USER_REASON
+
 if TYPE_CHECKING:
     from codeagents.tools import ToolSpec
 
@@ -106,12 +108,7 @@ def tool_json_schema(spec: ToolSpec) -> dict[str, Any]:
     """The tool's parameters as a JSON schema (for constrained decoding)."""
     if spec.mcp_input_schema:
         return spec.mcp_input_schema
-    properties: dict[str, Any] = {}
-    for p in spec.params:
-        prop: dict[str, Any] = {"type": p.type}
-        if p.enum:
-            prop["enum"] = list(p.enum)
-        properties[p.name] = prop
+    properties = {p.name: p.json_schema() for p in spec.params}
     return {
         "type": "object",
         "properties": properties,
@@ -127,6 +124,12 @@ def coerce_arguments(spec: ToolSpec, args: dict[str, Any]) -> tuple[dict[str, An
         return args, []
     out = dict(args)
     fixes: list[str] = []
+    # Some Qwen templates label the sole shell payload "query", even for a
+    # complete heredoc. Preserve its bytes and the normal confirmation path.
+    if (spec.kind == "native" and spec.name == "bash" and isinstance(out.get("query"), str)
+            and out["query"].strip() and "command" not in out and "cmd" not in out):
+        out["command"] = out.pop("query")
+        fixes.append("query → command")
     for canonical, aliases in PARAM_ALIASES.items():
         if canonical not in types or canonical in out:
             continue
@@ -136,6 +139,8 @@ def coerce_arguments(spec: ToolSpec, args: dict[str, Any]) -> tuple[dict[str, An
                 fixes.append(f"{alias} → {canonical}")
                 break
     for key in [k for k in out if k not in types]:
+        if key == ASK_USER_REASON and spec.kind == "native":
+            continue  # Even malformed approval metadata must reach validation.
         if out[key] in ("", None, [], {}):
             del out[key]
             fixes.append(f"dropped empty {key}")

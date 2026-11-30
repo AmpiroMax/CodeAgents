@@ -159,3 +159,11 @@ def test_invalid_target(workspace: Workspace) -> None:
 def test_missing_target(workspace: Workspace) -> None:
     out = code_context(workspace, _FakeManager(), {})  # type: ignore[arg-type]
     assert out.get("error") == "target_required"
+
+
+def test_code_context_shares_search(workspace: Workspace) -> None:
+    from unittest.mock import patch
+
+    with patch("codeagents.tools.rag.search_code", return_value={"results":[]}) as search:
+        code_context(workspace, _FakeManager(), {"target":"src/main.py","k":1})  # both sections default on
+        assert search.call_count == 1

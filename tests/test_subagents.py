@@ -395,3 +395,72 @@ def test_stop_reaches_a_task_subagent_of_a_server_run(tmp_path: Path, monkeypatc
     assert time.monotonic() - started < 2.0
     assert child_tokens["n"] - at_cancel < 20  # not the remaining ~190
     assert agents[0].should_stop is None  # not left set for a later turn
+
+
+@pytest.mark.parametrize("turn", [[], [_say("  ")], [{"type": "thinking", "content": "hmm"}]])
+def test_empty_child_turn_stops_after_one_request(turn):
+    seen = []
+    result = drain(run_subagent(
+        chat_stream=_loop_stream([turn], seen), system_prompt="sys", prompt="go",
+        tool_schemas=[], execute_tool=lambda *_: pytest.fail("unexpected call"), max_tool_calls=2,
+    ))
+    assert result["status"] == "empty_response"
+    assert len(seen) == 1
+
+
+def test_empty_child_after_a_tool_returns_control_to_parent(tmp_path, monkeypatch) -> None:
+    fake = _ScriptedModel(
+        parent=[[_call("task", description="list files", prompt="List files.")], [_say("I will check.")]],
+        child=[[_call("ls", path=".")], [{"type": "context_usage"}]],
+    )
+    events = _run(_agent(tmp_path, monkeypatch, fake), "go")
+    assert len(fake.child_requests) == 2 and len(fake.parent_requests) == 2
+    result = json.loads(fake.parent_requests[-1]["messages"][-1]["content"])
+    assert result["status"] == "empty_response" and result["tool_calls"] == 1
+    assert events[-1].stop_reason == "completed"
+
+
+@pytest.mark.parametrize("message", ["", "Runtime interrupted. " * 100], ids=["empty", "long"])
+def test_child_runtime_error_returns_a_bounded_diagnostic(message) -> None:
+    seen = []
+    result = drain(run_subagent(
+        chat_stream=_loop_stream([[{"type": "error", "message": message}]], seen),
+        system_prompt="sys", prompt="go", tool_schemas=[], max_tool_calls=2,
+        execute_tool=lambda *_: pytest.fail("unexpected call"), max_answer_chars=80,
+    ))
+    assert len(seen) == 1 and result["status"] == "error"
+    assert 0 < len(result["answer"]) < 120
+    if message:
+        assert result["answer"].startswith("Runtime interrupted.")
+
+
+def test_minimal_requires_individual_discovery_task_and_child_decisions(tmp_path, monkeypatch):
+    from codeagents.core.routing import submit_confirmation
+    from codeagents.core.stream_events import stream_event_to_json
+    from codeagents.surfaces.http.persistence import messages_from_events
+
+    (tmp_path / "data.txt").write_text(CHILD_MARKER)
+    fake = _ScriptedModel(
+        parent=[[_call("discover_tools", query="task")], [_call("task", description="inspect data", prompt="Read data.txt")], [_say("done")]],
+        child=[[_call("read_file", path="data.txt")], [_say("read refused")]],
+    )
+    monkeypatch.setenv("CODEAGENTS_CHATS_DIR", str(tmp_path / "chats"))
+    agent = _agent(tmp_path, monkeypatch, fake)
+    pending = []
+    wire = []
+    try:
+        for event in agent.complete_chat_stream(Chat.from_prompt("inspect", meta={"mode": "agent"}), minimal_access=True):
+            wire.append(stream_event_to_json(event))
+            if event.type == "tool_pending":
+                pending.append(event.name)
+                assert not event.remember_supported
+                assert submit_confirmation(event.decision_id, event.name != "read_file", remember=True)
+        assert pending == ["discover_tools", "task", "read_file"]
+        child_result = fake.child_requests[-1]["messages"][-1]["content"]
+        assert json.loads(child_result)["status"] == "rejected_by_user"
+        assert CHILD_MARKER not in str(fake.parent_requests) + str(fake.child_requests)
+        messages, _ = messages_from_events(wire, start_index=0)
+        assert [m.name for m in messages if m.role == "function"] == ["discover_tools", "task"]
+        assert agent.workspace.permission_level == "default"
+    finally:
+        agent.shutdown()

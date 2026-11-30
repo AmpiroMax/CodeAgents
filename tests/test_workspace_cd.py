@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shlex
 
 import pytest
 
@@ -13,6 +14,7 @@ from codeagents.tools.native_code import (
     write_file,
 )
 from codeagents.tools import ToolRegistry
+from codeagents.tools.shell import dangerous_shell
 from codeagents.core.workspace import Workspace, WorkspaceError
 
 
@@ -86,6 +88,22 @@ def test_cd_to_missing_path_returns_error(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     res = cd(ws, {"path": "nope/never"})
     assert "error" in res
+
+
+@pytest.mark.parametrize("full_access", [False, True])
+def test_bash_directory_change_matches_cd_and_effective_access(tmp_path, full_access):
+    project = tmp_path / "game"
+    sdk = tmp_path / "test sdk"
+    project.mkdir()
+    sdk.mkdir()
+    ws = _ws(project)
+    ws.full_access = full_access
+    result = dangerous_shell(ws, {"command": f"cd {shlex.quote(str(sdk))}", "sandbox": False})
+    expected = cd(ws, {"path": str(sdk)})
+    assert {key: result[key] for key in expected} == expected
+    assert result["inside_workspace"] is False and result["read_only"] == (not full_access)
+    assert result["workspace_root"] == str(project)
+    assert "notice" not in dangerous_shell(ws, {"command": "pwd", "sandbox": False})
 
 
 def test_resolve_for_read_allows_outside_paths(tmp_path: Path) -> None:

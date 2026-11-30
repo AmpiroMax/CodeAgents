@@ -14,10 +14,9 @@ from codeagents.core.conversation.compaction import (
     goal_note,
     message_key,
     readable_text,
+    render_compacted_prompt,
     spill,
     spill_dir,
-    summary_record,
-    with_goal_note,
 )
 from codeagents.core.conversation.summarisation import (
     summary_kind,
@@ -150,10 +149,46 @@ def test_summary_is_saved_with_the_chat_and_reused(tmp_path: Path, monkeypatch: 
     rows = list(agent.complete_chat_stream(chat2, task="general"))
     assert len(summary_prompts) == 1  # no second summary call
     sent = requests[-1]
-    assert sent[2] == {"role": "system", "content": record["text"]}
+    assert sent[0]["role"] == "system" and record["text"] in sent[0]["content"]
+    assert record["evidence"] in sent[0]["content"]
     assert any("reused the saved summary" in getattr(e, "message", "") for e in rows)
-    # The same prefix the previous request ended with (cache-friendly).
-    assert requests[0][:3] == sent[:3]
+    assert requests[0][0]["content"].partition(GOAL_NOTE_TAG)[0] == (
+        sent[0]["content"].partition(GOAL_NOTE_TAG)[0]
+    )
+    # The 5k target can leave fewer than two historical messages. Check the
+    # complete conversational prefix that was actually sent on the first run.
+    assert requests[0][1:] == sent[1:len(requests[0])]
+
+
+def test_interrupted_followup_directly_requests_reply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    agent, requests, summaries = _agent(tmp_path, monkeypatch, [[{"type": "delta", "content": "ok"}]])
+    history = _long_history(14)
+    history.extend([
+        AssistantMessage(index=len(history), content=[TextContent(text="partially written")]),
+        UserMessage(index=len(history) + 1, content=[TextContent(text="change direction")]),
+    ])
+    chat = Chat(messages=history, meta={"last_run": {"status": "cancelled"}})
+    list(agent.complete_chat_stream(chat, task="general"))
+    assert summaries == [] and len(requests) == 1
+    assert requests[0][-2]["content"] == "partially written"
+    assert "change direction" in requests[0][-1]["content"]
+    assert agent.context_summary_meta["seen_users"]
+
+
+def test_interrupt_during_summary_never_starts_main_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import CancelledError
+
+    agent, _, _ = _agent(tmp_path, monkeypatch, [])
+    calls = []
+
+    def cancelled_stream(*, messages, **kwargs):
+        calls.append(messages)
+        raise CancelledError()
+
+    monkeypatch.setattr(agent.runtime, "chat_stream", cancelled_stream)
+    with pytest.raises(CancelledError):
+        list(agent.complete_chat_stream(Chat(messages=_long_history()), task="general"))
+    assert len(calls) == 1 and calls[0][0]["content"].startswith("Summarise this")
 
 
 def test_summary_call_skips_thinking_and_is_capped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -182,7 +217,9 @@ def test_saved_summary_is_ignored_when_the_history_changed() -> None:
         {"role": "assistant", "content": "three"},
         {"role": "user", "content": "now"},
     ]
-    record = summary_record(messages[2:4], "[summary v1] x", previous=None, kind="code")
+    # Older saved summaries recorded only the two boundary keys.
+    record = {"text": "[summary v1] x", "start_key": "assistant:fe05bcdcdc492801",
+              "end_key": "user:ad782ecdac770fc6", "kind": "code"}
     applied = apply_saved_summary(messages, record)
     assert applied == [messages[0], messages[1], {"role": "system", "content": "[summary v1] x"},
                        *messages[4:]]
@@ -241,17 +278,20 @@ def test_summary_prompts_keep_numbers_names_and_sources() -> None:
 
 
 def test_goal_note_and_where_it_goes() -> None:
-    note = goal_note("Build X. Keep it fast.", "and the tests?", "Ship X (1/3 done)\n1. [x] spec")
+    retained = [{"role": "user", "content": "and the tests?"}]
+    note = goal_note("Build X. Keep it fast.", retained, "Ship X (1/3 done)\n1. [x] spec")
     assert note.startswith(GOAL_NOTE_TAG) and "Build X. Keep it fast." in note
-    assert "Latest user message: and the tests?" in note and "1. [x] spec" in note
-    assert "Latest user message" not in goal_note("same", "same")
+    assert "historical context" in note and "and the tests?" not in note and "1. [x] spec" in note
+    assert goal_note("and the tests?", retained) == ""
+    assert "Active plan:" in goal_note("and the tests?", retained, "Finish the test")
     tool_last = [{"role": "user", "content": "go"}, {"role": "tool", "tool_call_id": "c", "content": "r"}]
-    pinned = with_goal_note(tool_last, note)
-    assert pinned[-1]["content"].startswith("r\n\n<task-reminder>") and tool_last[-1]["content"] == "r"
-    assert with_goal_note([{"role": "assistant", "content": "a"}], note)[-1]["role"] == "user"
+    system = {"role": "system", "content": "System"}
+    pinned = render_compacted_prompt([system, *tool_last], note)
+    assert pinned == [{"role": "system", "content": f"System\n\n{note}"}, *tool_last]
+    assert system["content"] == "System" and tool_last[-1]["content"] == "r"
 
 
-def test_goal_is_pinned_only_after_compaction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_retained_goal_needs_no_duplicate_reminder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     agent, requests, _ = _agent(
         tmp_path, monkeypatch,
         [[{"type": "delta", "content": "short"}], [{"type": "delta", "content": "long"}]],
@@ -261,5 +301,7 @@ def test_goal_is_pinned_only_after_compaction(tmp_path: Path, monkeypatch: pytes
     assert GOAL_NOTE_TAG not in json.dumps(requests[0])
 
     list(agent.complete_chat_stream(Chat(messages=_long_history()), task="general"))
-    last = requests[1][-1]["content"]
-    assert GOAL_NOTE_TAG in last and "Build X. Keep it fast." in last.split(GOAL_NOTE_TAG)[1]
+    system = requests[1][0]["content"]
+    assert GOAL_NOTE_TAG not in system
+    assert any(m["role"] == "user" and m["content"] == "Build X. Keep it fast." for m in requests[1])
+    assert any(m["role"] == "user" and m["content"].startswith(f"u9 {WORDS}") for m in requests[1])

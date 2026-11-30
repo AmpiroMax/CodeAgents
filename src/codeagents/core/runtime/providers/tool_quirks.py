@@ -11,7 +11,7 @@ All 12 such failures in ollama.log on 2026-10-10..13 were edit_file calls
 with ``edits``; bugfix x gemma4 ended at 4/6 tests every night because none
 of its fixes arrived, and a prompt asking for old_text instead did not stop
 it (live check, 2026-10-14). So gemma4 gets an edit_file without ``edits``:
-flat ``old_text`` / ``new_text`` strings parse fine.
+both the selected-range and substring forms use only flat strings.
 """
 
 from __future__ import annotations
@@ -19,11 +19,9 @@ from __future__ import annotations
 from typing import Any
 
 GEMMA4_EDIT_FILE_DESCRIPTION = (
-    "Replace text in a file: old_text is an exact snippet of the file that occurs once "
-    "(copy it from read_file without the line numbers; add a neighbouring line if it is not "
-    "unique), new_text is what replaces it. One snippet per call. Returns a unified diff.\n\n"
-    'Example: edit_file {"path": "src/app.py", "old_text": "def hello():", '
-    '"new_text": "def hello(name: str):"}'
+    "Replace selected lines. Pass path, selection_id from read_file(for_edit=true), and "
+    "new_text without line numbers. Re-read on conflict. For a unique substring, use "
+    "old_text instead of selection_id. Returns a unified diff."
 )
 
 
@@ -38,14 +36,15 @@ def _flat_edit_file(schema: dict[str, Any]) -> dict[str, Any]:
     props = {k: dict(v) for k, v in (params.get("properties") or {}).items() if k != "edits"}
     if "old_text" not in props or "new_text" not in props:
         return schema
-    props["old_text"]["description"] = "Exact text to replace; must occur exactly once in the file."
-    props["new_text"]["description"] = "Replacement text."
-    required = [r for r in params.get("required") or [] if r in props]
-    for name in ("path", "old_text", "new_text"):
-        if name in props and name not in required:
-            required.append(name)
-    params.update(properties=props, required=required)
-    fn.update(description=GEMMA4_EDIT_FILE_DESCRIPTION, parameters=params)
+    if "selection_id" in props:
+        description = GEMMA4_EDIT_FILE_DESCRIPTION
+        required = ["path", "new_text"]
+    else:
+        # Older tool catalogs only offer the substring form.
+        description = "Replace a unique old_text substring with new_text. Returns a unified diff."
+        required = ["path", "old_text", "new_text"]
+    params.update(properties=props, required=[key for key in required if key in props])
+    fn.update(description=description, parameters=params)
     return {**schema, "function": fn}
 
 

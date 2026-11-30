@@ -50,8 +50,10 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Generator
+from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
 from codeagents.core.audio import (
     AudioCaps,
@@ -61,7 +63,9 @@ from codeagents.core.audio import (
     redact_audio_payload,
     resolve_audio_caps,
 )
-from codeagents.core.config import ModelProfile, ProviderConfig
+from codeagents.core.config import ModelProfile, ProviderConfig, provider_reasoning_values
+from codeagents.core.cancellation import run_cancelled as stream_cancelled
+from codeagents.core.runtime.reasoning import ReasoningOptions, map_think_level
 from codeagents.core.schemas import (
     AssistantMessage,
     Chat,
@@ -166,14 +170,28 @@ def auth_headers(scheme: str, api_key: str | None) -> dict[str, str]:
     return {"Authorization": f"Bearer {api_key}"}
 
 
+def single_system_prompt(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Local Jinja templates commonly accept exactly one leading system message."""
+    if not any(m.get("role") == "system" for m in messages[1:]):
+        return messages
+    parts = [m["content"] for m in messages if m.get("role") == "system"]
+    if all(isinstance(part, str) for part in parts):
+        content = "\n\n".join(parts)
+    else:
+        content = []
+        for part in parts:
+            content.extend(part if isinstance(part, list) else [{"type": "text", "text": part}])
+    return [{"role": "system", "content": content}, *(m for m in messages if m.get("role") != "system")]
+
+
 def resolve_messages(
-    chat: Chat | None, messages: list[dict[str, Any]] | None
+    chat: Chat | None, messages: list[dict[str, Any]] | None, *, reasoning_model: str | None = None,
 ) -> list[dict[str, Any]]:
     if messages is not None:
         return messages
     if chat is None:
         raise ValueError("Provide either chat or messages")
-    return chat.to_openai_messages()
+    return chat.to_openai_messages(reasoning_model=reasoning_model)
 
 
 def resolve_tool_schemas(
@@ -193,6 +211,48 @@ OUTPUT_LIMIT_MESSAGE = (
     "Your previous reply hit the per-turn output limit and was cut off. Keep "
     "reasoning short, and write large files in several smaller edits."
 )
+OUTPUT_CONTEXT_MESSAGE = "The model filled its context window while generating the reply."
+
+
+def output_limit_event(prompt: int, completion: int, window: int) -> dict[str, str]:
+    """Disambiguate a provider's length stop when usage reaches the context boundary."""
+    if prompt > 0 and completion > 0 and window > 0 and prompt + completion >= window:
+        return {"type": "error", "code": "output_context_exhausted", "message": OUTPUT_CONTEXT_MESSAGE}
+    return {"type": "error", "code": "output_limit", "message": OUTPUT_LIMIT_MESSAGE}
+
+
+def collect_tool_call_deltas(
+    chunks: list[dict[str, Any]], accumulated: dict[int, dict[str, Any]],
+) -> Generator[dict[str, Any], None, None]:
+    for tc in chunks:
+        i = tc.get("index", 0)
+        fn = tc.get("function") or {}
+        is_new = i not in accumulated
+        if is_new:
+            accumulated[i] = {
+                "name": fn.get("name", ""),
+                "arguments": "",
+            }
+        if fn.get("name"):
+            accumulated[i]["name"] = fn["name"]
+        arg_chunk = fn.get("arguments", "") or ""
+        if not isinstance(arg_chunk, str):
+            arg_chunk = json.dumps(arg_chunk, ensure_ascii=False)
+        accumulated[i]["arguments"] += arg_chunk
+
+        if is_new:
+            yield {
+                "type": "tool_call_start",
+                "index": i,
+                "name": accumulated[i]["name"],
+            }
+        if arg_chunk:
+            yield {
+                "type": "tool_call_delta",
+                "index": i,
+                "delta": arg_chunk,
+                "name": accumulated[i]["name"],
+            }
 
 
 def emit_tool_calls(
@@ -214,6 +274,10 @@ def rechunk_for_animation(text: str, target: int = 16) -> list[str]:
     delivers the whole JSON in one go (e.g. Ollama's harmony parser does this
     for gpt-oss). Keeping the chunk small lets the TUI redraw between pieces.
     """
+    # A complete file can arrive in one provider event. Every synthetic
+    # delta is also serialized, persisted and delivered to every client.
+    max_pieces = 16
+    target = max(target, (len(text) + max_pieces - 1) // max_pieces, 1)
     if len(text) <= target:
         return [text]
     chunks: list[str] = []
@@ -430,6 +494,9 @@ class _Silence:
     extended: bool = False
 
 
+_CANCEL_POLL_SECONDS = 0.05
+
+
 class WatchedStream:
     """Open and read a streaming HTTP response on a worker thread while the
     caller watches for silence.
@@ -472,12 +539,14 @@ class WatchedStream:
         tick: float = 1.0,
         progress_every: float | None = None,
     ) -> None:
+        self.should_stop = stream_cancelled.get()
         self.timeouts = timeouts
         self.busy = busy
         limits = [timeouts.first_byte, timeouts.idle or 0.0]
         self.hard_limit = max(hard_limit or 0.0, *limits)
         self.busy_interval = busy_interval
-        self.tick = tick
+        # A silent socket produces no queue item to wake the cancellation check.
+        self.tick = min(tick, _CANCEL_POLL_SECONDS) if self.should_stop is not None else tick
         self.progress_every = progress_every
         self.response: Any = None
         self.received = False
@@ -544,6 +613,8 @@ class WatchedStream:
             self._silence = _Silence(started=time.monotonic(), next_check=limit)
         quiet = self._silence
         while True:
+            if self.should_stop is not None and self.should_stop():
+                raise CancelledError()
             silent = time.monotonic() - quiet.started
             wait = self.tick if limit <= 0 else max(0.01, min(self.tick, quiet.next_check - silent))
             try:
@@ -984,6 +1055,29 @@ class BaseProvider:
     def supports_audio(self, model: ModelProfile) -> bool:
         return self.audio_caps(model).can_listen
 
+    def supports_vision(self, model: ModelProfile) -> bool:
+        if "vision" in model.caps:
+            return True
+        capabilities = (self._ollama_metadata(model.name) or {}).get("capabilities")
+        return isinstance(capabilities, list) and "vision" in capabilities
+
+    def remote_model_host(self, model: ModelProfile) -> str | None:
+        """A model that forwards inference through an otherwise local Ollama server."""
+        metadata = self._ollama_metadata(model.name)
+        if metadata is None:
+            return None
+        remote = metadata.get("remote_host")
+        if isinstance(remote, str) and remote:
+            try:
+                return urlsplit(remote).hostname or "Ollama Cloud"
+            except ValueError:
+                return "Ollama Cloud"
+        return "Ollama Cloud" if model.name.casefold().endswith((":cloud", "-cloud")) else None
+
+    def _ollama_metadata(self, model_name: str) -> dict[str, Any] | None:
+        """None on other backends. An empty dict if Ollama could not report metadata."""
+        return None
+
     def _prepare_audio(
         self, model: ModelProfile, messages: list[dict[str, Any]]
     ) -> tuple[list[dict[str, Any]], AudioReport]:
@@ -996,7 +1090,7 @@ class BaseProvider:
         message = report.notice(model.name)
         return [{"type": "notice", "level": "warn", "message": message}] if message else []
 
-    def _ollama_show(self, root: str, model_name: str) -> dict[str, Any] | None:
+    def _ollama_show(self, root: str, model_name: str, *, timeout: float = 5) -> dict[str, Any] | None:
         """Ollama ``POST /api/show`` (reads the manifest only; never loads the
         model). Cached; None when the runtime could not answer."""
         now = time.monotonic()
@@ -1007,7 +1101,7 @@ class BaseProvider:
         raw: Any = None
         try:
             request = self._request(f"{root}/api/show", {"model": model_name})
-            with self.opener.open(request, timeout=5) as response:
+            with self.opener.open(request, timeout=timeout) as response:
                 raw = json.loads(response.read().decode("utf-8"))
         except Exception:
             raw = None
@@ -1029,14 +1123,17 @@ class BaseProvider:
         # Builds that predate capability reporting predate audio input too.
         return False
 
-    def _ollama_think_values(self, root: str, model_name: str) -> tuple[Any, ...] | None:
-        """Ollama ``/api/show`` → ``thinking.values`` (e.g. ``[false, true]``
-        or ``["low", "medium", "high"]``); None when not reported."""
-        raw = self._ollama_show(root, model_name)
-        thinking = raw.get("thinking") if raw is not None else None
-        if isinstance(thinking, dict) and isinstance(thinking.get("values"), list):
-            return tuple(thinking["values"])
-        return None
+    def reasoning_options(self, model: ModelProfile) -> ReasoningOptions:
+        return ReasoningOptions(self._configured_reasoning_values(model) or ())
+
+    def _configured_reasoning_values(self, model: ModelProfile) -> tuple[bool | str, ...] | None:
+        if model.reasoning_values is not None:
+            return model.reasoning_values
+        return provider_reasoning_values(self.config, model.name)
+
+    def _ollama_reasoning_options(self, root: str, model_name: str) -> ReasoningOptions:
+        raw = self._ollama_show(root, model_name, timeout=0.5)
+        return ReasoningOptions.from_metadata(raw.get("thinking") if raw is not None else None)
 
     def _llama_server_reports_audio(self, root: str) -> bool | None:
         """llama-server ``GET /props`` → ``modalities.audio``."""
@@ -1055,42 +1152,6 @@ class BaseProvider:
         except Exception:
             detail = ""
         return humanize_runtime_error(exc.code, detail)
-
-
-_LEVEL_ORDER = ("minimal", "low", "medium", "high", "xhigh")
-
-
-def map_think_level(effort: str, values: tuple[Any, ...] | list[Any] | None) -> bool | str | None:
-    """The ``think`` value to send for ``effort`` given a model's reported
-    ``thinking.values``.
-
-    Levels the model knows pass through; others go to the nearest level it
-    has (Qwen3.8 has low/medium/xhigh: "high" → "xhigh") — Ollama would
-    otherwise fall back to the model default, which for Qwen3.8 is the
-    longest. Boolean-only models get ``True``. None = values unknown.
-    """
-    level = (effort or "").strip().lower()
-    if level in {"none", "off", "false", "disabled"}:
-        return False
-    if not values:
-        return None
-    levels = [v for v in values if isinstance(v, str) and v.lower() in _LEVEL_ORDER]
-    if not levels:
-        return True if any(v is True for v in values) else None
-    by_name = {v.lower(): v for v in levels}
-    if level in by_name:
-        return by_name[level]
-    if level not in _LEVEL_ORDER:
-        return None
-    want = _LEVEL_ORDER.index(level)
-    # Ties go the way the request leans: "high" → "xhigh" over "medium".
-    lean = -1 if want > _LEVEL_ORDER.index("medium") else 1
-
-    def _distance(name: str) -> tuple[int, int]:
-        index = _LEVEL_ORDER.index(name)
-        return abs(index - want), lean * index
-
-    return by_name[min(by_name, key=_distance)]
 
 
 __all__ = [

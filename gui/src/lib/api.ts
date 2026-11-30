@@ -1,3 +1,5 @@
+import type { MacTelemetry } from "./runtimeTelemetry";
+
 const DEFAULT_API = "http://127.0.0.1:8765";
 
 export function defaultApiBase(): string {
@@ -15,6 +17,8 @@ export type WireContent = Record<string, unknown>;
 
 export type WireMessage = {
   role: string;
+  name?: string | null;
+  function_call_id?: string | null;
   index: number;
   content: WireContent[];
 };
@@ -289,6 +293,7 @@ export type PlanStep = {
 
 export type Plan = {
   id: string;
+  kind?: "plan" | "checklist";
   title: string;
   summary: string;
   steps: PlanStep[];
@@ -313,11 +318,17 @@ export async function listPlans(
   return j.plans ?? [];
 }
 
-export async function loadPlanMarkdown(base: string, id: string): Promise<string> {
-  const r = await fetch(`${base}/plans/${encodeURIComponent(id)}/markdown`);
+export type PlanVersion = {
+  action: "created" | "edited" | "step" | "rejected" | "baseline" | "from_message";
+  message_index?: number;
+  step_n?: number;
+  snapshot: Plan;
+};
+
+export async function loadPlanHistory(base: string, id: string, signal?: AbortSignal): Promise<PlanVersion[]> {
+  const r = await fetch(`${base}/plans/${encodeURIComponent(id)}/history`, { signal });
   if (!r.ok) throw new Error(await r.text());
-  const j = (await r.json()) as { markdown: string };
-  return j.markdown ?? "";
+  return (await r.json()).versions;
 }
 
 export async function rejectPlan(base: string, id: string): Promise<Plan> {
@@ -489,6 +500,7 @@ export type MetricsSnapshot = {
   rss_mb: number;
   ram_total_mb: number;
   ram_used_percent: number;
+  mac?: MacTelemetry;
   gpu: {
     ok: boolean;
     gpus: Array<{

@@ -22,12 +22,16 @@ user) the revert is refused with the reason (:class:`EditConflict`).
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
+import shutil
+import tempfile
 import threading
 import time
-import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -187,17 +191,58 @@ def _target(root: Path, meta: dict[str, Any]) -> Path:
     raise EditConflict("The edit's file is outside the workspace; nothing was changed.")
 
 
-def _write_atomic(path: Path, text: str) -> None:
-    tmp = path.with_name(f".{path.name}.codeagents-{uuid.uuid4().hex[:8]}.tmp")
+def _open_parent_inside(path: Path, root: Path) -> int:
+    """Open/create each parent relative to its pinned directory without following links."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parts = path.parent.relative_to(root).parts
+    fd = os.open(root, flags)
     try:
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
-    finally:
-        if tmp.exists():
+        for part in parts:
             try:
-                tmp.unlink()
-            except OSError:
-                pass
+                child = os.open(part, flags, dir_fd=fd)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(part, dir_fd=fd)
+                except FileExistsError:
+                    pass  # Another creator won. Check the actual entry with O_NOFOLLOW.
+                child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextmanager
+def write_lock(path: Path, *, create_inside: Path | None = None) -> Iterator[int]:
+    """Serialize filesystem tools and rollback across processes, even after a rename."""
+    # The parent inode survives replacement of the file and is the same
+    # for agents accessing it through overlapping workspace roots.
+    fd = (_open_parent_inside(path, create_inside) if create_inside is not None
+          else os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY))
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def replace_file_bytes(path: Path, content: bytes, *, expected: bytes | None = None) -> bool:
+    """Atomically replace under write_lock. Return False for a changed preimage."""
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as handle:
+            tmp = Path(handle.name)
+            handle.write(content)
+        shutil.copymode(path, tmp)
+        if expected is not None and path.read_bytes() != expected:
+            return False
+        os.replace(tmp, path)
+        return True
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def _remove_snapshot(directory: Path, edit_id: str) -> None:
@@ -251,38 +296,38 @@ def _revert(root: Path, directory: Path, edit_id: str, meta: dict[str, Any]) -> 
     rel = str(meta.get("path") or "the file")
     target = _target(root, meta)
     try:
-        original = (directory / f"{edit_id}.original").read_text(encoding="utf-8")
-        proposed = (directory / f"{edit_id}.proposed").read_text(encoding="utf-8")
+        original = (directory / f"{edit_id}.original").read_bytes()
+        proposed = (directory / f"{edit_id}.proposed").read_bytes()
     except OSError as exc:
         raise EditConflict(f"The snapshot of this edit is incomplete ({exc}); nothing was changed.") from exc
     try:
-        current = target.read_text(encoding="utf-8")
+        with write_lock(target):
+            if replace_file_bytes(target, original, expected=proposed):
+                return
     except FileNotFoundError as exc:
         raise EditConflict(
             f"{rel} was deleted after this edit, so there is nothing to revert."
         ) from exc
-    except (OSError, UnicodeDecodeError) as exc:
-        raise EditConflict(f"Can't read {rel} ({exc}); nothing was changed.") from exc
-    if current != proposed:
-        later = [
-            other
-            for other_id, other in _pending_metas(directory).items()
-            if other_id != edit_id
-            and other.get("path") == meta.get("path")
-            and float(other.get("created_at") or 0) > float(meta.get("created_at") or 0)
-        ]
-        if later:
-            raise EditConflict(
-                f"{rel} was edited again after this change ({len(later)} later edit"
-                f"{'s' if len(later) > 1 else ''} still pending). Reject the later edits "
-                "first, newest first, then this one."
-            )
+    except OSError as exc:
+        raise EditConflict(f"Can't restore {rel} ({exc}); nothing was changed.") from exc
+    later = [
+        other
+        for other_id, other in _pending_metas(directory).items()
+        if other_id != edit_id
+        and other.get("path") == meta.get("path")
+        and float(other.get("created_at") or 0) > float(meta.get("created_at") or 0)
+    ]
+    if later:
         raise EditConflict(
-            f"{rel} changed after this edit (by a command, another tool or by hand), so "
-            "reverting it would throw those changes away. Nothing was changed; revert it "
-            "by hand or ask the agent to undo it."
+            f"{rel} was edited again after this change ({len(later)} later edit"
+            f"{'s' if len(later) > 1 else ''} still pending). Reject the later edits "
+            "first, newest first, then this one."
         )
-    _write_atomic(target, original)
+    raise EditConflict(
+        f"{rel} changed after this edit (by a command, another tool or by hand), so "
+        "reverting it would throw those changes away. Nothing was changed; revert it "
+        "by hand or ask the agent to undo it."
+    )
 
 
 # ── telling the agent ────────────────────────────────────────────────────
@@ -393,5 +438,7 @@ __all__ = [
     "list_edits",
     "pending_dir",
     "prune",
+    "replace_file_bytes",
     "validate_edit_id",
+    "write_lock",
 ]

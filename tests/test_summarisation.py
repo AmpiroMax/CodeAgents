@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -10,6 +11,8 @@ from codeagents.core.conversation.summarisation import (
     collapse_messages,
     is_summary_block,
     needs_summary,
+    recent_file_changes,
+    tool_preview,
 )
 
 
@@ -26,18 +29,57 @@ def _summarise(corpus: str) -> str:
     return f"DENSE-SUMMARY({len(corpus)} chars)"
 
 
+def test_compact_file_results_retain_destinations_and_reusable_drafts() -> None:
+    targets = {"cwd": "/game/build/src/main.cpp", "workspace_root": "/game/src/main.cpp"}
+    cases = [
+        {"status": "target_selection_required", "path": "src/main.cpp",
+         "draft_id": "abcd" * 6, "targets": targets},
+        {"status": "created", "path": "src/main.cpp", "resolved_path": targets["cwd"]},
+        {"error": "Command declined.", "command_path": "/game/.codeagents/command.raw"},
+    ]
+    for result in cases:
+        assert json.loads(tool_preview(json.dumps(result))) == result
+
+
 def test_needs_summary_threshold() -> None:
     assert needs_summary(estimated_tokens=900, ctx_window=1000)
     assert not needs_summary(estimated_tokens=800, ctx_window=1000)
     assert not needs_summary(estimated_tokens=900, ctx_window=0)
 
 
+def test_recent_file_changes_survive_reads_and_keep_only_observed_writes() -> None:
+    history = [{"role": "system", "content": "[summary v1] copy build/src/main.cpp"}]
+
+    def exchange(name: str, **result: Any) -> None:
+        call_id = str(len(history))
+        history.extend([
+            {"role": "assistant", "tool_calls": [{"id": call_id, "function": {"name": name}}]},
+            {"role": "tool", "tool_call_id": call_id, "content": json.dumps(result)},
+        ])
+
+    for i in range(5):
+        exchange("write_file", path=f"file-{i}", status="created")
+    exchange("edit_file", path="src/main.cpp", resolved_path="/game/src/main.cpp", status="edited")
+    exchange("edit_file", path="unapplied.cpp", status="target_selection_required")
+    for _ in range(50):
+        exchange("read_file", path="build/src/main.cpp", status="edited")
+    note = recent_file_changes(history)
+    records = json.loads(note[note.index("["):])
+    assert records == [
+        {"path": "file-2", "status": "created"},
+        {"path": "file-3", "status": "created"},
+        {"path": "file-4", "status": "created"},
+        {"path": "/game/src/main.cpp", "status": "edited"},
+    ]
+
+
 def test_collapse_keeps_tail_and_first_system() -> None:
     msgs = _msgs(20)  # 1 system + 40 chat msgs
     res = collapse_messages(msgs, summarise=_summarise)
     assert res.applied
-    # head system + the user's original request + summary + KEEP_TAIL recent.
-    assert len(res.new_messages) == 1 + 1 + 1 + KEEP_TAIL
+    # Every user turn survives the first checkpoint, along with the live tail.
+    assert [m for m in res.new_messages if m["role"] == "user"] == [m for m in msgs if m["role"] == "user"]
+    assert res.new_messages[-KEEP_TAIL:] == msgs[-KEEP_TAIL:]
     assert res.new_messages[0]["role"] == "system"
     assert "You are an assistant" in res.new_messages[0]["content"]
     assert res.new_messages[1] == msgs[1]
@@ -45,8 +87,7 @@ def test_collapse_keeps_tail_and_first_system() -> None:
     assert "DENSE-SUMMARY" in res.new_messages[2]["content"]
     # Last message in result == last message of input.
     assert res.new_messages[-1] == msgs[-1]
-    # Dropped count = middle (everything except head system, first user, tail).
-    assert res.dropped == len(msgs) - 2 - KEEP_TAIL
+    assert res.dropped == len(msgs) + 1 - len(res.new_messages)
 
 
 def test_collapse_skips_when_chat_short() -> None:

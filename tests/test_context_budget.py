@@ -12,7 +12,7 @@ import pytest
 from codeagents.core.budget import params as params_mod
 from codeagents.core.budget.params import (
     DEFAULT_LOCAL_NUM_CTX,
-    DEFAULT_MAX_OUTPUT_TOKENS,
+    MAX_DEFAULT_OUTPUT_RESERVE,
     MIN_OUTPUT_TOKENS,
     configured_num_ctx,
     context_window_for,
@@ -53,26 +53,29 @@ def test_output_reserve_and_prompt_budget() -> None:
     # A quarter of the window, never more than the per-turn output cap.
     assert output_reserve(32768) == 8192
     assert prompt_budget(32768) == 24576
-    assert output_reserve(65536) == DEFAULT_MAX_OUTPUT_TOKENS
-    assert output_reserve(1_000_000) == DEFAULT_MAX_OUTPUT_TOKENS
+    assert output_reserve(65536) == MAX_DEFAULT_OUTPUT_RESERVE
+    assert output_reserve(1_000_000) == MAX_DEFAULT_OUTPUT_RESERVE
     assert output_reserve(32768, output_cap=2048) == 2048
     assert output_reserve(0) == 0 and prompt_budget(0) == 0
 
 
 def test_output_room_keeps_prompt_plus_reply_inside_the_window() -> None:
     # Small prompt: the per-turn cap is the limit.
-    assert output_room(65536, 10_000) == DEFAULT_MAX_OUTPUT_TOKENS
+    assert output_room(65536, 10_000) == -1
+    assert output_room(32768, 40_000, 256) == 256
+    assert output_room(65536, 10_000, 16384) == MAX_DEFAULT_OUTPUT_RESERVE
     # Big prompt: the reply gets what is left minus a 5% safety margin.
-    room = output_room(32768, 24_000)
+    room = output_room(32768, 24_000, 16384)
     assert room == 32768 - 24_000 - int(32768 * 0.05)
     assert 24_000 + room < 32768
     # Overfull prompt: still ask for a minimal reply rather than zero.
-    assert output_room(32768, 40_000) == MIN_OUTPUT_TOKENS
+    assert output_room(32768, 40_000, 16384) == MIN_OUTPUT_TOKENS
 
 
 def test_tool_result_cap_scales_with_the_window() -> None:
     assert tool_result_max_chars(0) == TOOL_RESULT_MAX_CHARS
-    assert tool_result_max_chars(16384) == TOOL_RESULT_MAX_CHARS
+    assert tool_result_max_chars(8192) == 3072
+    assert tool_result_max_chars(16384) == 6144
     assert tool_result_max_chars(32768) == 12288
     assert tool_result_max_chars(65536) == 24576
     assert tool_result_max_chars(1_000_000) == 48_000
@@ -169,9 +172,13 @@ def test_repo_config_sends_the_window_it_budgets() -> None:
     # The default runtime is native Ollama: /v1 ignores num_ctx.
     assert cfg.provider("default").kind == "ollama"
     for profile in cfg.models.values():
-        if cfg.provider_for(profile).locality != "local":
+        provider = cfg.provider_for(profile)
+        if provider.locality != "local":
             continue
-        assert profile.context_tokens == context_window_for(profile.name), profile.key
+        if provider.kind == "ollama":
+            assert profile.context_tokens == context_window_for(profile.name), profile.key
+        elif provider.quirks.get("server") == "llama.cpp":
+            assert RoutedRuntime(cfg).context_window_hint(profile) == profile.context_tokens, profile.key
     assert cfg.models["general"].context_tokens == 65536  # gemma4:31b, long reads
     assert cfg.models["code"].context_tokens == 32768
     assert cfg.models["reasoning"].context_tokens == 32768  # gpt-oss was 16k
@@ -200,19 +207,20 @@ def test_max_tokens_is_lowered_only_when_the_window_is_tight(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     agent, calls = _agent(
-        tmp_path, monkeypatch, [[{"type": "delta", "content": "a"}], [{"type": "delta", "content": "b"}]]
+        tmp_path, monkeypatch, [[{"type": "delta", "content": answer}] for answer in ("a", "b", "c")]
     )
     model_name = agent.router.for_task("general").name
     chat = Chat(messages=[UserMessage(index=0, content=[TextContent(text="hi")])])
     list(agent.complete_chat_stream(chat, task="general"))
     assert "max_tokens" not in calls[0]
 
-    # A window barely bigger than the prompt: the reply must fit what is left.
+    # An unlimited generation stays unlimited even in a small context.
     agent.token_budget.observe_context_window(model_name, 12_000)
     list(agent.complete_chat_stream(chat, task="general"))
-    estimate = agent._last_estimate
-    assert calls[1]["max_tokens"] == output_room(12_000, estimate)
-    assert estimate + calls[1]["max_tokens"] <= 12_000
+    assert "max_tokens" not in calls[1]
+    monkeypatch.setattr("codeagents.core.orchestrator.configured_output_cap", lambda _: 32_000)
+    list(agent.complete_chat_stream(chat, task="general"))
+    assert calls[2]["max_tokens"] == output_room(12_000, agent._last_estimate, 32_000)
 
 
 def test_compaction_starts_before_the_output_reserve_is_touched(
@@ -237,3 +245,13 @@ def test_compaction_starts_before_the_output_reserve_is_touched(
     fitted, notices = agent._fit_context(messages, tool_schemas=None, model=model, model_name=model.name)
     assert any("elided" in n for n in notices)
     assert agent.token_budget.estimate(model=model.name, messages=fitted) < before
+
+
+def test_bonsai_budget_counts_replayed_reasoning_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    agent, _ = _agent(tmp_path, monkeypatch, [])
+    model = agent.config.models["bonsai25_mtp"]
+    raw_count = agent.token_budget.estimate_raw
+    messages = [{"role": "assistant", "content": "", "reasoning_content": "partial reasoning " * 50},
+                {"role": "user", "content": "change the design"}]
+    agent._fit_context(messages, model=model, model_name=model.name, tool_schemas=None)
+    assert agent._last_raw_estimate == raw_count(messages=messages, extra_text=messages[0]["reasoning_content"])

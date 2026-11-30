@@ -675,6 +675,8 @@ def _network_refusal(url: str, workspace: Workspace | None) -> str | None:
     """
     from codeagents.core.permissions import WorkspaceApprovalStore, load_default_policy
 
+    if workspace is not None and workspace.full_access:
+        return None
     host = urllib.parse.urlparse(url).hostname or ""
     decision = load_default_policy().network.decide(host)
     if decision == "allow":

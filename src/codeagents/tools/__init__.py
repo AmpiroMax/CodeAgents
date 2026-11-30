@@ -64,9 +64,11 @@ def register_all_native_tools(registry: ToolRegistry, workspace, *, lsp=None) ->
     register_research_tools(registry, workspace)
     from codeagents.tools.browser import register_browser_tools
     from codeagents.tools.processes import register_process_tools
+    from codeagents.tools.vision import register_vision_tools
 
     register_browser_tools(registry, workspace)
     register_process_tools(registry, workspace)
+    register_vision_tools(registry, workspace)
     register_repo_map_tools(registry, workspace)
     if lsp is not None:
         try:

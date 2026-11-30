@@ -51,7 +51,7 @@ type ChatSummary = {
   title: string;
   updated_at: string;
   status: SessionStatus;
-  mode: "agent" | "plan" | "ask" | "research";
+  mode: "ask" | "agent" | "plan";
   last_model: string | null;
   inbox_unread: number;
 };
@@ -66,11 +66,12 @@ project link lives in `chat.meta.project_id` and `chat.meta.workspace`
 | Method | Path | Body | Response |
 |---|---|---|---|
 | GET | `/projects` | — | `{projects: Project[]}` newest first. If none exist, a project for the server's pinned workspace is created on the fly. |
-| POST | `/projects` | `{root: string, name?: string}` | `Project`. Idempotent per resolved `root` (returns the existing project). `~` is expanded; a missing directory is created if its parent exists. |
+| PATCH | `/chats/{id}/runs/{run_id}/permissions` | `{permission_level: "minimal" \| "default" \| "full_access"}` | Change the active Agent run. Emits `permissions_changed`. Full access rechecks a waiting call. Stale run IDs return 409. |
+| POST | `/projects` | `{root: string, name?: string}`, `{name: string}`, or `{new_workspace: true, name?: string}` | A name alone creates a transliterated lowercase folder in `~/Documents/CodeAgents/` with a numeric suffix on collision. A supplied root reuses its project. Each standalone allocation creates a unique directory under `~/Documents/CodeAgents/` and returns its project. |
 | PATCH | `/projects/{id}` | `{name?: string}` | `Project` |
 | DELETE | `/projects/{id}` | — | `{deleted: true}`. Chats are kept; their `project_id` becomes `null`. |
 | GET | `/projects/{id}/chats` | — | `{chats: ChatSummary[]}` newest first |
-| POST | `/projects/{id}/chats` | `{title?: string, mode?: string, model?: string}` | `ChatSummary` (empty chat) |
+| POST | `/projects/{id}/chats` | `{title?: string, mode?: string, model?: string, reasoning_effort?: string}` | `ChatSummary` (empty chat) |
 
 Chats without a project are listed by `GET /chats?project_id=none` (existing
 `GET /chats` keeps working and gains `project_id` + `status` per item).
@@ -79,9 +80,9 @@ Chats without a project are listed by `GET /chats?project_id=none` (existing
 
 | Method | Path | Body | Response |
 |---|---|---|---|
-| POST | `/chats/{id}/messages` | `{text?: string, attachments?: string[], mode?: string, model?: string}` — `text` and/or `attachments` (ids from `POST /chats/{id}/attachments`, see *Attachments and audio*) | `202 {run_id, chat_id}`; `409 {error: "busy"}` if a run is active |
+| POST | `/chats/{id}/messages` | `{text?: string, attachments?: string[], mode?: string, model?: string, when_busy?: "reject" \| "parallel" \| "after" \| "after_step" \| "interrupt", expected_run_id?: string}` — `text` and/or `attachments` (ids from `POST /chats/{id}/attachments`, see *Attachments and audio*) | `202 {run_id, chat_id, queued?: true}`. Default busy policy returns `409 {error: "busy"}` |
 | GET | `/chats/{id}/events?after=<seq>` | — | NDJSON stream (below) |
-| POST | `/chats/{id}/cancel` | — | `{cancelled: boolean}` |
+| POST | `/chats/{id}/cancel` | optional `{run_id: string}` | `{cancelled: boolean}` |
 | POST | `/chat/confirm` | `{decision_id, approved, remember?}` | `{delivered: boolean}` (`false`: already answered, e.g. from another window); `410` once the prompt is closed, `404` for an unknown id (see *Errors*) |
 | PATCH | `/chats/{id}/messages/{index}` | `{transcript: string, attachment_id?: string}` | `{message}` — corrects a voice message's transcript (below); `409 {error: "busy"}` while a run is active |
 | POST | `/chats/{id}/messages/{index}/rerun` | `{mode?: string, model?: string}` | `202 {run_id, chat_id}` — runs user message `index` again (below); `409 {error: "busy"}` |
@@ -90,6 +91,120 @@ Chats without a project are listed by `GET /chats?project_id=none` (existing
 server, then starts a run. The client never sends history. `mode` / `model`
 default to the chat's last ones (`meta.mode`, `meta.last_model`) and are
 saved back to `meta`.
+
+Historical mode names are accepted on writes and normalized on reads. `quick` and
+`research` resolve to `ask`. `maintain` and `general` resolve to `agent`. Other
+mode names on writes return HTTP 400. Model profile keys are independent of the mode.
+
+### Reasoning effort
+
+`GET /models/reasoning?model=<profile key or model name>` returns
+`{key, levels, default}`, where `key` identifies the resolved model profile
+and `default` is the effective profile or runtime default when known. An empty
+`levels` array means the client has no reasoning control to show. Ollama's
+`/api/show` provides the model's available values, including whether it can be
+turned off. Profiles and provider quirks can also declare `reasoning_values`.
+
+`PATCH /chats/{id}/reasoning` accepts `{model, reasoning_effort}`. Use a
+returned level (`none` means Off and `on` means On) or `null` to restore the
+default. The response gives `{key, reasoning_effort}` and the saved choice is
+available in `chat.meta.reasoning_effort[key]`. The preference applies when a
+run starts with that profile. Queued runs read the current preference when they
+start. Auto routing and fallback models use their own defaults.
+
+### Activation capture
+
+`GET /chats/{id}/activation-capture?model=<profile key or model name>` reads
+the preference and capability of the selected source. Without `model`, the
+API uses the chat's model or task. With Auto, capability is unresolved.
+
+`PATCH` on the same URL accepts `{"enabled": true, "layer": 12}`. Supply
+either field or both. `enabled` defaults to `false` in new and existing chats
+without a saved preference. `layer` is a zero-based integer. Pass `null` to
+restore the profile's `quirks.layer` (zero if unset). HTTP 400 rejects invalid
+values and layers outside the known decoder range. The worker checks that
+range again using the loaded model's metadata, excluding any MTP tail.
+
+Both routes return `enabled` (the saved preference), `supported` (source
+capability), `effective` (capture planned for the next request), `model`,
+`provider_kind`, `layer` (the saved override or null), `effective_layer`
+(the resolved layer when valid), `default_layer`, `layer_count` (null when
+unknown) and `gguf_profiles`. `reason_code` and `reason` are null when the
+source and layer are usable. The codes are `model_not_selected`,
+`runtime_unsupported`, `profiling_dependency_unavailable`,
+`gguf_unavailable`, `profiling_config_invalid` and `layer_out_of_range`.
+
+`applies_to` is always `"next_model_request"`. An already dispatched
+request retains its capture setting and layer. The next request can occur
+within the same run, for example after a tool result. Turning capture off
+skips the GGUF tensor callback and row statistics. Turning it on preserves
+the existing sampling cadence and uses the chosen layer for focused samples.
+
+Offer **Выбрать GGUF-профиль** for an unsupported source when
+`gguf_profiles` is nonempty. Each option has `key`, `name`, `provider_kind`,
+`device`, `source_model` (the configured Ollama tag or null),
+and `matches_source_model`. A match means the GGUF comes from the selected
+local Ollama tag's manifest. That tag can contain variants for other
+runners. Highlight matching options first and show **llama.cpp** with the
+reported device. `device` is `"metal"`, `"gpu"` (other GPU backend), or
+`"cpu"`. It is `"auto"` while the capability probe is pending or unavailable.
+A later GET returns the resolved device once available. The probe loads
+no weights. Configure `device = "auto"` (default) or
+`"cpu"` in `[providers.<id>.quirks]`. For auto, each worker checks
+GPU offload support before loading its model, with capture on or off.
+Selecting a profile is a separate model choice made
+by the user through the normal model picker. These options reuse weights
+already on disk.
+
+### Sending during a reply
+
+Without `expected_run_id`, an idle chat starts the message immediately for every `when_busy` value.
+For an active chat the server applies the selected policy atomically.
+
+| `when_busy` | Behaviour |
+|---|---|
+| `reject` (default) | Returns HTTP 409. |
+| `parallel` | Starts a child chat in the same project from the live conversation prefix. The response gives the child’s `chat_id`. Its `meta.parent_chat_id` points to the original. Both chats can use their recordings and stop independently. |
+| `interrupt` (composer Enter) | Queues the message in the same chat and stops the active generation. After its partial text, reasoning and tool results are saved, the next turn starts. |
+| `after_step` | Queues a message in the same FIFO. At the next completed tool batch the current run emits `done.stop_reason="after_step"` and ends normally. All calls and results are saved before the next queued run starts. |
+| `after` | Returns HTTP 202 with the original `chat_id`, a distinct `run_id` and `queued: true`. The server validates attachment IDs on submission. It appends the message and starts its run once earlier turns have finished and their history has been saved. |
+
+Optional `expected_run_id` is checked under the admission lock against the active
+or preparing run. A different run or an idle chat returns HTTP 409
+`{"error":"stale_run"}` without enqueuing or starting a message.
+
+An `after_step` submission leaves generation, tool arguments, approvals and
+executing tools alone. A run without another tool batch ends naturally.
+A request admitted after the batch check waits for the following boundary.
+Cancelling the queued receipt before the check withdraws its handoff request.
+Concurrent queued submissions run in the order the server accepts them.
+Each keeps its submitted text, recording IDs, mode and model overrides.
+For paperclip files the GUI passes a fresh `subdir` to `POST /chat/upload`
+for each follow-up upload, so identical filenames keep distinct workspace paths.
+A cancelled or failed active run can be followed by queued messages. The
+next turn sees the partial answer saved by the previous run. Clients can
+follow each turn's ordinary `run_start` through `run_end` using the chat's
+event cursor. A failure to prepare an acknowledged turn emits an error
+and `run_end` with its reserved ID.
+
+Posting `{run_id}` to `/chats/{id}/cancel` removes that message if it is
+waiting or stops that specific run if it has started. A removed message
+never enters chat history and emits no run events. An unknown, finished
+or other chat's ID returns `{cancelled: false}`. An empty body stops only
+the current run. Shutdown discards waiting messages. The queue lives in
+process memory and a restarted server starts with an empty queue.
+
+### Run permissions
+
+Message and rerun requests accept `permission_level: "minimal" | "default" | "full_access"`.
+Minimal requires a fresh decision for each tool call, including reads and searches.
+Default uses the workspace approval policy. Full access automatically applies file
+edits and allows terminal and network calls. The Trash tool and recognized destructive
+shell commands still require a one-time decision.
+An explicit `full_access` applies to that Agent run, including a submitted
+follow-up once it starts. The Agent permissions selector also updates the active run by its ID.
+`run_start.permission_level` reports the initial grant and `permissions_changed` reports live changes. Ask and Plan runs
+always report `default`.
 
 ### Correcting a transcript, running a message again
 
@@ -122,12 +237,14 @@ a reload, until the next run ends):
 type LastRun = {
   run_id: string;
   status: "completed" | "cancelled" | "error";      // = run_end.status
-  stop_reason?: string;   // done.stop_reason: completed | stalled | stuck | max_turns | empty_turns | error | …
+  permission_level?: "minimal" | "default" | "full_access"; // effective grant, when recorded
+  stop_reason?: string;   // done.stop_reason: completed | stalled | stuck | max_turns | empty_response | error | …
   model?: string;         // the model that answered (model_info)
   ended_at: string;       // ISO 8601, UTC
   usage?: {               // the last context_usage event of the run
     prompt_tokens: number; completion_tokens: number; total_tokens: number;
     context_window: number; tokens_per_second?: number; prompt_tokens_per_second?: number;
+    first_token_seconds?: number; // model request to first text, thinking or tool token
   };
 };
 ```
@@ -147,7 +264,7 @@ ends. Every line is one of the existing stream events
 
 Extra event types:
 
-- `{"type": "run_start", "run_id", "seq", "user_text", "mode", "model", "attachments"?: Attachment[]}` — first event of every run (`attachments` only when the new user message has some; `user_text` is `""` for a voice-only message).
+- `{"type": "run_start", "run_id", "seq", "user_text", "mode", "model", "permission_level", "attachments"?: Attachment[]}` — first event of every run (`attachments` only when the new user message has some, `user_text` is `""` for a voice-only message).
 - `{"type": "run_end", "run_id", "seq", "status": "completed" | "cancelled" | "error"}` — last event; the stream closes after it.
 - `{"type": "idle", "seq"}` — sent instead of a replay when nothing is running and there is nothing after `seq`; the stream closes.
 
@@ -175,6 +292,12 @@ persisted history. `tool_pending` events carry `decision_id`; any window may
 answer through `/chat/confirm`. A prompt closes when its run is cancelled
 or ends while it shows, or after 300 s without an answer (then rejected);
 answering it later is a `410` and the tool call stays rejected.
+
+In Agent and Plan, the model can set `ask_user_reason` on a native tool call.
+The server sends that reason in `tool_pending.warning`, alongside any policy
+warning for the same action. The decision covers only that call
+(`remember_supported: false`). A declined request produces a rejected tool
+result. Routine calls omit the field and follow the workspace policy.
 
 ### Global status stream
 
@@ -262,7 +385,7 @@ await post(`/chats/${chatId}/messages`, { text: "", attachments: [att.attachment
 
 Native tools available to the model in all modes. They only see sessions of
 the **same project**. (Exception: `send_to_session` is a `propose`-level
-tool and ask mode only allows `read_only` tools, so in ask mode the model
+tool and ask mode only allows reading and web lookup, so in ask mode the model
 gets `list_sessions` / `read_session` only — see the backend notes below.)
 
 - `list_sessions()` → `[{chat_id, title, status, mode, last_message_preview}]`
@@ -274,7 +397,7 @@ gets `list_sessions` / `read_session` only — see the backend notes below.)
   delivered at the start of the target's next run as a user message
   `"[Message from session «<title>» (<chat_id>)]\n<message>"`.
   A session never starts a run in a session whose mode allows more than its
-  own (e.g. plan or research → agent): the message is still queued and the
+  own (e.g. a restricted session → agent): the message is still queued and the
   result is `{status: "queued", started: false, note: "…cannot start a run
   in a more privileged session…"}`.
 
@@ -298,11 +421,10 @@ of it is additive; nothing above changed shape.
 ### Deviations
 
 - **`send_to_session` is not offered in ask mode.** It is a `propose` tool
-  (it can start runs elsewhere) and ask mode's permission filter is
-  `read_only` only. `list_sessions` / `read_session` are in all four modes;
-  `send_to_session` in agent, plan and research.
-- **`POST /projects` requires an absolute `root`** (after `~` expansion);
-  a relative path is a `400`.
+  (it can start runs elsewhere) and ask mode permits reading and web lookup. `list_sessions` / `read_session` are in all three modes.
+  Agent and Plan also offer `send_to_session`.
+- A supplied project root must be absolute after `~` expansion. The standalone GUI allocates its folder when the user sends the first message. The project-level plus uses the existing project.
+- In Agent and Plan, `@src/main.py:10-20` includes an editable excerpt in the request. Up to three explicit ranges of at most 80 lines share a 6,000-character source budget.
 
 ### Errors
 
@@ -340,8 +462,7 @@ of it is additive; nothing above changed shape.
   next event.
 - Cancel is honoured at the run's next event (the agent generator is then
   closed). A pending tool approval is rejected immediately; a long tool
-  call (e.g. `bash`) finishes first. `{cancelled: true}` means an active run
-  was asked to stop; its `run_end` follows.
+  call (e.g. `bash`) finishes first. An active run emits `run_end` after it stops.
 - The chat is persisted during the run (after tool calls/results, notices,
   errors and at least every 1.5 s while tokens stream) and once more just
   before `run_end`, so reloading `GET /chats/{id}` after `run_end` is

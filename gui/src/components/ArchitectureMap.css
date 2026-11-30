@@ -1,0 +1,94 @@
+.arch-map {
+  --ink: var(--info);
+  --wash: color-mix(in srgb, var(--ink) 8%, var(--surface));
+  color: var(--text);
+  font: 13px/1.45 var(--sans);
+}
+.arch-heading, .arch-path, .arch-controls, .arch-tools, .arch-legend, .arch-page,
+.arch-axis-label { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.arch-heading { justify-content: space-between; gap: 12px; }
+.arch-heading h3 { font: 600 25px/1.2 Georgia, serif; margin: 0; }
+.arch-heading p, .arch-help, .arch-source { margin: 5px 0 0; overflow-wrap: anywhere; }
+.arch-heading p, .arch-source, .arch-figure, .arch-axis-label, .arch-metric b,
+.arch-inspector td, .arch-node text { font-variant-numeric: tabular-nums; }
+.arch-heading p, .arch-help, .arch-source span, .arch-axis-label, .arch-inspector small,
+.arch-metric span, .arch-legend, .arch-page, .arch-unknown { color: var(--text-muted); }
+.arch-map button, .arch-map select {
+  cursor: pointer; font: inherit; border: 1px solid var(--border); color: var(--text);
+  background: var(--surface); border-radius: 5px; padding: 3px 7px; min-width: 0;
+}
+.arch-map select { max-width: 100%; }
+.arch-map button:disabled { opacity: .4; cursor: default; }
+.arch-map button:not(:disabled):hover { background: var(--surface-2); }
+.arch-map :focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+.arch-path { font-size: 12px; margin: 12px 0; }
+.arch-path button { border-color: transparent; }
+.arch-path button:first-child { border-color: var(--border); }
+.arch-path [aria-current=page], .arch-path span { font-weight: 650; }
+.arch-path i { font-style: normal; color: var(--text-muted); }
+.arch-columns { display: grid; grid-template-columns: minmax(0,1.8fr) minmax(248px,1fr); gap: 18px; align-items: start; }
+.arch-paper, .arch-inspector { min-width: 0; }
+.arch-canvas { border: 1px solid var(--border); overflow: hidden; border-radius: 8px; background: var(--bg); }
+.arch-canvas > svg { display: block; width: 100%; min-height: 225px; cursor: grab; touch-action: none;
+  background-image: radial-gradient(var(--border) .7px, transparent .8px); background-size: 12px 12px; user-select: none; }
+.arch-canvas > svg:active { cursor: grabbing; }
+.arch-legend { font-size: 11px; margin: 0 0 8px; gap: 14px; }
+.arch-legend span::before { content: ""; display: inline-block; width: 9px; height: 9px; margin-right: 5px;
+  border: 1px dashed var(--text-muted); border-radius: 2px; }
+.arch-legend span:first-child::before { border: 1px solid var(--ink); background: var(--wash); }
+.arch-node rect { fill: var(--surface); stroke: var(--text-muted); stroke-dasharray: 3 3; }
+.arch-node text { fill: var(--text); font: 14px var(--sans); pointer-events: none; }
+.arch-node .arch-node-note, .arch-caption, .arch-placeholder { fill: var(--text-muted); font: 12px var(--sans); }
+.arch-node[data-measured=true] rect { stroke: var(--ink); stroke-dasharray: none; fill: var(--wash); stroke-width: 1.7; }
+.arch-node[role=button] { cursor: pointer; }
+.arch-node[role=button]:is(:hover,:focus) rect { stroke: var(--ink); stroke-width: 2.6; }
+.arch-frame { fill: var(--surface-2); stroke: var(--border); }
+.arch-caption { font-size: 10px; letter-spacing: 1.1px; }
+.arch-wire, .arch-axis, .arch-trace { fill: none; stroke: var(--text-muted); }
+.arch-tools { justify-content: center; gap: 2px; background: var(--surface); padding: 4px; border-top: 1px solid var(--border); }
+.arch-tools span { height: 16px; border-left: 1px solid var(--border); margin: 0 4px; }
+.arch-tools button { min-width: 26px; border-color: transparent; }
+.arch-page { justify-content: flex-end; margin-top: 7px; }
+.arch-help, .arch-page { font-size: 11px; }
+.arch-inspector { border-left: 1px solid var(--border); padding-left: 16px; }
+.arch-inspector h4 { margin: 0 0 8px; font-size: 14px; }
+.arch-inspector label { display: grid; gap: 3px; margin: 7px 0; color: var(--text-muted); font-size: 12px; }
+.arch-metric { display: flex; align-items: baseline; flex-wrap: wrap; gap: 7px; }
+.arch-metric b { font-size: 30px; line-height: 1.2; font-weight: 600; }
+.arch-metric span, .arch-inspector small, .arch-axis-label { font-size: 11px; }
+.arch-facts { margin: 10px 0; }
+.arch-facts div { display: flex; justify-content: space-between; gap: 8px; border-top: 1px solid var(--border); padding: 4px 0; }
+.arch-facts dt { color: var(--text-muted); }
+.arch-facts dd { margin: 0; }
+.arch-figure { margin: 10px 0; padding: 9px; background: var(--surface-2); border-radius: 6px; }
+.arch-figure figcaption, .arch-inspector caption { font: 12px var(--sans); text-align: left; }
+.arch-figure svg { display: block; width: 100%; height: 72px; margin-top: 5px; }
+.arch-axis { stroke: var(--border); }
+.arch-axis-label { justify-content: space-between; }
+.arch-bar, .arch-figure circle { fill: var(--ink); }
+.arch-trace { stroke: var(--ink); stroke-width: 1.5; }
+.arch-source span { display: block; }
+.arch-reading { margin: 8px 0; font-size: 18px; overflow-wrap: anywhere; }
+.arch-inspector table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.arch-inspector td, .arch-inspector th { border-bottom: 1px solid var(--border); padding: 3px; text-align: right; }
+.arch-inspector td:first-child, .arch-inspector th:first-child { text-align: left; }
+.arch-inspector td button { color: var(--link); border: 0; background: none; }
+.arch-inspector summary { cursor: pointer; margin: 8px 0; }
+@media (max-width: 740px) {
+  .arch-columns { grid-template-columns: minmax(0,1fr); gap: 12px; }
+  .arch-inspector { border: 0; padding: 0; }
+  .arch-canvas > svg { min-height: 150px; }
+}
+.obs-widget .arch-heading h3 { font-size: 24px; }
+.arch-controls { max-width: 100%; }
+.arch-heading > div, .arch-controls > * { min-width: 0; }
+.capture-control { display: grid; gap: 5px; justify-items: start; max-width: 32em; }
+.capture-control small { color: var(--text-muted); font-size: 12px; }
+.capture-control label { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+.capture-control input { width: 5em; }
+.capture-control select { max-width: 100%; }
+.capture-control button[aria-pressed="true"] { color: var(--accent); }
+
+.arch-jump { display: inline-flex; gap: 3px; }
+.arch-jump input { width: 6em; color: var(--text); background: var(--surface); padding: 3px 4px;
+  font: inherit; border: 1px solid var(--border); border-radius: 4px; }

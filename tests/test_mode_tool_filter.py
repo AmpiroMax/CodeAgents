@@ -15,18 +15,14 @@ def _names(specs) -> set[str]:
 def test_whitelist_for_known_modes() -> None:
     assert whitelist_for("ask") == set(MODE_TOOLS["ask"])
     assert whitelist_for("plan") == set(MODE_TOOLS["plan"])
-    assert whitelist_for("research") == set(MODE_TOOLS["research"])
+    assert whitelist_for("research") == set(MODE_TOOLS["ask"])
 
 
-def test_whitelist_is_explicit_for_agent_and_none_for_unknown() -> None:
-    agent = whitelist_for("agent")
-    assert agent is not None
-    assert {"read_file", "write_file", "edit_file", "bash", "cd"} <= agent
-    # Research / knowledge-graph tools belong to research mode only.
-    assert not agent & {"plan_research", "extract_facts", "kg_add", "kg_query"}
+def test_open_agent_and_invalid_modes() -> None:
+    assert whitelist_for("agent") is None
     assert whitelist_for("general") is None
-    assert whitelist_for("") is None
-    assert whitelist_for("totally-unknown") is None
+    with pytest.raises(ValueError):
+        whitelist_for("totally-unknown")
 
 
 class _S:
@@ -70,9 +66,7 @@ def test_agent_visible_tools_per_mode(tmp_path: Path) -> None:
 
     # plan = ask superset + plan tools
     assert {"create_plan", "patch_plan", "mark_step", "list_plans"}.issubset(plan_names)
-    # plan still cannot write/bash
-    assert "bash" not in plan_names
-    assert "write_file" not in plan_names
+    assert {"bash", "edit_file", "write_file"} <= plan_names
 
     # agent has the full default toolbox (>= 15 tools).
     assert len(agent_names) >= 15
@@ -88,14 +82,6 @@ def test_research_mode_excludes_destructive_tools(tmp_path: Path) -> None:
         assert forbidden not in names, f"{forbidden} must not be visible in research"
 
 
-def test_visible_token_budget_dropped_significantly(tmp_path: Path) -> None:
+def test_agent_authorizes_the_entire_connected_catalog(tmp_path: Path) -> None:
     agent = AgentCore.from_workspace(tmp_path)
-    everything = agent._agent_tools_as_specs()
-    coding = agent._agent_tools_as_specs(mode="agent")
-    # The coding toolbox is a compact subset of everything registered:
-    # 19 coding tools (incl. repo_map, search_code, recall_chat) +
-    # browser_check + process + the 3 news tools + task + use_skill + the 3
-    # inter-session tools; the 5 LSP tools (code_context too) drop out
-    # without a server.
-    assert len(coding) <= 29
-    assert len(coding) <= len(everything) * 0.7
+    assert _names(agent._agent_tools_as_specs(mode="agent")) == _names(agent._agent_tools_as_specs())

@@ -5,13 +5,11 @@ export function EmptyState({
   hasChat,
   chatLoaded,
   project,
-  noProjects,
   onNewProject,
 }: {
   hasChat: boolean;
   chatLoaded: boolean;
   project: Project | null;
-  noProjects: boolean;
   /** null hides the button (e.g. when embedded). */
   onNewProject: (() => void) | null;
 }) {
@@ -25,19 +23,19 @@ export function EmptyState({
   return (
     <div className="empty-timeline">
       <div className="empty-title">
-        {project ? `New chat in ${project.name}` : noProjects ? "Welcome" : "New chat"}
+        {project ? `New chat in ${project.name}` : "New chat"}
       </div>
       {project ? (
         <p>
           The agent works in <code>{project.root}</code>. Start several chats to run agents on
           different tasks in parallel.
         </p>
-      ) : noProjects ? (
-        <p>Create a project — a working folder — and start chatting. Each chat runs its own agent.</p>
-      ) : null}
-      {noProjects && onNewProject ? (
-        <button className="ca-button ca-button-primary" onClick={onNewProject} type="button">
-          New project
+      ) : (
+        <p>Your first message creates a working folder in <code>~/Documents/CodeAgents/</code>.</p>
+      )}
+      {!project && onNewProject ? (
+        <button className="ca-button" onClick={onNewProject} type="button">
+          Choose a project folder…
         </button>
       ) : null}
     </div>

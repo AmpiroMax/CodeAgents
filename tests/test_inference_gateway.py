@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import textwrap
@@ -175,6 +176,72 @@ def fixed_params(monkeypatch: pytest.MonkeyPatch) -> ModelParams:
 
 
 # ── config ──────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("draft", [None, 0, 1, 8, 2**31 - 1])
+def test_profile_draft_option_reaches_native_chat(tmp_path, fixed_params, draft):
+    option = "" if draft is None else f"options.draft_num_predict = {draft}"
+    cfg = _write_config(tmp_path, PROVIDERS_TOML + f"""
+        [models.replay]
+        provider = "ollama"
+        name = "test-qwen"
+        {option}
+    """)
+    runtime = RoutedRuntime(cfg)
+    model = ModelRouter(cfg).for_task("replay")
+    provider = runtime.provider_for(model)
+    opener = FakeOpener({"/api/chat": lambda: FakeResponse(lines=OLLAMA_NDJSON),
+                         "/api/ps": lambda: FakeResponse(body={"models": []})})
+    provider.opener = opener
+    provider.logger = _NullLogger()
+    list(runtime.chat_stream(model=model, messages=[{"role": "user", "content": "x"}]))
+    options = next(r["body"]["options"] for r in opener.requests if r["url"].endswith("/api/chat"))
+    if draft is None:
+        assert "draft_num_predict" not in options
+    else:
+        assert options["draft_num_predict"] == draft
+    assert ModelRouter(cfg).for_task("test-qwen") == model
+    assert ModelRouter(cfg).for_task("another-model").draft_num_predict is None
+
+
+@pytest.mark.parametrize(("provider", "value"), [
+    ("ollama", "true"), ("ollama", "1.0"), ("ollama", '"1"'), ("ollama", "-1"),
+    ("ollama", "2147483648"), ("openrouter", "1"), ("default", "0"),
+])
+def test_invalid_profile_draft_option(tmp_path, provider, value):
+    with pytest.raises(ValueError, match="draft_num_predict"):
+        _write_config(tmp_path, PROVIDERS_TOML + f"""
+            [models.invalid]
+            provider = "{provider}"
+            name = "test-qwen"
+            options.draft_num_predict = {value}
+        """)
+
+
+def test_registered_ollama_alias_uses_only_its_own_draft_profile(tmp_path, monkeypatch):
+    from codeagents.core.runtime import service
+
+    cfg = _write_config(tmp_path, """
+        [runtime]
+        kind = "ollama"
+        default_model = "general"
+        [models.general]
+        name = "qwen"
+        options.draft_num_predict = 1
+    """)
+    monkeypatch.setattr(service, "load_app_config", lambda: cfg)
+    path = tmp_path / "registry.toml"
+    path.write_text("""
+        [models.alias]
+        runtime_model = "qwen"
+        profile = "general"
+        [models.other]
+        runtime_model = "other"
+        profile = "general"
+    """)
+    models = service.LocalModelService(registry=service.ModelRegistry(path))
+    assert models._profile_for("alias").draft_num_predict == 1
+    assert models._profile_for("other").draft_num_predict is None
 
 
 def test_runtime_only_config_is_backward_compatible(tmp_path: Path) -> None:
@@ -468,6 +535,10 @@ def test_openai_compat_sends_ollama_options_only_to_ollama(fixed_params: ModelPa
         events = list(provider.chat_stream(model=_profile(), messages=[{"role": "user", "content": "x"}]))
         assert [e["type"] for e in events] == ["delta", "done"]
         body = opener.requests[0]["body"]
+        if expect_options:
+            assert body["options"]["num_predict"] == body["max_tokens"] == -1
+        else:
+            assert "max_tokens" not in body
         assert ("options" in body) is expect_options
         assert body["stream_options"] == {"include_usage": True}
 
@@ -476,7 +547,8 @@ def test_openai_compat_llama_cpp_sampling_and_context(fixed_params: ModelParams)
     sse = [
         'data: {"choices":[{"delta":{"reasoning_content":"think"}}]}',
         'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}',
-        'data: {"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":5,"total_tokens":55}}',
+        'data: {"choices":[],"usage":{"prompt_tokens":50,"completion_tokens":5,"total_tokens":55},'
+        '"timings":{"cache_n":35,"prompt_n":15,"prompt_ms":250,"prompt_per_second":60}}',
         "data: [DONE]",
     ]
     opener = FakeOpener(
@@ -491,11 +563,24 @@ def test_openai_compat_llama_cpp_sampling_and_context(fixed_params: ModelParams)
     )
     events = list(provider.chat_stream(model=_profile(), messages=[{"role": "user", "content": "x"}]))
     body = opener.requests[0]["body"]
+    assert body["max_tokens"] == -1 and "chat_template_kwargs" not in body
     assert "options" not in body and body["top_k"] == fixed_params.top_k
     assert events[0] == {"type": "thinking", "content": "think"}
     usage = next(e for e in events if e["type"] == "context_usage")
     assert usage["prompt_tokens"] == 50 and usage["context_window"] == 65536
+    assert usage["cached_prompt_tokens"] == 35 and usage["prompt_processed_tokens"] == 15
+    assert usage["prefill_seconds"] == 0.25 and usage["prompt_tokens_per_second"] == 60
     assert opener.requests[-1]["url"] == "http://127.0.0.1:8080/props"
+
+
+def test_llama_summary_uses_template_thinking_switch(fixed_params: ModelParams) -> None:
+    provider = _provider(OpenAICompatProvider, FakeOpener({}), quirks={
+        "server": "llama.cpp", "extra_body": {"chat_template_kwargs": {"custom": 1}},
+    })
+    body, _ = provider._build_payload(model=_profile(), messages=[], stream=True, temperature=None,
+                                      max_tokens=900, reasoning_effort="none", tool_schemas=None)
+    assert body["max_tokens"] == 900
+    assert body["chat_template_kwargs"] == {"custom": 1, "enable_thinking": False}
 
 
 def test_openai_compat_reasoning_quirks(fixed_params: ModelParams) -> None:
@@ -540,6 +625,60 @@ def test_openai_compat_stream_error_chunk(fixed_params: ModelParams) -> None:
     assert events == [{"type": "error", "message": "rate limited"}, {"type": "done"}]
 
 
+def test_openai_compat_stream_context_error_preserves_provider_measurements(fixed_params) -> None:
+    sse = ['data: {"error":{"code":"context_length_exceeded",'
+           '"message":"Too much input","n_prompt_tokens":34000,"n_ctx":32768}}']
+    provider = _provider(OpenAICompatProvider, FakeOpener({"/chat/completions": lambda: FakeResponse(lines=sse)}))
+    event, = provider.chat_stream(model=_profile(), messages=[])
+    assert event["code"] == "context_overflow"
+    assert (event["prompt_tokens"], event["context_window"]) == (34000, 32768)
+
+
+@pytest.mark.parametrize(("prompt", "code"), [
+    (20_768, "output_context_exhausted"),
+    (10_000, "output_limit"),
+    (None, "output_limit"),
+])
+def test_openai_compat_length_finish_uses_context_boundary(fixed_params, prompt, code) -> None:
+    sse = [
+        'data: {"choices":[{"delta":{"reasoning_content":"working"}}]}',
+        'data: {"choices":[{"delta":{},"finish_reason":"length"}]}',
+    ]
+    if prompt is not None:
+        sse.append("data: " + json.dumps({"usage": {"prompt_tokens": prompt, "completion_tokens": 12_000}}))
+    provider = _provider(OpenAICompatProvider, FakeOpener({"/chat/completions": lambda: FakeResponse(lines=sse)}))
+    provider.loaded_context_length = lambda _model: 32_768
+    events = list(provider.chat_stream(model=_profile(), messages=[]))
+    assert events[0]["type"] == "thinking"
+    assert events[1]["code"] == code
+
+
+@pytest.mark.parametrize(("status", "error", "expected_code", "details"), [
+    (400, {"type": "exceed_context_size_error", "message": "Request rejected",
+           "n_prompt_tokens": 34821, "n_ctx": 32768},
+     "context_overflow", ["prompt: 34821 tokens", "context window: 32768 tokens"]),
+    (400, {"code": "context_length_exceeded", "message": "Requested 8193 tokens, limit 8192"},
+     "context_overflow", ["8193", "8192"]),
+    (400, {"message": "request (9100 tokens) exceeds the available context size (8192 tokens)"},
+     "context_overflow", ["9100", "8192"]),
+    (400, {"message": "This model's maximum context length is 8192 tokens; you requested 9100"},
+     "context_overflow", ["8192", "9100"]),
+    (400, {"message": "maximum context length is required"}, None, ["context length is required"]),
+    (503, {"code": "context_length_exceeded", "message": "backend unavailable"},
+     None, ["backend unavailable"]),
+])
+def test_openai_compat_http_error(fixed_params, status, error, expected_code, details) -> None:
+    def reject():
+        body = io.BytesIO(json.dumps({"error": error}).encode())
+        raise urllib.error.HTTPError("http://provider.invalid", status, "rejected", {}, body)
+
+    provider = _provider(OpenAICompatProvider, FakeOpener({"/chat/completions": reject}))
+    event, = provider.chat_stream(model=_profile(), messages=[])
+    assert event["type"] == "error"
+    assert event.get("code") == expected_code
+    assert all(part in event["message"] for part in [f"HTTP {status}", *details])
+
+
 # ── ollama native ───────────────────────────────────────────────────────
 
 
@@ -553,7 +692,7 @@ OLLAMA_NDJSON = [
 ]
 
 
-def test_ollama_native_stream_parsing(fixed_params: ModelParams) -> None:
+def test_ollama_native_stream_parsing(fixed_params: ModelParams, monkeypatch) -> None:
     opener = FakeOpener(
         {
             "/api/chat": lambda: FakeResponse(lines=OLLAMA_NDJSON),
@@ -564,22 +703,31 @@ def test_ollama_native_stream_parsing(fixed_params: ModelParams) -> None:
         OllamaNativeProvider, opener, kind="ollama", base_url="http://127.0.0.1:11434/v1",
         keep_alive="30m",
     )
+    logs = []
+    monkeypatch.setattr(provider, "_log", lambda **record: logs.append(record))
     events = list(provider.chat_stream(model=_profile(), messages=[{"role": "user", "content": "x"}]))
+    assert logs[-1]["response"] == {
+        "streamed": True, "content_length": len("Reading"), "received_done": True,
+        "done_reason": "stop", "emitted_tool_calls": 1,
+    }
     types = [e["type"] for e in events]
     assert types[:3] == ["thinking", "delta", "tool_call_start"]
     assert events[0]["content"] == "Let me look." and events[1]["content"] == "Reading"
-    assert events[2] == {"type": "tool_call_start", "index": 0, "name": "read_file"}
-    streamed = "".join(e["delta"] for e in events if e["type"] == "tool_call_delta")
+    assert events[2] == {
+        "type": "tool_call_start", "index": 0, "name": "read_file", "_whole_tool_call": True,
+    }
+    streamed = [e["delta"] for e in events if e["type"] == "tool_call_delta"]
     call = next(e for e in events if e["type"] == "tool_call")
     assert call["name"] == "read_file"
     assert json.loads(call["arguments"]) == {"path": "src/main.py", "limit": 200}
-    assert streamed == call["arguments"]
+    assert streamed == [call["arguments"]]
     usage = next(e for e in events if e["type"] == "context_usage")
     assert usage == {
         "type": "context_usage",
         "prompt_tokens": 1200,
         "completion_tokens": 34,
         "total_tokens": 1234,
+        "runtime_context_window": None,
         "context_window": 16384,
     }
     assert types[-1] == "done"
@@ -595,7 +743,8 @@ def test_ollama_native_stream_parsing(fixed_params: ModelParams) -> None:
 def test_ollama_native_payload_mapping(fixed_params: ModelParams) -> None:
     opener = FakeOpener({"/api/chat": lambda: FakeResponse(lines=[]), "/api/ps": lambda: FakeResponse(body={})})
     provider = _provider(
-        OllamaNativeProvider, opener, kind="ollama", quirks={"max_num_ctx": 8192, "options": {"num_gpu": 99}}
+        OllamaNativeProvider, opener, kind="ollama",
+        quirks={"max_num_ctx": 8192, "options": {"num_gpu": 99, "num_ctx": 32768}},
     )
     messages = [
         {"role": "system", "content": "sys"},
@@ -627,6 +776,33 @@ def test_ollama_native_payload_mapping(fixed_params: ModelParams) -> None:
     }
     assert sent[3] == {"role": "tool", "content": "print(1)", "tool_name": "read_file"}
     assert provider.context_window_hint(_profile()) == 8192
+
+
+def test_ollama_qwen_reuses_latest_thinking_when_appending_a_tool_result(fixed_params: ModelParams) -> None:
+    opener = FakeOpener({"/api/chat": lambda: FakeResponse(lines=[])})
+    provider = _provider(OllamaNativeProvider, opener, kind="ollama")
+    model = _profile("rafw007/Qwen3.6-35B-A3B-mlx-claude-coder-abliterated:latest")
+    messages = [
+        {"role": "user", "content": "Earlier."},
+        {"role": "assistant", "content": "Done", "reasoning_content": "Earlier reasoning"},
+        {"role": "user", "content": "Check app.py."},
+        {"role": "assistant", "reasoning_content": "Use the file tool first.", "tool_calls": [
+            {"id": "call", "function": {"name": "read_file", "arguments": '{"path":"app.py"}'}},
+        ]},
+        {"role": "tool", "tool_call_id": "call", "content": "print(1)"},
+    ]
+    list(provider.chat_stream(model=model, messages=messages[:3]))
+    list(provider.chat_stream(model=model, messages=messages))
+    list(provider.chat_stream(model=model, messages=[*messages, {"role": "user", "content": "Continue."}]))
+    bodies = [r["body"] for r in opener.requests if r["url"].endswith("/api/chat")]
+    first, continuation, follow_up = (body["messages"] for body in bodies)
+    assert continuation[:3] == [first[0], {**first[1], "content": "Done"}, first[2]]
+    assert "Earlier reasoning" in first[1]["content"]
+    assert "thinking" not in continuation[1]
+    assert continuation[3]["thinking"] == "Use the file tool first."
+    assert continuation[-1] == {"role": "tool", "content": "print(1)", "tool_name": "read_file"}
+    assert "Earlier reasoning" not in json.dumps(follow_up)
+    assert "[Partial reasoning]\nUse the file tool first.\n[/Partial reasoning]" in follow_up[3]["content"]
 
 
 @pytest.mark.parametrize(
@@ -854,3 +1030,96 @@ def test_runtime_quirks_mark_ollama_on_custom_port(tmp_path: Path) -> None:
     assert "s3cr3t" not in repr(RuntimeConfig(base_url="x", api_key="s3cr3t", default_model="g"))
     provider = RoutedRuntime(cfg).providers.get(None)
     assert provider.is_ollama and provider.config.locality == "local"
+
+
+def test_large_tool_argument_has_bounded_animation_events():
+    from codeagents.core.runtime.providers.base import rechunk_for_animation
+
+    payload = '{"content": "составной код из файла", "line": 1}' * 1200
+    pieces = rechunk_for_animation(payload)
+    assert "".join(pieces) == payload
+    assert 1 < len(pieces) <= 16
+
+
+def test_llamacpp_accepts_mid_history_summaries_without_breaking_tools():
+    from codeagents.core.config import ProviderConfig
+    from codeagents.core.runtime.providers.openai_compat import OpenAICompatProvider
+
+    provider = OpenAICompatProvider(ProviderConfig(id="cpp", quirks={"server": "llama.cpp"}))
+    history = [
+        {"role": "system", "content": "initial"},
+        {"role": "user", "content": "inspect"},
+        {"role": "assistant", "tool_calls": [{"id": "x", "function": {"name": "ls", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "x", "content": "a.py"},
+        {"role": "system", "content": "saved summary"},
+        {"role": "user", "content": "continue"},
+    ]
+    wire = provider._prepare_messages(history)
+    assert [m["role"] for m in wire] == ["system", "user", "assistant", "tool", "user"]
+    assert wire[0]["content"] == "initial\n\nsaved summary"
+    assert wire[2:4] == history[2:4]
+    assert history[0]["content"] == "initial"
+
+
+@pytest.mark.parametrize(("header", "partial"), [
+    ("<tool_call>\n<function=write_file>", "\n<parameter=content>\n"),
+    ("<|tool_call>call:write_file", "{content:"),
+    ("<|channel|>commentary to=functions.write_file code<|message|>", '{"content":"'),
+    ('<|content_invoke_tool_json|>{"name":"write_file","args":', '{"content":"'),
+    ('<tool_call>\n{"name":"write_file","arguments":', '{"content":"'),
+])
+def test_ollama_streams_sampled_arguments_before_structured_tool_call(header, partial):
+    from codeagents.core.runtime.providers.ollama import parse_ollama_stream
+
+    def frame(piece=b"", **fields):
+        return json.dumps({"message": fields, "logprobs": [{"bytes": list(piece)}]}).encode()
+
+    received = []
+    def lines():
+        # Markup in ordinary text and thinking must never open a tool card.
+        yield frame(header.encode(), thinking=header)
+        yield frame(header.encode(), content=header)
+        for part in (header[:4], header[4:], partial):
+            yield frame(part.encode())
+        for byte in "Я".encode():
+            yield frame(bytes([byte]))
+        assert any(event.get("delta", "").endswith("Я") for event in received)
+        yield frame(tool_calls=[{"function": {"name": "write_file", "arguments": {"content": "Я"}}}])
+
+    accumulated = {}
+    received.extend(parse_ollama_stream(lines(), accumulated))
+    assert [e for e in received if e["type"] == "tool_call_start"] == [
+        {"type": "tool_call_start", "index": 0, "name": "write_file"},
+    ]
+    assert "".join(e["delta"] for e in received if e["type"] == "tool_call_delta") == partial + "Я"
+    assert json.loads(accumulated[0]["arguments"]) == {"content": "Я"}
+
+
+@pytest.mark.parametrize("model_name", ["qwen3:8b", "maternion/sage-a1.5:35b", "my-local-alias"])
+def test_ollama_falls_back_once_when_runner_rejects_sampled_tokens(fixed_params, model_name):
+    attempts = []
+    def respond():
+        sampled = opener.requests[-1]["body"].get("logprobs", False)
+        attempts.append(sampled)
+        if sampled:
+            raise urllib.error.HTTPError("http://localhost/api/chat", 400, "rejected", {},
+                                         io.BytesIO(b'{"error":"logprobs not supported"}'))
+        return FakeResponse(lines=OLLAMA_NDJSON)
+
+    opener = FakeOpener({"/api/chat": respond, "/api/ps": lambda: FakeResponse(body={})})
+    provider = _provider(OllamaNativeProvider, opener, kind="ollama")
+    schema = {"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}
+    for _ in range(2):
+        events = list(provider.chat_stream(model=_profile(model_name), messages=[], tool_schemas=[schema]))
+        assert sum(event["type"] == "tool_call" for event in events) == 1
+    assert attempts == [True, False, False]
+
+
+def test_partial_ollama_tool_preview_never_executes():
+    from codeagents.core.runtime.providers.ollama import parse_ollama_stream
+
+    frame = {"message": {}, "logprobs": [{"token": '<tool_call>\n<function=write_file>\n<parameter=path>'}]}
+    accumulated = {}
+    events = list(parse_ollama_stream([json.dumps(frame), '{"done":true,"done_reason":"length"}'], accumulated))
+    assert [e["type"] for e in events] == ["tool_call_start", "tool_call_delta", "_final"]
+    assert not accumulated

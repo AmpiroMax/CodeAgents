@@ -17,13 +17,18 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import unicodedata
 import secrets
+import tempfile
 import threading
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
+from itertools import count
 from pathlib import Path
 from typing import Any
 
+from codeagents.core.text import transliterate
 from codeagents.stores.chat import default_chats_dir
 
 _FILE_VERSION = 1
@@ -169,6 +174,39 @@ class ProjectStore:
             )
             self._write([*projects, project])
             return project
+
+    def create_workspace(self, name: str | None = None, *, named: bool = False) -> Project:
+        """Allocate a new project folder or an anonymous standalone chat folder."""
+        parent = Path.home() / "Documents" / "CodeAgents"
+        if named:
+            name = _clean_name(name, "")
+            if not name:
+                raise ValueError("A project name is required")
+            latin = transliterate(unicodedata.normalize("NFKC", name))
+            latin = "".join(c for c in unicodedata.normalize("NFKD", latin) if not unicodedata.combining(c))
+            stem = re.sub(r"[^a-z0-9._+\-]+", "-", latin).strip(".-_")[:120] or "project"
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+            if named:
+                registered = {project.root for project in self.list()}
+                for n in count(1):
+                    root = parent / (stem if n == 1 else f"{stem}-{n}")
+                    if str(root) in registered:
+                        continue
+                    try:
+                        root.mkdir()
+                    except FileExistsError:
+                        continue
+                    break
+            else:
+                root = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("chat-%Y-%m-%d-"), dir=parent))
+        except OSError as exc:
+            raise ValueError(f"Could not create a working folder in {parent}: {exc.strerror}") from exc
+        try:
+            return self.create(root, name)
+        except Exception:
+            root.rmdir()
+            raise
 
     def rename(self, project_id: str, name: str) -> Project:
         with self._lock:

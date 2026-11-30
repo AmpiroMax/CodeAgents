@@ -82,17 +82,26 @@ def _safe(out: dict[str, Any], key: str) -> Any:
     return out.get(key)
 
 
-def _rag_neighbors(workspace: Workspace, query: str, k: int) -> list[dict[str, Any]]:
+def _search_results(
+    workspace: Workspace, query: str, limit: int
+) -> list[dict[str, Any]]:
+    """Search the codebase for relevant files."""
     try:
         from codeagents.tools.rag import search_code
+
+        result = search_code(workspace, {"query": query, "k": limit})
+
+        if isinstance(result, dict):
+            return (result.get("results") or [])
+        else:
+            return []
     except Exception:
         return []
-    try:
-        result = search_code(workspace, {"query": query, "k": k})
-    except Exception:
-        return []
+
+
+def _rag_neighbors(results: list[dict[str, Any]], k: int) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    for item in (result.get("results") or [])[:k]:
+    for item in (results or [])[:k]:
         if not isinstance(item, dict):
             continue
         out.append(
@@ -108,19 +117,9 @@ def _rag_neighbors(workspace: Workspace, query: str, k: int) -> list[dict[str, A
     return out
 
 
-def _nearest_tests(workspace: Workspace, query: str, k: int) -> list[dict[str, Any]]:
-    try:
-        from codeagents.tools.rag import search_code
-    except Exception:
-        return []
-    try:
-        # Pull a wider net then filter by path; the indexer doesn't support
-        # path-prefix filtering directly, so this is the cheapest option.
-        result = search_code(workspace, {"query": query, "k": max(k * 4, 12)})
-    except Exception:
-        return []
+def _nearest_tests(results: list[dict[str, Any]], k: int) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    for item in result.get("results") or []:
+    for item in results or []:
         if not isinstance(item, dict):
             continue
         path = str(item.get("path") or "")
@@ -210,10 +209,13 @@ def code_context(
 
     # RAG breadth — works for all target kinds.
     rag_query = parsed.get("symbol") or parsed.get("path") or target_raw
-    if include_rag and rag_query:
-        payload["rag_neighbors"] = _rag_neighbors(workspace, str(rag_query), k)
-    if include_tests and rag_query:
-        payload["nearest_tests"] = _nearest_tests(workspace, str(rag_query), k)
+    if rag_query and (include_rag or include_tests):
+        limit = max(k * 4, 12) if include_tests else k
+        rows = _search_results(workspace, str(rag_query), limit)
+        if include_rag:
+            payload["rag_neighbors"] = _rag_neighbors(rows, k)
+        if include_tests:
+            payload["nearest_tests"] = _nearest_tests(rows, k)
 
     return payload
 

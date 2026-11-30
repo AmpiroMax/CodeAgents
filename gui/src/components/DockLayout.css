@@ -1,0 +1,300 @@
+.dock-layout {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+
+.dock-chat,
+.dock-pane,
+.dock-drop-region,
+.dock-resize,
+.dock-drop-preview {
+  position: absolute;
+  left: var(--dock-x);
+  top: var(--dock-y);
+  width: var(--dock-width);
+  height: var(--dock-height);
+}
+
+.dock-chat,
+.dock-pane {
+  min-width: 0;
+  min-height: 0;
+}
+
+.dock-pane {
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.dock-pane[data-pane="projects"] {
+  background: var(--bg-sidebar);
+}
+
+.dock-pane-header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  min-height: 34px;
+  padding-inline: 4px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-sidebar);
+}
+
+.dock-grip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  padding: 6px;
+  color: var(--text);
+  cursor: grab;
+  font-size: 12px;
+  font-weight: 600;
+  user-select: none;
+}
+
+.dock-grip-dots {
+  color: var(--text-muted);
+}
+
+.dock-grip-title {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.dock-move {
+  position: relative;
+  flex: none;
+}
+
+.dock-move-trigger {
+  width: 30px;
+  height: 28px;
+  font-size: 19px;
+}
+
+.dock-move-options {
+  position: fixed;
+  z-index: 7;
+  width: min(224px, calc(100vw - 16px));
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  box-shadow: 0 4px 12px var(--c-shadow);
+}
+
+.dock-move-options label {
+  display: grid;
+  gap: 4px;
+  padding: 4px 8px 6px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.dock-move-options select {
+  min-width: 0;
+}
+
+.dock-move-options button {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+  text-align: start;
+  cursor: pointer;
+}
+
+.dock-move-options button:hover,
+.dock-move-options button:focus-visible {
+  background: var(--surface-2);
+}
+
+.dock-close {
+  flex: none;
+  font-size: 20px;
+}
+
+.dock-pane-content {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
+.dock-pane[data-pane="plan"] .dock-pane-content,
+.dock-pane[data-pane="inference"] .dock-pane-content,
+.dock-pane[data-pane="observations"] .dock-pane-content {
+  display: block;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.dock-pane[data-pane="projects"] .dock-pane-content {
+  container-type: size;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+/* Short stacks need one scroll area for the complete project sidebar. */
+@container (max-height: 230px) {
+  .dock-pane .dock-pane-content > .sidebar {
+    display: block;
+    height: auto;
+  }
+
+  .dock-pane .dock-pane-content .sidebar-scroll {
+    overflow: visible;
+  }
+}
+
+.dock-pane-content:focus-visible {
+  outline-offset: -2px;
+}
+
+.dock-pane .sidebar,
+.dock-pane .preview-panel,
+.dock-pane .inference-panel {
+  position: static;
+  flex: 1 1 auto;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  border: 0;
+  box-shadow: none;
+  z-index: auto;
+}
+
+.dock-pane .preview-title {
+  display: none;
+}
+
+.dock-pane .inference-scroll {
+  overflow: visible;
+}
+
+.dock-pane .sidebar-scroll {
+  overscroll-behavior: contain;
+}
+
+.dock-pane .preview-toolbar {
+  flex-wrap: wrap;
+}
+
+.dock-pane .preview-frame {
+  min-height: 0;
+}
+
+
+.dock-pane[hidden] { display: none; }
+.dock-grip, .dock-pane-header {
+  -webkit-user-select: none;
+  user-select: none;
+  touch-action: none;
+}
+.dock-grip { -webkit-user-drag: none; }
+.chat-dock-grip { padding: 0; }
+.chat-dock-grip .chat-header-title.editable { cursor: grab; }
+.dock-layout[data-dragging], .dock-layout[data-dragging] * { cursor: grabbing; }
+.dock-layout[data-resizing] iframe, .dock-layout[data-dragging] iframe { pointer-events: none; }
+
+.dock-resize {
+  z-index: 5;
+  touch-action: none;
+  cursor: col-resize;
+}
+.dock-resize[aria-orientation="horizontal"] { cursor: row-resize; }
+.dock-resize::after {
+  position: absolute;
+  content: "";
+  inset: 0 2px;
+}
+.dock-resize[aria-orientation="horizontal"]::after { inset: 2px 0; }
+.dock-resize:hover::after, .dock-resize:active::after, .dock-resize:focus-visible::after {
+  background: #168dec;
+}
+
+.dock-drop-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 8;
+  isolation: isolate;
+  pointer-events: none;
+}
+.dock-drop-region {
+  border: 1px dashed #479de3;
+  overflow: hidden;
+}
+.dock-edge-marker {
+  position: absolute;
+  z-index: 3;
+  display: grid;
+  place-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 4px;
+  color: white;
+  background: #1c6097;
+}
+.dock-edge-marker[data-active="true"] { background: #087fda; }
+.dock-edge-marker[data-edge="top"] { top: 4px; left: 50%; transform: translateX(-50%); }
+.dock-edge-marker[data-edge="bottom"] { bottom: 4px; left: 50%; transform: translateX(-50%); }
+.dock-edge-marker[data-edge="left"] { left: 4px; top: 50%; transform: translateY(-50%); }
+.dock-edge-marker[data-edge="right"] { right: 4px; top: 50%; transform: translateY(-50%); }
+.dock-drop-preview {
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  padding: 4px;
+  overflow: hidden;
+  border: 3px solid #229cff;
+  background: rgba(28, 139, 235, 0.32);
+  pointer-events: none;
+}
+
+.dock-drop-preview span {
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 1px solid var(--accent);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--text);
+  text-align: center;
+  font-size: 12px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.dock-compact-picker select,
+.dock-move-options select {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font: inherit;
+}
+
+.dock-announcement {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+
+.dock-compact-picker select { max-width: 40vw; }

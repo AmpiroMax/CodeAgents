@@ -766,16 +766,16 @@ def redact_audio_payload(payload: dict[str, Any]) -> dict[str, Any]:
         new = message
         if isinstance(message, dict):
             content = message.get("content")
-            if isinstance(content, list) and any(_has_audio_data(p) for p in content):
-                new = {**new, "content": [_redact_part(p) for p in content]}
+            if isinstance(content, list):
+                parts = [_redact_part(part) for part in content]
+                if any(old is not redacted for old, redacted in zip(content, parts, strict=True)):
+                    new = {**new, "content": parts}
             images = message.get("images")
-            if isinstance(images, list) and any(
-                isinstance(i, str) and len(i) > 256 for i in images
-            ):
+            if isinstance(images, list) and any(isinstance(image, str) for image in images):
                 new = {
                     **new,
                     "images": [
-                        f"<{len(i)} chars base64>" if isinstance(i, str) and len(i) > 256 else i
+                        f"<{len(i)} chars base64>" if isinstance(i, str) else i
                         for i in images
                     ],
                 }
@@ -793,10 +793,24 @@ def _has_audio_data(part: Any) -> bool:
 
 
 def _redact_part(part: Any) -> Any:
-    if not _has_audio_data(part):
-        return part
-    data = part["input_audio"]["data"]
-    return {**part, "input_audio": {**part["input_audio"], "data": f"<{len(data)} chars base64>"}}
+    if _has_audio_data(part):
+        data = part["input_audio"]["data"]
+        return {**part, "input_audio": {**part["input_audio"], "data": f"<{len(data)} chars base64>"}}
+    if isinstance(part, dict):
+        if part.get("type") == "image_url":
+            ref = part.get("image_url")
+            url = ref.get("url") if isinstance(ref, dict) else ref
+            if isinstance(url, str) and url.startswith("data:image/") and "," in url:
+                header, data = url.split(",", 1)
+                redacted = f"{header},<{len(data)} chars base64>"
+                return {**part, "image_url": {**ref, "url": redacted} if isinstance(ref, dict) else redacted}
+        if part.get("type") == "image":
+            source = part.get("source")
+            if isinstance(source, dict) and source.get("type") == "base64" and isinstance(data := source.get("data"), str):
+                return {**part, "source": {**source, "data": f"<{len(data)} chars base64>"}}
+        if part.get("type") == "tool_result" and isinstance(content := part.get("content"), list):
+            return {**part, "content": [_redact_part(block) for block in content]}
+    return part
 
 
 # ── transcription (dictation) ───────────────────────────────────────────

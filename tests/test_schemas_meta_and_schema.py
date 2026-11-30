@@ -53,3 +53,11 @@ def test_function_parameters_from_json_schema_builds_properties() -> None:
 def test_function_parameters_empty_schema() -> None:
     assert function_parameters_from_json_schema({}) == []
     assert function_parameters_from_json_schema({"properties": "bad"}) == []
+
+
+def test_public_mode_schema_and_aliases():
+    from codeagents.core.modes import normalize_mode
+
+    assert set(ChatMeta.model_json_schema()["properties"]["mode"]["enum"]) == {"ask", "agent", "plan"}
+    for alias, expected in [("quick", "ask"), ("research", "ask"), ("maintain", "agent"), ("general", "agent")]:
+        assert merge_chat_meta({"mode": alias}).mode == normalize_mode(alias) == expected

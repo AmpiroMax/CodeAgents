@@ -302,6 +302,13 @@ def test_bash_cd_persists_across_calls(tmp_path: Path) -> None:
     assert second["stdout"].strip() == str((tmp_path / "sub").resolve())
 
 
+def test_bash_reports_failure_masked_by_final_pipeline_stage(tmp_path: Path) -> None:
+    ws = Workspace.from_path(tmp_path)
+    result = dangerous_shell(ws, {"command": "(echo diagnostic; exit 3) | head -1"})
+    assert result["exit_code"] == 0 and result["pipeline_exit_codes"] == [3, 0]
+    assert result["stdout"] == "diagnostic"
+
+
 def test_bash_timeout_returns_text_output(tmp_path: Path) -> None:
     ws = Workspace.from_path(tmp_path)
     result = dangerous_shell(ws, {"command": "echo started; sleep 5", "timeout": 1})
@@ -311,14 +318,26 @@ def test_bash_timeout_returns_text_output(tmp_path: Path) -> None:
 
 
 def test_system_prompt_has_mode_prompt_and_environment(tmp_path: Path) -> None:
+    from codeagents.core.loop.discovery import ToolDiscovery
+
     (tmp_path / "game").mkdir()
     agent = AgentCore.from_workspace(tmp_path)
     chat = Chat(messages=[UserMessage(index=0, content=[TextContent(text="hi")])])
     out = agent._ensure_system_prompt(chat, mode="agent", model_name="qwen3.6:27b")
     system = out.messages[0].text()
     assert "You are CodeAgents" in system
-    # General questions (weather, news) must be routed to the web tools.
-    assert "web_search" in system and "Never reply that you cannot look" in system
+    # Current facts go through discovery because web schemas are deferred.
+    assert "For current or uncertain facts such as weather, news or prices, use discover_tools" in system
+    assert "web_search" in system and "web_fetch" in system
+    discovery = ToolDiscovery(
+        lambda: agent._agent_tools_as_specs(mode="agent"), maintenance=False, supplied=None,
+    )
+    start_tools = {schema["function"]["name"] for schema in discovery.schemas()}
+    assert "discover_tools" in start_tools
+    assert not {"web_search", "web_fetch"} & start_tools
+    for name in ("web_search", "web_fetch"):
+        assert discovery.discover({"query": name}) == {"matches": [name]}
+        assert name in {schema["function"]["name"] for schema in discovery.schemas()}
     assert f"Workspace root: {tmp_path.resolve()}" in system
     assert "<environment> note at the end of the latest user message" in system
     # Nonexistent legacy tools must not be advertised in the prompt.
@@ -387,10 +406,10 @@ def test_prompt_prefix_is_stable_across_turns(tmp_path: Path, monkeypatch) -> No
 
     last_inflight, next_request = requests[1], requests[2]
     assert last_inflight[0] == next_request[0]  # system prompt: byte-identical
-    # Only turn N's user message differs (it loses its environment note)…
+    # Replay the environment snapshot that was sent with the earlier user turn.
     assert last_inflight[1]["content"].startswith("make hello.py\n\n<environment>\n")
-    assert next_request[1] == {"role": "user", "content": "make hello.py"}
-    # …everything after it is replayed exactly as it was sent in flight.
+    assert next_request[1] == last_inflight[1]
+    # Tool calls and results retain their original wire format.
     assert next_request[2 : len(last_inflight)] == last_inflight[2:]
     assert next_request[2]["tool_calls"][0]["function"]["arguments"] == (
         '{"path": "hello.py", "content": "print(\\"é\\")\\n"}'
@@ -524,10 +543,31 @@ def test_elided_stub_keeps_paper_identity() -> None:
     assert _stub_head("plain text " * 100).startswith("plain text")
 
 
-def test_output_is_capped_per_turn_by_default() -> None:
-    from codeagents.core.budget.params import DEFAULT_MAX_OUTPUT_TOKENS, ModelParams
+def test_unlimited_output_is_preserved_by_default() -> None:
+    from codeagents.core.budget.params import ModelParams
 
     payload = ModelParams(num_predict=-1).openai_payload()
-    assert payload["max_tokens"] == DEFAULT_MAX_OUTPUT_TOKENS
-    assert payload["options"]["num_predict"] == DEFAULT_MAX_OUTPUT_TOKENS
+    assert "max_tokens" not in payload
+    assert payload["options"]["num_predict"] == -1
     assert ModelParams(num_predict=2048).openai_payload()["max_tokens"] == 2048
+
+
+def test_adjacent_fetches_overlap_and_keep_call_order(tmp_path, monkeypatch):
+    from threading import Barrier
+
+    urls = ["https://example.org/first", "https://example.org/second"]
+    calls = [{"type": "tool_call", "name": "web_fetch", "arguments": json.dumps({"url": url})}
+             for url in urls]
+    agent, requests = _scripted_agent(tmp_path, monkeypatch, [calls, [{"type": "delta", "content": "OK"}]])
+    both_running = Barrier(2)
+
+    def fetch(args):
+        both_running.wait(timeout=3)
+        return {"url": args["url"]}
+
+    agent.tools.register(agent.tools.get("web_fetch"), fetch)
+    chat = Chat(messages=[UserMessage(index=0, content=[TextContent(text="Read two pages")])],
+                meta={"mode": "quick"})
+    list(agent.complete_chat_stream(chat, task="code"))
+    replies = [json.loads(msg["content"]) for msg in requests[1] if msg["role"] == "tool"]
+    assert replies == [{"url": url} for url in urls]

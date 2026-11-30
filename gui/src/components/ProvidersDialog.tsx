@@ -34,27 +34,54 @@ function HealthCell({ provider, checking }: { provider: ProviderInfo; checking: 
   );
 }
 
-/** Read-only list of the configured inference providers (``GET /providers?health=1``). */
+type ModelAction = { kind: "start" | "stop"; model: string };
+
+export function ModelControls({ provider, pending, onAction }: {
+  provider: ProviderInfo;
+  pending: ModelAction | null;
+  onAction: (action: ModelAction) => void;
+}) {
+  return provider.models.map((model) => {
+    const active = provider.activeModel === model;
+    const blockedBy = !active && provider.activeModel;
+    const label = active ? `Stop ${model}` : `Start ${model}`;
+    return (
+      <Button
+        key={model}
+        disabled={pending !== null || !!blockedBy}
+        title={blockedBy ? `Stop ${blockedBy} first` : label}
+        onClick={() => onAction({ kind: active ? "stop" : "start", model })}
+      >
+        {pending?.model === model ? (pending.kind === "stop" ? "Stopping…" : "Starting…") : label}
+      </Button>
+    );
+  });
+}
+
+/** Provider health and controls for app-managed local models. */
 export function ProvidersDialog({ api, onClose }: { api: SessionsApi; onClose: () => void }) {
   const [rows, setRows] = useState<ProviderInfo[] | null>(null);
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const attempt = useRef(0);
+  const [pending, setPending] = useState<ModelAction | null>(null);
 
   const load = useCallback(() => {
     const n = ++attempt.current;
     setError(null);
     setChecking(true);
     // Fast list first, then the probed one (each provider lists its models).
-    void api
+    let probed = false;
+    const fast = api
       .listProviders(false)
       .then((r) => {
-        if (n === attempt.current) setRows((cur) => cur ?? r);
+        if (n === attempt.current && !probed) setRows(r);
       })
       .catch(() => undefined);
-    void api
+    const health = api
       .listProviders(true)
       .then((r) => {
+        probed = true;
         if (n === attempt.current) setRows(r);
       })
       .catch((e: unknown) => {
@@ -63,6 +90,7 @@ export function ProvidersDialog({ api, onClose }: { api: SessionsApi; onClose: (
       .finally(() => {
         if (n === attempt.current) setChecking(false);
       });
+    return Promise.all([fast, health]);
   }, [api]);
 
   useEffect(() => {
@@ -72,13 +100,31 @@ export function ProvidersDialog({ api, onClose }: { api: SessionsApi; onClose: (
     };
   }, [load]);
 
+  async function changeModel(action: ModelAction) {
+    const n = attempt.current;
+    let failure: string | undefined;
+    setError(null);
+    setPending(action);
+    try {
+      if (action.kind === "stop") await api.stopLocalModel(action.model);
+      else await api.startLocalModel(action.model);
+    } catch (e) {
+      failure = e instanceof Error ? e.message : String(e);
+    }
+    if (n !== attempt.current) return;
+    // Another window may have changed the active profile even on a failed POST.
+    await load();
+    if (failure) setError(failure);
+    setPending(null);
+  }
+
   return (
     <Modal className="providers-dialog" onClose={onClose} title="Providers" width={680}>
       <p className="modal-hint">
-        Where each model runs. Read-only — providers are configured in <code>config/models.toml</code>{" "}
+        Configure endpoints in <code>config/models.toml</code>{" "}
         (presets: <code>config/providers.example.toml</code>).
       </p>
-      {error ? <div className="modal-error">Couldn't load providers: {error}</div> : null}
+      {error ? <div className="modal-error">{error}</div> : null}
       {rows === null && !error ? <div className="modal-hint">Loading…</div> : null}
       {rows && rows.length === 0 ? <div className="modal-hint">No providers configured.</div> : null}
       {rows && rows.length > 0 ? (
@@ -109,6 +155,7 @@ export function ProvidersDialog({ api, onClose }: { api: SessionsApi; onClose: (
                 {p.models.length > 0 ? (
                   <div className="provider-models">models: {p.models.join(", ")}</div>
                 ) : null}
+                {p.canStartLocal && <ModelControls provider={p} pending={pending} onAction={changeModel} />}
                 {p.healthy === false && p.error ? <div className="provider-error">{p.error}</div> : null}
               </li>
             );
@@ -116,7 +163,7 @@ export function ProvidersDialog({ api, onClose }: { api: SessionsApi; onClose: (
         </ul>
       ) : null}
       <div className="modal-actions">
-        <Button disabled={checking} onClick={load}>
+        <Button disabled={checking || pending !== null} onClick={load}>
           {checking ? "Checking…" : "Check again"}
         </Button>
         <Button data-autofocus onClick={onClose} variant="primary">

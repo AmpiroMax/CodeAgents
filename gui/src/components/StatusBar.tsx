@@ -1,5 +1,6 @@
 import type { CSSProperties } from "react";
 import type { BudgetPreview, ContextUsage } from "../lib/api";
+import { normalizeMode } from "../lib/sessionModes";
 import { MODE_COLORS } from "../lib/modeColors";
 import {
   contextFill,
@@ -52,8 +53,8 @@ export function StatusBar({
   slowNotice?: string | null;
 }) {
   const dotsStyle: CSSProperties | undefined =
-    streamingMode && MODE_COLORS[streamingMode]
-      ? ({ "--mode-accent": MODE_COLORS[streamingMode] } as CSSProperties)
+    streamingMode
+      ? ({ "--mode-accent": MODE_COLORS[normalizeMode(streamingMode)] } as CSSProperties)
       : undefined;
   const ctxWindow =
     (turn?.total || usage?.context_window || budget?.context_window || 0) || 0;
@@ -77,9 +78,10 @@ export function StatusBar({
   const rate = formatRate(turn?.tokensPerSecond);
   const prefill = formatRate(turn?.promptTokensPerSecond);
   const turnModel = turn?.model && turn.model !== model ? turn.model : null;
-  const showTurn = !!(rate || turnModel || slowNotice);
+  const showTurn = !!(rate || turnModel || slowNotice || turn?.firstTokenSeconds != null);
   const turnTitle = [
     turn?.model ? `Модель: ${turn.model}` : null,
+    turn?.firstTokenSeconds != null ? `Первый токен запроса модели: ${turn.firstTokenSeconds.toFixed(2)} с` : null,
     rate ? `Генерация: ${rate} ток/с` : null,
     prefill ? `Чтение промпта: ${prefill} ток/с` : null,
     turn ? (turn.live ? "Текущий запуск" : "Последний запуск") : null,
@@ -125,6 +127,7 @@ export function StatusBar({
             {rate ? (
               <span className={`turn-rate${slowNotice ? " slow" : ""}`}>{rate} ток/с</span>
             ) : null}
+            {turn?.firstTokenSeconds != null ? <span>TTFT {turn.firstTokenSeconds.toFixed(1)} с</span> : null}
             {slowNotice ? <span className="slow-tag">медленно</span> : null}
           </span>
         ) : null}

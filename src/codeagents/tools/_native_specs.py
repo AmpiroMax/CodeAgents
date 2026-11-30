@@ -13,6 +13,7 @@ Generated once during the Stage-2 refactor from the legacy
 from __future__ import annotations
 
 from codeagents.core.permissions import Permission
+from codeagents.stores.plan import MAX_PLAN_STEPS
 from codeagents.tools._registry import ParamSpec, ToolSpec
 
 # Plan tools nest objects/arrays, so they declare a full JSON schema
@@ -31,7 +32,7 @@ _PLAN_STEP_SCHEMA = {
             'description': "What to do, files involved, what 'done' looks like.",
         },
     },
-    'required': ['title', 'detail'],
+    'required': ['title'],
     'additionalProperties': False,
 }
 
@@ -41,7 +42,7 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         name='read_file',
         kind='native',
         permission=Permission('read_only'),
-        description='Read a UTF-8 text file from the current workspace and return numbered lines. Use this before editing so you can quote exact context and line numbers.\n\nExample: read_file {"path":"src/codeagents/agent.py","offset":1,"limit":80}\nExample: read_file {"path":"README.md"}',
+        description='Read numbered UTF-8 lines. To edit, select the intended lines with offset, limit and for_edit=true. Pass the returned selection_id to edit_file.\n\nExample: read_file {"path":"src/app.py","offset":10,"limit":3,"for_edit":true}',
         params=(
             ParamSpec(
                 name='path',
@@ -59,6 +60,12 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
                 name='limit',
                 type='integer',
                 description='Maximum number of lines to return. Default: 200',
+                required=False,
+            ),
+            ParamSpec(
+                name='for_edit',
+                type='boolean',
+                description='Return a selection_id for these whole lines. Default: false.',
                 required=False,
             ),
         ),
@@ -165,47 +172,29 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         name='web_search',
         kind='native',
         permission=Permission('network'),
-        description='Web search. Returns {provider, results: [{title, url, snippet, published?}]} (snippets <= 300 chars; answer-style providers add a short `answer`). provider=auto uses the local SearXNG when it runs, then keyed providers (Brave, Ollama, Yandex, Tavily), then Jina, with retries and caching. For news, prices, releases and anything recent set time_range (day, week, month, year). Then web_fetch the 2-3 best URLs. For scientific papers use paper_search instead.\n\nExample: web_search {"query":"FastAPI dependency injection docs","limit":5}\nExample: web_search {"query":"новости робототехники","language":"ru","time_range":"week"}',
-        params=(
-            ParamSpec(
-                name='query',
-                type='string',
-                description='Search query. Can include operators such as `site:docs.python.org`.',
-                required=True,
-            ),
-            ParamSpec(
-                name='limit',
-                type='integer',
-                description='Maximum number of results. Default: 5, max: 20',
-                required=False,
-            ),
-            ParamSpec(
-                name='provider',
-                type='string',
-                description='Search provider. Default: auto (uses whatever is configured)',
-                required=False,
-                enum=('auto', 'searxng', 'brave', 'ollama', 'yandex', 'tavily', 'jina', 'rambler_proxy', 'gigachat'),
-            ),
-            ParamSpec(
-                name='language',
-                type='string',
-                description='Language code passed to providers when supported, e.g. en or ru',
-                required=False,
-            ),
-            ParamSpec(
-                name='time_range',
-                type='string',
-                description='Only results from the last day, week, month or year',
-                required=False,
-                enum=('day', 'week', 'month', 'year'),
-            ),
-        ),
+        description='Search the web. Bundle independent queries with additional_queries for parallel search. A single query returns results (title, URL, snippet, date); a batch returns searches in query order. Set time_range for recent events. Fetch the best sources with web_fetch.\n\nExample: web_search {"query":"SFML input","additional_queries":["SFML events"]}',
+        mcp_input_schema={
+            'type': 'object',
+            'properties': {
+                'query': {'type': 'string', 'description': 'Search query; supports site:domain.'},
+                'additional_queries': {'type': 'array', 'maxItems': 7, 'items': {'type': 'string'}},
+                'limit': {'type': 'integer', 'description': 'Results per query (default 5, or 3 in a batch; max 20).'},
+                'provider': {'type': 'string', 'enum': [
+                    'auto', 'searxng', 'brave', 'ollama', 'yandex', 'tavily',
+                    'duckduckgo', 'jina', 'rambler_proxy', 'gigachat',
+                ]},
+                'language': {'type': 'string', 'description': 'Language code, e.g. en or ru.'},
+                'time_range': {'type': 'string', 'enum': ['day', 'week', 'month', 'year']},
+            },
+            'required': ['query'],
+            'additionalProperties': False,
+        },
     ),
     ToolSpec(
         name='web_fetch',
         kind='native',
         permission=Permission('network'),
-        description='Fetch a web page as markdown of its main content. Returns {title, markdown, truncated, links (<= 10), published?}; markdown is capped by max_chars (default 8000). Use for docs, GitHub pages, articles; follow links[].url to navigate. PDF URLs are routed through read_pdf (for papers prefer read_pdf with find). Example: web_fetch {"url": "https://docs.python.org/3/library/venv.html", "max_chars": 4000}',
+        description='Fetch main content as markdown. With additional_urls, read pages concurrently and share max_chars across their excerpts; returns {pages: [...]} in input order. Returns {title, markdown, truncated, links (<= 10), published?}; markdown is capped by max_chars (default 8000). Use for docs, GitHub pages, articles; follow links[].url to navigate. PDF URLs are routed through read_pdf (for papers prefer read_pdf with find). Example: web_fetch {"url": "https://docs.python.org/3/library/venv.html", "max_chars": 4000}',
         mcp_input_schema={
             'type': 'object',
             'properties': {
@@ -213,6 +202,7 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
                     'type': 'string',
                     'description': 'Absolute URL (https:// or http://) of the page to fetch.',
                 },
+                'additional_urls': {'type': 'array', 'maxItems': 7, 'items': {'type': 'string'}},
                 'max_chars': {
                     'type': 'integer',
                     'description': 'Cap on returned markdown length (default 8000).',
@@ -307,7 +297,12 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         name='write_file',
         kind='native',
         permission=Permission('workspace_write'),
-        description='Write full content to a file in the workspace. Creates parent directories and overwrites existing files. Use for new files or complete rewrites; for targeted changes prefer `edit_file`.\n\nParams: `path` (required) and `content` (required).\n\nReturns also `diagnostics: [...]` if a configured LSP server covers this file, so you can immediately spot type/import errors introduced by the write.\n\nExample: write_file {"path":"notes.md","content":"# Notes\\n"}\nExample: write_file {"path":"src/package/__init__.py","content":"# Package marker\\n"}',
+        description=(
+            'Create or replace a whole file. Relative paths use cwd. Use ./ or an absolute path to '
+            'choose a target. On a collision, pass the chosen absolute path and draft_id instead of content. '
+            'Returns LSP diagnostics.\nExample: write_file {"path":"notes.md","content":"# Notes\\n"}'
+            '\nExample: write_file {"path":"/project/notes.md","draft_id":"<id returned by write_file>"}'
+        ),
         params=(
             ParamSpec(
                 name='path',
@@ -318,8 +313,14 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
             ParamSpec(
                 name='content',
                 type='string',
-                description='Complete file content to write',
-                required=True,
+                description='Complete file content; omit when using draft_id',
+                required=False,
+            ),
+            ParamSpec(
+                name='draft_id',
+                type='string',
+                description='Saved write draft id; select a returned absolute path',
+                required=False,
             ),
         ),
     ),
@@ -327,7 +328,14 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         name='edit_file',
         kind='native',
         permission=Permission('workspace_write'),
-        description='Line-based edits to a file. Preferred: edits=[{line,old_lines,new_lines}]; line is 1-based in the original file, old_lines must match exactly, edits applied bottom-up. Legacy: old_text/new_text for a unique substring. Returns a unified diff.\n\nReturns also `diagnostics: [...]` if a configured LSP server covers this file, so you can verify the edit didn\'t break types/imports without an extra tool call.\n\nExample: edit_file {"path":"src/app.py","edits":[{"line":10,"old_lines":["def hello():"],"new_lines":["def hello(name: str):"]}]}\nExample: edit_file {"path":"README.md","old_text":"old title","new_text":"new title"}',
+        description=(
+            'Replace a unique substring already read using old_text and new_text. '
+            'For repeated text, replace a selected range using its exact selection_id and new_text. '
+            'For several line edits, supply edits against the same source snapshot. Returns a diff and available diagnostics.'
+            '\nExample: edit_file {"path":"README.md","old_text":"old title","new_text":"new title"}'
+            '\nExample: edit_file {"path":"src/app.py","selection_id":"<copied from read_file>","new_text":"    return True"}'
+            '\nExample: edit_file {"path":"a.py","edits":[{"line":1,"old_lines":["x=1"],"new_lines":["x=2"]}]}'
+        ),
         params=(
             ParamSpec(
                 name='path',
@@ -336,21 +344,37 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
                 required=True,
             ),
             ParamSpec(
+                name='selection_id',
+                type='string',
+                description='Copy verbatim from read_file(for_edit=true) or current_selection. Changing any character invalidates it.',
+                required=False,
+            ),
+            ParamSpec(
                 name='edits',
                 type='array',
-                description='Preferred. Array of edit objects. Each item: {line: int (1-based, in original file), old_lines: [string,...] (exact lines without newline), new_lines: [string,...] (replacement lines without newline)}. Example:\n[{"line": 10, "old_lines": ["def hello():", "    return \'world\'"], "new_lines": ["def hello(name: str):", "    return f\'hello {name}\'"]}]',
+                items={
+                    'type': 'object',
+                    'properties': {
+                        'line': {'type': 'integer', 'minimum': 1},
+                        'old_lines': {'type': 'array', 'items': {'type': 'string'}},
+                        'new_lines': {'type': 'array', 'items': {'type': 'string'}},
+                    },
+                    'required': ['line', 'old_lines', 'new_lines'],
+                    'additionalProperties': False,
+                },
+                description='Edits against the original numbered file. Match old_lines exactly. Supply each source line as one string without its newline.',
                 required=False,
             ),
             ParamSpec(
                 name='old_text',
                 type='string',
-                description='Legacy: exact text to find and replace (must be unique in the file). Prefer `edits` for new calls.',
+                description='Unique exact substring to replace when no selection_id is supplied.',
                 required=False,
             ),
             ParamSpec(
                 name='new_text',
                 type='string',
-                description='Legacy: replacement text. Required when old_text is used.',
+                description='Replacement text without line numbers. For a selection, the final line ending is preserved. Empty deletes.',
                 required=False,
             ),
         ),
@@ -460,13 +484,12 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
             'additionalProperties': False,
         },
     ),
-    # Plans: visible in every mode that whitelists them (READ_ONLY) so the
-    # agent can author plans in plan mode and execute them in agent mode.
+    # Agent and Plan share these tools. The running mode scopes their records.
     ToolSpec(
         name='create_plan',
         kind='native',
         permission=Permission('read_only'),
-        description='Create a plan pinned to the chat banner. Use in plan mode. Limit: 3 active per chat. Returns: id, status, markdown.',
+        description='Save working steps in Agent mode or a formal plan in Plan mode (7 steps maximum). Returns plan_id for patch_plan and mark_step.',
         mcp_input_schema={
             'type': 'object',
             'properties': {
@@ -477,18 +500,18 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
                 'summary': {
                     'type': 'string',
                     'description': (
-                        '1–3 short paragraphs explaining context, key tradeoffs, '
-                        'and the final shape of the change. NO numbered list here.'
+                        'Optional one-sentence goal.'
                     ),
                 },
                 'steps': {
                     'type': 'array',
                     'description': 'Ordered list of {title, detail} objects (≥ 1 step).',
                     'items': _PLAN_STEP_SCHEMA,
+                    'maxItems': MAX_PLAN_STEPS,
                     'minItems': 1,
                 },
             },
-            'required': ['title', 'summary', 'steps'],
+            'required': ['title', 'steps'],
             'additionalProperties': False,
         },
     ),
@@ -496,7 +519,7 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         name='patch_plan',
         kind='native',
         permission=Permission('read_only'),
-        description='Edit a plan (title / summary / steps). Step status preserved by title match. At least one of title|summary|steps must be set.',
+        description='Revise the current checklist or plan when the request or findings change. Set at least one of title, summary, or steps.',
         mcp_input_schema={
             'type': 'object',
             'properties': {
@@ -505,8 +528,19 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
                 'summary': {'type': 'string', 'description': 'New plan summary.'},
                 'steps': {
                     'type': 'array',
-                    'description': 'Replacement step list; preserves status by title match.',
-                    'items': _PLAN_STEP_SCHEMA,
+                    'description': 'Full replacement in the desired order. Omit removed steps. An empty list clears an Agent checklist. Progress follows the previous step number or a matching title.',
+                    'items': {
+                        **_PLAN_STEP_SCHEMA,
+                        'properties': {
+                            **_PLAN_STEP_SCHEMA['properties'],
+                            'previous_step_n': {
+                                'type': 'integer',
+                                'minimum': 1,
+                                'description': 'Previous 1-based step number. Use to keep its progress and note when renaming or reordering it.',
+                            },
+                        },
+                    },
+                    'maxItems': MAX_PLAN_STEPS,
                 },
             },
             'required': ['plan_id'],
@@ -517,7 +551,7 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         name='mark_step',
         kind='native',
         permission=Permission('read_only'),
-        description="Update one plan step's status (pending|in_progress|done|skipped). Call before and after each step when executing a plan.",
+        description="Update one checklist or plan step's status. In Agent mode, use pending to reopen work that needs doing again.",
         mcp_input_schema={
             'type': 'object',
             'properties': {
@@ -541,7 +575,7 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
         name='list_plans',
         kind='native',
         permission=Permission('read_only'),
-        description='List plans (id/title/status/done count). Use to find a plan_id.',
+        description='Find saved working steps in Agent mode or formal plans in Plan mode for this chat. Includes the plan_id and progress.',
         mcp_input_schema={
             'type': 'object',
             'properties': {

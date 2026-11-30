@@ -9,7 +9,7 @@
  */
 import type { WireMessage } from "./api";
 import type { ChatRunState, RunEndStatus } from "./runState";
-import { blockPreview, type ContextUsageRow, type TimelineItem } from "./timeline";
+import { blockPreview, contextUsageFromRow, type ContextUsageRow, type TimelineItem } from "./timeline";
 
 export type RunOutcome = {
   runId: string | null;
@@ -17,6 +17,7 @@ export type RunOutcome = {
   /** ``done.stop_reason``; ``null`` when the run never sent ``done``
    *  (cancelled, crashed, older server). */
   stopReason: string | null;
+  errorMessage?: string;
   model: string | null;
   usage: ContextUsageRow | null;
 };
@@ -25,26 +26,10 @@ function str(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-function num(value: unknown): number | null {
-  const n = typeof value === "number" ? value : Number(value);
-  return value !== null && value !== undefined && value !== "" && Number.isFinite(n) ? n : null;
-}
-
 /** ``meta.last_run.usage`` → ``ContextUsageRow``. */
 export function usageFromMeta(raw: unknown): ContextUsageRow | null {
   if (!raw || typeof raw !== "object") return null;
-  const r = raw as Record<string, unknown>;
-  const usage: ContextUsageRow = {
-    prompt_tokens: num(r.prompt_tokens) ?? 0,
-    completion_tokens: num(r.completion_tokens) ?? 0,
-    total_tokens: num(r.total_tokens) ?? 0,
-    context_window: num(r.context_window) ?? 0,
-  };
-  const tps = num(r.tokens_per_second);
-  if (tps !== null && tps > 0) usage.tokens_per_second = tps;
-  const prefill = num(r.prompt_tokens_per_second);
-  if (prefill !== null && prefill > 0) usage.prompt_tokens_per_second = prefill;
-  return usage;
+  return contextUsageFromRow({ ...raw, type: "context_usage" });
 }
 
 /** ``chat.meta.last_run`` → ``RunOutcome`` (``null`` if absent/malformed). */
@@ -58,6 +43,7 @@ export function outcomeFromMeta(meta: Record<string, unknown> | null | undefined
     runId: str(r.run_id) || null,
     status,
     stopReason: str(r.stop_reason) || null,
+    ...(str(r.error_message) && { errorMessage: str(r.error_message) }),
     model: str(r.model) || null,
     usage: usageFromMeta(r.usage),
   };
@@ -82,7 +68,9 @@ export function runModel(run: ChatRunState): string | null {
 
 function outcomeFromRun(run: ChatRunState): RunOutcome {
   const done = lastOf(run.items, "done");
+  const error = lastOf(run.items, "error");
   return {
+    ...(error?.message && !error.id.startsWith("run-end-") && { errorMessage: error.message }),
     runId: run.runId,
     status: run.endStatus ?? "completed",
     stopReason: done?.stopReason || null,
@@ -151,7 +139,7 @@ export function stopInfo(outcome: RunOutcome | null): StopInfo | null {
     return {
       tone: "error",
       title: "Запуск завершился ошибкой",
-      detail: "Ответ прервался ошибкой — подробности выше. Повторите или выберите другую модель.",
+      detail: outcome.errorMessage || "Повторите запрос или выберите другую модель.",
       actions: ["retry", "switch_model"],
     };
   }
@@ -179,6 +167,9 @@ export function stopInfo(outcome: RunOutcome | null): StopInfo | null {
         detail: "Агент исчерпал лимит вызовов инструментов и подвёл итог. Можно продолжить с того же места.",
         actions: ["continue", "retry", "switch_model"],
       };
+    case "empty_response":
+      return { tone: "warn", title: "Модель завершила ход без ответа",
+        detail: "Текст и вызовы инструментов отсутствуют.", actions: ["retry", "switch_model"] };
     case "empty_turns":
       return {
         tone: "warn",
@@ -186,11 +177,18 @@ export function stopInfo(outcome: RunOutcome | null): StopInfo | null {
         detail: "Несколько ответов подряд были пустыми. Повторите или выберите другую модель.",
         actions: ["retry", "switch_model"],
       };
+    case "output_limit":
+      return {
+        tone: "warn",
+        title: "Модель исчерпала лимит генерации",
+        detail: "Рассуждения тоже занимают выходные токены. Можно продолжить с меньшего шага.",
+        actions: ["continue", "switch_model"],
+      };
     case "error":
       return {
         tone: "error",
         title: "Запуск завершился ошибкой",
-        detail: "Модель несколько раз подряд ответила ошибкой — подробности выше.",
+        detail: outcome.errorMessage || "Повторите запрос или выберите другую модель.",
         actions: ["retry", "switch_model"],
       };
   }
@@ -223,6 +221,7 @@ export function stopInfo(outcome: RunOutcome | null): StopInfo | null {
 export type TurnStats = {
   /** The model that answered (``model_info``), if known. */
   model: string | null;
+  firstTokenSeconds?: number;
   tokensPerSecond: number | null;
   promptTokensPerSecond: number | null;
   /** Tokens in the context after the turn (prompt + reply). */
@@ -247,6 +246,7 @@ export function turnStats(
     : 0;
   return {
     model,
+    firstTokenSeconds: usage?.first_token_seconds,
     tokensPerSecond: usage?.tokens_per_second ?? null,
     promptTokensPerSecond: usage?.prompt_tokens_per_second ?? null,
     used,

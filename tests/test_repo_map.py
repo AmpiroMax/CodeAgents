@@ -465,7 +465,8 @@ def test_description_examples_use_declared_params() -> None:
 
 @pytest.mark.parametrize("mode", ["agent", "ask", "plan"])
 def test_whitelisted_in_coding_modes(mode: str) -> None:
-    assert "repo_map" in (whitelist_for(mode) or set())
+    allowed = whitelist_for(mode)
+    assert allowed is None or "repo_map" in allowed
 
 
 def test_visible_to_the_agent_loop(tmp_path: Path) -> None:

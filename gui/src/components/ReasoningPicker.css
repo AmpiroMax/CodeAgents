@@ -1,0 +1,26 @@
+.reasoning-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.reasoning-picker input {
+  width: 56px;
+  margin: 0;
+  accent-color: var(--mode-accent, var(--info));
+}
+
+.reasoning-picker-value {
+  max-width: 12ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+@media (max-width: 980px) {
+  .reasoning-picker > span { display: none; }
+}

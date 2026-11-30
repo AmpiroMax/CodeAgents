@@ -6,14 +6,14 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function tool(name: string, args: unknown, status: "done" | "error" = "done"): TimelineItem {
+function tool(name: string, args: unknown, status: "done" | "error" = "done", output = ""): TimelineItem {
   return {
     id: `${name}-${Math.random()}`,
     kind: "tool",
     name,
     status,
     args: JSON.stringify(args),
-    output: "",
+    output,
     deltas: "",
     startedAt: 0,
   };
@@ -42,6 +42,18 @@ describe("preview", () => {
     expect(lastWrittenHtml(items)).toBe("game/index.html");
     expect(lastWrittenHtml([...items, tool("create_file", { path: "b.HTM" })])).toBe("b.HTM");
     expect(lastWrittenHtml([])).toBeNull();
+  });
+
+  it("uses the reported write destination and skips unselected drafts", () => {
+    const args = { path: "src/index.html" };
+    const written = tool("write_file", args, "done", JSON.stringify({
+      status: "created", path: args.path, resolved_path: "/workspace/build/src/index.html",
+    }));
+    const draft = tool("write_file", { path: "other.html" }, "done", JSON.stringify({
+      status: "target_selection_required", path: "other.html", draft_id: "draft",
+    }));
+    expect(lastWrittenHtml([written, draft])).toBe("/workspace/build/src/index.html");
+    expect(lastWrittenHtml([draft])).toBeNull();
   });
 
   it("asks for a page and the candidate list", async () => {

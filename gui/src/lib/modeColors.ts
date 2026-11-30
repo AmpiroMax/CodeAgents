@@ -11,11 +11,10 @@
 
 import type { ModeDescriptor } from "./api";
 
-const FALLBACK: Record<string, string> = {
+const FALLBACK = {
   agent: "#4ea1ff",
   ask: "#66d685",
   plan: "#ff9b3d",
-  research: "#ff5fb0",
 };
 
 export const MODE_COLORS: Record<string, string> = { ...FALLBACK };
@@ -25,7 +24,7 @@ export const MODE_COLORS: Record<string, string> = { ...FALLBACK };
 export function hydrateModes(modes: ModeDescriptor[] | null | undefined): void {
   if (!modes) return;
   for (const m of modes) {
-    if (m && typeof m.name === "string" && typeof m.ui_color === "string") {
+    if (m && Object.hasOwn(FALLBACK, m.name) && typeof m.ui_color === "string") {
       MODE_COLORS[m.name] = m.ui_color;
     }
   }

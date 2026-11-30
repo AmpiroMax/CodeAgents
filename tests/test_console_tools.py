@@ -55,6 +55,18 @@ def test_grep_searches_inside_workspace(tmp_path: Path) -> None:
     assert "Needle" in result["stdout"]
 
 
+def test_grep_without_rg_finds_regex_matches_per_file(tmp_path, monkeypatch):
+    monkeypatch.setattr("codeagents.tools.filesystem.shutil.which", lambda _: None)
+    workspace = _workspace(tmp_path)
+    for name in ("game.cpp", "hud.cpp"):
+        (tmp_path / name).write_text("int SCORE;\nint points;\n", encoding="utf-8")
+    query = {"query": "score|очки|points", "ignore_case": True, "max_count": 1}
+    assert grep(workspace, {**query, "path": "game.cpp"})["stdout"] == "game.cpp:1:int SCORE;\n"
+    assert grep(workspace, query)["stdout"].splitlines() == ["game.cpp:1:int SCORE;", "hud.cpp:1:int SCORE;"]
+    invalid = grep(workspace, {"query": "("})
+    assert invalid["exit_code"] == 2 and invalid["stderr"]
+
+
 def test_agent_exposes_console_tools(tmp_path: Path) -> None:
     (tmp_path / "file.txt").write_text("hello\n", encoding="utf-8")
     agent = AgentCore.from_workspace(tmp_path)
@@ -81,9 +93,8 @@ def test_agent_exposes_console_tools(tmp_path: Path) -> None:
 
     agent.approvals.approve_tool("rm", agent.tools.get("rm").permission)
     remembered_rm = agent.call_tool("rm", {"path": "file.txt"})
-    assert remembered_rm.confirmation_required is False
-    assert remembered_rm.result["status"] == "removed"
-    assert not (tmp_path / "file.txt").exists()
+    assert remembered_rm.confirmation_required
+    assert (tmp_path / "file.txt").exists()
 
     with pytest.raises(ValueError, match="Unknown tool"):
         agent.call_tool("mkdir", {"path": "created"})
@@ -104,14 +115,13 @@ def test_write_file_refuses_protected_paths_case_insensitively(tmp_path: Path) -
     assert not any(tmp_path.rglob("*"))
 
 
-def test_write_tools_require_confirmation_from_config(tmp_path: Path) -> None:
+def test_ordinary_write_runs_under_default_config(tmp_path: Path) -> None:
     agent = AgentCore.from_workspace(tmp_path)
 
     result = agent.call_tool("write_file", {"path": "new.txt", "content": "hello\n"})
 
-    assert result.confirmation_required is True
-    assert result.result["status"] == "confirmation_required"
-    assert not (tmp_path / "new.txt").exists()
+    assert not result.confirmation_required
+    assert (tmp_path / "new.txt").read_text() == "hello\n"
 
 
 def test_tool_call_rejects_extra_arguments_before_confirmation(tmp_path: Path) -> None:
@@ -142,6 +152,8 @@ def test_shell_approval_is_scoped_to_executable(tmp_path: Path) -> None:
     agent = AgentCore.from_workspace(tmp_path)
     permission = agent.tools.get("bash").permission
 
+    # Exercise a workspace with mandatory approval even for inspection.
+    agent.policy.allow_shell_inspection = False
     first = agent.call_tool("bash", {"command": "echo 123"})
     assert first.confirmation_required is True
     assert first.result["status"] == "confirmation_required"

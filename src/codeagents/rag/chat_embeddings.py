@@ -119,6 +119,9 @@ class ChatEmbeddingStore:
                         chunk.preview,
                     ),
                 )
+            if embedding_client is None:
+                conn.commit()
+                return len(chunks)
             try:
                 vectors = embedding_client.embed(
                     [c.text for c in chunks], model=embedding_model
@@ -169,6 +172,8 @@ class ChatEmbeddingStore:
         with sqlite3.connect(self.db_path) as conn:
             conn.row_factory = sqlite3.Row
             _init_chat_db(conn)
+            if embedding_client is None:
+                return self._lexical_recall(conn, query, k=k)
             try:
                 qvec = embedding_client.embed([query], model=embedding_model)[0]
                 # Vectors of another model / size are dropped and the chat

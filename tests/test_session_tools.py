@@ -175,7 +175,7 @@ def test_start_runs_target_with_inbox_message(world, tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     ("caller_mode", "target_mode"),
-    [("research", "agent"), ("plan", "agent"), ("plan", "research"), ("ask", "plan"), ("plan", None)],
+    [("research", "agent"), ("plan", "agent"), ("research", "plan"), ("ask", "plan"), ("plan", None)],
 )
 def test_start_cannot_escalate_into_a_more_privileged_session(
     world, tmp_path: Path, caller_mode: str, target_mode: str | None
@@ -205,7 +205,7 @@ def test_start_cannot_escalate_into_a_more_privileged_session(
 
 @pytest.mark.parametrize(
     ("caller_mode", "target_mode"),
-    [("agent", "research"), ("agent", "agent"), ("research", "plan"), ("plan", "plan"), ("plan", "ask")],
+    [("agent", "research"), ("agent", "agent"), ("plan", "research"), ("plan", "plan"), ("plan", "ask")],
 )
 def test_start_into_an_equally_or_less_privileged_session_runs(
     world, tmp_path: Path, caller_mode: str, target_mode: str
@@ -220,7 +220,7 @@ def test_start_into_an_equally_or_less_privileged_session_runs(
     result = send_to_session(me, {"chat_id": world["peer"].id, "message": "go", "start": True})
     assert result["status"] == "started"
     assert manager.wait_idle(world["peer"].id)
-    assert factory.agents[0].calls[0][0].meta["mode"] == target_mode
+    assert factory.agents[0].calls[0][0].meta["mode"] == ("ask" if target_mode == "research" else target_mode)
 
 
 def test_start_on_busy_target_queues(world, tmp_path: Path) -> None:

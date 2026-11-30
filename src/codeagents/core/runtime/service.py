@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import subprocess
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 from urllib.request import urlretrieve
 
+from codeagents.core.budget.context_overrides import context_preferences
 from codeagents.core.config import (
     PROJECT_ROOT,
     ModelProfile,
@@ -15,15 +16,19 @@ from codeagents.core.config import (
     load_app_config,
     split_provider_prefix,
 )
-from codeagents.observability.inference_log import InferenceLogger
+from codeagents.core.runtime.llama_server import ManagedLlamaServer, ModelPortConflict, local_gguf
+from codeagents.core.runtime.model_usage import RequestModel, model_request
 from codeagents.core.runtime.openai_client import OpenAICompatibleRuntime
-from codeagents.core.runtime.providers import RoutedRuntime
+from codeagents.core.runtime.providers import RoutedRuntime, RuntimeErrorWithHint, build_provider
+from codeagents.core.runtime.providers.openai_compat import can_start_local, detect_server
+from codeagents.core.runtime.telemetry import RuntimeTelemetry
 from codeagents.core.schemas import (
     BatchInferenceRequest,
     BatchInferenceResponse,
     InferenceRequest,
     InferenceResponse,
 )
+from codeagents.observability.inference_log import InferenceLogger
 
 
 @dataclass(frozen=True)
@@ -99,6 +104,9 @@ class LocalModelService:
     ) -> None:
         self.registry = registry or ModelRegistry()
         app_config = load_app_config()
+        self.app_config = app_config
+        self.llama_server = ManagedLlamaServer()
+        self.telemetry = RuntimeTelemetry(app_config, self.llama_server, self.llama_profile, self._llama_weights)
         self.runtime_config = runtime_config or app_config.runtime
         # An explicit RuntimeConfig pins one endpoint (old behaviour);
         # otherwise every model goes to its configured provider.
@@ -116,15 +124,80 @@ class LocalModelService:
         self.registry.register(model)
         return self.registry.get(model.key)
 
+    def llama_profile(self, key: str) -> ModelProfile | None:
+        registered = self.registry.models.get(key)
+        profile = self.app_config.models.get(key)
+        if profile is None and registered and registered.backend == "llama_cpp":
+            profile = self.app_config.models.get(registered.profile)
+            if profile is not None:
+                profile = replace(profile, key=key, name=registered.runtime_model)
+        if profile is not None:
+            provider = self.app_config.provider_for(profile)
+            if provider.kind == "openai_compat" and detect_server(provider) == "llama.cpp":
+                return profile
+        if registered and registered.backend == "llama_cpp":
+            raise ValueError(f"Configure {key} with a local llama.cpp provider and per-slot context")
+        return None
+
+    def stop(self, model_key: str) -> dict[str, bool]:
+        profile = self.llama_profile(model_key)
+        stopped = profile is not None and self.llama_server.stop(
+            self.app_config.provider_for(profile), model_key
+        )
+        return {"stopped": stopped}
+
+    def prepare_chat_model(self, model: ModelProfile) -> None:
+        provider = self.app_config.provider_for(model)
+        if model.key not in self.app_config.models or not can_start_local(provider):
+            return
+        active = self.llama_server.active_models().get((provider.id, provider.base_url))
+        if active == model.key:
+            return
+        if active:
+            raise ModelPortConflict(
+                f"В llama.cpp загружена {active}. Остановите её в Providers и повторите запрос."
+            )
+        # Respect an independently served model, even if its GGUF is outside our registry.
+        try:
+            available = build_provider(provider).list_models()
+        except RuntimeErrorWithHint:
+            self.start(model.key)
+            return
+        if model.name not in available:
+            raise ModelPortConflict(f"{provider.base_url} уже обслуживает другую модель.")
+
+    def close(self) -> None:
+        self.llama_server.close()
+
+    def _llama_weights(self, profile: ModelProfile) -> Path:
+        model_key = profile.key
+        registered = self.registry.models.get(model_key)
+        if registered is None:
+            # A registry entry can have a different key from the GUI profile.
+            registered = next((entry for entry in self.registry.models.values()
+                               if entry.backend == "llama_cpp" and entry.profile == model_key
+                               and entry.runtime_model == profile.name), None)
+        source = profile.name
+        weights_path = ""
+        if registered and registered.backend == "llama_cpp":
+            weights_path = registered.weights_path
+            if registered.source.startswith("ollama:"):
+                source = registered.source.removeprefix("ollama:")
+        return local_gguf(source, weights_path)
+
     def start(self, model_key: str) -> dict[str, Any]:
+        profile = self.llama_profile(model_key)
+        if profile is not None:
+            provider = self.app_config.provider_for(profile)
+            with model_request(RequestModel(provider, "llama.cpp", profile.name, profile.key)):
+                window = context_preferences(profile.key).request(profile.context_tokens)
+                return self.llama_server.start(
+                    provider, replace(profile, context_tokens=window),
+                    self._llama_weights(profile), model_key=model_key,
+                )
         model = self.registry.get(model_key)
         if model.backend == "ollama":
             command = ["ollama", "serve"]
-            return _spawn_if_available(command)
-        if model.backend == "llama_cpp":
-            if not model.weights_path:
-                raise ValueError("llama_cpp models require weights_path")
-            command = ["llama-server", "--model", model.weights_path, "--port", "8080"]
             return _spawn_if_available(command)
         if model.backend == "mlx":
             command = ["python3", "-m", "mlx_lm.server"]
@@ -148,6 +221,8 @@ class LocalModelService:
     def infer(self, request: InferenceRequest) -> InferenceResponse:
         model = self._profile_for(request.model)
         try:
+            if isinstance(self.runtime, RoutedRuntime):
+                self.prepare_chat_model(model)
             response = self.runtime.infer(
                 model=model,
                 chat=request.chat,
@@ -174,7 +249,17 @@ class LocalModelService:
 
             return ModelRouter(app_config).for_task(requested)
         registered = self.registry.get(requested)
+        if registered.backend == "llama_cpp":
+            profile = self.llama_profile(requested)
+            if profile is not None:
+                return profile
         base = app_config.model(registered.profile if registered.profile in app_config.models else None)
+        # The registry can reuse an unrelated profile for temperature and context.
+        # Drafting belongs to the explicitly configured model and native endpoint.
+        draft = None
+        if (registered.backend == "ollama" and registered.profile == base.key
+                and registered.runtime_model == base.name):
+            draft = base.draft_num_predict
         return ModelProfile(
             key=registered.key,
             name=registered.runtime_model,
@@ -182,6 +267,8 @@ class LocalModelService:
             context_tokens=base.context_tokens,
             temperature=base.temperature,
             notes=registered.notes,
+            provider=base.provider if draft is not None else None,
+            draft_num_predict=draft,
         )
 
 

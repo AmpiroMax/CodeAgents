@@ -15,15 +15,10 @@ description: Create, run and test a Python project — venv, package layout, pyt
   (pathlib, json, argparse, dataclasses, sqlite3, urllib).
 
 ## Layout
-```
-pyproject.toml          # [project] name/version/dependencies
-                        # [tool.pytest.ini_options] pythonpath = ["src"]
-src/<pkg>/__init__.py
-src/<pkg>/core.py
-src/<pkg>/__main__.py   # def main() -> int; raise SystemExit(main())
-tests/test_core.py
-README.md               # what it does, how to run, how to test
-```
+- Put package code in `src/<pkg>/` with `__init__.py`, logic modules and
+  `__main__.py` calling `raise SystemExit(main())` for a CLI.
+- Set `pythonpath = ["src"]` in `[tool.pytest.ini_options]` for a src layout.
+  Put tests in `tests/` and document running and testing in `README.md`.
 - A one-off script can be a single `main.py` with
   `if __name__ == "__main__": raise SystemExit(main())`.
 - Take input from argparse flags or files, never `input()` — nobody can type into it.
@@ -41,6 +36,5 @@ README.md               # what it does, how to run, how to test
 - No real network, sleeps or user input in tests.
 
 ## Pitfalls
-- `ModuleNotFoundError` in tests → missing `pythonpath = ["src"]` or `__init__.py`.
 - Don't name modules after stdlib ones (`random.py`, `json.py`, `test.py`).
 - Long-running programs (servers, GUIs) time out in bash: test their functions instead.

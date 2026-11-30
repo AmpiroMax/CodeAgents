@@ -20,7 +20,6 @@ from codeagents.capabilities.skills import (
     skills_prompt_section,
     use_skill,
 )
-from codeagents.core.modes import MODE_TOOLS
 from codeagents.core.orchestrator import AgentCore
 from codeagents.core.schemas import Chat, TextContent, UserMessage
 from codeagents.core.workspace import Workspace
@@ -96,7 +95,10 @@ def test_no_frontmatter_returns_whole_text_as_body() -> None:
 
 def test_builtin_skills_are_discovered(tmp_path: Path) -> None:
     names = {s.name: s for s in discover_skills(tmp_path)}
-    for builtin in ("browser-game", "paper-review", "python-project"):
+    assert {s.name for s in names.values() if s.source == "builtin"} == {
+        "browser-game", "desktop-game", "paper-review", "python-project",
+    }
+    for builtin in ("browser-game", "desktop-game", "paper-review", "python-project"):
         assert builtin in names
         assert names[builtin].source == "builtin"
         assert names[builtin].description
@@ -168,7 +170,7 @@ def test_prompt_section_is_capped(tmp_path: Path) -> None:
     assert len(entries) <= MAX_SKILLS_IN_PROMPT
     assert sum(len(e) + 1 for e in entries) <= MAX_SKILLS_SECTION_CHARS
     assert all(len(e) < 200 for e in entries)  # descriptions are clipped
-    assert "more, load by exact name" in section
+    assert "more skills with use_skill and a query" in section
     assert len(section) < MAX_SKILLS_SECTION_CHARS + 600
 
 
@@ -182,15 +184,17 @@ def test_system_prompt_lists_skills_before_environment(tmp_path: Path) -> None:
     assert "## Skills" in text and "- browser-game — " in text
     assert text.index("## Skills") < text.index("## Environment")
     # The agent prompt tells the model when to use the new tools.
-    assert "call use_skill" in text and "to task:" in text
+    assert "call use_skill" in text and "Discover task" in text
 
 
-def test_every_mode_can_load_skills_but_only_agent_and_research_delegate() -> None:
-    for mode in ("agent", "plan", "ask", "research"):
-        assert "use_skill" in MODE_TOOLS[mode]
-    # Research delegates reading a paper (and noting its facts) to a sub-agent.
-    assert "task" in MODE_TOOLS["agent"] and "task" in MODE_TOOLS["research"]
-    assert not any("task" in MODE_TOOLS[m] for m in ("plan", "ask"))
+def test_every_mode_can_load_skills_but_only_agent_delegates(tmp_path: Path) -> None:
+    from codeagents.core.orchestrator import AgentCore
+
+    agent = AgentCore.from_workspace(tmp_path)
+    for mode in ("agent", "plan", "ask"):
+        names = {tool.name for tool in agent._agent_tools_as_specs(mode=mode)}
+        assert "use_skill" in names
+        assert ("task" in names) == (mode == "agent")
 
 
 # ── use_skill ───────────────────────────────────────────────────────────
@@ -240,10 +244,26 @@ def test_use_skill_truncates_and_reports_unknown(tmp_path: Path) -> None:
 def test_use_skill_is_registered_with_schema(tmp_path: Path) -> None:
     agent = AgentCore.from_workspace(tmp_path)
     spec = agent.tools.get("use_skill")
-    assert {p.name for p in spec.params} == {"name", "file"}
+    assert {p.name for p in spec.params} == {"name", "file", "query"}
     # Declared params are accepted by the dispatcher (not "extra args").
     result = agent.call_tool("use_skill", {"name": "python-project"}).result
     assert "venv" in result["instructions"]
+
+
+def test_use_skill_searches_hidden_user_skills(tmp_path: Path, _isolated_user_skills: Path) -> None:
+    for i in range(MAX_SKILLS_IN_PROMPT + 1):
+        name = f"aa-{i:02d}"
+        _skill(_isolated_user_skills, name, f"name: {name}\ndescription: Other workflow")
+    _skill(_isolated_user_skills, "zz-release", "name: zz-release\ndescription: Release ledger")
+    assert "zz-release" not in skills_prompt_section(discover_skills(tmp_path))
+    agent = AgentCore.from_workspace(tmp_path)
+    try:
+        result = agent.call_tool("use_skill", {"query": "LEDGER"}).result
+        assert result == {"matches": [{"name": "zz-release", "description": "Release ledger"}], "total": 1}
+        assert agent.call_tool("use_skill", {"name": "zz-release"}).result["source"] == "user"
+        assert "error" in agent.call_tool("use_skill", {"query": " ", "name": "zz-release"}).result
+    finally:
+        agent.shutdown()
 
 
 # ── AGENTS.md ───────────────────────────────────────────────────────────

@@ -28,7 +28,9 @@ import sys
 import threading
 import time
 from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable
 
@@ -37,7 +39,8 @@ from mcp.client.stdio import stdio_client
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED, CallToolResult, ImageContent, TextContent
 
-from codeagents.core.modes import allow_tool_in_modes
+from codeagents.core.modes import allow_tool_in_modes, mcp_visible
+from codeagents.core.permissions import Permission
 from codeagents.surfaces.mcp.adapter import MCPServerSpec, load_mcp_specs
 from codeagents.tools import ToolRegistry, ToolSpec
 
@@ -51,10 +54,6 @@ MAX_TOOL_NAME_CHARS = 64
 FAILED_SERVER_RETRY_SECONDS = 300.0
 # Where uvx / npx usually live when the app starts with a minimal PATH.
 _EXTRA_BIN_DIRS = ("~/.local/bin", "~/.cargo/bin", "/opt/homebrew/bin", "/usr/local/bin")
-
-# qualified tool name -> (server name, tool name on that server)
-_TOOL_ORIGINS: dict[str, tuple[str, str]] = {}
-
 
 def _sanitize_segment(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_-]+", "_", name).strip("_") or "_"
@@ -70,7 +69,7 @@ def qualified_tool_name(server_name: str, tool_name: str) -> str:
 
 def mcp_tool_origin(name: str) -> tuple[str, str] | None:
     """``(server, tool)`` for a registered MCP tool name, else None."""
-    return _TOOL_ORIGINS.get(name)
+    return _HOST.tool_origin(name)
 
 
 def _truncate_payload(text: str) -> str:
@@ -188,13 +187,14 @@ class _ServerSession:
             # Marks a late failure as seen once nobody waits for it any more.
             ready.add_done_callback(lambda f: f.cancelled() or f.exception())
             self._stop = asyncio.Event()
-            self._task = asyncio.create_task(self._serve(ready, self._stop))
+            task = self._task = asyncio.create_task(self._serve(ready, self._stop))
             try:
                 self.session = await asyncio.wait_for(
                     asyncio.shield(ready), self.spec.startup_timeout
                 )
             except BaseException:
-                self._task.cancel()
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
                 raise
             return self.session
 
@@ -231,7 +231,8 @@ class _ServerSession:
                 if attempt == 2:
                     raise
             # The server went away (crash, idle exit): start it again once.
-            await self.close()
+            if self.session is session:
+                await self.close()
         raise RuntimeError("unreachable")
 
     async def close(self) -> None:
@@ -245,8 +246,15 @@ class _ServerSession:
                 pass
 
 
-class _RecentlyFailed(RuntimeError):
-    pass
+@dataclass(frozen=True)
+class RemoteTool:
+    spec: ToolSpec
+    handler: Callable[[dict[str, Any]], dict[str, Any]]
+    modes: tuple[str, ...]
+    origin: tuple[str, str]
+
+
+Catalog = dict[str, RemoteTool]
 
 
 class _MCPHost:
@@ -258,6 +266,10 @@ class _MCPHost:
         self._thread: threading.Thread | None = None
         self._servers: dict[str, _ServerSession] = {}
         self._failed: dict[str, float] = {}
+        self._catalogs: dict[str, Catalog] = {}
+        self._pending: dict[str, concurrent.futures.Future[Catalog]] = {}
+        self._requests: set[asyncio.Task] = set()
+        self._closed = False
 
     @staticmethod
     def _key(spec: MCPServerSpec) -> str:
@@ -267,20 +279,25 @@ class _MCPHost:
         )
 
     def _run(self, make: Callable[[], Awaitable[Any]], timeout: float) -> Any:
+        async def runner() -> Any:
+            task = asyncio.current_task()
+            assert task is not None
+            self._requests.add(task)
+            try:
+                return await make()
+            finally:
+                self._requests.discard(task)
+
         with self._lock:
+            if self._closed:
+                raise RuntimeError("MCP host is closed")
             if self._loop is None or self._thread is None or not self._thread.is_alive():
                 self._loop = asyncio.new_event_loop()
                 self._thread = threading.Thread(
                     target=self._loop.run_forever, name="codeagents-mcp", daemon=True
                 )
                 self._thread.start()
-                self._servers = {}
-            loop = self._loop
-
-        async def runner() -> Any:
-            return await make()
-
-        future = asyncio.run_coroutine_threadsafe(runner(), loop)
+            future = asyncio.run_coroutine_threadsafe(runner(), self._loop)
         try:
             return future.result(timeout)
         except concurrent.futures.TimeoutError:
@@ -288,126 +305,196 @@ class _MCPHost:
             raise TimeoutError(f"no answer within {timeout:.0f} s") from None
 
     def _server(self, spec: MCPServerSpec) -> _ServerSession:
+        # Only called on the host loop, including initial session creation.
         key = self._key(spec)
-        with self._lock:
-            server = self._servers.get(key)
-            if server is None:
-                server = self._servers[key] = _ServerSession(spec)
-            return server
+        if key not in self._servers:
+            self._servers[key] = _ServerSession(spec)
+        return self._servers[key]
 
     def list_tools(self, spec: MCPServerSpec) -> list[Any]:
-        key = self._key(spec)
-        failed_at = self._failed.get(key)
-        if failed_at is not None and time.monotonic() - failed_at < FAILED_SERVER_RETRY_SECONDS:
-            raise _RecentlyFailed("failed to start recently; not retrying yet")
-        server = self._server(spec)
-
         async def go() -> list[Any]:
-            session = await server.get()
+            session = await self._server(spec).get()
             return list((await session.list_tools()).tools)
 
+        return self._run(go, spec.startup_timeout + 5)
+
+    def catalog(self, spec: MCPServerSpec, *, discover: bool, refresh: bool) -> Catalog:
+        # Published dictionaries are immutable snapshots. Only the requesting
+        # thread waits for I/O. Other chats share its in-flight result.
+        key = json.dumps(asdict(spec), sort_keys=True)
+        with self._lock:
+            if self._closed:
+                return {}
+            cached = self._catalogs.get(key, {})
+            if not discover:
+                return cached
+            failed_at = self._failed.get(key)
+            if not refresh:
+                if failed_at is None and key in self._catalogs:
+                    return cached
+                if failed_at is not None and time.monotonic() - failed_at < FAILED_SERVER_RETRY_SECONDS:
+                    return cached
+            pending = self._pending.get(key)
+            if pending is None:
+                self._pending[key] = concurrent.futures.Future()
+        if pending is not None:
+            return pending.result()
         try:
-            tools = self._run(go, spec.startup_timeout + 5)
-        except Exception:
-            self._failed[key] = time.monotonic()
-            raise
-        self._failed.pop(key, None)
-        return tools
+            if not spec.url and (not spec.command.strip() or not _resolve_command(spec.command)):
+                return cached
+            found = _build_catalog(spec, self.list_tools(spec), self)
+            with self._lock:
+                if not self._closed:
+                    self._catalogs[key] = cached = found
+                    self._failed.pop(key, None)
+        except Exception as exc:
+            with self._lock:
+                if not self._closed:
+                    self._failed[key] = time.monotonic()
+            logger.warning("MCP server %r discovery failed: %s", spec.name, _describe(exc))
+        finally:
+            with self._lock:
+                self._pending.pop(key).set_result(cached)
+        return cached
+
+    def tool_origin(self, name: str) -> tuple[str, str] | None:
+        with self._lock:
+            for catalog in self._catalogs.values():
+                if name in catalog:
+                    return catalog[name].origin
+        return None
 
     def call_tool(
         self, spec: MCPServerSpec, tool: str, arguments: dict[str, Any]
     ) -> CallToolResult:
-        server = self._server(spec)
         timeout = spec.timeout + spec.startup_timeout + 10
-        return self._run(lambda: server.call(tool, arguments), timeout)
+        return self._run(lambda: self._server(spec).call(tool, arguments), timeout)
 
     def close(self) -> None:
         """Stop every server and the loop thread (at exit, and in tests)."""
         with self._lock:
-            loop, thread, servers = self._loop, self._thread, list(self._servers.values())
-            self._loop, self._thread, self._servers = None, None, {}
+            if self._closed:
+                return
+            self._closed = True
+            loop, thread = self._loop, self._thread
+            self._loop, self._thread = None, None
+            self._catalogs.clear()
+            self._failed.clear()
         if loop is None or thread is None or not thread.is_alive():
             return
 
         async def close_all() -> None:
-            await asyncio.gather(*(s.close() for s in servers), return_exceptions=True)
+            requests = list(self._requests)
+            for task in requests:
+                task.cancel()
+            await asyncio.gather(*requests, return_exceptions=True)
+            await asyncio.gather(*(s.close() for s in self._servers.values()), return_exceptions=True)
+            self._servers.clear()
 
         try:
-            asyncio.run_coroutine_threadsafe(close_all(), loop).result(6)
-        except Exception:
-            pass
-        loop.call_soon_threadsafe(loop.stop)
-        thread.join(2)
-        if not thread.is_alive():
+            asyncio.run_coroutine_threadsafe(close_all(), loop).result()
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join()
             loop.close()
 
 
 _HOST = _MCPHost()
-atexit.register(_HOST.close)
 
 
-def _invoke_tool_sync(
-    spec: MCPServerSpec, tool_name: str, arguments: dict[str, Any]
-) -> dict[str, Any]:
-    try:
-        return _serialize_call_result(_HOST.call_tool(spec, tool_name, arguments))
-    except Exception as exc:
-        return {"error": f"MCP tool {spec.name}/{tool_name} failed: {_describe(exc)}"}
+def close_mcp_host() -> None:
+    """The backend or CLI process owns sessions shared by all its chats."""
+    _HOST.close()
+
+
+atexit.register(close_mcp_host)
+
+
+def _build_catalog(spec: MCPServerSpec, tools: list[Any], host: _MCPHost) -> Catalog:
+    def invoke(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return _serialize_call_result(host.call_tool(spec, tool_name, arguments))
+        except Exception as exc:
+            return {"error": f"MCP tool {spec.name}/{tool_name} failed: {_describe(exc)}"}
+
+    catalog: Catalog = {}
+    for tool in tools:
+        name = qualified_tool_name(spec.name, tool.name)
+        schema = (
+            tool.inputSchema if isinstance(tool.inputSchema, dict)
+            else {"type": "object", "properties": {}}
+        )
+        catalog[name] = RemoteTool(
+            ToolSpec(
+                name=name,
+                kind="mcp",
+                permission=spec.permission,
+                description=(tool.description or spec.description or f"MCP tool {tool.name}").strip(),
+                mcp_input_schema=schema,
+            ),
+            partial(invoke, tool.name),
+            spec.modes,
+            (spec.name, tool.name),
+        )
+    return catalog
+
+
+class MCPToolRegistry(ToolRegistry):
+    """Native handlers belong to a workspace. Remote catalogs belong to the process."""
+
+    def __init__(self, config_path: Path) -> None:
+        super().__init__()
+        self.servers: list[MCPServerSpec] = []
+        if os.environ.get("CODEAGENTS_DISABLE_MCP", "").lower() not in {"1", "true", "yes"}:
+            try:
+                self.servers = [s for s in load_mcp_specs(config_path) if s.enabled]
+            except (OSError, TypeError, ValueError) as exc:
+                logger.warning("Unable to load MCP configuration %s: %s", config_path, exc)
+
+    def remote_tools(
+        self, *, mode: str | None = None, permissions: set[Permission] | None = None,
+        name: str | None = None, discover: bool = True, refresh: bool = False,
+    ) -> Catalog:
+        result: Catalog = {}
+        for server in self.servers:
+            if mode and not mcp_visible(mode, server.modes, server.permission):
+                continue
+            if permissions is not None and server.permission not in permissions:
+                continue
+            # Long qualified names truncate the prefix before adding their hash.
+            prefix = f"mcp__{_sanitize_segment(server.name)}__"
+            if name is not None and not name.startswith(prefix[:MAX_TOOL_NAME_CHARS - 9]):
+                continue
+            result.update(_HOST.catalog(server, discover=discover, refresh=refresh))
+        return result
+
+    def native_tools(self, *, include_disabled: bool = False) -> list[ToolSpec]:
+        return super().list(include_disabled=include_disabled)
+
+    def list(self, *, include_disabled: bool = False) -> list[ToolSpec]:
+        tools = self.native_tools(include_disabled=include_disabled)
+        tools.extend(t.spec for t in self.remote_tools().values())
+        return sorted(tools, key=lambda t: t.name)
+
+    def get(self, name: str) -> ToolSpec:
+        if name.startswith("mcp__"):
+            remote = self.remote_tools(name=name).get(name)
+            if remote:
+                return remote.spec
+        return super().get(name)
+
+    def handler(self, name: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        if name.startswith("mcp__"):
+            remote = self.remote_tools(name=name).get(name)
+            if remote:
+                return remote.handler
+        return super().handler(name)
 
 
 def register_mcp_tools(registry: ToolRegistry, config_path: Path) -> int:
-    """Connect to each enabled MCP server, list tools, register handlers. Returns tool count."""
-    if os.environ.get("CODEAGENTS_DISABLE_MCP", "").lower() in {"1", "true", "yes"}:
-        return 0
-    n = 0
-    for spec in load_mcp_specs(config_path):
-        if not spec.enabled:
-            continue
-        if not spec.url:
-            if not spec.command.strip():
-                continue
-            if _resolve_command(spec.command) is None:
-                logger.info("MCP server %r skipped: %r not found", spec.name, spec.command)
-                continue
-        try:
-            tools = _HOST.list_tools(spec)
-        except _RecentlyFailed:
-            logger.debug("MCP server %r skipped: failed to start recently", spec.name)
-            continue
-        except Exception as exc:
-            logger.warning("MCP server %r discovery failed: %s", spec.name, _describe(exc))
-            continue
-        for t in tools:
-            orig_name = t.name
-            qname = qualified_tool_name(spec.name, orig_name)
-            schema = (
-                t.inputSchema
-                if isinstance(t.inputSchema, dict)
-                else {"type": "object", "properties": {}}
-            )
-
-            def _handler(
-                args: dict[str, Any],
-                *,
-                _spec: MCPServerSpec = spec,
-                _orig: str = orig_name,
-            ) -> dict[str, Any]:
-                return _invoke_tool_sync(_spec, _orig, args)
-
-            desc = (t.description or spec.description or f"MCP tool {orig_name}").strip()
-            registry.register(
-                ToolSpec(
-                    name=qname,
-                    kind="mcp",
-                    permission=spec.permission,
-                    description=desc,
-                    enabled=True,
-                    params=(),
-                    mcp_input_schema=schema,
-                ),
-                handler=_handler,
-            )
-            _TOOL_ORIGINS[qname] = (spec.name, orig_name)
-            allow_tool_in_modes(qname, spec.modes)
-            n += 1
-    return n
+    """Eager inventory for callers that explicitly request registration."""
+    tools = MCPToolRegistry(config_path).remote_tools()
+    for name, remote in tools.items():
+        registry.register(remote.spec, handler=remote.handler)
+        allow_tool_in_modes(name, remote.modes)
+    return len(tools)

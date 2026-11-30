@@ -4,40 +4,42 @@ Overnight, qwen confabulated the authors of the four papers it read first:
 their PDF text had been elided from the 32k context before it wrote the
 report. Compaction now loses less:
 
-* **Spill files.** Before a long tool result is cut (at execution, past the
-  per-result cap) or stubbed (older results, past 75% of the prompt
-  budget), its full text is written to
-  ``<workspace>/.codeagents/spill/<chat_id>/<tool_call_id>.txt`` in a
-  line-pageable form; the prompt keeps a short head and a pointer the
-  model can ``read_file``. They go with the chat when it is deleted, and
-  dirs untouched for 14 days are pruned when the server starts.
-* **Saved summaries.** The LLM summary of older messages is stored with the
-  chat (``meta.context_summary``) together with the first and last message
-  it covers, so later requests reuse it instead of summarising again — and
-  send the same prompt prefix the previous request ended with.
-* **Pinned goal.** After any compaction, the user's request (and the active
-  plan) is repeated at the end of the prompt, where small models attend.
+* **Evidence.** Compacted messages go into a pageable archive under
+  ``<workspace>/.codeagents/spill/<chat_id>/``. It links to earlier passes
+  and keeps references to any full-text tool spills. The chat owns the
+  archive and its spills until deletion.
+* **Saved summaries.** A generated synopsis can be reused when the whole
+  covered range matches the saved fingerprints and its archive exists.
+* **Pinned goal.** The latest instruction stays in the prompt verbatim.
+  Recovery links and the task reminder travel in the leading system block.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
+import tempfile
 import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from codeagents.core.conversation.summarisation import is_summary_block
+from codeagents.core.conversation.history_keys import history_key, message_text
+from codeagents.core.conversation.summarisation import is_summary_block, tool_preview
+from codeagents.core.conversation.tool_images import without_tool_image
 
 SPILL_DIRNAME = "spill"
 # read_file pages by line; a 20k-char line would defeat offset/limit.
 _SPILL_LINE_WRAP = 2_000
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
-_ENV_NOTE_RE = re.compile(r"\n*<environment>.*?</environment>\s*$", re.S)
 GOAL_NOTE_TAG = "<task-reminder>"
 _GOAL_MAX_CHARS = 1_500
+_HISTORY_GLOB = "history-*.jsonl"
+_EXACT_RESULT_GLOB = "*-result-*.raw"
 
 
 # ── spill files ─────────────────────────────────────────────────────────
@@ -68,8 +70,7 @@ def delete_spill_dir(workspace_root: Path, chat_id: str) -> bool:
 def prune_spill_dirs(
     workspace_root: Path, *, max_age_days: float = SPILL_MAX_AGE_DAYS, now: float | None = None
 ) -> int:
-    """Remove per-chat spill dirs nothing was written to in ``max_age_days``
-    (a dir's mtime moves with every new file). Returns how many went."""
+    """Remove old transient spill directories, keeping exact chat evidence."""
     base = Path(workspace_root) / ".codeagents" / SPILL_DIRNAME
     cutoff = (time.time() if now is None else now) - max_age_days * 86_400
     removed = 0
@@ -79,7 +80,9 @@ def prune_spill_dirs(
         return 0
     for entry in entries:
         try:
-            if entry.is_symlink() or not entry.is_dir() or entry.stat().st_mtime >= cutoff:
+            if (entry.is_symlink() or not entry.is_dir() or entry.stat().st_mtime >= cutoff
+                    or next(entry.glob(_HISTORY_GLOB), None) is not None
+                    or next(entry.glob(_EXACT_RESULT_GLOB), None) is not None):
                 continue
         except OSError:
             continue
@@ -120,33 +123,145 @@ def spill(directory: Path, key: str, content: str) -> Path | None:
     """Write ``content`` (readable form) once; returns the file or None."""
     name = _SAFE_NAME_RE.sub("_", key) or hashlib.sha1(content.encode()).hexdigest()[:16]
     path = directory / f"{name}.txt"
+    return path if path.is_file() or _write_once(path, readable_text(content)) else None
+
+
+def spill_exact(directory: Path, key: str, content: str) -> Path | None:
+    """Store exact evidence under a content-specific name alongside pageable previews."""
+    name = _SAFE_NAME_RE.sub("_", key)[:90]
+    digest = hashlib.sha256(content.encode("utf-8", errors="surrogatepass")).hexdigest()[:24]
+    path = directory / f"{name}-{digest}.raw"
+    return path if _write_once(path, content) else None
+
+
+_BINARY_CONTROL = re.compile(r"[\x00-\x08\x0e-\x1a\x1c-\x1f]")
+
+
+def _shell_text(text: str) -> str:
+    if "\0\0" not in text and not ("\ufffd" in text and _BINARY_CONTROL.search(text)):
+        return text
+    # Shell pipelines can mix file names, diagnostics and executable bytes.
+    lines = []
+    marker = "[binary output omitted]"
+    for line in text.split("\n"):
+        if _BINARY_CONTROL.search(line) or "\ufffd" in line:
+            if not lines or lines[-1] != marker:
+                lines.append(marker)
+        else:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def shell_prompt_result(directory: Path, content: str, limit: int) -> str | None:
+    """Keep diagnostics and a pageable record of noisy foreground commands."""
     try:
-        if not path.exists():
-            directory.mkdir(parents=True, exist_ok=True)
-            path.write_text(readable_text(content), encoding="utf-8")
-    except OSError:
+        value = json.loads(content)
+    except ValueError:
         return None
-    return path
+    # Pre-execution refusals echo the entire command, which may contain a
+    # complete source file in a heredoc. Keep its exact text recoverable.
+    if isinstance(value, dict) and value.keys() == {"error", "command"}:
+        command = value["command"]
+        if isinstance(value["error"], str) and isinstance(command, str) and len(command) > min(limit, 6000):
+            path = spill_exact(directory, "bash-command-result", command)
+            if path is not None:
+                return json.dumps({
+                    "error": value["error"],
+                    "command_path": str(path),
+                    "note": "Your original command is saved verbatim as text, including any source code. "
+                            "Read the draft from command_path to reuse it.",
+                }, ensure_ascii=False)
+    if not isinstance(value, dict) or not all(isinstance(value.get(k), str) for k in ("stdout", "stderr")):
+        return None
+    streams = {k: _shell_text(value[k]) for k in ("stdout", "stderr")}
+    limit = min(limit, 6000)
+    for key, other in (("stdout", "stderr"), ("stderr", "stdout")):
+        room = limit - min(limit // 2, len(streams[other]))
+        text = streams[key]
+        if len(text) > room:
+            head = room // 2
+            streams[key] = f"{text[:head]}\n…[{len(text) - room} characters omitted]…\n{text[-(room-head):]}"
+    if all(value[k] == v for k, v in streams.items()):
+        return None
+    exact = spill_exact(directory, "bash-result", content)
+    if exact is None:
+        return None
+    path = spill(directory, exact.stem, content)
+    return json.dumps({**value, **streams, "output_path": str(path or exact), "exact_output_path": str(exact),
+                       "note": "Use read_file with offset/limit on output_path for the captured output."},
+                      ensure_ascii=False)
+
+
+def _write_once(path: Path, content: str) -> bool:
+    """Publish a complete file atomically, even when two fits save it at once."""
+    if path.is_file():
+        return True
+    temp: Path | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8",
+                                         delete=False) as handle:
+            temp = Path(handle.name)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(temp, path)
+        except FileExistsError:
+            return path.is_file()
+        return True
+    except (OSError, UnicodeError):
+        return False
+    finally:
+        if temp is not None:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def archive_history(
+    directory: Path, messages: list[dict[str, Any]], *, previous: Path | None,
+) -> Path | None:
+    """Save compacted messages as pageable JSONL, excluding live attachments.
+
+    Concatenate the `json` chunks for each message number and decode the
+    result as JSON. Chunks keep even minified HTML and large arguments
+    readable in small pages. The header links to earlier compaction passes.
+    """
+    header = {"format": "CodeAgents history evidence v1", "previous": str(previous or ""),
+              "read": "Join the json chunks for each message number in line order.",
+              "tool_results": sum(m.get("role") in {"tool", "function"} for m in messages)}
+    rows = [json.dumps(header, ensure_ascii=True)]
+    for number, message in enumerate(messages, start=1):
+        raw = json.dumps(without_tool_image(message), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        for offset in range(0, len(raw), 150):
+            row = {"message": number, "role": message.get("role"), "json": raw[offset:offset + 150]}
+            if offset == 0 and message.get("role") in {"tool", "function"}:
+                row["call_id"] = str(message.get("tool_call_id", ""))[:100]
+                row["outcome"] = tool_preview(str(message.get("content", "")))[:160]
+            rows.append(json.dumps(row, ensure_ascii=True))
+    content = "\n".join(rows) + "\n"
+    digest = hashlib.sha256(content.encode()).hexdigest()
+    path = directory / f"history-{digest}.jsonl"
+    return path if _write_once(path, content) else None
+
+
+def history_pointer(path: Path) -> str:
+    return ("Compacted history evidence (including tool calls, results and reasoning): "
+            f"read_file {json.dumps({'path': str(path), 'limit': 8}, ensure_ascii=False)}. "
+            "The first line links to prior evidence. Full-text spills referenced inside the "
+            "archive contain any tool output already capped at execution.")
 
 
 def spill_pointer(path: Path) -> str:
     return (
-        f'Full text saved: read_file {{"path": "{path}"}} (use offset/limit to page '
+        f'Full text saved: read_file {json.dumps({"path": str(path)}, ensure_ascii=False)} (use offset/limit to page '
         "through it)."
     )
 
 
 # ── saved summaries ─────────────────────────────────────────────────────
-
-
-def _text_of(message: dict[str, Any]) -> str:
-    content = message.get("content")
-    if isinstance(content, list):
-        content = "\n".join(
-            part.get("text", "") if isinstance(part, dict) else str(part) for part in content
-        )
-    text = content if isinstance(content, str) else ""
-    return _ENV_NOTE_RE.sub("", text) if message.get("role") == "user" else text
 
 
 def message_key(message: dict[str, Any]) -> str:
@@ -162,39 +277,60 @@ def message_key(message: dict[str, Any]) -> str:
     calls = message.get("tool_calls")
     if role == "assistant" and calls:
         return f"call:{calls[0].get('id', '')}"
-    digest = hashlib.sha1(_text_of(message).encode("utf-8", errors="replace")).hexdigest()
+    digest = hashlib.sha1(message_text(message).encode("utf-8", errors="replace")).hexdigest()
     return f"{role}:{digest[:16]}"
 
 
-def summary_record(
-    middle: list[dict[str, Any]],
-    summary_text: str,
-    *,
-    previous: dict[str, Any] | None,
-    kind: str,
+def checkpoint_record(
+    history: list[dict[str, Any]], fitted: list[dict[str, Any]], *,
+    head: int, tail_size: int, source: Callable[[dict[str, Any]], dict[str, Any]],
+    kind: str, evidence: Path,
 ) -> dict[str, Any] | None:
-    """What to store for a summary that replaced ``middle``."""
-    covered = [m for m in middle if not is_summary_block(m)]
-    if not covered:
+    """Index a compacted prefix in the raw chat, including holes kept verbatim.
+
+    The prompt can already contain a synopsis and a pruned tail from earlier
+    passes. Use the untouched tail boundary to locate the raw prefix on disk.
+    """
+    block = fitted[head]
+    boundary = len(history)
+    if tail_size:
+        first = source(fitted[-tail_size])
+        boundary = next((i for i, m in enumerate(history) if m is first or source(m) is first), -1)
+        if boundary < 0:
+            key = history_key(first)
+            matches = [i for i, m in enumerate(history) if history_key(source(m)) == key]
+            if len(matches) != 1:
+                return None
+            boundary = matches[0]
+    covered = history[head:boundary]
+    if not covered or any(is_summary_block(m) for m in covered):
         return None
-    if is_summary_block(middle[0]):
-        # Rolled forward from an earlier summary: the range starts where
-        # that one did (unknown → don't save a range that would resurrect it).
-        start_key = (previous or {}).get("start_key")
-    else:
-        start_key = message_key(covered[0])
-    if not start_key:
-        return None
+    retained = fitted[head + 1:len(fitted) - tail_size]
+    keys = [history_key(source(m)) for m in covered]
+    # The surviving user turns are the newest occurrences, even if their
+    # text repeats an earlier instruction.
+    offsets = []
+    cursor = len(keys)
+    for m in reversed(retained):
+        key = history_key(source(m))
+        while cursor and keys[cursor - 1] != key:
+            cursor -= 1
+        if not cursor:
+            return None
+        cursor -= 1
+        offsets.append(cursor)
     return {
-        "text": summary_text,
-        "start_key": start_key,
-        "end_key": message_key(covered[-1]),
-        "kind": kind,
+        "text": block["content"], "seen_users": block["seen_users"],
+        "kept_offsets": list(reversed(offsets)), "history_keys": keys,
+        "start_key": message_key(covered[0]), "end_key": message_key(covered[-1]),
+        "kind": kind, "evidence": str(evidence),
     }
 
 
 def apply_saved_summary(
-    messages: list[dict[str, Any]], saved: dict[str, Any]
+    messages: list[dict[str, Any]], saved: dict[str, Any], *,
+    pinned_user: dict[str, Any] | None = None,
+    source: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]] | None:
     """``messages`` with the range ``saved`` covers replaced by its summary.
 
@@ -204,18 +340,169 @@ def apply_saved_summary(
     text, start, end = saved.get("text"), saved.get("start_key"), saved.get("end_key")
     if not (isinstance(text, str) and text and isinstance(start, str) and isinstance(end, str)):
         return None
-    keys = [message_key(m) for m in messages]
-    try:
-        i = keys.index(start, 1)
-        j = keys.index(end, i)
-    except ValueError:
+    history_keys = saved.get("history_keys")
+    if isinstance(history_keys, list) and history_keys:
+        keys = [history_key(source(m) if source else m, legacy_environment="seen_users" not in saved) for m in messages]
+        size = len(history_keys)
+        starts = [k for k in range(len(keys) - size + 1)
+                  if keys[k] == history_keys[0] and keys[k:k + size] == history_keys]
+        if len(starts) != 1:
+            return None
+        i, j = starts[0], starts[0] + size - 1
+    else:
+        keys = [message_key(m) for m in messages]
+        try:
+            i = keys.index(start, 1)
+            j = keys.index(end, i)
+        except ValueError:
+            return None
+    if messages[i].get("role") == "tool" or (
+        j + 1 < len(messages) and messages[j + 1].get("role") == "tool"
+    ):
         return None
-    if j + 1 < len(messages) and messages[j + 1].get("role") == "tool":
+    if pinned_user is None:
+        pinned_user = next((m for m in reversed(messages) if m.get("role") == "user"), None)
+    offsets = saved.get("kept_offsets", [])
+    span = messages[i:j + 1]
+    if (not isinstance(offsets, list) or any(type(n) is not int or not 0 <= n < len(span) for n in offsets)
+            or offsets != sorted(set(offsets))):
         return None
-    last_user = max((k for k, m in enumerate(messages) if m.get("role") == "user"), default=-1)
-    if last_user <= j:
+    kept = [span[n] for n in offsets]
+    if any(m.get("role") not in {"user", "system", "developer"} for m in kept):
         return None
-    return [*messages[:i], {"role": "system", "content": text}, *messages[j + 1 :]]
+    kept_ids = {id(m) for m in kept}
+    if any((m is pinned_user or m.get("role") in {"system", "developer"}) and id(m) not in kept_ids for m in span):
+        return None
+    block = {"role": "system", "content": text}
+    if isinstance(saved.get("seen_users"), list):
+        block["seen_users"] = saved["seen_users"]
+    replay = [*messages[:i], block, *kept, *messages[j + 1:]]
+    if source and "seen_users" in block:
+        # Drop turn-specific environment and recall from the historical users
+        # that the checkpoint retained. Later turns keep their own prepared input.
+        seen = iter(block["seen_users"])
+        for pos, message in enumerate(replay):
+            if message.get("role") == "user":
+                raw = source(message)
+                if next(seen, None) != history_key(raw):
+                    break
+                if message is not pinned_user:
+                    replay[pos] = raw
+    return replay
+
+
+
+class PromptTooLarge(ValueError):
+    """The required request still exceeds the model's available input window."""
+
+
+@dataclass
+class FittedHistory:
+    """A warm agent's last fitted input and the raw history it represents."""
+
+    scope: tuple[Any, ...]
+    source: list[dict[str, Any]]
+    retained: list[dict[str, Any]]
+    evidence: Path | None
+    summary: dict[str, Any] | None
+    goal: str
+    sources: dict[int, tuple[dict[str, Any], dict[str, Any]]]
+    end: int
+    tool_digest: str = ""
+
+    def extend(
+        self, messages: list[dict[str, Any]], *, scope: tuple[Any, ...],
+        source: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> list[dict[str, Any]] | None:
+        if self.scope != scope or self.end >= len(messages):
+            return None
+        if self.evidence is not None and not self.evidence.is_file():
+            return None
+        if not messages or messages[0] != self.source[0]:
+            return None  # A changed system prompt must take effect on resume.
+
+        for old, new in zip(self.source[:self.end], messages):
+            old_source = self.sources.get(id(old), (old, old))[1]
+            new_source = source(new)
+            if old_source != new_source and history_key(old_source) != history_key(new_source):
+                return None
+        return [*self.retained, *messages[self.end:]]
+
+
+def active_tool_tail(messages: list[dict[str, Any]], *, batches: int) -> list[dict[str, Any]]:
+    """Return the latest consecutive call/result batches of the active tool loop."""
+    start = len(messages)
+    for _ in range(batches):
+        end = start
+        while start > 0 and messages[start - 1].get("role") == "tool":
+            start -= 1
+        if start == end:
+            break
+        if start > 0 and messages[start - 1].get("role") == "assistant":
+            start -= 1
+    return messages[start:]
+
+
+def smaller_prompts(
+    messages: list[dict[str, Any]], *, pinned_user: dict[str, Any] | None, tool_batches: int = 1,
+    keep_interrupted_reply: bool = False,
+) -> Iterator[list[dict[str, Any]]]:
+    """Yield smaller candidates without rewriting retained calls or reasoning."""
+    # Drop whole call/result groups. Doubling the batch keeps tokenizer
+    # round trips logarithmic even after hundreds of tool calls.
+    last_instruction = next((i for i, m in enumerate(messages) if m is pinned_user), len(messages) - 1)
+    protected = {
+        i for i, m in enumerate(messages)
+        if (i <= last_instruction and m.get("role") == "user") or (m.get("role") in {"system", "developer"} and not is_summary_block(m))
+    }
+    if keep_interrupted_reply:
+        for i, m in enumerate(messages[1:], 1):
+            if m is pinned_user and messages[i - 1].get("role") == "assistant":
+                protected.add(i - 1)
+    if messages and messages[-1].get("role") == "user":
+        protected.add(len(messages) - 1)
+    tail = active_tool_tail(messages, batches=tool_batches)
+    protected.update(range(len(messages) - len(tail), len(messages)))
+    groups: list[range] = []
+    i = 0
+    while i < len(messages):
+        end = i + 1
+        while end < len(messages) and messages[end].get("role") == "tool":
+            end += 1
+        group = range(i, end)
+        if protected.isdisjoint(group):
+            groups.append(group)
+        i = end
+    # The synopsis remains useful as raw messages are removed.
+    # Keep the most recent batches as long as there is older work to remove.
+    groups.sort(key=lambda group: is_summary_block(messages[group.start]))
+    raw_count = sum(not is_summary_block(messages[group.start]) for group in groups)
+    group_at = {group.start: group for group in groups}
+    dropped: set[int] = set()
+    batch_size = 1
+    start = 0
+    previous_length = len(messages)
+    while start < len(groups):
+        # Always try the complete raw-history reduction with the summary still
+        # in place before considering a prompt without it.
+        boundary = raw_count if start < raw_count else len(groups)
+        end = min(start + batch_size, boundary)
+        for group in groups[start:end]:
+            dropped.update(group)
+        # A strict chat template needs its first conversational turn to be a user.
+        for i, message in enumerate(messages):
+            if i in dropped or message.get("role") in {"system", "developer"}:
+                continue
+            if message.get("role") == "user":
+                break
+            if i in group_at:
+                dropped.update(group_at[i])
+        candidate = [m for i, m in enumerate(messages) if i not in dropped]
+        if len(candidate) < previous_length:
+            previous_length = len(candidate)
+            yield candidate
+        start = end
+        batch_size *= 2
 
 
 # ── pinned goal ─────────────────────────────────────────────────────────
@@ -226,46 +513,51 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
-def user_requests(messages: list[dict[str, Any]]) -> list[str]:
-    """``[first, latest]`` user texts of a request's messages (taken before
-    the harness adds its own user-role nudges)."""
-    users = [_text_of(m) for m in messages if m.get("role") == "user" and _text_of(m).strip()]
-    return [users[0], users[-1]] if users else []
+def first_user_request(messages: list[dict[str, Any]]) -> str:
+    for message in messages:
+        if message.get("role") == "user" and (text := message_text(message).strip()):
+            return text
+    return ""
 
 
-def goal_note(first: str, latest: str = "", plan: str = "") -> str:
-    """Reminder of the task for the end of a compacted prompt."""
-    if not first.strip() and not plan:
+def goal_note(original: str, retained: list[dict[str, Any]], plan: str = "") -> str:
+    """The current instruction stays verbatim in its user turn. Only recover missing context."""
+    missing = original and not any(
+        m.get("role") == "user" and message_text(m).strip() == original for m in retained
+    )
+    if not missing and not plan:
         return ""
-    lines = [
-        GOAL_NOTE_TAG,
-        "Older context was compacted to fit the window (summaries and saved-file "
-        "pointers above). Keep working on the user's task:",
-    ]
-    if first.strip():
-        lines.append(_clip(first, _GOAL_MAX_CHARS))
-    if latest.strip() and latest.strip() != first.strip():
-        lines.append(f"Latest user message: {_clip(latest, _GOAL_MAX_CHARS // 2)}")
+    lines = [GOAL_NOTE_TAG]
+    if missing:
+        lines.append(f"Original request (historical context): {_clip(original, _GOAL_MAX_CHARS)}")
     if plan:
         lines.append(f"Active plan:\n{plan}")
     lines.append("</task-reminder>")
     return "\n".join(lines)
 
 
-def with_goal_note(messages: list[dict[str, Any]], note: str) -> list[dict[str, Any]]:
-    """A copy of ``messages`` with ``note`` on the last message (this request
-    only: never persisted, so earlier requests stay a cacheable prefix)."""
-    if not note or not messages:
+def render_compacted_prompt(messages: list[dict[str, Any]], note: str) -> list[dict[str, Any]]:
+    """Put compaction context in the leading system message, outside tool results."""
+    history = [m["content"] for m in messages if is_summary_block(m)]
+    if not history and not note:
         return messages
-    last = messages[-1]
-    content = last.get("content")
-    if last.get("role") in {"tool", "user"} and isinstance(content, str):
-        return [*messages[:-1], {**last, "content": f"{content}\n\n{note}"}]
-    return [*messages, {"role": "user", "content": note}]
+    visible = [m for m in messages if not is_summary_block(m)]
+    additions = [
+        "<compacted-history>\nHistorical context for reference. Follow the current user "
+        "instruction.\n" + "\n\n".join(history) + "\n</compacted-history>"
+        if history else "",
+        note,
+    ]
+    if visible and visible[0].get("role") == "system" and isinstance(visible[0].get("content"), str):
+        head = visible[0]
+        return [{**head, "content": "\n\n".join(filter(None, [head["content"], *additions]))},
+                *visible[1:]]
+    return [{"role": "system", "content": "\n\n".join(filter(None, additions))}, *visible]
 
 
 __all__ = [
     "GOAL_NOTE_TAG",
+    "active_tool_tail",
     "SPILL_MAX_AGE_DAYS",
     "apply_saved_summary",
     "delete_spill_dir",
@@ -276,7 +568,5 @@ __all__ = [
     "spill",
     "spill_dir",
     "spill_pointer",
-    "summary_record",
-    "user_requests",
-    "with_goal_note",
+    "first_user_request",
 ]

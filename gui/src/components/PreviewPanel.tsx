@@ -22,12 +22,10 @@ export function PreviewPanel({
   base,
   chatId,
   suggested,
-  onClose,
 }: {
   base: string;
   chatId: string | null;
   suggested: string | null;
-  onClose: () => void;
 }) {
   const [path, setPath] = useState<string | null>(null);
   const [info, setInfo] = useState<PreviewInfo | null>(null);
@@ -117,9 +115,6 @@ export function PreviewPanel({
             ↗
           </a>
         ) : null}
-        <button aria-label="Close preview" className="icon-button" onClick={onClose} title="Close" type="button">
-          ✕
-        </button>
       </div>
       {!chatId ? (
         <div className="preview-empty">Open a chat to preview pages of its project.</div>

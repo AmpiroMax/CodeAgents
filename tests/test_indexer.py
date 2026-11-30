@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import os
 import sqlite3
 from pathlib import Path
 
+import pytest
+
+from codeagents.rag import workspace_index
 from codeagents.rag.workspace_index import (
     WorkspaceIndexer,
     build_index,
@@ -144,3 +148,183 @@ def test_search_code_tool_returns_lexical_results(tmp_path: Path) -> None:
     assert out["query"] == "authenticate"
     paths = [r["path"] for r in out["results"]]
     assert "auth.py" in paths
+
+
+def test_python_chunks_nested_overlap(tmp_path: Path):
+    fixture_groups = [('class Outer:\n', 1), ('    pass\n', 15), ('    def method(self):\n', 1), ('        pass\n', 6)]
+
+    nested_file_content = ''.join(content * count for content, count in fixture_groups)
+    (tmp_path / 'nested.py').write_text(nested_file_content)
+    build_index(tmp_path)
+
+    with sqlite3.connect(str(tmp_path / '.codeagents' / 'index.sqlite3')) as conn:
+        chunks_result = [row for row in conn.execute('SELECT kind, start_line, end_line FROM chunks ORDER BY start_line')]
+        symbols_result = (conn.execute("SELECT name, parent FROM symbols ORDER BY line")).fetchall()
+
+    assert chunks_result == [('class', 1, 20), ('class', 17, 23)]
+    assert symbols_result == [('Outer', ''), ('method', 'Outer')]
+
+
+def test_refresh_reads_each_file_once_then_skips_unchanged_files(tmp_path, monkeypatch):
+    source = tmp_path / "source.py"
+    source.write_text("def before(): pass\n")
+    binary = tmp_path / "binary"
+    binary.write_bytes(b"\x00")
+    reads = []
+    original_fdopen = os.fdopen
+    original_path_open = Path.open
+
+    class ReadCounter:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.stream.close()
+
+        def fileno(self):
+            return self.stream.fileno()
+
+        def read(self, size):
+            reads.append(size)
+            return self.stream.read(size)
+
+    def count_path_open(path, *args, **kwargs):
+        if path in (source, binary):
+            pytest.fail(f"Unexpected second file open for {path}")
+        return original_path_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "fdopen", lambda *args: ReadCounter(original_fdopen(*args)))
+    monkeypatch.setattr(Path, "open", count_path_open)
+    first = build_index(tmp_path)
+    assert len(reads) == 2
+    reads.clear()
+    assert build_index(tmp_path) == first
+    assert reads == []
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_refresh_detects_same_size_and_mtime(tmp_path, replace):
+    source = tmp_path / "source.py"
+    source.write_text("def before(): pass\n")
+    first = build_index(tmp_path).files[0]
+    old = source.stat()
+    target = tmp_path / "temporary" if replace else source
+    target.write_text("def after_(): pass\n")
+    os.utime(target, ns=(old.st_atime_ns, old.st_mtime_ns))
+    if replace:
+        target.replace(source)
+    second = build_index(tmp_path).files[0]
+
+    assert (second.size_bytes, second.mtime_ns) == (first.size_bytes, first.mtime_ns)
+    assert second.sha256 != first.sha256
+    assert any(result.name == "after_" for result in search_index(tmp_path, "after_"))
+    assert not search_index(tmp_path, "before")
+
+
+def test_refresh_verifies_legacy_index(tmp_path):
+    source = tmp_path / "source.py"
+    source.write_text("def before(): pass\n")
+    build_index(tmp_path)
+    indexer = WorkspaceIndexer(tmp_path)
+    with sqlite3.connect(indexer.db_path) as conn:
+        conn.execute("drop table file_fingerprints")
+    old = source.stat()
+    source.write_text("def after_(): pass\n")
+    os.utime(source, ns=(old.st_atime_ns, old.st_mtime_ns))
+
+    indexer.build()
+
+    assert any(result.name == "after_" for result in indexer.search("after_"))
+
+
+@pytest.mark.parametrize("replacement", ["missing", "symlink", "regular"])
+def test_refresh_skips_file_replaced_between_scan_and_open(tmp_path, monkeypatch, replacement):
+    root = tmp_path / "project"
+    root.mkdir()
+    source = root / "source.py"
+    source.write_text("def before(): pass\n")
+    build_index(root)
+    source.write_text("def changed(): pass\n")
+    outside = tmp_path / "outside.py"
+    outside.write_text("def outside(): pass\n")
+    read_snapshot = workspace_index._read_snapshot
+
+    def replace_before_open(root_fd, target, expected):
+        source.unlink()
+        if replacement == "symlink":
+            source.symlink_to(outside)
+        elif replacement == "regular":
+            source.write_text("def newest(): pass\n")
+        return read_snapshot(root_fd, target, expected)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(workspace_index, "_read_snapshot", replace_before_open)
+        assert build_index(root).files == []
+    assert not search_index(root, "before")
+    if replacement == "regular":
+        assert any(result.name == "newest" for result in search_index(root, "newest"))
+    else:
+        assert build_index(root).files == []
+
+
+def test_refresh_tracks_internal_symlink_and_discards_external_retarget(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+    source = root / "source.py"
+    source.write_text("def inside(): pass\n")
+    outside = tmp_path / "outside.py"
+    outside.write_text("def outside(): pass\n")
+    link = root / "link.py"
+    link.symlink_to(source.name)
+    assert {record.path for record in build_index(root).files} == {"link.py", "source.py"}
+
+    link.unlink()
+    link.symlink_to(outside)
+    assert [record.path for record in build_index(root).files] == ["source.py"]
+    assert {result.path for result in search_index(root, "inside")} == {"source.py"}
+
+
+def test_deferred_embeddings_commit_lexical_index_and_resume_missing_chunks(tmp_path):
+    from codeagents.core.runtime.model_usage import BackgroundEmbeddingDeferred
+
+    for i in range(70):
+        (tmp_path / f"source_{i:02}.py").write_text(f"def symbol_{i}(): pass\n")
+    indexer = WorkspaceIndexer(tmp_path)
+    completed = []
+
+    class DeferredEmbedder:
+        def embed(self, texts, *, model=None):
+            if len(completed) == 64:
+                raise BackgroundEmbeddingDeferred("busy")
+            completed.extend(texts)
+            return [[1.0] for _ in texts]
+
+    class ResumeEmbedder:
+        def embed(self, texts, *, model=None):
+            assert set(texts).isdisjoint(completed)
+            completed.extend(texts)
+            return [[1.0] for _ in texts]
+
+    assert len(indexer.build(embeddings=True, embedding_client=DeferredEmbedder()).files) == 70
+    assert indexer.summary()["embedded_chunks"] == 64
+    assert any(result.name == "symbol_69" for result in indexer.search("symbol_69"))
+    indexer.build(embeddings=True, embedding_client=ResumeEmbedder())
+    assert indexer.summary()["embedded_chunks"] == len(completed) == 70
+
+
+def test_other_embedding_error_rolls_back_refresh(tmp_path):
+    from codeagents.core.runtime.model_usage import RuntimeModelBusy
+
+    (tmp_path / "source.py").write_text("def symbol(): pass\n")
+    indexer = WorkspaceIndexer(tmp_path)
+
+    class BrokenEmbedder:
+        def embed(self, texts, *, model=None):
+            raise RuntimeModelBusy("unexpected")
+
+    with pytest.raises(RuntimeModelBusy, match="unexpected"):
+        indexer.build(embeddings=True, embedding_client=BrokenEmbedder())
+    assert indexer.summary()["files"] == 0

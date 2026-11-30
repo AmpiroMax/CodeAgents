@@ -1,4 +1,5 @@
 import type { WireContent, WireMessage } from "./api";
+import { normalizeMode } from "./sessionModes";
 import type { StreamRow } from "./ndjson";
 
 export type PendingTool = {
@@ -53,6 +54,8 @@ export type TimelineItem =
       startedAt: number;
       completedAt?: number;
       diff?: DiffSummary;
+      callId?: string;
+      streamIndex?: number;
       decisionId?: string;
       warning?: string;
       rememberSupported?: boolean;
@@ -79,9 +82,27 @@ export type DiffSummary = {
   preview: string[];
   /** ``pending_edit_id`` of an ``edit_file`` result: the card can be accepted/rejected. */
   editId?: string;
-  /** The edited file (workspace-relative), when the tool reported it. */
+  /** The edited file, when the tool reported it. */
   path?: string;
 };
+
+export const FILE_WRITE_TOOLS = new Set(["write_file", "edit_file", "create_file"]);
+
+export function fileWriteResult(name: string, output: string): { path?: string; needsTarget?: boolean } | null {
+  if (!FILE_WRITE_TOOLS.has(name) || !output.trim()) return null;
+  try {
+    const result = JSON.parse(output) as Record<string, unknown> | null;
+    if (result?.status === "target_selection_required") return { needsTarget: true };
+    if (typeof result?.resolved_path === "string") return { path: result.resolved_path };
+    if (typeof result?.path === "string" && ["created", "overwritten", "edited"].includes(String(result.status))) {
+      return { path: result.path };
+    }
+  } catch {
+    const diff = toolJsonDiff(output);
+    if (diff?.path) return { path: diff.path };
+  }
+  return null;
+}
 
 function finiteOrNull(value: unknown): number | null {
   if (value === null || value === undefined || value === "") return null;
@@ -216,8 +237,8 @@ export function wireMessagesToTimeline(
     if (!messageModes) {
       return undefined;
     }
-    const raw = messageModes[String(index)] ?? messageModes[index as unknown as string];
-    return typeof raw === "string" ? raw : undefined;
+    const raw = messageModes[String(index)];
+    return raw == null ? undefined : normalizeMode(raw);
   };
 
   const items: TimelineItem[] = [];
@@ -438,7 +459,9 @@ export function appendStreamRow(
         {
           id,
           kind: "tool",
-          name: String(row.name ?? "tool"),
+          streamIndex: typeof row.index === "number" ? row.index : undefined,
+          callId: String(row._id ?? row.tool_call_id ?? "") || undefined,
+          name: String(row.name || "tool"),
           status: "running",
           args: "",
           output: "",
@@ -448,24 +471,32 @@ export function appendStreamRow(
       ];
     }
     case "tool_call_delta":
-      return updateLastTool(items, row, (tool) => ({
-        ...tool,
-        name: String(row.name ?? tool.name),
-        deltas: tool.deltas + String(row.delta ?? ""),
-      }));
-    case "tool_call":
-      return updateLastTool(items, row, (tool) => ({
-        ...tool,
-        name: String(row.name ?? tool.name),
-        args: String(row.arguments ?? tool.args),
-        status: "running",
-      }));
+    case "tool_call": {
+      // A reconnect or a recovered call can arrive without a streaming start.
+      let index = findToolIndex(items, row);
+      if (index < 0) {
+        index = items.length;
+        items = appendStreamRow(items, { ...row, type: "tool_call_start" }, now);
+      }
+      const tool = items[index];
+      if (tool.kind !== "tool") return items;
+      const name = String(row.name || tool.name);
+      const updated = row.type === "tool_call_delta"
+        ? { ...tool, name, deltas: tool.deltas + String(row.delta ?? "") }
+        : {
+            ...tool,
+            name,
+            args: String(row.arguments ?? tool.args),
+            callId: String(row._id ?? row.tool_call_id ?? "") || tool.callId,
+          };
+      return [...items.slice(0, index), updated, ...items.slice(index + 1)];
+    }
     case "tool_result":
       return updateLastTool(items, row, (tool) => {
         const output = String(row.result ?? "");
         return {
           ...tool,
-          name: String(row.name ?? tool.name),
+          name: String(row.name || tool.name),
           output,
           diff: extractDiffSummary(tool.name, output),
           status: looksLikeToolError(output) ? "error" : "done",
@@ -476,7 +507,7 @@ export function appendStreamRow(
       // The runtime announces the call (tool_call_start / tool_call) before
       // asking for permission, so turn that running card into the pending
       // one instead of rendering the same call twice.
-      const index = findToolIndex(items, String(row.name ?? ""));
+      const index = findToolIndex(items, row);
       if (index >= 0) {
         const tool = items[index];
         if (tool && tool.kind === "tool") {
@@ -495,6 +526,7 @@ export function appendStreamRow(
         ...items,
         {
           id: `pending-${String(row.decision_id ?? items.length)}`,
+          callId: String(row._id ?? row.tool_call_id ?? "") || undefined,
           kind: "tool",
           name: String(row.name ?? "tool"),
           status: "pending",
@@ -554,21 +586,66 @@ export function appendStreamRow(
   }
 }
 
-export type ContextUsageRow = {
+export type FirstToolTiming = {
+  first_tool_seconds?: number;
+  first_tool_event_only?: true;
+};
+
+export function firstToolTiming(row: StreamRow): FirstToolTiming {
+  const seconds = row.first_tool_seconds;
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return {};
+  return {
+    first_tool_seconds: seconds,
+    ...(row.first_tool_event_only === true && { first_tool_event_only: true as const }),
+  };
+}
+
+export type ContextUsageRow = FirstToolTiming & {
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
   context_window: number;
+  estimated?: boolean;
   /** Decode speed of the model call (tok/s), when known. */
   tokens_per_second?: number;
+  first_token_seconds?: number;
   /** Prompt prefill speed (tok/s), when the runtime reports it. */
   prompt_tokens_per_second?: number;
+  prompt_processed_tokens?: number;
+  cached_prompt_tokens?: number;
+  prefill_seconds?: number;
+  model_load_seconds?: number;
+  first_text_seconds?: number;
+  request_seconds?: number;
+  context_fit_seconds?: number;
+  model_prepare_seconds?: number;
+  prompt_breakdown?: Record<string, number>;
+  prompt_change?: Record<string, number>;
+  tool_schema_names?: string[];
 };
+
+export const TOOL_SCHEMA_NAME_LIMIT = 32;
+
+export function toolSchemaNames(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const names = value.slice(0, TOOL_SCHEMA_NAME_LIMIT).filter((n): n is string =>
+    typeof n === "string" && n.length > 0 && n.length <= 128);
+  return names.length ? names : undefined;
+}
 
 function positiveOrNull(value: unknown): number | null {
   if (value === null || value === undefined || value === "") return null;
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+export function tokenCounts(value: unknown): Record<string, number> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const counts: Record<string, number> = {};
+  for (const [key, raw] of Object.entries(value)) {
+    if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0) counts[key] = raw;
+  }
+  return counts;
 }
 
 /** Extract a ``context_usage`` row into a typed object, or ``null`` if it isn't one. */
@@ -577,15 +654,34 @@ export function contextUsageFromRow(row: StreamRow): ContextUsageRow | null {
     return null;
   }
   const usage: ContextUsageRow = {
+    ...firstToolTiming(row),
     prompt_tokens: Number(row.prompt_tokens ?? 0) || 0,
     completion_tokens: Number(row.completion_tokens ?? 0) || 0,
     total_tokens: Number(row.total_tokens ?? 0) || 0,
     context_window: Number(row.context_window ?? 0) || 0,
   };
+  if (row.estimated === true) usage.estimated = true;
+  const names = toolSchemaNames(row.tool_schema_names);
+  if (names) usage.tool_schema_names = names;
+  if (typeof row.first_token_seconds === "number" && row.first_token_seconds >= 0) {
+    usage.first_token_seconds = row.first_token_seconds;
+  }
   const tps = positiveOrNull(row.tokens_per_second);
   if (tps !== null) usage.tokens_per_second = tps;
   const prefill = positiveOrNull(row.prompt_tokens_per_second);
   if (prefill !== null) usage.prompt_tokens_per_second = prefill;
+  for (const field of [
+    "prompt_processed_tokens", "cached_prompt_tokens", "prefill_seconds",
+    "model_load_seconds", "first_text_seconds", "request_seconds",
+    "context_fit_seconds", "model_prepare_seconds",
+  ] as const) {
+    const value = row[field];
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) usage[field] = value;
+  }
+  for (const field of ["prompt_breakdown", "prompt_change"] as const) {
+    const counts = tokenCounts(row[field]);
+    if (counts) usage[field] = counts;
+  }
   return usage;
 }
 
@@ -735,7 +831,7 @@ function updateLastTool(
   row: StreamRow,
   update: (tool: Extract<TimelineItem, { kind: "tool" }>) => TimelineItem,
 ): TimelineItem[] {
-  const index = findToolIndex(items, String(row.name ?? ""));
+  const index = findToolIndex(items, row);
   if (index < 0) {
     return items;
   }
@@ -746,10 +842,34 @@ function updateLastTool(
   return [...items.slice(0, index), update(tool), ...items.slice(index + 1)];
 }
 
-function findToolIndex(items: TimelineItem[], name: string): number {
+function findToolIndex(items: TimelineItem[], row: StreamRow): number {
+  const name = String(row.name ?? "");
+  const callId = String(row._id ?? row.tool_call_id ?? "");
+  if (callId) {
+    const exact = items.findIndex((item) => item.kind === "tool" && item.callId === callId);
+    if (exact >= 0) return exact;
+  }
+  if (row.type === "tool_call") {
+    // Finals without an index are emitted in call order.
+    return items.findIndex((item) => {
+      if (item.kind !== "tool" || item.status !== "running" || item.args) return false;
+      if (callId && item.callId && item.callId !== callId) return false;
+      if (row.index !== undefined && item.streamIndex !== undefined) return item.streamIndex === row.index;
+      return !name || item.name === name || item.name === "tool";
+    });
+  }
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const item = items[i];
     if (item?.kind === "tool" && item.status === "running") {
+      if (callId && item.callId) continue;
+      if (row.type === "tool_call_delta") {
+        if (item.args) continue;
+        if (row.index !== undefined && item.streamIndex !== undefined) {
+          // A stream index stays stable even while the name is arriving.
+          if (item.streamIndex === row.index) return i;
+          continue;
+        }
+      }
       if (!name || item.name === name || item.name === "tool") {
         return i;
       }
@@ -860,10 +980,11 @@ export function toolJsonDiff(
   try {
     const parsed = JSON.parse(text) as Record<string, unknown>;
     if (parsed && typeof parsed === "object" && typeof parsed.diff === "string") {
+      const path = typeof parsed.resolved_path === "string" ? parsed.resolved_path : parsed.path;
       return {
         diff: parsed.diff,
         ...(typeof parsed.pending_edit_id === "string" ? { editId: parsed.pending_edit_id } : {}),
-        ...(typeof parsed.path === "string" ? { path: parsed.path } : {}),
+        ...(typeof path === "string" ? { path } : {}),
       };
     }
     return null;
@@ -871,7 +992,9 @@ export function toolJsonDiff(
     const diff = /"diff":\s*"((?:[^"\\]|\\.)*)/.exec(text);
     if (!diff) return null;
     const id = /"pending_edit_id":\s*"([0-9a-f]{8,32})"/.exec(text);
-    const path = /"path":\s*"((?:[^"\\]|\\.)*)"/.exec(text);
+    const head = text.slice(0, diff.index);
+    const path = /"resolved_path":\s*"((?:[^"\\]|\\.)*)"/.exec(head)
+      ?? /"path":\s*"((?:[^"\\]|\\.)*)"/.exec(head);
     return {
       diff: decodeJsonStringBody(diff[1] ?? ""),
       ...(id ? { editId: id[1] } : {}),

@@ -24,6 +24,7 @@ import os
 import re
 import sqlite3
 import ssl
+import threading
 import time
 import tomllib
 import urllib.error
@@ -32,6 +33,8 @@ import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 import zlib
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from pathlib import Path
 from typing import Any, Callable
 
@@ -1034,7 +1037,7 @@ def _extract_yandex_xml_results(xml_text: str, *, limit: int) -> list[dict[str, 
     return results
 
 
-def _clean_html_content(content: str) -> dict[str, Any]:
+def _clean_html_content(content: str, *, need_fallback: bool = True, base_url: str | None = None) -> dict[str, Any]:
     if not _looks_like_html(content):
         return {"is_html": False, "text": content, "links": [], "title": "", "markdown": content}
 
@@ -1064,6 +1067,8 @@ def _clean_html_content(content: str) -> dict[str, Any]:
     seen: set[str] = set()
     for anchor in soup.find_all("a", href=True):
         href = str(anchor.get("href") or "").strip()
+        if base_url and href and not href.startswith("#"):
+            href = urllib.parse.urljoin(base_url, href)
         if not href.startswith(("http://", "https://")):
             continue
         if href in seen or _is_low_value_search_url(href):
@@ -1073,6 +1078,9 @@ def _clean_html_content(content: str) -> dict[str, Any]:
         seen.add(href)
         if len(links) >= 50:
             break
+
+    if not need_fallback:
+        return {"is_html": True, "links": links, "title": title}
 
     markdown = _tidy_markdown(_to_markdown(str(soup), assume_html=True))
     text = _normalize_text(soup.get_text("\n", strip=True))
@@ -1210,8 +1218,7 @@ def extract_text(html: str, *, url: str | None = None) -> dict[str, Any]:
     fallback when trafilatura is missing or finds too little. ``published``
     is the page's date (YYYY-MM-DD) or None.
     """
-    cleaned = _clean_html_content(html)
-    title = str(cleaned.get("title") or "")
+    title = ""
     published: str | None = None
     text = ""
     extractor = "markdownify"
@@ -1220,7 +1227,7 @@ def extract_text(html: str, *, url: str | None = None) -> dict[str, Any]:
         from trafilatura.utils import load_html
     except ImportError:
         trafilatura = None  # type: ignore[assignment]
-    if trafilatura is not None and cleaned["is_html"]:
+    if trafilatura is not None and _looks_like_html(html):
         try:
             tree = load_html(html)
             if tree is not None:
@@ -1242,6 +1249,8 @@ def extract_text(html: str, *, url: str | None = None) -> dict[str, Any]:
         except Exception as exc:  # a parser bug must not lose the page
             logger.debug("trafilatura failed on %s: %s", url, exc)
             text = ""
+    cleaned = _clean_html_content(html, need_fallback=len(text.strip()) < _MIN_LOCAL_TEXT_CHARS, base_url=url)
+    title = cleaned.get("title") or title
     fallback = str(cleaned.get("markdown") or "")
     if len(text.strip()) < _MIN_LOCAL_TEXT_CHARS and len(fallback.strip()) > len(text.strip()):
         text, extractor = fallback, "markdownify"
@@ -1681,6 +1690,41 @@ def _pdf_fetch_view(
 
 
 def web_fetch(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
+    extra = args.get("additional_urls", [])
+    if not isinstance(extra, list) or len(extra) > 7 or not all(
+        isinstance(url, str) and url.strip() for url in extra
+    ):
+        raise ValueError("additional_urls must contain up to 7 non-empty URLs")
+    if not extra:
+        return _fetch_one(workspace, args)
+
+    urls = list(dict.fromkeys([_require_url(args, "url"), *(url.strip() for url in extra)]))
+    budget = max(1, min(int(args.get("max_chars") or WEB_FETCH_MAX_CHARS), 100_000))
+    share, remainder = divmod(budget, len(urls))
+
+    def fetch(index: int, url: str) -> dict[str, Any]:
+        # Keep an entry for every source, even if it only has metadata.
+        chars = share + int(index < remainder)
+        try:
+            page = _fetch_one(workspace, {**args, "url": url, "max_chars": max(chars, 1)})
+        except Exception as exc:
+            return {"url": url, "error": str(exc)}
+        for field in ("markdown", "raw_html"):
+            content = page.get(field)
+            if isinstance(content, str) and len(content) > chars:
+                page[field] = content[:chars]
+                page["truncated"] = True
+        # The batch is a source comparison; individual links remain available
+        # by opening the cached page again through the single-URL form.
+        page.pop("links", None)
+        return page
+
+    with ThreadPoolExecutor(max_workers=min(4, len(urls))) as pool:
+        pending = [pool.submit(copy_context().run, fetch, i, url) for i, url in enumerate(urls)]
+        return {"pages": [future.result() for future in pending]}
+
+
+def _fetch_one(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     url = _require_url(args, "url")
     try:
         netguard.check_url(url)
@@ -1702,7 +1746,7 @@ def web_fetch(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         if pdf_view is not None:
             return pdf_view
 
-    cache_key = f"fetch_v4:{provider}:{url}"
+    cache_key = f"fetch_v5:{provider}:{url}"
     ttl_seconds = int(args.get("ttl_seconds", 86_400))
     if not no_cache:
         cached = _web_cache_get(workspace, cache_key, ttl_seconds=ttl_seconds)
@@ -1804,8 +1848,46 @@ def _slim_search_result(raw: dict[str, Any], *, limit: int) -> dict[str, Any]:
 _TIME_RANGE_PROVIDERS = frozenset({"searxng", "brave", "tavily", "yandex", "yandex_search", "jina"})
 
 
+# Account and transport failures affect other queries too. Only automatic
+# routing consults this short process-local cooldown; explicitly selecting
+# an engine always probes it, including after a key change.
+_SEARCH_RETRY_AT: dict[str, float] = {}
+_SEARCH_HEALTH_LOCK = threading.Lock()
+
+
+def _duckduckgo_search(query: str, *, limit: int, timeout: int) -> dict[str, Any]:
+    """Read the lightweight public results page without caching challenges."""
+    url = "https://lite.duckduckgo.com/lite/?" + urllib.parse.urlencode({"q": query})
+    status, html = _http_get_text(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=timeout)
+    if status == 202:
+        raise WebFetchError("DuckDuckGo returned a challenge", status=status)
+    results = []
+    seen: set[str] = set()
+    current = None
+    for row in BeautifulSoup(html, "html.parser").select("tr"):
+        anchor = row.select_one("a.result-link[href]")
+        if anchor is not None:
+            current = None
+            target = urllib.parse.urljoin(url, str(anchor["href"]))
+            parsed = urllib.parse.urlsplit(target)
+            if parsed.hostname in {"lite.duckduckgo.com", "duckduckgo.com"}:
+                target = urllib.parse.parse_qs(parsed.query).get("uddg", [""])[0]
+            if not target.startswith(("http://", "https://")) or target in seen:
+                continue
+            if len(results) == limit:
+                break
+            current = {"title": anchor.get_text(" ", strip=True), "url": target, "snippet": ""}
+            results.append(current)
+            seen.add(target)
+        elif current is not None:
+            snippet = row.select_one(".result-snippet")
+            if snippet is not None:
+                current["snippet"] = snippet.get_text(" ", strip=True)
+    return {"query": query, "provider": "duckduckgo", "status": status, "results": results}
+
+
 def _auto_search_providers(time_range: str | None) -> list[str]:
-    """``auto`` order: local SearXNG, keyed providers, Jina, then the extras."""
+    """Prefer local and configured search providers, prioritizing date support when needed."""
     providers: list[str] = []
     if _searxng_available():
         providers.append("searxng")
@@ -1817,7 +1899,7 @@ def _auto_search_providers(time_range: str | None) -> list[str]:
         providers.append("yandex")
     if _tavily_api_key():
         providers.append("tavily")
-    providers.append("jina")
+    providers.extend(("duckduckgo", "jina"))
     if _rambler_proxy_configured():
         providers.append("rambler_proxy")
     if _gigachat_configured():
@@ -1858,7 +1940,25 @@ def search(
 
 
 def web_search(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    return _run_search(workspace, args)
+    extra = args.get("additional_queries", [])
+    if not isinstance(extra, list) or len(extra) > 7 or not all(
+        isinstance(query, str) and query.strip() for query in extra
+    ):
+        raise ValueError("additional_queries must contain up to 7 non-empty strings")
+    if not extra:
+        return _run_search(workspace, args)
+    queries = list(dict.fromkeys(q.strip() for q in [_require_str(args, "query"), *extra]))
+    limit = args.get("limit", 3)
+
+    def run(query: str) -> dict[str, Any]:
+        try:
+            return _run_search(workspace, {**args, "query": query, "limit": limit})
+        except Exception as exc:
+            return {"query": query, "error": str(exc), "results": []}
+
+    with ThreadPoolExecutor(max_workers=min(4, len(queries))) as pool:
+        futures = [pool.submit(copy_context().run, run, query) for query in queries]
+        return {"searches": [future.result() for future in futures]}
 
 
 def _run_search(workspace: Workspace | None, args: dict[str, Any]) -> dict[str, Any]:
@@ -1867,6 +1967,10 @@ def _run_search(workspace: Workspace | None, args: dict[str, Any]) -> dict[str, 
     provider = str(args.get("provider", "auto")).lower()
     time_range = _normalize_time_range(args.get("time_range"))
     args = {**args, "time_range": time_range}
+    # Try the next engine promptly during automatic failover.
+    if provider == "auto":
+        args.setdefault("retry_attempts", 1)
+        args.setdefault("timeout", 6)
     retry_attempts = _retry_attempts(args)
     retry_delay_seconds = _retry_delay_seconds(args)
     no_cache = bool(args.get("no_cache", False)) or workspace is None
@@ -1875,12 +1979,13 @@ def _run_search(workspace: Workspace | None, args: dict[str, Any]) -> dict[str, 
         if args.get("ttl_seconds") is None
         else int(args["ttl_seconds"])
     )
-    cache_key = "search_v2:" + json.dumps(
+    cache_key = "search_v4:" + json.dumps(
         {
             "provider": provider,
             "query": query,
             "limit": limit,
             "language": args.get("language"),
+            "categories": args.get("categories"),
             "time_range": time_range,
         },
         sort_keys=True,
@@ -1896,6 +2001,12 @@ def _run_search(workspace: Workspace | None, args: dict[str, Any]) -> dict[str, 
     providers = _auto_search_providers(time_range) if provider == "auto" else [provider]
 
     for index, candidate in enumerate(providers):
+        if provider == "auto":
+            with _SEARCH_HEALTH_LOCK:
+                retry_at = _SEARCH_RETRY_AT.get(candidate, 0)
+            if retry_at > time.monotonic():
+                errors.append(f"{candidate}: temporarily unavailable")
+                continue
         try:
             if candidate == "searxng":
                 result = _call_with_retries(
@@ -1903,6 +2014,8 @@ def _run_search(workspace: Workspace | None, args: dict[str, Any]) -> dict[str, 
                     attempts=retry_attempts,
                     delay_seconds=retry_delay_seconds,
                 )
+            elif candidate == "duckduckgo":
+                result = _duckduckgo_search(query, limit=limit, timeout=int(args.get("timeout", 30)))
             elif candidate == "jina":
                 result = _call_with_retries(
                     lambda: _jina_search(
@@ -1969,6 +2082,11 @@ def _run_search(workspace: Workspace | None, args: dict[str, Any]) -> dict[str, 
             return result
         except Exception as exc:
             errors.append(f"{candidate}: {exc}")
+            if provider == "auto" and candidate != "searxng":
+                account_error = isinstance(exc, urllib.error.HTTPError) and exc.code in {401, 402, 403, 429}
+                if account_error or _is_retryable_web_error(exc):
+                    with _SEARCH_HEALTH_LOCK:
+                        _SEARCH_RETRY_AT[candidate] = time.monotonic() + 60
             if candidate == "searxng":
                 _mark_searxng_down()
             if provider != "auto":

@@ -5,6 +5,6 @@ Stage-5 carve-out: small, side-effect-free policies extracted from
 (e.g. summarisation, recall hydration) live in their own modules.
 """
 
-from codeagents.core.conversation.policies import EXECUTE_PLAN_SYSTEM_ADDENDUM
+from codeagents.core.conversation.policies import WORKING_CHECKLIST_ADDENDUM
 
-__all__ = ["EXECUTE_PLAN_SYSTEM_ADDENDUM"]
+__all__ = ["WORKING_CHECKLIST_ADDENDUM"]

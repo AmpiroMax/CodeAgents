@@ -9,6 +9,7 @@ Existing files are never overwritten.
 
 from __future__ import annotations
 
+import os
 import re
 import tomllib
 from dataclasses import dataclass, field
@@ -17,7 +18,9 @@ from typing import Any
 
 from codeagents.core.config import PROJECT_ROOT
 
-PARAMS_DIR = PROJECT_ROOT / "registry" / "model_params"
+PARAMS_DIR = Path(
+    os.environ.get("CODEAGENTS_MODEL_PARAMS_DIR") or PROJECT_ROOT / "registry" / "model_params"
+).expanduser()
 
 
 @dataclass
@@ -74,7 +77,9 @@ class ModelParams:
             payload["seed"] = self.seed
         if self.stop:
             payload["stop"] = self.stop
-        payload["max_tokens"] = self.output_cap()
+        cap = self.output_cap()
+        if cap > 0:
+            payload["max_tokens"] = cap
 
         options: dict[str, Any] = {
             "top_k": self.top_k,
@@ -83,21 +88,20 @@ class ModelParams:
             "repeat_last_n": self.repeat_last_n,
             "num_ctx": self.num_ctx,
         }
-        options["num_predict"] = self.output_cap()
+        options["num_predict"] = cap
         payload["options"] = options
         return payload
 
     def output_cap(self) -> int:
-        """Per-turn output limit; ``num_predict <= 0`` means "unlimited" in
-        Ollama, which lets one degenerate generation (a thinking loop) burn a
-        whole agent session — cap it instead."""
-        if self.num_predict and self.num_predict > 0:
-            return self.num_predict
-        return DEFAULT_MAX_OUTPUT_TOKENS
+        """Positive per-model limit or the local runtimes' until-EOS sentinel."""
+        return self.num_predict if self.num_predict and self.num_predict > 0 else -1
 
 
-# Room for a long reasoning pass plus a whole source file in one tool call.
-DEFAULT_MAX_OUTPUT_TOKENS = 16_384
+# No explicit decode limit unless a profile opts in to one.
+DEFAULT_MAX_OUTPUT_TOKENS = -1
+
+# A prompt-compaction target only. Never send this value as an output limit.
+MAX_DEFAULT_OUTPUT_RESERVE = 16_384
 
 # Window for a local model nobody configured. The native Ollama API really
 # allocates ``num_ctx``, so a model card's 128k–256k would not fit next to
@@ -111,14 +115,15 @@ OUTPUT_RESERVE_FRACTION = 0.25
 MIN_OUTPUT_TOKENS = 1_024
 
 
-def output_reserve(ctx_window: int, output_cap: int = DEFAULT_MAX_OUTPUT_TOKENS) -> int:
+def output_reserve(ctx_window: int, output_cap: int = -1) -> int:
     """Tokens of ``ctx_window`` the prompt must leave for the reply."""
     if ctx_window <= 0:
         return 0
-    return max(0, min(int(output_cap), int(ctx_window * OUTPUT_RESERVE_FRACTION)))
+    target = output_cap if output_cap > 0 else MAX_DEFAULT_OUTPUT_RESERVE
+    return min(target, int(ctx_window * OUTPUT_RESERVE_FRACTION))
 
 
-def prompt_budget(ctx_window: int, output_cap: int = DEFAULT_MAX_OUTPUT_TOKENS) -> int:
+def prompt_budget(ctx_window: int, output_cap: int = -1) -> int:
     """How big the prompt may get before it eats into the output reserve."""
     return ctx_window - output_reserve(ctx_window, output_cap)
 
@@ -131,10 +136,12 @@ def output_room(
     5% of the window is kept back for estimation error (the estimate is a
     calibrated tiktoken count, not the model's tokenizer).
     """
+    if output_cap <= 0:
+        return -1
     if ctx_window <= 0:
         return int(output_cap)
     room = ctx_window - int(prompt_tokens) - int(ctx_window * 0.05)
-    return max(MIN_OUTPUT_TOKENS, min(int(output_cap), room))
+    return min(int(output_cap), max(MIN_OUTPUT_TOKENS, room))
 
 
 def _sanitize(model_name: str) -> str:
@@ -243,7 +250,7 @@ def configured_num_ctx(model_name: str) -> int | None:
 def configured_output_cap(model_name: str) -> int:
     """Per-turn output cap the adapters will use for ``model_name`` (read-only)."""
     gen = _read_generation(model_name)
-    return ModelParams.from_dict(gen).output_cap() if gen else DEFAULT_MAX_OUTPUT_TOKENS
+    return ModelParams.from_dict(gen).output_cap() if gen else -1
 
 
 def context_window_for(model_name: str) -> int:
@@ -347,6 +354,7 @@ def _migrate_legacy_num_ctx(model_name: str, path: Path) -> None:
 __all__ = [
     "DEFAULT_LOCAL_NUM_CTX",
     "DEFAULT_MAX_OUTPUT_TOKENS",
+    "MAX_DEFAULT_OUTPUT_RESERVE",
     "ModelParams",
     "PARAMS_DIR",
     "configured_num_ctx",

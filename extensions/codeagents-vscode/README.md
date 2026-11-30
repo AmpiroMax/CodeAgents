@@ -125,7 +125,7 @@ Click a session to open it. Hover or right-click for more actions:
 
 | Command | Where |
 |---|---|
-| CodeAgents: New Session… | view title `+`, palette. Choose the mode (agent / plan / ask / research) and an optional title |
+| CodeAgents: New Session… | view title `+`, palette. Choose the mode (Ask / Agent / Plan) and an optional title |
 | CodeAgents: Open Session… / Open Session to the Side | palette, tree |
 | CodeAgents: Send Selection to Session… | editor context menu, **⌘⌥J** / **Ctrl+Alt+J** |
 | CodeAgents: Add Selection to Session Composer… | editor context menu. Puts the selection in the composer without sending it |

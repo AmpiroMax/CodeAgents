@@ -111,7 +111,8 @@ def main() -> None:
     registry_parser.add_argument("--json", action="store_true", help="Print JSON.")
 
     model_start_parser = subparsers.add_parser("model-start", help="Start a model backend wrapper.")
-    model_start_parser.add_argument("model", help="Registered model key.")
+    model_start_parser.add_argument("model", help="Registered model or local llama.cpp profile key.")
+    model_start_parser.add_argument("--api-port", type=int, default=8765, help="App API port for managed llama.cpp.")
 
     model_download_parser = subparsers.add_parser("model-download", help="Download model weights.")
     model_download_parser.add_argument("model", help="Registered model key.")
@@ -210,7 +211,28 @@ def main() -> None:
     elif args.command == "model-registry":
         model_registry(print_json=args.json)
     elif args.command == "model-start":
-        print(json.dumps(LocalModelService().start(args.model), ensure_ascii=False, indent=2))
+        service = LocalModelService()
+        if service.llama_profile(args.model) is None:
+            result = service.start(args.model)
+        else:
+            # A short-lived CLI cannot own an app-scoped child.
+            import httpx
+            from codeagents.surfaces.http.auth import server_token
+
+            token = server_token()
+            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            with httpx.Client(trust_env=False, timeout=100) as client:
+                try:
+                    response = client.post(
+                        f"http://127.0.0.1:{args.api_port}/inference/start",
+                        json={"model": args.model}, headers=headers,
+                    )
+                except httpx.HTTPError as exc:
+                    parser.exit(1, f"Cannot reach the CodeAgents app API: {exc}\n")
+                if response.is_error:
+                    parser.exit(1, f"Model start failed ({response.status_code}): {response.text}\n")
+                result = response.json()
+        print(json.dumps(result, ensure_ascii=False, indent=2))
     elif args.command == "model-download":
         output_dir = Path(args.output_dir) if args.output_dir else None
         print(

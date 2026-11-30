@@ -9,11 +9,15 @@ loses more than ~1.5 s of a turn.
 from __future__ import annotations
 
 import json
+import math
+import re
 import threading
+from collections import deque
 from collections.abc import Iterable
 from typing import Any
 
 from codeagents.core.orchestrator import TEXT_TOOL_CALL_NOTICE
+from codeagents.core.runtime.activation_capture import CHAT_ACTIVATION_CAPTURE_KEY
 from codeagents.core.schemas import (
     AssistantMessage,
     Chat,
@@ -26,12 +30,161 @@ from codeagents.core.schemas import (
     UserMessage,
 )
 from codeagents.core.sessions import INBOX_KEY
+from codeagents.core.runtime.reasoning import CHAT_REASONING_KEY
+from codeagents.observability.observation_history import (
+    OBSERVATION_HISTORY_KEY,
+    OBSERVATION_LIMIT as OBSERVATION_LIMIT,
+    ObservationHistory as ObservationHistory,
+)
+from codeagents.observability.prompt_metrics import MAX_TOOL_NAME_LENGTH, MAX_TOOL_SCHEMA_NAMES
 from codeagents.stores.chat import ChatNotFoundError, ChatStore
 
 # Events after which the chat snapshot is stable enough to flush right away.
 BOUNDARY_TYPES = frozenset({"tool_result", "tool_call", "notice", "done", "error", "retract"})
+IN_FLIGHT_RUN_KEY = "run_in_flight"
 # Max seconds between flushes while tokens are streaming.
 FLUSH_INTERVAL = 1.5
+
+INFERENCE_HISTORY_KEY = "inference_history"
+INFERENCE_USAGE_LIMIT = 512
+INFERENCE_NOTICE_LIMIT = 32
+INFERENCE_NOTICE_LENGTH = 512
+_USAGE_KEYS = (
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "context_window",
+    "tokens_per_second",
+    "prompt_tokens_per_second",
+    "first_token_seconds",
+    "first_text_seconds",
+    "request_seconds",
+    "context_fit_seconds",
+    "model_prepare_seconds",
+    "prompt_processed_tokens",
+    "cached_prompt_tokens",
+    "prefill_seconds",
+    "model_load_seconds",
+    "prompt_breakdown",
+    "prompt_change",
+)
+_USAGE_MAP_KEYS = {"prompt_breakdown", "prompt_change"}
+_METRIC_NAME = re.compile(r"[a-zA-Z_][a-zA-Z_0-9-]{0,63}")
+_INFERENCE_NOTICE = re.compile(
+    r"^(?:context(?:\s+\d|:| cap hit)|generation slowed|"
+    r"model (?:is |still )?(?:thinking|loading|writing))",
+    re.IGNORECASE,
+)
+
+
+def first_tool_timing(row: dict[str, Any]) -> dict[str, Any]:
+    value = row.get("first_tool_seconds")
+    if type(value) not in (int, float) or not 0 <= value < 2**53:
+        return {}
+    timing = {"first_tool_seconds": value}
+    if row.get("first_tool_event_only") is True:
+        timing["first_tool_event_only"] = True
+    return timing
+
+
+def inference_usage(row: dict[str, Any]) -> dict[str, Any]:
+    """Project a usage row onto bounded telemetry fields."""
+    usage: dict[str, Any] = {"estimated": True} if row.get("estimated") is True else {}
+    usage.update(first_tool_timing(row))
+    if isinstance(names := row.get("tool_schema_names"), list):
+        bounded = [n for n in names[:MAX_TOOL_SCHEMA_NAMES] if isinstance(n, str)
+                   and 0 < len(n) <= MAX_TOOL_NAME_LENGTH and n.isprintable()]
+        if bounded:
+            usage["tool_schema_names"] = bounded
+    for key in _USAGE_KEYS:
+        value = row.get(key)
+        if key in _USAGE_MAP_KEYS:
+            if isinstance(value, dict):
+                counts: dict[str, int] = {}
+                for name, count in value.items():
+                    if (
+                        isinstance(name, str)
+                        and _METRIC_NAME.fullmatch(name)
+                        and type(count) is int
+                        and abs(count) < 2**53
+                    ):
+                        counts[name] = count
+                        if len(counts) == 32:
+                            break
+                usage[key] = counts
+        elif (type(value) is int and abs(value) < 2**53) or (
+            isinstance(value, float) and math.isfinite(value)
+        ):
+            usage[key] = value
+    return usage
+
+
+def inference_notice(row: dict[str, Any]) -> str | None:
+    """Match the inference panel's categorized and legacy notices."""
+    message = row.get("message")
+    if isinstance(message, str) and message.strip() and (
+        row.get("category") == "inference" or _INFERENCE_NOTICE.match(message)
+    ):
+        return message[:INFERENCE_NOTICE_LENGTH]
+    return None
+
+
+def _merge_observations(meta: dict[str, Any], rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        return
+    saved = meta.get(OBSERVATION_HISTORY_KEY)
+    previous = saved[-OBSERVATION_LIMIT:] if isinstance(saved, list) else []
+    # The current run contributes its entire retained window at each flush.
+    # Sequence numbers may restart in another process. Run IDs remain distinct.
+    run_id = rows[0]["run_id"]
+    keep = [r for r in previous if isinstance(r, dict) and r.get("run_id") != run_id]
+    current = {r["seq"]: r for r in rows}
+    meta[OBSERVATION_HISTORY_KEY] = (keep + list(current.values()))[-OBSERVATION_LIMIT:]
+
+
+def drop_previous_schema_names(rows: list | deque) -> None:
+    """The latest usage owns the disclosure. Keep older rows for numeric history only."""
+    if rows and isinstance(usage := rows[-1].get("usage"), dict) and "tool_schema_names" in usage:
+        counts = usage.copy()
+        del counts["tool_schema_names"]
+        rows[-1] = {**rows[-1], "usage": counts}
+
+
+def _merge_inference_history(
+    meta: dict[str, Any], observed: dict[str, list[dict[str, Any]]]
+) -> None:
+    stored = meta.get(INFERENCE_HISTORY_KEY)
+    stored = stored if isinstance(stored, dict) else {}
+    history: dict[str, list[dict[str, Any]]] = {}
+    for kind, limit in (("usage", INFERENCE_USAGE_LIMIT), ("notices", INFERENCE_NOTICE_LIMIT)):
+        raw = stored.get(kind)
+        rows = [row for row in raw[-limit:] if isinstance(row, dict)] if isinstance(raw, list) else []
+        if kind == "usage" and not rows:
+            # Older chats have one completed usage snapshot. Preserve it before
+            # this run's final save replaces last_run.
+            previous = meta.get("last_run")
+            if isinstance(previous, dict) and isinstance(previous.get("usage"), dict):
+                usage = inference_usage(previous["usage"])
+                if usage:
+                    run_id, model = previous.get("run_id"), previous.get("model")
+                    rows = [{
+                        "run_id": run_id[:64] if isinstance(run_id, str) else "",
+                        "seq": 0,
+                        "model": model[:512] if isinstance(model, str) else None,
+                        "usage": usage,
+                    }]
+        current = observed[kind]
+        if current:
+            # Every flush has a bounded snapshot of the current run's rows.
+            # Replace its previous contribution so repeats never add duplicates.
+            run_id = current[0]["run_id"]
+            rows = [row for row in rows if row.get("run_id") != run_id]
+            if kind == "usage":
+                drop_previous_schema_names(rows)
+            rows.extend(current)
+        history[kind] = rows[-limit:]
+    if any(history.values()):
+        meta[INFERENCE_HISTORY_KEY] = history
 
 
 def messages_from_events(
@@ -76,13 +229,11 @@ def messages_from_events(
             current_model = ev.get("model")
         elif etype == "thinking":
             if buf_text:
-                current_content.append(TextContent(text=buf_text))
-                buf_text = ""
+                _flush_buffers()
             buf_thinking += ev.get("content", "")
         elif etype == "delta":
-            if buf_thinking.strip():
-                current_content.append(ThinkingContent(thinking=buf_thinking))
-            buf_thinking = ""
+            if buf_thinking:
+                _flush_buffers()
             buf_text += ev.get("content", "")
         elif etype == "tool_call":
             _flush_buffers()
@@ -111,6 +262,10 @@ def messages_from_events(
             # structured calls follow, so don't keep the raw JSON as a reply.
             buf_text = ""
         elif etype == "tool_result":
+            if ev.get("parent_tool_call_id"):
+                # Delegated decisions have their own UI cards. The parent's
+                # model history contains only its call to task and its answer.
+                continue
             _flush_assistant()
             new_messages.append(
                 FunctionMessage(
@@ -196,6 +351,13 @@ def run_meta(agent: Any | None, model: str | None) -> dict[str, Any]:
     return meta
 
 
+def mark_interrupted_thinking(messages: list[Any]) -> None:
+    if messages and isinstance(messages[-1], AssistantMessage):
+        for block in messages[-1].content:
+            if isinstance(block, ThinkingContent):
+                block.meta = {**(block.meta or {}), "interrupted": True}
+
+
 def persist_run(
     store: ChatStore,
     base_chat: Chat,
@@ -203,6 +365,9 @@ def persist_run(
     *,
     agent: Any | None = None,
     extra_meta: dict[str, Any] | None = None,
+    in_flight: dict[str, Any] | None = None,
+    inference_history: dict[str, list[dict[str, Any]]] | None = None,
+    observation_rows: list[dict[str, Any]] | None = None,
 ) -> tuple[Chat | None, list[Any]]:
     """Persist a server-owned run: ``base_chat.messages`` + messages from ``events``.
 
@@ -212,15 +377,34 @@ def persist_run(
     chat was deleted meanwhile (it is not resurrected).
     """
     new_messages, model = messages_from_events(events, start_index=len(base_chat.messages))
-    # ``extra_meta`` wins: a run on "auto" keeps ``last_model = "auto"``
-    # although its model_info names the model the router picked.
+    if (extra_meta or {}).get("last_run", {}).get("status") == "cancelled":
+        mark_interrupted_thinking(new_messages)
     owned = {**run_meta(agent, model), **(extra_meta or {})}
+    profile_keys = getattr(getattr(agent, "config", None), "models", {})
 
     def _apply(disk: Chat) -> Chat:
+        meta = dict(disk.meta or {})
+        if observation_rows:
+            _merge_observations(meta, observation_rows)
+        if inference_history is not None:
+            _merge_inference_history(meta, inference_history)
+        merged = {**meta, **owned}
+        if in_flight is not None:
+            if "last_run" in owned:
+                merged.pop(IN_FLIGHT_RUN_KEY, None)
+            else:
+                merged[IN_FLIGHT_RUN_KEY] = in_flight
+        # Keep profile selectors distinct even after clearing their reasoning
+        # override. Several profiles can share a runtime name.
+        selected = base_chat.meta.get("last_model")
+        if isinstance(selected, str) and (
+            selected in profile_keys or meta.get(CHAT_REASONING_KEY) or base_chat.meta.get(CHAT_REASONING_KEY)
+        ):
+            merged["last_model"] = selected
         return Chat(
             id=disk.id,
             messages=[*base_chat.messages, *new_messages],
-            meta={**(disk.meta or {}), **owned},
+            meta=merged,
             functions=disk.functions,
         )
 
@@ -240,7 +424,7 @@ def persist_client_chat(
     """Persist a legacy ``/chat/stream`` turn where the client sent the history.
 
     Client meta wins over disk meta, except for server-owned keys the
-    client may hold a stale copy of (the inbox).
+    client may hold a stale copy of.
     """
     new_messages, model = messages_from_events(events, start_index=len(chat.messages))
     if not new_messages:
@@ -252,8 +436,11 @@ def persist_client_chat(
         except ChatNotFoundError:
             disk_meta = {}
         meta = {**disk_meta, **(chat.meta or {}), **owned}
-        if INBOX_KEY in disk_meta:
-            meta[INBOX_KEY] = disk_meta[INBOX_KEY]
+        # This client supplies a replacement transcript with different run boundaries.
+        meta.pop(IN_FLIGHT_RUN_KEY, None)
+        for key in (INBOX_KEY, INFERENCE_HISTORY_KEY, OBSERVATION_HISTORY_KEY, CHAT_ACTIVATION_CAPTURE_KEY):
+            if key in disk_meta:
+                meta[key] = disk_meta[key]
         saved = Chat(
             id=chat.id,
             messages=[*chat.messages, *new_messages],
@@ -278,7 +465,7 @@ def index_new_messages_async(chat: Chat, new_messages: list[Any]) -> None:
     def _run() -> None:
         try:
             from codeagents.core.config import load_app_config
-            from codeagents.core.runtime.providers import embedding_runtime
+            from codeagents.core.runtime.providers.registry import warm_embedding_runtime
             from codeagents.rag.chat_embeddings import index_pending_chat_messages
             from codeagents.stores.chat import default_chats_dir
 
@@ -299,7 +486,7 @@ def index_new_messages_async(chat: Chat, new_messages: list[Any]) -> None:
             index_pending_chat_messages(
                 chat_dir=default_chats_dir() / chat.id,
                 messages=pending,
-                embedding_client=embedding_runtime(cfg),
+                embedding_client=warm_embedding_runtime(cfg),
                 embedding_model=cfg.runtime.embedding_model,
             )
         except Exception:

@@ -1,7 +1,7 @@
 """Lint: mode prompts may only name tools that mode can actually call.
 
 Scans every shipped mode prompt (the default and each model profile) and
-the plan-execution addendum for tool names:
+the working-checklist addendum for tool names:
 
 * a name of a registered tool must be in that mode's whitelist;
 * any other snake_case identifier must be a parameter name or enum value
@@ -22,8 +22,10 @@ from pathlib import Path
 
 import pytest
 
-from codeagents.core.conversation.policies import EXECUTE_PLAN_SYSTEM_ADDENDUM
-from codeagents.core.modes import MODE_REGISTRY
+from codeagents.core.conversation.policies import WORKING_CHECKLIST_ADDENDUM
+from codeagents.core.loop.discovery import DISCOVER
+from codeagents.core.model_confirmation import reason_parameter
+from codeagents.core.modes import MODE_REGISTRY, whitelist_for
 from codeagents.core.modes.prompts import reload_prompts, resolve_prompt
 from codeagents.core.workspace import Workspace
 from codeagents.tools import build_native_registry
@@ -58,7 +60,8 @@ def _schema_words(schema: object, out: set[str]) -> None:
 @pytest.fixture(scope="module")
 def registry_words(tmp_path_factory):
     registry = build_native_registry(Workspace.from_path(tmp_path_factory.mktemp("ws")))
-    tools: set[str] = set()
+    # Agent also supplies one run-local tool outside the native registry.
+    tools: set[str] = {DISCOVER.name}
     args: set[str] = set()
     for spec in registry.list(include_disabled=True):
         tools.add(spec.name)
@@ -78,11 +81,14 @@ def _mentions(text: str, tools: set[str]) -> set[str]:
 
 
 def _problems(text: str, mode: str, tools: set[str], args: set[str]) -> list[str]:
-    whitelist = set(MODE_REGISTRY[mode].tool_whitelist)
+    whitelist = whitelist_for(mode)
+    if mode in {"agent", "plan"}:
+        # This parameter belongs to the model-facing catalog, outside the handler schema.
+        args = args | {reason_parameter().name}
     problems = []
     for word in sorted(_mentions(text, tools)):
         if word in tools:
-            if word not in whitelist:
+            if whitelist is not None and word not in whitelist:
                 problems.append(f"{word!r} is not in the {mode} whitelist")
         elif word not in args and word not in _NOT_TOOLS:
             problems.append(f"{word!r} is not a registered tool")
@@ -110,17 +116,16 @@ def test_mode_prompt_names_only_callable_tools(mode: str, model: str, registry_w
     assert _problems(prompt, mode, tools, args) == []
 
 
-def test_plan_execution_addendum_names_only_agent_tools(registry_words) -> None:
+def test_working_checklist_addendum_names_only_agent_tools(registry_words) -> None:
     tools, args = registry_words
-    assert _problems(EXECUTE_PLAN_SYSTEM_ADDENDUM, "agent", tools, args) == []
-    assert "mark_step" in EXECUTE_PLAN_SYSTEM_ADDENDUM
+    assert _problems(WORKING_CHECKLIST_ADDENDUM, "agent", tools, args) == []
+    assert {"patch_plan", "mark_step"} <= _mentions(WORKING_CHECKLIST_ADDENDUM, tools)
 
 
 def test_lint_catches_unknown_and_out_of_mode_tools(registry_words) -> None:
     tools, args = registry_words
     text = "Use run_command, then `bash` and patch_plan. Cover the whole task."
     assert _problems(text, "agent", tools, args) == [
-        "'patch_plan' is not in the agent whitelist",
         "'run_command' is not a registered tool",
     ]
     assert _problems(text, "ask", tools, args) == [

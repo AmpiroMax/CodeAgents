@@ -1,6 +1,6 @@
 """Agent mode registry.
 
-Each mode (``agent``, ``plan``, ``ask``, ``research``) has:
+Each mode (``agent``, ``plan``, ``ask``) has:
 
 * a tool whitelist (which tools the model sees);
 * a permission filter (which permission levels are allowed);
@@ -15,178 +15,45 @@ means appending one entry to :data:`MODE_REGISTRY` and creating a
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any, Iterable
+from dataclasses import dataclass
+from typing import Any, Iterable, Literal, cast, get_args
 
 from codeagents.core.permissions import Permission
 
-# Inter-session tools (Sessions API v2) are listed in every mode so any
-# agent can coordinate with the other sessions of its project. The
-# permission filter still applies: send_to_session (PROPOSE) stays hidden
-# in read-only ask mode.
-_SESSION_TOOLS: tuple[str, ...] = ("list_sessions", "read_session", "send_to_session")
-# Skills are listed in every mode's prompt; use_skill loads one on demand.
-_SKILL_TOOLS: tuple[str, ...] = ("use_skill",)
+PublicMode = Literal["ask", "agent", "plan"]
+PUBLIC_MODES = get_args(PublicMode)
+_ALIASES = {"quick": "ask", "research": "ask", "maintain": "agent", "general": "agent"}
 
-# Tool whitelist per mode.
-_MODE_TOOLS: dict[str, tuple[str, ...]] = {
-    "ask": (
-        "read_file",
-        "read_pdf",
-        "ls",
-        "pwd",
-        "grep",
-        "glob_files",
-        "search_code",
-        "recall_chat",
-        "web_search",
-        "web_fetch",
-        "paper_search",
-        "news_search",
-        "news_digest",
-        "news_watch",
-        "lsp_definition",
-        "lsp_references",
-        "lsp_hover",
-        "lsp_workspace_symbol",
-        "lsp_diagnostics",
-        "code_context",
-        "browser_check",
-        "repo_map",
-        *_SKILL_TOOLS,
-        *_SESSION_TOOLS,
-    ),
-    "plan": (
-        "read_file",
-        "read_pdf",
-        "ls",
-        "pwd",
-        "grep",
-        "glob_files",
-        "search_code",
-        "recall_chat",
-        "web_search",
-        "web_fetch",
-        "paper_search",
-        "create_plan",
-        "patch_plan",
-        "mark_step",
-        "list_plans",
-        "lsp_definition",
-        "lsp_references",
-        "lsp_hover",
-        "lsp_workspace_symbol",
-        "lsp_diagnostics",
-        "code_context",
-        "repo_map",
-        *_SKILL_TOOLS,
-        *_SESSION_TOOLS,
-    ),
-    "research": (
-        "read_file",
-        "read_pdf",
-        "ls",
-        "grep",
-        "glob_files",
-        "search_code",
-        "recall_chat",
-        "web_search",
-        "web_fetch",
-        "paper_search",
-        "news_search",
-        "news_digest",
-        "plan_research",
-        "expand_query",
-        "extract_facts",
-        "draft_section",
-        "assemble_report",
-        "save_report",
-        "kg_query",
-        "kg_resolve_conflicts",
-        # Evidence ledger: write facts as you read, cite only what is noted.
-        "note",
-        "read_notes",
-        "bibliography",
-        "verify_citations",
-        # Sub-agent: read a paper in a fresh context and note its facts.
-        "task",
-        *_SKILL_TOOLS,
-        *_SESSION_TOOLS,
-    ),
-    # ``agent`` is the coding mode. Keep the toolbox small: every schema
-    # costs prompt tokens on every request and small local models pick the
-    # wrong tool more often as the list grows. bash covers mkdir/mv/git/tests.
-    # LSP tools are dropped by the agent loop when no LSP server is enabled.
-    "agent": (
-        "read_file",
-        "write_file",
-        "edit_file",
-        "ls",
-        "pwd",
-        "cd",
-        "grep",
-        "glob_files",
-        "rm",
-        "bash",
-        # Background processes (bash background=true) and the page check.
-        "process",
-        "browser_check",
-        "web_search",
-        "web_fetch",
-        "paper_search",
-        "news_search",
-        "news_digest",
-        "news_watch",
-        "read_pdf",
-        "list_plans",
-        "mark_step",
-        "lsp_definition",
-        "lsp_references",
-        "lsp_diagnostics",
-        "lsp_hover",
-        "code_context",
-        "repo_map",
-        "search_code",
-        "recall_chat",
-        # Sub-agent for read-only exploration in an isolated context.
-        "task",
-        *_SKILL_TOOLS,
-        *_SESSION_TOOLS,
-    ),
+
+def normalize_mode(value: object, *, fallback: PublicMode | None = None) -> PublicMode:
+    """Resolve a historical mode name or reject an unsupported public write."""
+    key = value.strip().lower() if isinstance(value, str) else ""
+    key = _ALIASES.get(key, key)
+    if key not in PUBLIC_MODES:
+        if fallback is not None:
+            return fallback
+        raise ValueError(f"mode must be one of {', '.join(PUBLIC_MODES)}")
+    return cast(PublicMode, key)
+
+
+_READ_TOOLS = (
+    "read_file", "read_pdf", "ls", "pwd", "grep", "glob_files", "search_code", "recall_chat",
+    "web_search", "web_fetch", "paper_search", "news_search", "news_digest",
+    "lsp_definition", "lsp_references", "lsp_hover", "lsp_workspace_symbol",
+    "lsp_diagnostics", "code_context", "repo_map", "use_skill", "list_sessions", "read_session", "view_image",
+)
+_MODE_TOOLS = {
+    "ask": _READ_TOOLS,
+    "agent": (),
+    "plan": (*_READ_TOOLS, "create_plan", "patch_plan", "mark_step", "list_plans",
+             "cd", "edit_file", "write_file", "bash", "rm", "process", "send_to_session"),
 }
-
-
-# NETWORK only reaches the whitelisted web tools (web_search, web_fetch,
-# read_pdf, paper_search); [network] policy in registry/permissions.toml
-# decides whether they run, ask or are refused.
-_MODE_PERMISSIONS: dict[str, frozenset[Permission] | None] = {
+_MODE_PERMISSIONS = {
     "ask": frozenset({Permission.READ_ONLY, Permission.NETWORK}),
-    "plan": frozenset({Permission.READ_ONLY, Permission.PROPOSE, Permission.NETWORK}),
-    # WORKSPACE_WRITE reaches only whitelisted tools here: save_report (.md).
-    "research": frozenset(
-        {Permission.READ_ONLY, Permission.PROPOSE, Permission.WORKSPACE_WRITE, Permission.NETWORK}
-    ),
-    "agent": frozenset(
-        {
-            Permission.READ_ONLY,
-            Permission.WORKSPACE_WRITE,
-            Permission.NETWORK,
-            Permission.SHELL_SAFE,
-            Permission.SHELL_DANGEROUS,
-            Permission.PROPOSE,
-        }
-    ),
+    "agent": frozenset(Permission),
+    "plan": frozenset(Permission),
 }
-
-
-# UI accent colors, sourced from ``gui/src/lib/modeColors.ts``. Kept here
-# so the GUI can fetch them via ``GET /modes`` instead of hard-coding.
-_MODE_COLORS: dict[str, str] = {
-    "agent": "#4ea1ff",
-    "plan": "#ff9b3d",
-    "ask": "#66d685",
-    "research": "#ff5fb0",
-}
+_MODE_COLORS = {"ask": "#66d685", "agent": "#4ea1ff", "plan": "#ff9b3d"}
 
 
 @dataclass(frozen=True)
@@ -215,18 +82,18 @@ class ModeSpec:
 MODE_REGISTRY: dict[str, ModeSpec] = {
     name: ModeSpec(
         name=name,
-        tool_whitelist=_MODE_TOOLS.get(name, ()),
-        allowed_permissions=_MODE_PERMISSIONS.get(name),
-        ui_color=_MODE_COLORS.get(name, "#888888"),
+        tool_whitelist=_MODE_TOOLS[name],
+        allowed_permissions=_MODE_PERMISSIONS[name],
+        ui_color=_MODE_COLORS[name],
     )
-    for name in ("agent", "plan", "ask", "research")
+    for name in PUBLIC_MODES
 }
 
 
 def whitelist_for(mode: str) -> set[str] | None:
     """Return the visible tool names for ``mode`` (``None`` if unrestricted)."""
-    spec = MODE_REGISTRY.get((mode or "").lower())
-    if spec is None or spec.is_open:
+    spec = MODE_REGISTRY[normalize_mode(mode)]
+    if spec.is_open:
         return None
     return set(spec.tool_whitelist)
 
@@ -238,7 +105,15 @@ _RUNTIME_TOOL_MODES: dict[str, frozenset[str]] = {}
 
 def allow_tool_in_modes(name: str, modes: Iterable[str]) -> None:
     """Show the runtime-registered tool ``name`` in ``modes``."""
-    _RUNTIME_TOOL_MODES[name] = frozenset(m.lower() for m in modes)
+    _RUNTIME_TOOL_MODES[name] = frozenset(normalize_mode(m) for m in modes)
+
+
+def mcp_visible(mode: str, declared: Iterable[str], permission: Permission) -> bool:
+    """Agent sees every connected server. Ask admits only declared read-only MCP."""
+    mode = normalize_mode(mode)
+    return mode == "agent" or (
+        mode in declared and (mode != "ask" or permission == Permission.READ_ONLY)
+    )
 
 
 def filter_for_mode(mode: str, specs: Iterable[Any]) -> list[Any]:
@@ -247,19 +122,19 @@ def filter_for_mode(mode: str, specs: Iterable[Any]) -> list[Any]:
     out = list(specs)
     if wl is None:
         return out
-    mode = (mode or "").lower()
+    mode = normalize_mode(mode)
     return [
         s
         for s in out
         if getattr(s, "name", None) in wl
-        or mode in _RUNTIME_TOOL_MODES.get(getattr(s, "name", None), ())
+        or mcp_visible(mode, _RUNTIME_TOOL_MODES.get(s.name, ()), getattr(s, "permission", Permission.READ_ONLY))
     ]
 
 
 def allowed_permissions_for(mode: str) -> set[Permission] | None:
     """Return the permission set allowed in ``mode`` (``None`` = unrestricted)."""
-    spec = MODE_REGISTRY.get((mode or "").lower())
-    if spec is None or spec.allowed_permissions is None:
+    spec = MODE_REGISTRY[normalize_mode(mode)]
+    if spec.allowed_permissions is None:
         return None
     return set(spec.allowed_permissions)
 
@@ -289,6 +164,9 @@ from codeagents.core.modes.prompts import resolve_prompt  # noqa: E402
 MODE_TOOLS = _MODE_TOOLS
 
 __all__ = [
+    "PUBLIC_MODES",
+    "PublicMode",
+    "normalize_mode",
     "MODE_REGISTRY",
     "MODE_TOOLS",
     "ModeSpec",

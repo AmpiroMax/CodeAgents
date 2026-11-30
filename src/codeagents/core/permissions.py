@@ -2,12 +2,45 @@ from __future__ import annotations
 
 import json
 import time
+import threading
 import tomllib
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
+
+
+PermissionLevel = Literal["minimal", "default", "full_access"]
+
+
+class LivePermissions:
+    """One run's policy and the tool currently waiting for a decision."""
+
+    def __init__(self, level: PermissionLevel) -> None:
+        self.level = level
+        self._lock = threading.Lock()
+        self._pending: Callable[[], None] | None = None
+
+    def set(self, level: PermissionLevel) -> None:
+        with self._lock:
+            self.level = level
+            if level == "full_access" and self._pending:
+                self._pending()
+
+    @contextmanager
+    def pending(self, reconsider: Callable[[], None]) -> Iterator[None]:
+        with self._lock:
+            self._pending = reconsider
+            if self.level == "full_access":
+                reconsider()
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._pending = None
 
 
 class Permission(StrEnum):
@@ -73,15 +106,17 @@ class PermissionPolicy:
     def __init__(
         self,
         *,
-        allow_workspace_write: bool = True,
+        allow_workspace_write: bool | Literal["routine"] = True,
         allow_network: bool = True,
         allow_shell_dangerous: bool = False,
+        allow_shell_inspection: bool = False,
         network: NetworkPolicy | None = None,
         sandbox: SandboxSettings | None = None,
     ) -> None:
         self.allow_workspace_write = allow_workspace_write
         self.allow_network = allow_network
         self.allow_shell_dangerous = allow_shell_dangerous
+        self.allow_shell_inspection = allow_shell_inspection
         network = network or NetworkPolicy()
         # ``allow_network = false`` (the legacy switch) means at least "ask".
         if not allow_network and network.mode == NetworkMode.ALWAYS:
@@ -93,7 +128,7 @@ class PermissionPolicy:
         if permission in {Permission.READ_ONLY, Permission.PROPOSE, Permission.SHELL_SAFE}:
             return False
         if permission == Permission.WORKSPACE_WRITE:
-            return not self.allow_workspace_write
+            return self.allow_workspace_write is not True
         if permission == Permission.NETWORK:
             return self.network.mode == NetworkMode.ASK
         if permission == Permission.SHELL_DANGEROUS:
@@ -142,10 +177,14 @@ def load_permission_policy(path: Path) -> PermissionPolicy:
         bash=bool(sandbox_raw.get("bash", True)),
         extra_writable=_str_list(sandbox_raw.get("extra_writable")),
     )
+    workspace_write = permissions.get("allow_workspace_write", True)
+    if not isinstance(workspace_write, bool) and workspace_write != "routine":
+        raise ValueError(f"{path}: allow_workspace_write must be true, false or 'routine'")
     return PermissionPolicy(
-        allow_workspace_write=bool(permissions.get("allow_workspace_write", True)),
+        allow_workspace_write=workspace_write,
         allow_network=allow_network,
         allow_shell_dangerous=bool(permissions.get("allow_shell_dangerous", False)),
+        allow_shell_inspection=bool(permissions.get("allow_shell_inspection", False)),
         network=network,
         sandbox=sandbox,
     )
@@ -207,6 +246,18 @@ def network_target(tool_name: str, arguments: dict[str, Any]) -> tuple[bool, str
             return True, parsed.hostname
         return False, None
     return True, None
+
+
+def network_targets(tool_name: str, arguments: dict[str, Any]) -> list[str | None]:
+    """Destinations subject to policy; a local-only call has none."""
+    online, first = network_target(tool_name, arguments)
+    if not online:
+        return []
+    extra = arguments.get("additional_urls")
+    if tool_name != "web_fetch" or not isinstance(extra, list):
+        return [first]
+    hosts = [network_target(tool_name, {"url": url})[1] for url in extra]
+    return list(dict.fromkeys([first, *hosts]))
 
 
 @dataclass(frozen=True)

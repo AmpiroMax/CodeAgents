@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,10 @@ class RuntimeRequestLogEntry(BaseModel):
 
 class RuntimeRequestLogger:
     def __init__(self, path: Path | None = None) -> None:
-        self.path = path or PROJECT_ROOT / ".codeagents" / "runtime_requests.jsonl"
+        if path is None:
+            override = os.environ.get("CODEAGENTS_RUNTIME_LOG_PATH")
+            path = Path(override) if override else PROJECT_ROOT / ".codeagents" / "runtime_requests.jsonl"
+        self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def record(self, entry: RuntimeRequestLogEntry) -> None:

@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, BeforeValidator, ConfigDict, Field, field_validator
+
+from codeagents.core.modes import PublicMode, normalize_mode
 
 
 class ChatMeta(BaseModel):
@@ -13,7 +16,7 @@ class ChatMeta(BaseModel):
 
     model_config = ConfigDict(extra="allow")
 
-    mode: Literal["plan", "agent", "ask", "research", "general"] = "agent"
+    mode: Annotated[PublicMode, BeforeValidator(normalize_mode)] = "agent"
     task: str = "general"
     workspace: str | None = None
     default_model: str | None = None
@@ -271,7 +274,7 @@ class UserMessage(BaseMessage):
     def to_openai(
         self, *, resolve_audio: Callable[[AudioContent], str | None] | None = None
     ) -> dict[str, Any]:
-        """Plain text, or content parts when the message carries recordings.
+        """Plain text, or content parts when the message carries media.
 
         Each file-backed :class:`AudioContent` becomes an ``input_audio``
         *reference* part (no data, see :func:`codeagents.core.audio.audio_ref_part`)
@@ -279,7 +282,11 @@ class UserMessage(BaseMessage):
         it into base64 WAV for models that can listen, or into a text
         placeholder. ``resolve_audio`` maps the content to an absolute path.
         """
-        if not any(isinstance(item, AudioContent) and item.path for item in self.content):
+        if not any(
+            isinstance(item, AudioContent) and item.path
+            or isinstance(item, ImageContent) and item.image.startswith(("data:image/", "https://", "http://"))
+            for item in self.content
+        ):
             return super().to_openai()
         from codeagents.core.audio import audio_ref_part
 
@@ -306,6 +313,9 @@ class UserMessage(BaseMessage):
                         transcript_edited=bool((item.meta or {}).get("transcript_edited")),
                     )
                 )
+            elif isinstance(item, ImageContent) and item.image.startswith(("data:image/", "https://", "http://")):
+                _flush()
+                parts.append({"type": "image_url", "image_url": {"url": item.image}})
             else:
                 texts.append(item.as_text())
         _flush()
@@ -323,12 +333,24 @@ class AssistantMessage(BaseMessage):
     ]
     model: str | None = None
 
-    def to_openai(self) -> dict[str, Any]:
+    def to_openai(
+        self, *, preserve_reasoning: bool = False, preserve_interrupted: bool = False,
+    ) -> dict[str, Any]:
         # Mirror exactly what the agent loop appends in-flight
         # (``{"role": "assistant", "content"?, "tool_calls"?}``) so a replayed
-        # history keeps the runtime's KV/prefix cache warm. Thinking is never
-        # replayed and tool calls travel as structured ``tool_calls``.
-        text = "".join(c.text for c in self.content if isinstance(c, TextContent))
+        # history keeps the runtime's KV/prefix cache warm. Finished turns
+        # omit reasoning and tool calls travel as structured ``tool_calls``.
+        pieces: list[str] = []
+        reasoning: list[str] = []
+        for block in self.content:
+            if isinstance(block, TextContent):
+                pieces.append(block.text)
+            elif isinstance(block, ThinkingContent):
+                if preserve_reasoning:
+                    reasoning.append(block.thinking)
+                elif preserve_interrupted and (block.meta or {}).get("interrupted"):
+                    pieces.append(f"\n[Partial reasoning]\n{block.thinking}\n[/Partial reasoning]\n")
+        text = "".join(pieces)
         calls = [
             {
                 "id": c.function_call.id,
@@ -342,11 +364,33 @@ class AssistantMessage(BaseMessage):
             if isinstance(c, (FunctionCallContent, ThinkingFunctionCallContent))
         ]
         payload: dict[str, Any] = {"role": "assistant"}
+        if reasoning:
+            payload["reasoning_content"] = "".join(reasoning)
         if text or not calls:
             payload["content"] = text
         if calls:
             payload["tool_calls"] = calls
         return payload
+
+
+def latest_assistant_reasoning(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep reasoning only on the last assistant entry of a request."""
+    latest = next((i for i in range(len(messages) - 1, -1, -1)
+                   if messages[i].get("role") == "assistant"), -1)
+    keys = {"reasoning_content", "reasoning", "thinking"}
+    out = messages.copy()
+    for i, message in enumerate(messages[:latest]):
+        if message.get("role") != "assistant":
+            continue
+        text = message.get("content")
+        if isinstance(text, str) and "[Partial reasoning]" in text:
+            visible = re.sub(r"\n\[Partial reasoning\]\n.*?\n\[/Partial reasoning\]\n", "", text, flags=re.S)
+            if visible != text:
+                message = {**message, "content": visible}
+        if keys.intersection(message):
+            message = {key: value for key, value in message.items() if key not in keys}
+        out[i] = message
+    return out
 
 
 class FunctionMessage(BaseMessage):
@@ -382,6 +426,13 @@ class Chat(BaseModel):
     meta: dict[str, Any] = Field(default_factory=dict)
     functions: list[FunctionSpec] | None = None
 
+    @field_validator("meta")
+    @classmethod
+    def canonical_mode(cls, meta: dict[str, Any]) -> dict[str, Any]:
+        if "mode" in meta:
+            return {**meta, "mode": normalize_mode(meta["mode"])}
+        return meta
+
     def model_post_init(self, __context: Any) -> None:
         if not self.id:
             self.id = stable_hash(
@@ -409,7 +460,9 @@ class Chat(BaseModel):
         messages.append(UserMessage(index=index, content=[TextContent(text=prompt)]))
         return cls(messages=messages, meta=meta or {})
 
-    def to_openai_messages(self) -> list[dict[str, Any]]:
+    def to_openai_messages(
+        self, *, reasoning_model: str | None = None, latest_reasoning: bool = False,
+    ) -> list[dict[str, Any]]:
         """Serialize for an OpenAI-compatible chat endpoint.
 
         Keeps the tool-call protocol valid for strict providers:
@@ -429,6 +482,7 @@ class Chat(BaseModel):
         pending: list[str] = []  # calls of the last assistant still unanswered
         aliases: dict[str, list[str]] = {}  # stored call id -> replayed ids
         seen: set[str] = set()
+        latest = next((m for m in reversed(self.messages) if isinstance(m, AssistantMessage)), None)
 
         def _answer_pending() -> None:
             for call_id in pending:
@@ -439,7 +493,6 @@ class Chat(BaseModel):
 
         for position, message in enumerate(self.messages):
             if isinstance(message, FunctionMessage):
-                payload = message.to_openai()
                 stored = message.function_call_id or ""
                 call_id = next((a for a in aliases.get(stored, ()) if a in pending), "")
                 if not call_id and pending:
@@ -449,12 +502,20 @@ class Chat(BaseModel):
                 else:
                     call_id = stored
                 if call_id:
-                    payload = {"role": "tool", "tool_call_id": call_id, "content": message.text()}
-                out.append(payload)
+                    out.append({"role": "tool", "tool_call_id": call_id, "content": message.text()})
+                else:
+                    out.append(message.to_openai())
                 continue
             _answer_pending()
             if isinstance(message, UserMessage):
                 payload = message.to_openai(resolve_audio=self._resolve_audio)
+            elif isinstance(message, AssistantMessage):
+                payload = message.to_openai(
+                    preserve_reasoning=message is latest and (
+                        latest_reasoning or (reasoning_model is not None and message.model == reasoning_model)
+                    ),
+                    preserve_interrupted=message is latest,
+                )
             else:
                 payload = message.to_openai()
             if isinstance(message, AssistantMessage):

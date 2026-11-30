@@ -8,11 +8,8 @@ Collects CPU%, RSS, GPU and Ollama loaded-model state at ~1Hz and exposes:
 * JSONL rotation to ``<workspace>/.codeagents/metrics.jsonl`` (rotated at
   ``ROTATE_AT_BYTES``).
 
-Intentionally cheap: each snapshot is a flat dict with primitives only so we
-can JSON-serialise without thinking. Heavy collectors (``nvidia-smi``,
-``du``) are still in :mod:`codeagents.resource_metrics` and are NOT called
-from the 1Hz loop — only Ollama ``/api/ps`` (very cheap) and OS-level CPU/RAM
-hooks are sampled on the hot path.
+CPU and RAM are sampled on every tick. Driver and model inventory queries
+run less frequently so the monitor itself creates little inference traffic.
 """
 
 from __future__ import annotations
@@ -36,6 +33,7 @@ from codeagents.observability.resource_metrics import (
     nvidia_gpu_summary,
     ollama_ps_models,
 )
+from codeagents.observability.macos_metrics import MacTelemetrySampler
 from codeagents.core.config import load_app_config
 
 
@@ -43,6 +41,7 @@ RING_SIZE = 600  # 10 minutes at 1Hz
 SAMPLE_INTERVAL_S = 1.0
 ROTATE_AT_BYTES = 5 * 1024 * 1024  # 5 MB
 GPU_SAMPLE_EVERY = 5  # nvidia-smi every N samples (it's slow)
+MODEL_SAMPLE_INTERVAL_S = 5.0
 
 
 class MetricsSampler:
@@ -64,6 +63,10 @@ class MetricsSampler:
         self._thread: threading.Thread | None = None
         self._gpu_cache: dict[str, Any] = {"ok": False, "gpus": []}
         self._gpu_tick = 0
+        self._models: dict[str, Any] = {"ok": False, "models": []}
+        self._models_sampled_at = 0.0
+        self._next_model_sample = 0.0
+        self._mac = MacTelemetrySampler()
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -117,13 +120,16 @@ class MetricsSampler:
                 psutil.cpu_percent(interval=None)
             except Exception:
                 pass
-        while not self._stop.is_set():
-            try:
-                snap = self._sample()
-            except Exception as exc:  # never let the sampler die
-                snap = {"t": time.time(), "error": str(exc)}
-            self._publish(snap)
-            self._stop.wait(SAMPLE_INTERVAL_S)
+        try:
+            while not self._stop.is_set():
+                try:
+                    snap = self._sample()
+                except Exception as exc:  # never let the sampler die
+                    snap = {"t": time.time(), "error": str(exc)}
+                self._publish(snap)
+                self._stop.wait(SAMPLE_INTERVAL_S)
+        finally:
+            self._mac.close()
 
     def _sample(self) -> dict[str, Any]:
         now = time.time()
@@ -150,10 +156,14 @@ class MetricsSampler:
             except Exception:
                 self._gpu_cache = {"ok": False, "gpus": []}
 
-        try:
-            ps = ollama_ps_models(self._origin)
-        except Exception:
-            ps = {"ok": False, "models": []}
+        tick = time.monotonic()
+        if tick >= self._next_model_sample:
+            try:
+                self._models = ollama_ps_models(self._origin)
+            except Exception:
+                self._models = {"ok": False, "models": []}
+            self._models_sampled_at = now
+            self._next_model_sample = tick + MODEL_SAMPLE_INTERVAL_S
 
         return {
             "t": now,
@@ -162,7 +172,9 @@ class MetricsSampler:
             "ram_total_mb": ram_total_mb,
             "ram_used_percent": ram_used_pct,
             "gpu": self._gpu_cache,
-            "ollama_ps": ps,
+            "mac": self._mac.read(),
+            "ollama_ps": self._models,
+            "ollama_ps_sampled_at": self._models_sampled_at,
         }
 
     def _publish(self, snap: dict[str, Any]) -> None:

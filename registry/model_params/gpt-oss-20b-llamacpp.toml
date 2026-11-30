@@ -1,0 +1,4 @@
+[generation]
+temperature = 1.0
+top_p = 1.0
+num_ctx = 4096

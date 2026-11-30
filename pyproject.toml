@@ -4,20 +4,24 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codeagents"
-version = "3.1.1"
+dynamic = ["version"]
 description = "Local coding and chat agents for OpenAI-compatible local runtimes."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+  "bashlex>=0.18,<0.19",
   "beautifulsoup4",
   "httpx>=0.27",
   "markdownify>=0.11",
   "mcp>=1.8",
+  "Pillow>=11",
   "psutil>=5.9",
   "pydantic>=2",
   "pypdf>=4.0",
   "sqlite-vec>=0.1.6",
   "tiktoken>=0.7",
+  "tree-sitter>=0.25,<0.26",
+  "tree-sitter-bash>=0.25,<0.26",
 ]
 
 [project.optional-dependencies]
@@ -61,6 +65,9 @@ stt = [
 [project.scripts]
 codeagents = "codeagents.cli:main"
 codeagents-mcp = "codeagents.surfaces.mcp.server:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "codeagents._version.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]

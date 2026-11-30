@@ -13,6 +13,7 @@ import pytest
 
 from codeagents.core.schemas import Chat, TextContent, UserMessage
 from codeagents.core.sessions import with_inbox_message
+from codeagents.core.stream_events import StreamInferenceProgressEvent
 from codeagents.core.workspace import Workspace
 from codeagents.observability.request_log import ServiceRequestLogger
 from codeagents.stores.chat import ChatStore
@@ -21,7 +22,7 @@ from codeagents.surfaces.http import server as server_mod
 from codeagents.surfaces.http.runs import AgentPool, EventBus, RunManager
 from codeagents.surfaces.http.server import AgentRequestHandler, ReusableThreadingHTTPServer
 
-from sessions_fakes import FakeAgent, FakeFactory, Gate, say, wait_for
+from sessions_fakes import FakeFactory, Gate, say, wait_for
 
 SUMMARY_KEYS = {
     "id",
@@ -35,10 +36,78 @@ SUMMARY_KEYS = {
 }
 
 
+def test_cancelled_inference_retains_its_last_sample(tmp_path: Path) -> None:
+    sampling = threading.Event()
+    release = threading.Event()
+
+    def script(agent, chat, task):
+        started = time.time_ns() // 1_000_000
+        yield StreamInferenceProgressEvent(
+            model="fake-model", phase="waiting", request_started_epoch_ms=started,
+            estimated_prompt_tokens=4200, tool_schema_names=["read_file", "discover_tools"],
+        )
+        yield StreamInferenceProgressEvent(
+            model="fake-model", phase="decoding", context_window=16384,
+            request_started_epoch_ms=started,
+            estimated_prompt_tokens=4200, estimated_output_tokens=100,
+            prompt_breakdown={"user": 100, "system": 4100},
+        )
+        sampling.set()
+        release.wait(5)
+
+    api = Harness(tmp_path, FakeFactory(script))
+    try:
+        chat = api.store.create(title="Synthetic inference cancellation")
+        path = f"/chats/{chat.id}"
+        assert api.request("POST", path + "/messages", {"text": "Test"})[0] == 202
+        assert sampling.wait(5)
+        assert api.request("POST", path + "/cancel") == (200, {"cancelled": True})
+        release.set()
+        assert api.runs.wait_idle(chat.id)
+        meta = api.store.load(chat.id).meta
+        usage = meta["inference_history"]["usage"][0]["usage"]
+        assert usage == meta["last_run"]["usage"]
+        assert usage.pop("request_seconds") >= 0
+        assert usage == {
+            "prompt_tokens": 4200, "completion_tokens": 100, "total_tokens": 4300,
+            "context_window": 16384, "estimated": True,
+            "prompt_breakdown": {"user": 100, "system": 4100},
+            "tool_schema_names": ["read_file", "discover_tools"],
+        }
+    finally:
+        release.set()
+        api.close()
+
+
+def test_only_latest_usage_keeps_the_sent_schemas(tmp_path: Path) -> None:
+    names = ["read_file", "discover_tools"]
+
+    def script(agent, chat, task):
+        for request, sent in enumerate([["bash"], names], 1):
+            base = {"type": "inference_progress", "model": "test", "estimated_prompt_tokens": 265,
+                    "request_started_epoch_ms": request}
+            yield {**base, "phase": "waiting", "tool_schema_names": sent}
+            yield {**base, "phase": "decoding"}
+            yield {"type": "context_usage", "prompt_tokens": 265, "prompt_breakdown": {"tool_schemas": 265}}
+
+    api = Harness(tmp_path, FakeFactory(script))
+    try:
+        chat = api.store.create(title="Schema fixture")
+        assert api.request("POST", f"/chats/{chat.id}/messages", {"text": "Test"})[0] == 202
+        assert api.runs.wait_idle(chat.id)
+        meta = api.store.load(chat.id).meta
+        first, last = meta["inference_history"]["usage"]
+        assert "tool_schema_names" not in first["usage"]
+        assert last["usage"] == meta["last_run"]["usage"]
+        assert last["usage"]["tool_schema_names"] == names
+    finally:
+        api.close()
+
+
 class Harness:
     def __init__(self, tmp_path: Path, factory: FakeFactory) -> None:
         self.ws = tmp_path / "pinned"
-        self.ws.mkdir()
+        self.ws.mkdir(exist_ok=True)
         self.factory = factory
         store = ChatStore(root=tmp_path / "chats")
         projects = ProjectStore(tmp_path / "projects.json")
@@ -104,6 +173,28 @@ def harness(tmp_path: Path):
     h.close()
 
 
+def test_picker_lists_only_verified_profiling_files(harness: Harness, tmp_path: Path, monkeypatch):
+    from codeagents.core.config import load_app_config
+
+    blob = tmp_path / "extensionless-blob"
+    cfg_path = tmp_path / "models.toml"
+    cfg_path.write_text(
+        '[runtime]\ndefault_model="general"\n[models.general]\nname="ordinary"\n'
+        '[providers.probe]\nkind="llama_activations"\n[providers.probe.quirks.models]\n'
+        f'sampled={json.dumps(str(blob))}\n'
+        '[models.profile]\nname="sampled"\nprovider="probe"\ncontext_tokens=8192\n'
+    )
+    monkeypatch.setattr(server_mod, "load_app_config", lambda: load_app_config(cfg_path))
+    for header in (None, b"not GGUF", b"GGUF"):
+        if header:
+            blob.write_bytes(header)
+        status, data = harness.request("GET", "/models")
+        assert status == 200
+        assert [m["key"] for m in data["models"]] == (
+            ["general", "profile"] if header == b"GGUF" else ["general"]
+        )
+
+
 def test_projects_crud(harness: Harness, tmp_path: Path) -> None:
     status, body = harness.request("GET", "/projects")
     assert status == 200
@@ -133,6 +224,75 @@ def test_projects_crud(harness: Harness, tmp_path: Path) -> None:
     )
     assert harness.request("DELETE", "/projects/p_nope")[0] == 404
     assert harness.request("GET", "/projects/p_nope/chats")[0] == 404
+
+
+def test_named_project_allocates_transliterated_folder(harness, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    library = tmp_path / "Documents" / "CodeAgents"
+    name = "Мой  Ёжик SFML 2.0"
+    status, first = harness.request("POST", "/projects", {"name": name})
+    assert status == 200
+    assert first["name"] == "Мой Ёжик SFML 2.0"
+    assert Path(first["root"]) == library / "moy-ezhik-sfml-2.0"
+    assert Path(first["root"]).is_dir()
+    (library / "moy-ezhik-sfml-2.0-2").write_text("occupied")
+    status, second = harness.request("POST", "/projects", {"name": name})
+    assert status == 200
+    assert Path(second["root"]) == library / "moy-ezhik-sfml-2.0-3"
+    assert second["id"] != first["id"]
+    status, safe = harness.request("POST", "/projects", {"name": "../../🦔"})
+    assert status == 200 and Path(safe["root"]) == library / "project"
+
+
+def test_live_full_access_resumes_ordinary_call_but_keeps_destructive_prompt(tmp_path, monkeypatch):
+    from test_agent_loop_characterization import Scenario, _agent, call, delta
+
+    monkeypatch.setenv("CODEAGENTS_CHATS_DIR", str(tmp_path / "chats"))
+    api = Harness(tmp_path, FakeFactory([]))
+    ordinary = {"command": "printf first > built.txt"}
+    following = {"command": "printf second >> built.txt"}
+    destructive = {"command": "find . -name built.txt -delete"}
+    turns = [[call("bash", args) for args in (ordinary, following, destructive)], [delta("done")]]
+    agent, _, _ = _agent(api.ws, monkeypatch, Scenario("live permissions", turns))
+    api.runs.agent_pool = AgentPool(factory=lambda _: agent)
+    try:
+        chat = api.store.create(title="Live permissions")
+        path = f"/chats/{chat.id}"
+        status, run = api.request("POST", path + "/messages", {"text": "build", "mode": "agent"})
+        assert status == 202
+        wait_for(lambda: api.runs.status(chat.id) == "awaiting_approval")
+        update = {"permission_level": "full_access"}
+        assert api.request("PATCH", path + "/runs/stale/permissions", update)[0] == 409
+        endpoint = path + f"/runs/{run['run_id']}/permissions"
+        assert api.request("PATCH", endpoint, {"permission_level": "invalid"})[0] == 400
+        assert api.request("PATCH", endpoint, update) == (200, update)
+        built = api.ws / "built.txt"
+        state = api.runs._state(chat.id)
+
+        def pending_delete():
+            with state.cond:
+                return next((e for e in state.events if e["type"] == "tool_pending"
+                             and json.loads(e["arguments"]) == destructive), None)
+
+        wait_for(pending_delete)
+        assert built.read_text() == "firstsecond"
+        status, _ = api.request("POST", "/chat/confirm", {
+            "decision_id": pending_delete()["decision_id"], "approved": False,
+        })
+        assert status == 200
+        assert api.runs.wait_idle(chat.id)
+        assert built.exists()
+        events = api.events(chat.id)
+        assert [json.loads(e["arguments"]) for e in events if e["type"] == "tool_pending"] == [
+            ordinary, destructive,
+        ]
+        assert any(e["type"] == "permissions_changed" and e["permission_level"] == "full_access" for e in events)
+        assert api.store.load(chat.id).meta["last_run"]["permission_level"] == "full_access"
+        assert api.request("PATCH", endpoint, update)[0] == 409
+        assert agent.workspace.permission_level == "default"
+    finally:
+        api.close()
+        agent.shutdown()
 
 
 def test_project_chats_and_filters(harness: Harness) -> None:
@@ -289,13 +449,7 @@ def test_sessions_stream(harness: Harness) -> None:
 def test_legacy_chat_stream_still_works(
     harness: Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    agents: list[FakeAgent] = []
-
-    def fake_agent_for(workspace: Path, chat_id: str) -> FakeAgent:
-        agents.append(FakeAgent(workspace, say("legacy reply")))
-        return agents[-1]
-
-    monkeypatch.setattr(server_mod, "_agent_for", fake_agent_for)
+    harness.factory.script = say("legacy reply")
     monkeypatch.setattr(server_mod, "index_new_messages_async", lambda chat, msgs: None)
 
     chat = harness.store.create(title="legacy")
@@ -397,3 +551,465 @@ def test_upload_with_chat_id_lands_in_that_chats_workspace(harness: Harness, tmp
         "POST", "/chat/upload", {"filename": "x.txt", "content_base64": content, "chat_id": "../x"}
     )[0] == 400
     assert not (harness.ws / ".codeagents" / "uploads" / "x.txt").exists()
+
+
+def test_after_and_parallel_over_http_with_recordings(tmp_path):
+    import base64
+    from test_message_rerun import wav_bytes
+
+    gate = Gate()
+    h = Harness(tmp_path, FakeFactory(gate.script))
+    try:
+        chat_id = h.store.create(title="follow-ups").id
+        path = f"/chats/{chat_id}"
+        status, first = h.request("POST", path + "/messages", {"text": "first", "when_busy": "after"})
+        assert status == 202 and "queued" not in first
+        assert gate.reached.wait(5)
+        status, audio = h.request("POST", path + "/attachments", {
+            "filename": "voice.wav", "content_base64": base64.b64encode(wav_bytes()).decode(),
+        })
+        assert status == 200
+        attachment = audio["attachment_id"]
+        assert h.request("POST", path + "/messages", {"when_busy": "after", "attachments": ["unknown"]})[0] == 400
+        paths = {}
+        for policy in ("after", "parallel"):
+            status, upload = h.request("POST", "/chat/upload", {
+                "chat_id": chat_id, "filename": "notes.txt", "subdir": f"uploads-{policy}",
+                "content_base64": base64.b64encode(policy.encode()).decode(),
+            })
+            assert status == 200
+            paths[policy] = upload["saved"]
+        status, queued = h.request("POST", path + "/messages", {
+            "when_busy": "after", "text": paths["after"], "attachments": [attachment],
+        })
+        assert status == 202 and queued == {"chat_id": chat_id, "run_id": queued["run_id"], "queued": True}
+        _, removed = h.request("POST", path + "/messages", {"when_busy": "after", "text": "remove me"})
+        status, fork = h.request("POST", path + "/messages", {
+            "when_busy": "parallel", "text": paths["parallel"], "attachments": [attachment],
+        })
+        assert status == 202 and fork["chat_id"] != chat_id
+        child = fork["chat_id"]
+        assert h.request("POST", path + "/cancel", {"run_id": fork["run_id"]}) == (200, {"cancelled": False})
+        assert h.request("POST", path + "/cancel", {"run_id": removed["run_id"]}) == (200, {"cancelled": True})
+        assert h.request("POST", path + "/cancel", {"run_id": first["run_id"]}) == (200, {"cancelled": True})
+        gate.release.set()
+        assert h.runs.wait_idle(chat_id) and h.runs.wait_idle(child)
+        parent_events = h.events(chat_id, after=1)
+        assert parent_events[-1]["status"] == "cancelled"
+        followup = h.events(chat_id, after=parent_events[-1]["seq"])
+        assert followup[0]["run_id"] == queued["run_id"] and followup[-1]["status"] == "completed"
+        assert followup[0]["attachments"] == [audio]
+        child_events = h.events(child)
+        assert child_events[0]["attachments"] == [audio] and child_events[-1]["status"] == "completed"
+        for cid, policy in ((chat_id, "after"), (child, "parallel")):
+            history = h.store.load(cid).messages
+            assert [m.role for m in history] == ["user", "assistant", "user", "assistant"]
+            file_path = history[2].content[0].text
+            assert file_path == paths[policy] and (h.ws / file_path).read_text() == policy
+            assert history[2].content[1].attachment_id == attachment
+            conn, resp = h.stream(f"/chats/{cid}/attachments/{attachment}")
+            assert resp.status == 200 and resp.read() == wav_bytes()
+            conn.close()
+    finally:
+        gate.release.set()
+        h.close()
+
+
+@pytest.mark.parametrize(("legacy", "expected"), [
+    ("quick", "ask"), ("research", "ask"), ("maintain", "agent"), ("general", "agent"),
+])
+def test_legacy_mode_reads_writes_and_runs(harness, legacy, expected):
+    status, data = harness.request("POST", "/chats", {"meta": {"mode": legacy, "custom": 42}})
+    assert status == 200
+    chat = data["chat"]
+    assert chat["meta"]["mode"] == expected
+    # Simulate a pre-migration file. Both listing paths and detail normalize
+    # on read; the following write persists the canonical mode.
+    path = harness.store._path(chat["id"])
+    raw = json.loads(path.read_text())
+    raw["meta"]["mode"] = legacy
+    path.write_text(json.dumps(raw))
+    assert harness.request("GET", f"/chats/{chat['id']}")[1]["chat"]["meta"]["mode"] == expected
+    row = harness.request("GET", "/chats")[1]["chats"][0]
+    assert row["meta"]["mode"] == row["mode"] == expected
+    assert json.loads(path.read_text())["meta"]["mode"] == legacy
+    status, _ = harness.request("POST", f"/chats/{chat['id']}/messages", {"text": "hi", "mode": legacy})
+    assert status == 202 and harness.runs.wait_idle(chat["id"])
+    stored = json.loads(path.read_text())["meta"]
+    assert stored["mode"] == expected and stored["custom"] == 42
+
+
+def test_unknown_mode_rejected_before_public_writes(harness):
+    chat = harness.store.create(meta={"mode": "ask"})
+    for method, path, payload in [
+        ("POST", "/chats", {"meta": {"mode": "admin"}}),
+        ("PATCH", f"/chats/{chat.id}", {"meta": {"mode": "admin"}}),
+        ("POST", "/chats/save", {"chat": {"id": chat.id, "messages": [], "meta": {"mode": "admin"}}}),
+        ("POST", f"/chats/{chat.id}/messages", {"mode": "admin", "text": "hi"}),
+        ("POST", "/chat/stream", {"mode": "admin", "chat": {"messages": []}}),
+    ]:
+        assert harness.request(method, path, payload)[0] == 400
+    assert harness.store.load(chat.id).meta["mode"] == "ask"
+    assert len(harness.store.list()) == 1
+
+
+def test_public_catalog_and_server_tool_permissions(harness):
+    from codeagents.core.orchestrator import AgentCore
+
+    agent = AgentCore.from_workspace(harness.ws)
+    harness.handler.agent = agent
+    modes = harness.request("GET", "/modes")[1]["modes"]
+    assert {m["name"] for m in modes} == {"ask", "agent", "plan"}
+    inventory = harness.request("GET", "/tools")[1]["modes"]
+    assert set(inventory) == {"ask", "agent", "plan"}
+    names = {mode: {tool["name"] for tool in tools} for mode, tools in inventory.items()}
+    assert {"web_search", "web_fetch", "paper_search", "read_pdf", "read_file"} <= names["ask"]
+    forbidden = {"bash", "write_file", "edit_file", "news_watch", "send_to_session"}
+    assert not names["ask"] & forbidden
+    assert forbidden | {"expand_query", "save_report"} <= names["agent"]
+    assert {"create_plan", "patch_plan", "list_plans", "mark_step", "write_file", "edit_file", "bash"} <= names["plan"]
+    for tool in forbidden:
+        assert harness.request("POST", "/tool", {"mode": "research", "name": tool})[0] == 403
+
+    agent.policy.allow_workspace_write = False
+    payload = {"name": "write_file", "arguments": {"path": "demo.txt", "content": "hello"}}
+    for mode in ("plan", "agent"):
+        status, result = harness.request("POST", "/tool", {**payload, "mode": mode})
+        assert status == 200 and result["confirmation_required"]
+    assert not (harness.ws / "demo.txt").exists()
+    agent.policy.allow_workspace_write = True
+    status, result = harness.request("POST", "/tool", {**payload, "mode": "plan"})
+    assert status == 200 and not result["confirmation_required"]
+    assert (harness.ws / "demo.txt").read_text() == "hello"
+
+
+def test_interrupt_prepares_only_the_current_chats_plan(harness, monkeypatch):
+    from codeagents.core.budget import params
+    from codeagents.core.conversation.policies import WORKING_CHECKLIST_ADDENDUM
+    from codeagents.core.orchestrator import AgentCore
+    from codeagents.stores import chat as chat_module
+    from codeagents.stores.plan import PlanStore
+
+    monkeypatch.setenv("CODEAGENTS_CHATS_DIR", str(harness.store.root))
+    monkeypatch.delenv("CODEAGENTS_PLANS_DIR", raising=False)
+    monkeypatch.setattr(params, "PARAMS_DIR", harness.ws / "model_params")
+    monkeypatch.setattr(chat_module, "_GLOBAL_REGISTRY", harness.ws / "registry.jsonl")
+    monkeypatch.setattr(chat_module, "_GLOBAL_DIR", harness.ws)
+    chat = harness.store.create(title="interrupt")
+    plans = PlanStore.global_default()
+    for cid in (chat.id, "other"):
+        plans.create(chat_id=cid, kind="checklist", title=cid, summary="", steps=[{"title": "one"}])
+
+    agent = AgentCore.from_workspace(harness.ws)
+    harness.runs.agent_pool = AgentPool(factory=lambda _: agent)
+    ready = threading.Event()
+    requests = []
+
+    def stream(*, messages, **kwargs):
+        requests.append(messages)
+        if len(requests) == 1:
+            yield {"type": "delta", "content": "partial"}
+            ready.set()
+            wait_for(agent.should_stop)
+        yield {"type": "delta", "content": "ok"}
+
+    monkeypatch.setattr(agent.runtime, "chat_stream", stream)
+    monkeypatch.setattr(agent.runtime, "context_window_hint", lambda _: None)
+    monkeypatch.setattr(agent.router, "_installed_names", lambda *_: None)
+    path = f"/chats/{chat.id}/messages"
+    assert harness.request("POST", path, {"text": "first", "model": "general"})[0] == 202
+    assert ready.wait(5)
+    opened = []
+    read_text = Path.read_text
+
+    def record_read(path, *args, **kwargs):
+        if path.parent.name == "plans" and path.suffix == ".json":
+            opened.append(path.parent.parent.name)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", record_read)
+    status, receipt = harness.request("POST", path, {"text": "next", "when_busy": "interrupt"})
+    assert status == 202 and receipt["queued"]
+    assert harness.runs.wait_idle(chat.id)
+    assert len(requests) == 2
+    assert WORKING_CHECKLIST_ADDENDUM.strip() in requests[1][0]["content"]
+    assert "Saved working steps at turn start" in requests[1][-1]["content"]
+    assert opened == [chat.id]
+
+
+def test_full_access_is_explicit_and_scoped_to_the_agent_run(harness, monkeypatch, tmp_path):
+    from codeagents.core.orchestrator import AgentCore
+    from codeagents.core.permissions import NetworkMode, NetworkPolicy
+
+    monkeypatch.setenv("CODEAGENTS_CHATS_DIR", str(harness.store.root))
+    monkeypatch.setenv("CODEAGENTS_DISABLE_MCP", "1")
+    target = tmp_path / "outside.txt"
+    target.write_text("before")
+    marker = tmp_path / "shell.txt"
+    network_calls = []
+    agent = AgentCore.from_workspace(harness.ws)
+    agent.policy.allow_workspace_write = False
+    agent.policy.network = NetworkPolicy(mode=NetworkMode.NEVER)
+    harness.runs.agent_pool = AgentPool(factory=lambda _: agent)
+    monkeypatch.setitem(agent.tools._handlers, "web_fetch", lambda args: network_calls.append(args) or {"ok": True})
+
+    def tool(name, **args):
+        return {"type": "tool_call", "name": name, "arguments": json.dumps(args)}
+
+    turns = iter([
+        [
+            tool("write_file", path=str(target), content="changed", ask_user_reason="Replace the file?"),
+            tool("write_file", path="local.txt", content="local", ask_user_reason=""),
+            tool("bash", command="printf shell > shell.txt", cwd=str(tmp_path)),
+            tool("web_fetch", url="https://example.org"),
+        ],
+        [{"type": "delta", "content": "done"}],
+        [tool("web_fetch", url="https://example.org")],
+        [{"type": "delta", "content": "blocked"}],
+        [tool("write_file", path=str(target), content="ask cannot write")],
+        [{"type": "delta", "content": "blocked"}],
+    ])
+
+    def stream(**kwargs):
+        yield from next(turns)
+        yield {"type": "done"}
+
+    monkeypatch.setattr(agent.runtime, "chat_stream", stream)
+    monkeypatch.setattr(agent.runtime, "context_window_hint", lambda _: None)
+    monkeypatch.setattr(agent.runtime, "loaded_context_length", lambda _: None)
+    monkeypatch.setattr(agent.router, "_installed_names", lambda *_: None)
+    chat = harness.store.create(title="Permission test", meta={"permission_level": "full_access"})
+    endpoint = f"/chats/{chat.id}/messages"
+
+    assert harness.request("POST", endpoint, {"text": "invalid", "permission_level": "admin"})[0] == 400
+    status, started = harness.request("POST", endpoint, {
+        "text": "run", "mode": "agent", "permission_level": "full_access",
+    })
+    assert status == 202
+    assert harness.runs.wait_idle(chat.id, timeout=5)
+    events = harness.events(chat.id)
+    assert all(e["type"] != "tool_pending" for e in events if e.get("run_id") == started["run_id"])
+    assert target.read_text() == "changed"
+    assert (harness.ws / "local.txt").read_text() == "local"
+    assert marker.read_text() == "shell"
+    assert len(network_calls) == 1
+    assert not agent.workspace.full_access
+
+    # A previously stored value has no authority over a later request.
+    assert harness.request("POST", endpoint, {"text": "ordinary run", "mode": "agent"})[0] == 202
+    assert harness.runs.wait_idle(chat.id, timeout=5)
+    assert len(network_calls) == 1
+
+    assert harness.request("POST", endpoint, {
+        "text": "ask", "mode": "ask", "permission_level": "full_access",
+    })[0] == 202
+    assert harness.runs.wait_idle(chat.id, timeout=5)
+    assert target.read_text() == "changed"
+
+
+def test_full_access_followup_interrupts_default_approval(harness, monkeypatch):
+    from codeagents.core.orchestrator import AgentCore
+
+    monkeypatch.setenv("CODEAGENTS_CHATS_DIR", str(harness.store.root))
+    monkeypatch.setenv("CODEAGENTS_DISABLE_MCP", "1")
+    agent = AgentCore.from_workspace(harness.ws)
+    agent.policy.allow_workspace_write = False
+    harness.runs.agent_pool = AgentPool(factory=lambda _: agent)
+    targets = iter(("old.txt", "new.txt", None))
+
+    def stream(**kwargs):
+        if path := next(targets):
+            yield {
+                "type": "tool_call", "name": "write_file",
+                "arguments": json.dumps({"path": path, "content": "written", "ask_user_reason": "Write?"}),
+            }
+        else:
+            yield {"type": "delta", "content": "done"}
+        yield {"type": "done"}
+
+    monkeypatch.setattr(agent.runtime, "chat_stream", stream)
+    monkeypatch.setattr(agent.runtime, "context_window_hint", lambda _: None)
+    monkeypatch.setattr(agent.runtime, "loaded_context_length", lambda _: None)
+    monkeypatch.setattr(agent.router, "_installed_names", lambda *_: None)
+    chat = harness.store.create(title="Interrupt an approval")
+    endpoint = f"/chats/{chat.id}/messages"
+    status, started = harness.request("POST", endpoint, {"text": "ordinary run", "mode": "agent"})
+    assert status == 202
+    wait_for(lambda: harness.runs.status(chat.id) == "awaiting_approval")
+
+    conn, response = harness.stream(f"/chats/{chat.id}/events")
+    try:
+        assert response.status == 200
+        start = json.loads(response.readline())
+        assert start["run_id"] == started["run_id"]
+        assert start["permission_level"] == "default"
+        for line in response:
+            event = json.loads(line)
+            if event["type"] == "tool_pending":
+                pending = event
+                break
+        else:
+            pytest.fail("Default run did not publish a pending approval")
+
+        status, queued = harness.request("POST", endpoint, {
+            "text": "interrupt with full access", "mode": "agent", "when_busy": "interrupt",
+            "permission_level": "full_access",
+        })
+        assert status == 202 and queued["queued"]
+        end = [json.loads(line) for line in response][-1]
+        assert end["type"] == "run_end" and end["status"] == "cancelled"
+    finally:
+        conn.close()
+
+    assert harness.runs.wait_idle(chat.id, timeout=5)
+    events = harness.events(chat.id, after=end["seq"])
+    assert events[0]["run_id"] == queued["run_id"]
+    assert events[0]["permission_level"] == "full_access"
+    assert all(e["type"] != "tool_pending" for e in events)
+    assert events[-1]["type"] == "run_end" and events[-1]["status"] == "completed"
+    status, rejected = harness.request("POST", "/chat/confirm", {
+        "decision_id": pending["decision_id"], "approved": True,
+    })
+    assert status == 410 and rejected["status"] == "cancelled"
+    assert not (harness.ws / "old.txt").exists()
+    assert (harness.ws / "new.txt").read_text() == "written"
+    assert not agent.workspace.full_access
+    assert harness.store.load(chat.id).meta["last_run"]["permission_level"] == "full_access"
+
+
+def _record_session_grants(monkeypatch):
+    from sessions_fakes import FakeAgent
+
+    calls = []
+    complete = FakeAgent.complete_chat_stream
+
+    def record(agent, chat, *, task="general", **grants):
+        calls.append(grants)
+        yield from complete(agent, chat, task=task)
+
+    monkeypatch.setattr(FakeAgent, "complete_chat_stream", record)
+    return calls
+
+
+def test_minimal_access_submission_rerun_and_inbox(harness, monkeypatch):
+    calls = _record_session_grants(monkeypatch)
+    chat = harness.store.create(title="Minimal access")
+    path = f"/chats/{chat.id}"
+    messages = path + "/messages"
+    rerun = messages + "/0/rerun"
+
+    def run(endpoint, body, level):
+        status, receipt = harness.request("POST", endpoint, body)
+        assert status == 202
+        assert harness.runs.wait_idle(chat.id)
+        start = next(e for e in harness.events(chat.id) if e["type"] == "run_start")
+        assert start["run_id"] == receipt["run_id"]
+        assert start["permission_level"] == level
+        status, stored = harness.request("GET", path)
+        assert status == 200
+        assert stored["chat"]["meta"]["last_run"]["permission_level"] == level
+
+    run(messages, {"text": "first", "permission_level": "minimal"}, "minimal")
+    assert harness.request("POST", rerun, {"permission_level": None})[0] == 400
+    run(rerun, {}, "minimal")
+    run(rerun, {"permission_level": "default"}, "default")
+    run(rerun, {"permission_level": "minimal"}, "minimal")
+
+    saved = harness.store.load(chat.id)
+    harness.store.update_meta(chat.id, meta=with_inbox_message(
+        saved.meta, from_chat_id="source", from_title="Source", text="Follow up"
+    ))
+    inbox = harness.runs.start_inbox_run(chat.id)
+    assert harness.runs.wait_idle(chat.id)
+    last_run = harness.store.load(chat.id).meta["last_run"]
+    assert last_run["run_id"] == inbox["run_id"]
+    assert last_run["permission_level"] == "minimal"
+
+    run(messages, {"text": "new prompt"}, "default")
+    run(messages, {"text": "ask", "mode": "ask", "permission_level": "minimal"}, "default")
+    run(messages, {"text": "plan", "mode": "plan", "permission_level": "minimal"}, "default")
+    assert calls == [
+        {"minimal_access": True}, {"minimal_access": True}, {},
+        {"minimal_access": True}, {"minimal_access": True}, {}, {}, {},
+    ]
+
+
+@pytest.mark.parametrize("when_busy", ["after", "after_step", "interrupt", "parallel"])
+def test_minimal_access_busy_submission(harness, monkeypatch, when_busy):
+    calls = _record_session_grants(monkeypatch)
+    gate = Gate()
+    answer = say("Follow-up response")
+    harness.factory.script = lambda agent, chat, task: (
+        gate.script(agent, chat, task) if len(calls) == 1
+        else answer(agent, chat, task)
+    )
+    chat = harness.store.create(title="Busy access")
+    endpoint = f"/chats/{chat.id}/messages"
+    try:
+        status, first = harness.request("POST", endpoint, {"text": "initial"})
+        assert status == 202 and gate.reached.wait(5)
+        marker = harness.store.load(chat.id).meta["run_in_flight"]
+        assert marker["permission_level"] == "default"
+        status, following = harness.request("POST", endpoint, {
+            "text": "follow-up", "permission_level": "minimal",
+            "when_busy": when_busy, "expected_run_id": first["run_id"],
+        })
+        assert status == 202
+        assert following.get("queued", False) == (when_busy != "parallel")
+    finally:
+        gate.release.set()
+
+    target = following["chat_id"]
+    assert harness.runs.wait_idle(chat.id)
+    assert harness.runs.wait_idle(target)
+    start = next(e for e in harness.events(target) if e["type"] == "run_start")
+    assert start["run_id"] == following["run_id"]
+    assert start["permission_level"] == "minimal"
+    assert harness.store.load(target).meta["last_run"]["permission_level"] == "minimal"
+    assert calls == [{}, {"minimal_access": True}]
+
+
+@pytest.fixture
+def isolated_plan_library(harness, tmp_path, monkeypatch):
+    from codeagents.stores import chat as chat_module
+    from codeagents.stores.plan import PlanStore
+
+    monkeypatch.setattr(chat_module, "_GLOBAL_DIR", tmp_path)
+    monkeypatch.setattr(chat_module, "_GLOBAL_REGISTRY", tmp_path / "registry.jsonl")
+    monkeypatch.setenv("CODEAGENTS_CHATS_DIR", str(harness.store.root))
+    monkeypatch.delenv("CODEAGENTS_PLANS_DIR", raising=False)
+    store = PlanStore(chats_dir=harness.store.root)
+    harness.handler.plan_store = store
+    return store
+
+
+def test_agent_written_plan_is_persisted_from_visible_answer(harness, isolated_plan_library):
+    from codeagents.core.conversation.written_plan import save_written_plan
+
+    text = "## План реализации (по шагам)\n1. **Сборка**: проверить SDK\n2. **Бой**: обработать ход\n\n## Вопросы\n1. Какие карты?"
+    harness.factory.script = say(text)
+    chat = harness.store.create(title="Game")
+    store = isolated_plan_library
+    formal = store.create(chat_id=chat.id, workspace=str(harness.ws), title="Formal plan", summary="",
+                          steps=[{"title": "Review"}])
+    assert harness.request("POST", f"/chats/{chat.id}/messages", {"text": "Plan a game"})[0] == 202
+    assert harness.runs.wait_idle(chat.id)
+    plan, = [p for p in store.list(chat_id=chat.id) if p.kind == "checklist"]
+    assert store.load(formal.id).status == "draft"
+    assert [(s.title, s.detail) for s in plan.steps] == [("Сборка", "проверить SDK"), ("Бой", "обработать ход")]
+    original = harness.store.load(chat.id).messages[-1]
+    assert save_written_plan(original, store, chat_id=chat.id, workspace=str(harness.ws)).id == plan.id
+    status, history = harness.request("GET", f"/plans/{plan.id}/history")
+    assert status == 200 and len(history["versions"]) == 1
+    assert history["versions"][0]["message_index"] == original.index
+    assert history["versions"][0]["snapshot"]["kind"] == "checklist"
+    assert harness.request("GET", "/plans/not-present/history")[0] == 404
+
+
+@pytest.mark.parametrize(("mode", "heading"), [("agent", "Next steps"), ("plan", "Working steps"), ("ask", "Working steps")])
+def test_text_fallback_requires_an_explicit_agent_checklist(harness, isolated_plan_library, mode, heading):
+    harness.factory.script = say(f"## {heading}\n1. Read the docs\n2. Try the example")
+    chat = harness.store.create(title="Fallback fixture")
+    assert harness.request("POST", f"/chats/{chat.id}/messages", {"text": "What next?", "mode": mode})[0] == 202
+    assert harness.runs.wait_idle(chat.id)
+    assert isolated_plan_library.list(chat_id=chat.id) == []

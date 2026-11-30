@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Project, SessionSummary, SessionsApi, SessionsEvent } from "../lib/sessionsApi";
+import type { CreateChatOptions, Project, SessionSummary, SessionsApi, SessionsEvent } from "../lib/sessionsApi";
 import {
   EMPTY_PROJECTS,
   NO_PROJECT,
@@ -19,12 +19,12 @@ export type UseProjects = {
   refreshGroup: (groupKey: string) => Promise<SessionSummary[] | null>;
   /** Fold a ``/sessions/stream`` event in; returns what changed. */
   applyEvent: (ev: SessionsEvent) => ApplyResult | null;
-  createProject: (root: string, name?: string) => Promise<Project>;
+  createProject: (root: string | null, name?: string, purpose?: "standalone-chat") => Promise<Project>;
   renameProject: (id: string, name: string) => Promise<void>;
   deleteProject: (id: string) => Promise<void>;
   createChat: (
     projectId: string,
-    opts?: { title?: string; mode?: string; model?: string },
+    opts?: CreateChatOptions,
   ) => Promise<SessionSummary>;
   renameChat: (chatId: string, title: string) => Promise<void>;
   deleteChat: (chatId: string) => Promise<void>;
@@ -131,8 +131,8 @@ export function useProjects(api: SessionsApi): UseProjects {
   );
 
   const createProject = useCallback(
-    async (root: string, name?: string) => {
-      const project = await api.createProject(root, name);
+    async (root: string | null, name?: string, purpose?: "standalone-chat") => {
+      const project = await api.createProject(root, name, purpose);
       await refresh();
       return project;
     },
@@ -157,7 +157,7 @@ export function useProjects(api: SessionsApi): UseProjects {
   );
 
   const createChat = useCallback(
-    async (projectId: string, opts?: { title?: string; mode?: string; model?: string }) => {
+    async (projectId: string, opts?: CreateChatOptions) => {
       const chat = await api.createChat(projectId, opts);
       const cur = dataRef.current;
       const list = cur.chats[projectId] ?? [];

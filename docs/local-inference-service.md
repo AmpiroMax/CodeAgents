@@ -126,6 +126,45 @@ requests.post(
 )
 ```
 
+## Live model and hardware status
+
+`GET /runtime/models` lists models reported loaded by local runtimes and models
+in use by CodeAgents. Add `?model=<profile-key>` for the selected model's
+status even when it is unloaded. Context reports `requested_tokens` and
+`default_tokens` separately from `effective_tokens`, the value reported by
+the current runtime. Ollama's MLX runner can report a soft window through
+`/api/ps`. `nominal_tokens` comes from model metadata. `engine_max_tokens`
+is available when the engine enforces that metadata as a ceiling, as Ollama
+does for GGUF. `safe_max_tokens` is null because the available telemetry
+cannot establish a memory-safe ceiling.
+
+`POST /runtime/context` accepts `{"model":"<profile-key>","context_window":32768}`.
+Set `context_window` to `null` to restore the profile default. The preference is
+saved alongside the chat and project configuration. It applies to the next
+native Ollama request or the next launch of a CodeAgents-managed llama.cpp
+server. Other runtimes expose their context read-only. For editable profiles,
+`absolute_max_tokens` (also returned as `max_tokens`) is the upper bound
+accepted by the context editor. It accounts for the API field limit, native
+Ollama provider caps and available Ollama model metadata. Its source is
+reported by `absolute_max_source`. Values above this bound return HTTP 400.
+
+`POST /runtime/unload` accepts `{"model":"<runtime-name>","provider":"<id>"}`.
+It unloads idle models from loopback Ollama or stops the matching llama.cpp
+process started by CodeAgents. In-use models and unsupported unloads return
+HTTP 409.
+
+Memory figures are bytes. Each memory or parameter value includes a provenance
+label and is marked `exact`, `estimate`, or `unknown`. Ollama's aggregate is
+the runtime's reported model allocation. The weights and KV cache breakdown
+can be estimated from model files and metadata. Separate input and output
+allocations and live counts of routed MoE weights are unavailable through the
+supported runtime APIs.
+
+`/metrics/history` and `/metrics/stream` include `mac` with macOS thermal
+state and CPU/GPU frequencies in MHz where available. Frequency is averaged
+over active performance states, using performance cores for the CPU. An idle
+or unavailable counter appears as `null`.
+
 ## Logging
 
 Every direct structured inference call is written to:

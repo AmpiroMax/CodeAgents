@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 
-from codeagents.core.modes import MODE_TOOLS
 from codeagents.core.orchestrator import AgentCore
 from codeagents.news import service as service_mod
 from codeagents.news.store import NewsStore
@@ -70,15 +69,14 @@ def test_specs_examples_use_declared_params() -> None:
 
 
 def test_news_tools_visible_in_ask_agent_and_research(tmp_path: Path) -> None:
-    for mode in ("ask", "agent"):
-        assert {"news_search", "news_digest", "news_watch"} <= set(MODE_TOOLS[mode])
-    assert {"news_search", "news_digest"} <= set(MODE_TOOLS["research"])
     agent = AgentCore.from_workspace(tmp_path)
     from codeagents.core.orchestrator import _allowed_permissions_for_mode
 
     ask = {s.name for s in agent._agent_tools_as_specs(
         allowed_permissions=_allowed_permissions_for_mode("ask"), mode="ask")}
-    assert {"news_search", "news_digest", "news_watch"} <= ask
+    assert {"news_search", "news_digest"} <= ask
+    assert "news_watch" not in ask
+    assert "news_watch" in {s.name for s in agent._agent_tools_as_specs(mode="agent")}
 
 
 def test_empty_store_explains_how_to_fill_it(paths) -> None:

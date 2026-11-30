@@ -7,7 +7,9 @@
  * interface so the in-memory mock (``sessionsMock.ts``) can stand in for
  * tests and for ``npm run dev`` without a backend.
  */
-import { confirmTool as confirmToolHttp, uploadBase64, type WireChat } from "./api";
+import type { PermissionLevel } from "./agentPermissions";
+import { confirmTool as confirmToolHttp, uploadRequestBody, type WireChat } from "./api";
+import { normalizeMode, type SessionMode } from "./sessionModes";
 import { withTokenParam } from "./auth";
 import type { Attachment, AudioModelsResult } from "./audio";
 import {
@@ -29,8 +31,7 @@ export type Project = {
 
 export type SessionStatus = "idle" | "running" | "awaiting_approval" | "error";
 
-export const SESSION_MODES = ["agent", "plan", "ask", "research"] as const;
-export type SessionMode = (typeof SESSION_MODES)[number];
+export { normalizeMode, SESSION_MODES, type SessionMode } from "./sessionModes";
 
 export type SessionSummary = {
   id: string;
@@ -53,14 +54,21 @@ export type SessionsEvent =
   | { type: "chat_updated"; chat_id: string; project_id: string | null; title: string }
   | { type: "ping" };
 
+export type { PermissionLevel } from "./agentPermissions";
+
+export type ReasoningOptions = { key: string | null; levels: string[]; default: string | null };
+export type CreateChatOptions = { title?: string; mode?: string; model?: string; reasoning_effort?: string };
+
 export type SendMessageBody = {
-  text: string;
+  permission_level?: PermissionLevel;
+  when_busy?: "reject" | "parallel" | "after" | "interrupt";
+  text?: string;
   mode?: string;
   model?: string;
   /** Ids from ``uploadAttachment`` (``POST /chats/{id}/attachments``). */
   attachments?: string[];
 };
-export type SendMessageResult = { run_id: string; chat_id: string };
+export type SendMessageResult = { run_id: string; chat_id: string; queued?: true };
 
 /** ``content_base64`` is raw base64 or a data URL. */
 export type UploadAttachmentBody = { content_base64: string; filename?: string; mime?: string };
@@ -116,16 +124,18 @@ export interface SessionsApi {
   /** True for the in-memory mock (lets the UI skip backend-only extras). */
   readonly isMock: boolean;
   listProjects(): Promise<Project[]>;
-  createProject(root: string, name?: string): Promise<Project>;
+  createProject(root: string | null, name?: string, purpose?: "standalone-chat"): Promise<Project>;
   renameProject(id: string, name: string): Promise<Project>;
   deleteProject(id: string): Promise<void>;
   listProjectChats(projectId: string): Promise<SessionSummary[]>;
   listUnassignedChats(): Promise<SessionSummary[]>;
   createChat(
     projectId: string,
-    opts?: { title?: string; mode?: string; model?: string },
+    opts?: CreateChatOptions,
   ): Promise<SessionSummary>;
   loadChat(chatId: string): Promise<WireChat>;
+  reasoningOptions(model: string, signal?: AbortSignal): Promise<ReasoningOptions>;
+  setReasoningEffort(chatId: string, model: string, effort: string | null): Promise<void>;
   renameChat(chatId: string, title: string): Promise<void>;
   deleteChat(chatId: string): Promise<void>;
   /** Server-side auto-title (old endpoint ``POST /chats/{id}/title``). */
@@ -146,9 +156,10 @@ export interface SessionsApi {
   rerunMessage(
     chatId: string,
     messageIndex: number,
-    opts?: { mode?: string; model?: string },
+    opts?: { mode?: string; model?: string; permission_level?: PermissionLevel },
   ): Promise<SendMessageResult>;
-  cancelRun(chatId: string): Promise<boolean>;
+  setRunPermissions(chatId: string, runId: string, level: PermissionLevel): Promise<void>;
+  cancelRun(chatId: string, runId?: string): Promise<boolean>;
   /** ``remember``: keep the approval (exact command / tool / host); with
    *  ``rememberPattern``, remember that shell pattern instead. */
   confirmTool(
@@ -164,7 +175,7 @@ export interface SessionsApi {
   /** Save a file into the chat's project for the agent to read (legacy
    *  ``POST /chat/upload`` + ``chat_id``); returns the path relative to the
    *  project root. The chat must exist. */
-  uploadFile(chatId: string, filename: string, contentBase64: string): Promise<string>;
+  uploadFile(chatId: string, filename: string, contentBase64: string, subdir?: string): Promise<string>;
 
   // ── audio + model catalog (docs/api-sessions-v2.md → Attachments and audio)
   /** Store a recording for the chat's next message. Throws ``ApiError``. */
@@ -173,12 +184,16 @@ export interface SessionsApi {
    *  the 16 kHz WAV copy (for formats the browser can't decode, e.g.
    *  AIFF in Chrome). Both honour Range. */
   attachmentUrl(chatId: string, attachmentId: string, opts?: { wav?: boolean }): string;
+  fetchWorkspaceImage(chatId: string, path: string, signal: AbortSignal): Promise<Blob>;
+  fetchAttachment(chatId: string, attachmentId: string, signal: AbortSignal): Promise<Blob>;
   /** Dictation. Throws ``ApiError`` (``503 no_audio_model``, ``400 model_cannot_listen``, ``502``). */
   transcribe(body: TranscribeBody): Promise<TranscribeResult>;
   /** Who can listen; ``model`` narrows it to one model (key or name). */
   audioModels(model?: string): Promise<AudioModelsResult>;
   /** Configured model profiles with provider + locality (``GET /models``). */
   listModels(): Promise<ModelInfo[]>;
+  startLocalModel(model: string): Promise<void>;
+  stopLocalModel(model: string): Promise<void>;
   /** Configured providers; ``health`` also probes each one (slower). */
   listProviders(health?: boolean): Promise<ProviderInfo[]>;
 }
@@ -195,8 +210,8 @@ export function normalizeStatus(value: unknown): SessionStatus {
   return STATUSES.includes(value as SessionStatus) ? (value as SessionStatus) : "idle";
 }
 
-export function normalizeMode(value: unknown): SessionMode {
-  return SESSION_MODES.includes(value as SessionMode) ? (value as SessionMode) : "agent";
+function withCanonicalMode<T extends { mode?: string }>(body: T): T {
+  return body.mode === undefined ? body : { ...body, mode: normalizeMode(body.mode) };
 }
 
 /** Accepts both the v2 ``ChatSummary`` and the legacy ``GET /chats`` item
@@ -319,6 +334,9 @@ const JSON_HEADERS = { "Content-Type": "application/json" };
 export function createHttpSessionsApi(base: string): SessionsApi {
   const b = base.trim().replace(/\/$/, "");
   const enc = encodeURIComponent;
+  const attachmentPath = (chatId: string, attachmentId: string) =>
+    `${b}/chats/${enc(chatId)}/attachments/${enc(attachmentId)}`;
+  const savingReasoning = new Map<string, Promise<void>>();
 
   const summaries = (raw: unknown): SessionSummary[] => {
     const list = (raw as { chats?: unknown[] } | null)?.chats ?? [];
@@ -333,8 +351,8 @@ export function createHttpSessionsApi(base: string): SessionsApi {
         .map(normalizeProject)
         .filter((p): p is Project => p !== null);
     },
-    async createProject(root, name) {
-      const body: Record<string, string> = { root };
+    async createProject(root, name, purpose) {
+      const body: Record<string, string | boolean> = root !== null ? { root } : purpose === "standalone-chat" ? { new_workspace: true } : {};
       if (name && name.trim()) body.name = name.trim();
       const r = await fetch(`${b}/projects`, {
         method: "POST",
@@ -369,7 +387,7 @@ export function createHttpSessionsApi(base: string): SessionsApi {
       const r = await fetch(`${b}/projects/${enc(projectId)}/chats`, {
         method: "POST",
         headers: JSON_HEADERS,
-        body: JSON.stringify(opts),
+        body: JSON.stringify(withCanonicalMode(opts)),
       });
       const s = normalizeSummary(await json<unknown>(r));
       if (!s) throw new Error("Malformed chat response");
@@ -379,6 +397,27 @@ export function createHttpSessionsApi(base: string): SessionsApi {
       // ApiError keeps the status: a 404 means the chat was deleted elsewhere.
       const j = await jsonOrApiError<{ chat: WireChat }>(await fetch(`${b}/chats/${enc(chatId)}`));
       return j.chat;
+    },
+    async reasoningOptions(model, signal) {
+      return jsonOrApiError<ReasoningOptions>(await fetch(`${b}/models/reasoning?model=${enc(model)}`, { signal }));
+    },
+    async setReasoningEffort(chatId, model, effort) {
+      const previous = savingReasoning.get(chatId);
+      const save = (async () => {
+        await previous?.catch(() => undefined);
+        const response = await fetch(`${b}/chats/${enc(chatId)}/reasoning`, {
+          method: "PATCH",
+          headers: JSON_HEADERS,
+          body: JSON.stringify({ model, reasoning_effort: effort }),
+        });
+        await jsonOrApiError<unknown>(response);
+      })();
+      savingReasoning.set(chatId, save);
+      try {
+        await save;
+      } finally {
+        if (savingReasoning.get(chatId) === save) savingReasoning.delete(chatId);
+      }
     },
     async renameChat(chatId, title) {
       const r = await fetch(`${b}/chats/${enc(chatId)}`, {
@@ -402,7 +441,9 @@ export function createHttpSessionsApi(base: string): SessionsApi {
       });
       return (await json<{ title?: string }>(r)).title ?? "";
     },
-    async sendMessage(chatId, body) {
+    async sendMessage(chatId, message) {
+      await savingReasoning.get(chatId);
+      const body = withCanonicalMode(message);
       const r = await fetch(`${b}/chats/${enc(chatId)}/messages`, {
         method: "POST",
         headers: JSON_HEADERS,
@@ -423,9 +464,11 @@ export function createHttpSessionsApi(base: string): SessionsApi {
       await jsonOrApiError<unknown>(r);
     },
     async rerunMessage(chatId, messageIndex, opts = {}) {
+      await savingReasoning.get(chatId);
       const body: Record<string, string> = {};
-      if (opts.mode) body.mode = opts.mode;
+      if (opts.mode !== undefined) body.mode = normalizeMode(opts.mode);
       if (opts.model) body.model = opts.model;
+      if (opts.permission_level) body.permission_level = opts.permission_level;
       const r = await fetch(`${b}/chats/${enc(chatId)}/messages/${messageIndex}/rerun`, {
         method: "POST",
         headers: JSON_HEADERS,
@@ -434,8 +477,16 @@ export function createHttpSessionsApi(base: string): SessionsApi {
       if (r.status === 409) throw new BusyError();
       return jsonOrApiError<SendMessageResult>(r);
     },
-    async cancelRun(chatId) {
-      const r = await fetch(`${b}/chats/${enc(chatId)}/cancel`, { method: "POST" });
+    async setRunPermissions(chatId, runId, level) {
+      await jsonOrApiError(await fetch(`${b}/chats/${enc(chatId)}/runs/${enc(runId)}/permissions`, {
+        method: "PATCH", headers: JSON_HEADERS, body: JSON.stringify({ permission_level: level }),
+      }));
+    },
+    async cancelRun(chatId, runId) {
+      const r = await fetch(`${b}/chats/${enc(chatId)}/cancel`, {
+        method: "POST",
+        ...(runId ? { headers: JSON_HEADERS, body: JSON.stringify({ run_id: runId }) } : {}),
+      });
       return (await json<{ cancelled?: boolean }>(r)).cancelled === true;
     },
     confirmTool(decisionId, approved, remember = false, rememberPattern = null) {
@@ -461,8 +512,14 @@ export function createHttpSessionsApi(base: string): SessionsApi {
         if (ev) yield ev;
       }
     },
-    uploadFile(chatId, filename, contentBase64) {
-      return uploadBase64(b, filename, contentBase64, chatId);
+    async uploadFile(chatId, filename, contentBase64, subdir) {
+      const body = uploadRequestBody(filename, contentBase64, chatId);
+      const r = await fetch(`${b}/chat/upload`, {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify(subdir ? { ...body, subdir } : body),
+      });
+      return (await json<{ saved: string }>(r)).saved;
     },
     async uploadAttachment(chatId, body) {
       const r = await fetch(`${b}/chats/${enc(chatId)}/attachments`, {
@@ -475,9 +532,27 @@ export function createHttpSessionsApi(base: string): SessionsApi {
       return att;
     },
     attachmentUrl(chatId, attachmentId, opts = {}) {
-      const url = `${b}/chats/${enc(chatId)}/attachments/${enc(attachmentId)}`;
+      const url = attachmentPath(chatId, attachmentId);
       // <audio src> cannot send the Authorization header.
       return withTokenParam(opts.wav ? `${url}?format=wav` : url);
+    },
+    async fetchWorkspaceImage(chatId, path, signal) {
+      const query = new URLSearchParams({ path });
+      const response = await fetch(`${b}/chats/${enc(chatId)}/workspace-image?${query}`, {
+        method: "GET",
+        signal,
+        redirect: "error",
+      });
+      if (!response.ok) throw await apiErrorOf(response);
+      return response.blob();
+    },
+    async fetchAttachment(chatId, attachmentId, signal) {
+      const response = await fetch(attachmentPath(chatId, attachmentId), {
+        signal,
+        redirect: "error",
+      });
+      if (!response.ok) throw await apiErrorOf(response);
+      return response.blob();
     },
     async transcribe(body) {
       const r = await fetch(`${b}/audio/transcribe`, {
@@ -500,6 +575,24 @@ export function createHttpSessionsApi(base: string): SessionsApi {
     async listModels() {
       const j = await jsonOrApiError<{ models?: unknown[] }>(await fetch(`${b}/models`));
       return (j.models ?? []).map(normalizeModelInfo).filter((m): m is ModelInfo => m !== null);
+    },
+    async startLocalModel(model) {
+      const response = await fetch(`${b}/inference/start`, {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ model }),
+      });
+      const result = await jsonOrApiError<{ started: boolean; error?: string }>(response);
+      if (!result.started) throw new Error(result.error || "Model failed to start.");
+    },
+    async stopLocalModel(model) {
+      const response = await fetch(`${b}/inference/stop`, {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ model }),
+      });
+      const result = await jsonOrApiError<{ stopped: boolean; error?: string }>(response);
+      if (!result.stopped) throw new Error(result.error || `Model ${model} was not stopped.`);
     },
     async listProviders(health = false) {
       const j = await jsonOrApiError<{ providers?: unknown[] }>(

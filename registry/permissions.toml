@@ -3,7 +3,8 @@
 # ``config/tools.toml`` (deleted in Stage 2).
 #
 # * allow_workspace_write: writes inside the workspace need user approval
-#   when this is false.
+#   when this is false. "routine" allows ordinary file creation and targeted
+#   edits. Destructive file operations always need a fresh approval.
 # * allow_network: legacy switch for the network tools; false means at
 #   least "ask" whatever [network] policy says.
 # * allow_shell_dangerous: bash commands and rm need approval when this is
@@ -12,9 +13,11 @@
 
 [permissions]
 default_mode = "propose"
-allow_workspace_write = false
+allow_workspace_write = "routine"
 allow_network = true
 allow_shell_dangerous = false
+# Allow foreground queries such as ls, grep and find with read-only options.
+allow_shell_inspection = true
 
 # Network tools: web_search, web_fetch, read_pdf of a URL, paper_search
 # (bash is not covered: it runs under [sandbox] below).

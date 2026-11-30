@@ -14,13 +14,20 @@ from typing import Any
 
 from codeagents.core.loop.state import Flow, RunState, TurnOutput
 from codeagents.core.loop.tool_calls import receive_tool_call
+from codeagents.core.runtime.activation_capture import read_activation_capture
+from codeagents.core.runtime.reasoning import request_profile
+from codeagents.core.runtime.providers.base import OUTPUT_LIMIT_MESSAGE
+from codeagents.observability.inference_progress import DecodeProgress, publish_inference_progress
+from codeagents.observability.prompt_metrics import describe_prompt
 from codeagents.core.stream_events import (
     AgentStreamEvent,
+    StreamActivationSampleEvent,
     StreamContextUsageEvent,
     StreamDeltaEvent,
     StreamDoneEvent,
     StreamErrorEvent,
     StreamNoticeEvent,
+    StreamInferenceProgressEvent,
     StreamRetractEvent,
     StreamThinkingEvent,
     StreamToolCallDeltaEvent,
@@ -58,20 +65,79 @@ def stream_turn(state: RunState) -> Generator[AgentStreamEvent, None, TurnOutput
     """Send the next request; forward its events as they arrive."""
     agent = state.agent
     turn = TurnOutput()
+    telemetry = publish_inference_progress.get()
+    progress = None
+    attribution = {}
+    first_text_at = None
+    tool_timing: dict[str, Any] = {}
+    progress_fields = {
+        "model": state.model_name,
+        "context_window": agent._last_context_window,
+        "request_started_epoch_ms": time.time_ns() // 1_000_000,
+        "estimated_prompt_tokens": agent._last_estimate,
+    }
+    if telemetry:
+        yield StreamInferenceProgressEvent(phase="waiting", **progress_fields)
+    request_messages = agent._request_messages(state.messages)
+    limits = agent._turn_limits()
+    read_capture = read_activation_capture.get()
+    if (read_capture is not None or state.activation_capture.enabled) and (
+        agent.config.provider_for(state.model).kind == "llama_activations"
+    ):
+        limits["activation_capture"] = read_capture() if read_capture is not None else state.activation_capture
+    request_started_at = time.monotonic()
     for event in agent.runtime.chat_stream(
-        model=state.model,
-        messages=agent._request_messages(state.messages),
+        model=request_profile(state.model),
+        messages=request_messages,
         tool_schemas=state.tool_schemas,
-        **agent._turn_limits(),
+        **limits,
     ):
         etype = event.get("type")
-        if turn.first_token_at is None and etype in _TOKEN_EVENT_TYPES:
+        if etype == "prompt_prepared" and telemetry:
+            scope = (agent.workspace.chat_id, event["scope"])
+            parts = event["parts"]
+            previous = agent.last_prompt_snapshot
+            breakdown, change = describe_prompt(parts, previous[2] if previous and previous[:2] == scope else None)
+            agent.last_prompt_snapshot = (*scope, parts)
+            attribution = {"prompt_breakdown": breakdown, "prompt_change": change}
+            progress_fields.update(attribution)
+            yield StreamInferenceProgressEvent(
+                phase="waiting", tool_schema_names=event.get("tool_schema_names"), **progress_fields,
+            )
+        first_tool = telemetry and not tool_timing and (
+            etype in {"tool_call_start", "tool_call"}
+            or (etype == "tool_call_delta" and isinstance(event.get("delta"), str) and bool(event["delta"]))
+        )
+        if first_tool:
+            tool_timing["first_tool_seconds"] = round(time.monotonic() - request_started_at, 3)
+            if etype == "tool_call" or event.get("_whole_tool_call") is True:
+                tool_timing["first_tool_event_only"] = True
+            progress_fields.update(tool_timing)
+        first_token = turn.first_token_at is None and etype in _TOKEN_EVENT_TYPES
+        if first_token:
             turn.first_token_at = time.monotonic()
+            if telemetry:
+                progress = DecodeProgress(turn.first_token_at)
+        if telemetry and etype == "delta" and first_text_at is None and event.get("content"):
+            first_text_at = time.monotonic()
+        if progress is not None:
+            sampled = False
+            if etype in {"delta", "thinking", "tool_call_delta"}:
+                fragment = event.get("content") or event.get("delta")
+                if isinstance(fragment, str) and fragment:
+                    progress.pending.append(fragment)
+                    sampled = progress.sample(time.monotonic(), agent.token_budget._count_tokens)
+            if first_token or first_tool or sampled:
+                yield StreamInferenceProgressEvent(
+                    phase="decoding", estimated_output_tokens=progress.tokens,
+                    rates=progress.rates(), **progress_fields,
+                )
         if etype == "delta":
             turn.full_content += event.get("content", "")
             yield StreamDeltaEvent(content=event.get("content", ""))
+        elif etype == "activation_sample":
+            yield StreamActivationSampleEvent.model_validate(event)
         elif etype == "thinking":
-            turn.had_thinking = True
             turn.thinking_parts.append(str(event.get("content", "")))
             yield StreamThinkingEvent(content=event.get("content", ""))
         elif etype == "tool_call":
@@ -89,20 +155,35 @@ def stream_turn(state: RunState) -> Generator[AgentStreamEvent, None, TurnOutput
                 name=str(event.get("name", "")),
             )
         elif etype == "context_usage":
-            yield from _report_usage(state, turn, event)
+            yield from _report_usage(
+                state, turn, event, first_text_at=first_text_at, attribution={**attribution, **tool_timing},
+            )
         elif etype == "error" and event.get("stalled"):
             # Not an error yet: the loop below retries once.
             turn.stall_msg = str(event.get("message", "")) or "Model stalled."
         elif etype == "error":
-            msg = str(event.get("message", ""))
+            msg = str(event.get("message") or "Model runtime error.")
+            code = event.get("code")
+            if code == "context_overflow":
+                turn.context_overflow = True
+                window = event.get("context_window")
+                if type(window) is int and window > 0:
+                    turn.overflow_context_window = window
+            elif code == "output_context_exhausted":
+                turn.output_context_exhausted = True
+            if code in {"output_limit", "output_context_exhausted"} or msg == OUTPUT_LIMIT_MESSAGE:
+                turn.output_limit_reached = True
             turn.stream_error_msg = msg
-            yield StreamErrorEvent(message=msg)
+            # The loop can recover from context failures. It reports the error
+            # only if it cannot safely continue with a smaller prompt.
+            if code not in {"context_overflow", "output_context_exhausted"}:
+                yield StreamErrorEvent(message=msg)
         elif etype == "notice":
             msg = str(event.get("message", ""))
             if msg and event.get("progress"):
                 # Periodic ("still writing… 6:00"): each one counts, even
                 # when an earlier request said the same.
-                yield StreamNoticeEvent(level="info", message=msg)
+                yield StreamNoticeEvent(level="info", message=msg, category="inference" if telemetry else None)
             elif msg and msg not in state.runtime_notices:
                 state.runtime_notices.add(msg)
                 level = event.get("level")
@@ -114,14 +195,22 @@ def stream_turn(state: RunState) -> Generator[AgentStreamEvent, None, TurnOutput
 
 
 def _report_usage(
-    state: RunState, turn: TurnOutput, event: dict[str, Any]
+    state: RunState, turn: TurnOutput, event: dict[str, Any], *,
+    first_text_at: float | None = None, attribution: dict[str, Any] | None = None
 ) -> Generator[AgentStreamEvent, None, None]:
     """Relay token usage; calibrate the budget and watch decode speed."""
     agent = state.agent
     model_name = state.model_name
     real_pt = int(event.get("prompt_tokens", 0) or 0)
+    cached = event.get("cached_prompt_tokens")
+    agent._cached_prompt_tokens = min(cached, real_pt) if type(cached) is int and cached > 0 else 0
     cw = int(event.get("context_window", 0) or 0)
-    observed_ctx = agent.runtime.loaded_context_length(state.model)
+    # Native and compatible providers already resolved the window for this
+    # response. A missing key identifies providers without that measurement.
+    observed_ctx = (
+        event["runtime_context_window"] if "runtime_context_window" in event
+        else agent.runtime.loaded_context_length(state.model)
+    )
     if observed_ctx:
         agent.token_budget.observe_context_window(model_name, observed_ctx)
         cw = observed_ctx
@@ -139,18 +228,42 @@ def _report_usage(
             )
     completion = int(event.get("completion_tokens", 0) or 0)
     tps = event.get("tokens_per_second") or _rate_since(completion, turn.first_token_at)
+    telemetry = publish_inference_progress.get()
+    extra = {}
+    if telemetry:
+        extra = {name: event[name] for name in (
+            "prompt_processed_tokens", "cached_prompt_tokens", "prefill_seconds", "model_load_seconds",
+        ) if event.get(name) is not None}
+        extra.update(attribution or {})
+        extra["request_seconds"] = round(time.monotonic() - turn.request_started_at, 3)
+        if state.model_prepare_seconds is not None:
+            extra["model_prepare_seconds"] = round(state.model_prepare_seconds, 3)
+            state.model_prepare_seconds = None
+        if state.context_fit_seconds is not None:
+            extra["context_fit_seconds"] = round(state.context_fit_seconds, 3)
+        if first_text_at is not None:
+            extra["first_text_seconds"] = round(first_text_at - turn.request_started_at, 3)
     yield StreamContextUsageEvent(
+        **extra,
+        activation_samples=event.get("activation_samples"),
+        activation_values=event.get("activation_values"),
+        router_samples=event.get("router_samples"),
+        router_expert_ids=event.get("router_expert_ids"),
         prompt_tokens=real_pt,
         completion_tokens=completion,
         total_tokens=int(event.get("total_tokens", 0) or 0),
         context_window=cw,
+        first_token_seconds=(
+            round(turn.first_token_at - turn.request_started_at, 3)
+            if turn.first_token_at is not None else None
+        ),
         tokens_per_second=tps,
         prompt_tokens_per_second=event.get("prompt_tokens_per_second"),
     )
     slow = agent._speed_drop_notice(model_name, tps, completion)
     if slow and not state.speed_warned:
         state.speed_warned = True
-        yield StreamNoticeEvent(level="warn", message=slow)
+        yield StreamNoticeEvent(level="warn", message=slow, category="inference" if telemetry else None)
 
 
 def watch_stall(state: RunState, turn: TurnOutput) -> Generator[AgentStreamEvent, None, Flow]:

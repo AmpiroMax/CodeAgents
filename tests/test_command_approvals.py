@@ -279,14 +279,14 @@ def test_trash_uses_nsfilemanager_on_macos(tmp_path: Path, monkeypatch: pytest.M
     assert (fake_trash / "a.txt").exists()
 
 
-def test_rm_tool_needs_confirmation_and_moves_to_trash(tmp_path: Path) -> None:
+def test_rm_tool_needs_confirmation_even_with_remembered_approval(tmp_path: Path) -> None:
     (tmp_path / "file.txt").write_text("hello\n", encoding="utf-8")
     agent = AgentCore.from_workspace(tmp_path)
     assert agent.call_tool("rm", {"path": "file.txt"}).confirmation_required is True
     agent.approvals.approve_tool("rm", Permission.SHELL_DANGEROUS)
     result = agent.call_tool("rm", {"path": "file.txt"})
-    assert result.result["status"] == "removed" and result.result["moved_to"]
-    assert not (tmp_path / "file.txt").exists()
+    assert result.confirmation_required
+    assert (tmp_path / "file.txt").read_text() == "hello\n"
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS Trash")

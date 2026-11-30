@@ -1,4 +1,6 @@
 import Cocoa
+import CoreGraphics
+import OSLog
 import WebKit
 
 /// Dedicated, *opaque* titlebar strip that lives above the WKWebView (not
@@ -7,6 +9,8 @@ import WebKit
 /// WebView never worked reliably because WKWebView's hosting layer eats
 /// mouse-down events before ``mouseDownCanMoveWindow`` is consulted.
 final class TitleBarStripView: NSView {
+    private var expandedFrames: (normal: NSRect, expanded: NSRect)?
+
     override var isFlipped: Bool { true }
     override var mouseDownCanMoveWindow: Bool { true }
     /// Cosmetic only — the background colour. Drawn here (instead of via
@@ -23,14 +27,38 @@ final class TitleBarStripView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        // Manual fallback for older macOS versions where
-        // mouseDownCanMoveWindow alone isn't honoured for non-titled-bar
-        // subviews under fullSizeContentView windows.
-        window?.performDrag(with: event)
+        guard let window, bounds.contains(convert(event.locationInWindow, from: nil)) else {
+            super.mouseDown(with: event)
+            return
+        }
+        if event.clickCount == 2 {
+            toggleVisibleFrame(of: window)
+        } else if event.clickCount == 1 {
+            window.performDrag(with: event)
+        }
+    }
+
+    private func toggleVisibleFrame(of window: NSWindow) {
+        guard !window.styleMask.contains(.fullScreen), let screen = window.screen else { return }
+        let frame = window.frame
+        if let saved = expandedFrames, frame == saved.expanded {
+            expandedFrames = nil
+            window.setFrame(saved.normal, display: true)
+        } else {
+            // A manual move or resize starts a new pair of clicks.
+            expandedFrames = nil
+            let available = screen.visibleFrame
+            guard frame != available else { return }
+            window.setFrame(available, display: true)
+            expandedFrames = (normal: frame, expanded: window.frame)
+        }
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKScriptMessageHandler {
+final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler {
+    private let lifecycleLog = Logger(subsystem: "local.codeagents.app", category: "lifecycle")
+    private let launchStartedAt = ProcessInfo.processInfo.systemUptime
+    private var recordedFirstNavigation = false
     private let codeagentsRoot: String
     private let webView: WKWebView = {
         let config = WKWebViewConfiguration()
@@ -60,48 +88,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKScript
     }
 
     func applicationDidFinishLaunching(_: Notification) {
+        webView.navigationDelegate = self
         buildUI()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            self?.exec(["start"]) { [weak self] _ in
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                    self?.loadChatUI()
-                }
-            }
-        }
+        exec(["start"]) { _ in }
+        loadChatUI()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_: NSApplication) -> Bool { true }
 
     func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
-        if stopping { return .terminateNow }
-        stopping = true
-        // Best-effort graceful service stop, but never block the user. After
-        // ~4s we hard-exit so a stuck Ollama / Python child can never keep
-        // the launcher alive.
-        serviceQueue.async { [weak self] in
-            guard let self else { return }
-            _ = self.runProcess(["stop"], timeout: 3.0)
-            DispatchQueue.main.async {
-                NSApp.reply(toApplicationShouldTerminate: true)
-            }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
-            // Reply *and* exit() so we're not at the mercy of any pending
-            // run-loop modal (palette / exit dialog / WKWebView popups) that
-            // could otherwise hold up the AppKit terminate machinery.
+        if stopping { return .terminateLater }
+        stopServices {
             NSApp.reply(toApplicationShouldTerminate: true)
-            exit(0)
         }
         return .terminateLater
     }
 
     private func buildUI() {
-        // ``fullSizeContentView`` lets the WebKit chat extend behind the
-        // title bar so traffic-light buttons sit on top of the in-page
-        // header. The header CSS reserves left padding (88px) so titles
-        // and buttons never collide with the macOS controls. The title
-        // bar itself stays draggable thanks to AppKit, and the webpage
-        // additionally exposes ``-webkit-app-region: drag`` regions.
+        // The full-size content view places the native traffic lights
+        // over the title strip. The WebView starts below the strip.
         let w = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1100, height: 760),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -113,7 +118,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKScript
         w.titlebarAppearsTransparent = true
         w.titleVisibility = .hidden
         w.styleMask.insert(.titled)
-        w.isMovableByWindowBackground = true
+        // TitleBarStripView already handles dragging. Keep mouse events over
+        // the embedded web app available to its interactive header and body.
+        w.isMovableByWindowBackground = false
 
         webView.translatesAutoresizingMaskIntoConstraints = false
         webView.uiDelegate = self
@@ -222,6 +229,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKScript
         }
     }
 
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard !recordedFirstNavigation, webView.url?.host == "127.0.0.1",
+              webView.url?.path == "/ui" || webView.url?.path == "/ui/" else { return }
+        recordedFirstNavigation = true
+        let elapsed = ProcessInfo.processInfo.systemUptime - launchStartedAt
+        lifecycleLog.notice("First UI navigation finished in \(elapsed, privacy: .public) s")
+    }
+
     // JS bridge entrypoint: window.webkit.messageHandlers.codeagents.postMessage(…)
     //   {action: "quit"}                      → stop services and exit
     //   {type: "pickFolder", requestId: "…"}  → NSOpenPanel (directories only);
@@ -274,14 +289,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKScript
         // would be re-created by the run loop, and the app stayed alive
         // until force-quit. Instead we shut services down on a worker
         // thread and call exit() — that always kills our process.
+        guard !stopping else { return }
+        stopServices { exit(0) }
+    }
+
+    private func stopServices(then finish: @escaping () -> Void) {
         stopping = true
-        serviceQueue.async { [weak self] in
-            _ = self?.runProcess(["stop"], timeout: 2.5)
-            DispatchQueue.main.async { exit(0) }
+        let start = ProcessInfo.processInfo.systemUptime
+        // Queue stop after any start/restart. ca-services can spend 3s
+        // stopping its daemon and 10s stopping the two owned services.
+        serviceQueue.async {
+            let result = self.runProcess(["stop"], timeout: 18)
+            let elapsed = ProcessInfo.processInfo.systemUptime - start
+            self.lifecycleLog.notice("Service stop finished in \(elapsed, privacy: .public) s: \(result)")
+            DispatchQueue.main.async { finish() }
         }
-        // Hard-cap: even if `ca-services stop` hangs, never leave the
-        // launcher alive longer than ~3s after the user said yes.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { exit(0) }
     }
 
     /// "Browse…" in the GUI's New-project dialog.
@@ -437,6 +459,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKScript
         decisionHandler(ownOrigin && type == .microphone ? .grant : .prompt)
     }
 
+    @objc fileprivate func screenCaptureAccess() {
+        if CGPreflightScreenCaptureAccess() {
+            let alert = NSAlert()
+            alert.messageText = "Доступ к записи экрана включён"
+            alert.informativeText = "CodeAgents может делать снимки экрана."
+            alert.runModal()
+        } else if !CGRequestScreenCaptureAccess(),
+                  let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
     @objc fileprivate func doStart() {
         exec(["start"]) { [weak self] _ in self?.loadChatUI() }
     }
@@ -475,6 +509,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKScript
     }
 
     private func exec(_ args: [String], done: @escaping (String) -> Void) {
+        guard !stopping else { return }
         // `restart` waits (up to 10 s) for the old processes to exit and
         // free their ports before starting again; don't cut it off early.
         let timeout: TimeInterval = args.contains("restart") ? 30.0 : 12.0
@@ -549,6 +584,11 @@ func buildMainMenu(delegate: AppDelegate) {
     appMenu.addItem(withTitle: "About CodeAgents",
                     action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
                     keyEquivalent: "")
+    appMenu.addItem(.separator())
+    let captureAccess = appMenu.addItem(withTitle: "Доступ к записи экрана…",
+                                            action: #selector(AppDelegate.screenCaptureAccess),
+                                            keyEquivalent: "")
+    captureAccess.target = delegate
     appMenu.addItem(.separator())
     appMenu.addItem(withTitle: "Hide CodeAgents",
                     action: #selector(NSApplication.hide(_:)),

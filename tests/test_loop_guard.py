@@ -69,6 +69,19 @@ def test_changed_result_is_shown_and_restarts_the_count() -> None:
     assert json.loads(_read(guard, ctx, 4, result=edited).result_text)["same_as_step"] == 3
 
 
+def test_repeated_selected_read_preserves_the_token_needed_to_edit() -> None:
+    guard, ctx = LoopGuard(), _Context()
+    result = json.dumps({"path": "game.js", "content": "3|score = 0",
+                         "selection_id": "3-3-0123456789abcdef"})
+    for step in (1, 2):
+        observed = _read(guard, ctx, step, result, path="game.js", for_edit=True, offset=3, limit=1)
+    repeated = json.loads(observed.result_text)
+    assert repeated["same_as_step"] == 1
+    assert repeated["selection_id"] == "3-3-0123456789abcdef"
+    assert repeated["path"] == "game.js"
+    assert "content" not in repeated
+
+
 def test_no_short_circuit_once_the_earlier_copy_left_the_context() -> None:
     guard, ctx = LoopGuard(), _Context()
     _read(guard, ctx, 1)
@@ -209,9 +222,11 @@ def test_agent_stops_a_model_that_rereads_the_same_lines(
     assert any("repeated 3×" in n for n in notices)
     assert any("Loop guard stopped the turn" in n for n in notices)
     assert rows[-1]["type"] == "done" and rows[-1]["stop_reason"] == "stuck"
-    # What the model saw is exactly what was streamed (and persisted).
+    # The latest warning must reach the model. Compaction may archive
+    # earlier copies when the toolbox has already used most of its share.
     sent = [m["content"] for m in requests[-1] if m["role"] == "tool"]
-    assert sent == results[:3]
+    assert sent[-1] == results[2]
+    assert sent == [result for result in results[:3] if result in sent]
 
 
 def test_agent_stops_repeated_unknown_tool_calls(

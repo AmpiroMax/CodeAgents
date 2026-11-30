@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import (
+    AliasChoices, BaseModel, ConfigDict, Field, FiniteFloat, SerializerFunctionWrapHandler,
+    model_serializer, model_validator,
+)
 
 
 class StreamModelInfoEvent(BaseModel):
@@ -73,11 +76,17 @@ class StreamToolResultEvent(BaseModel):
     type: Literal["tool_result"] = "tool_result"
     name: str
     result: str
+    parent_tool_call_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     tool_call_id: str = Field(
         default="",
         serialization_alias="_id",
         validation_alias=AliasChoices("_id", "tool_call_id"),
     )
+
+
+class StreamToolAuthorizedEvent(BaseModel):
+    type: Literal["tool_authorized"] = "tool_authorized"
+    decision_id: str
 
 
 class StreamToolPendingEvent(BaseModel):
@@ -104,6 +113,7 @@ class StreamNoticeEvent(BaseModel):
     type: Literal["notice"] = "notice"
     level: Literal["info", "warn", "error"] = "info"
     message: str
+    category: Literal["inference"] | None = None
 
 
 class StreamErrorEvent(BaseModel):
@@ -137,7 +147,7 @@ class StreamDoneEvent(BaseModel):
     # ``stalled``: the model went silent twice in a row (stall watchdog);
     # ``stuck``: the loop guard stopped a repeating tool call.
     stop_reason: (
-        Literal["completed", "empty_turns", "max_turns", "error", "stalled", "stuck"] | str
+        Literal["completed", "empty_response", "max_turns", "error", "stalled", "stuck"] | str
     ) = "completed"
 
 
@@ -165,6 +175,72 @@ class StreamResearchProgressEvent(BaseModel):
     detail: dict[str, Any] = {}
 
 
+class NeuronActivation(BaseModel):
+    index: int = Field(ge=0)
+    value: FiniteFloat
+
+
+class RankedNeuron(BaseModel):
+    index: int = Field(ge=0)
+    value: FiniteFloat | None = None
+    mean_abs: FiniteFloat = Field(ge=0)
+    strong_fraction: FiniteFloat = Field(ge=0, le=1)
+
+
+class ActivationHistogram(BaseModel):
+    edges: list[FiniteFloat] = Field(min_length=2, max_length=33)
+    counts: list[Annotated[int, Field(ge=0)]] = Field(min_length=1, max_length=32)
+
+
+class ActivationRowStats(BaseModel):
+    width: int = Field(ge=1, le=131072)
+    rows: int = Field(ge=1)
+    strongest: list[RankedNeuron] = Field(min_length=1, max_length=8)
+    weakest: list[RankedNeuron] = Field(min_length=1, max_length=8)
+    frequent: list[RankedNeuron] = Field(min_length=1, max_length=8)
+    rare: list[RankedNeuron] = Field(min_length=1, max_length=8)
+    histogram: ActivationHistogram
+
+    @model_validator(mode="after")
+    def check_dimensions(self):
+        h = self.histogram
+        if (len(h.edges) != len(h.counts) + 1 or sum(h.counts) != self.width
+                or h.edges[0] < 0 or any(b <= a for a, b in zip(h.edges, h.edges[1:]))):
+            raise ValueError("Histogram must cover every channel exactly once")
+        for group in (self.strongest, self.weakest, self.frequent, self.rare):
+            indices = {n.index for n in group}
+            if len(indices) != len(group) or max(indices) >= self.width:
+                raise ValueError("Invalid channel ranking")
+        return self
+
+
+class StreamActivationSampleEvent(BaseModel):
+    """One row of a layer tensor. Token positions include the rendered prompt."""
+
+    type: Literal["activation_sample"] = "activation_sample"
+    request_id: str | None = Field(default=None, min_length=1, max_length=64)
+    layer: int = Field(ge=0)
+    token_index: int = Field(ge=0)
+    sample_kind: Literal["ffn", "moe_router"] = "ffn"
+    neurons: list[NeuronActivation] = Field(default_factory=list, max_length=8)
+    expert_ids: list[Annotated[int, Field(ge=0, strict=True)]] | None = Field(
+        default=None, min_length=1, max_length=64,
+    )
+    tensor: str = Field(min_length=1)
+    phase: Literal["prefill", "decode"] | None = None
+    marker: Literal["</think>", "<tool_call>"] | None = None
+    row_stats: ActivationRowStats | None = None
+
+    @model_validator(mode="after")
+    def check_sample(self):
+        if self.sample_kind == "moe_router":
+            if self.expert_ids is None or self.neurons or self.row_stats is not None:
+                raise ValueError("MoE router samples carry only selected expert IDs")
+        elif not self.neurons or self.expert_ids is not None:
+            raise ValueError("FFN samples require neuron values")
+        return self
+
+
 class StreamContextUsageEvent(BaseModel):
     """Reports prompt/total token usage and the model context window.
 
@@ -180,8 +256,52 @@ class StreamContextUsageEvent(BaseModel):
     context_window: int = 0
     # Generation (decode) speed of this model turn, and prompt prefill speed
     # when the runtime reports it; a sudden drop means throttling or swap.
+    first_token_seconds: float | None = None
     tokens_per_second: float | None = None
     prompt_tokens_per_second: float | None = None
+    prompt_processed_tokens: int | None = None
+    cached_prompt_tokens: int | None = None
+    prefill_seconds: float | None = None
+    model_load_seconds: float | None = None
+    activation_samples: int | None = None
+    activation_values: int | None = None
+    router_samples: int | None = None
+    router_expert_ids: int | None = None
+    first_text_seconds: float | None = None
+    first_tool_seconds: float | None = Field(default=None, exclude_if=lambda value: value is None)
+    first_tool_event_only: Literal[True] | None = Field(default=None, exclude_if=lambda value: value is None)
+    request_seconds: float | None = None
+    context_fit_seconds: float | None = None
+    model_prepare_seconds: float | None = None
+    prompt_breakdown: dict[str, int] | None = None
+    prompt_change: dict[str, int] | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize_usage(self, handler: SerializerFunctionWrapHandler):
+        data = handler(self)
+        # Older clients also use model_dump() without exclude_none. Preserve
+        # the pre-profiling event shape, including its other nullable fields.
+        for key in ("activation_samples", "activation_values", "router_samples", "router_expert_ids"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
+
+
+class StreamInferenceProgressEvent(BaseModel):
+    """Live phase and estimated streamed output between provider usage blocks."""
+    type: Literal["inference_progress"] = "inference_progress"
+    model: str
+    phase: Literal["preparing", "waiting", "decoding"]
+    request_started_epoch_ms: int | None = None
+    context_window: int = 0
+    estimated_prompt_tokens: int = 0
+    estimated_output_tokens: int = 0
+    prompt_breakdown: dict[str, int] | None = None
+    prompt_change: dict[str, int] | None = None
+    tool_schema_names: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
+    first_tool_seconds: float | None = None
+    first_tool_event_only: Literal[True] | None = None
+    rates: dict[str, float] = Field(default_factory=dict)
 
 
 AgentStreamEvent = (
@@ -193,12 +313,15 @@ AgentStreamEvent = (
     | StreamToolCallEvent
     | StreamToolResultEvent
     | StreamToolPendingEvent
+    | StreamToolAuthorizedEvent
     | StreamNoticeEvent
     | StreamErrorEvent
     | StreamRetractEvent
     | StreamDoneEvent
     | StreamTerminalOutputEvent
+    | StreamActivationSampleEvent
     | StreamContextUsageEvent
+    | StreamInferenceProgressEvent
     | StreamResearchProgressEvent
     | StreamTranscriptEvent
 )
@@ -220,12 +343,15 @@ def parse_stream_event(data: dict[str, Any]) -> AgentStreamEvent:
         "tool_call": StreamToolCallEvent,
         "tool_result": StreamToolResultEvent,
         "tool_pending": StreamToolPendingEvent,
+        "tool_authorized": StreamToolAuthorizedEvent,
         "notice": StreamNoticeEvent,
         "error": StreamErrorEvent,
         "retract": StreamRetractEvent,
         "done": StreamDoneEvent,
         "terminal_output": StreamTerminalOutputEvent,
+        "activation_sample": StreamActivationSampleEvent,
         "context_usage": StreamContextUsageEvent,
+        "inference_progress": StreamInferenceProgressEvent,
         "research_progress": StreamResearchProgressEvent,
         "transcript": StreamTranscriptEvent,
     }
@@ -238,6 +364,8 @@ def parse_stream_event(data: dict[str, Any]) -> AgentStreamEvent:
 def runtime_dict_to_stream_event(row: dict[str, Any]) -> AgentStreamEvent:
     """Map runtime.py chat_stream dict events to typed stream events."""
     et = row.get("type")
+    if et == "activation_sample":
+        return StreamActivationSampleEvent.model_validate(row)
     if et == "thinking":
         return StreamThinkingEvent(content=str(row.get("content", "")))
     if et == "delta":

@@ -57,6 +57,7 @@ describe("POST /chat/confirm after the prompt closed", () => {
       onAddAudio: vi.fn(),
       onRemoveAudio: vi.fn(),
       onSend: vi.fn(),
+      onSendAfter: vi.fn(),
       onStop: vi.fn(),
       onDismissError: vi.fn(),
       notice: DECISION_CLOSED_NOTE,

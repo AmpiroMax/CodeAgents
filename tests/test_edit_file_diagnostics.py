@@ -11,6 +11,7 @@ from codeagents.core.permissions import Permission
 from codeagents.tools import ToolRegistry
 from codeagents.tools._native_specs import NATIVE_TOOL_SPECS
 from codeagents.tools._registry import register_native_specs
+from codeagents.tools.filesystem import FileTool, write_file
 from codeagents.tools.native_code import register_code_tools
 from codeagents.core.workspace import Workspace
 
@@ -57,6 +58,24 @@ def test_write_file_attaches_diagnostics(tmp_path: Path) -> None:
     assert lsp.calls and lsp.calls[0].name == "x.py"
 
 
+def test_diagnostics_uses_written_path_if_cwd_changes_before_notification(tmp_path: Path) -> None:
+    ws = Workspace.from_path(tmp_path)
+    build = ws.root / "build"
+    build.mkdir()
+    ws.change_cwd(build)
+    lsp = _StubLsp([])
+
+    def write_then_cd(workspace, args, *, review):
+        result = write_file(workspace, args, review=review)
+        workspace.change_cwd(workspace.root)
+        return result
+
+    result = FileTool(write_then_cd, ws, lsp).run({"path": "src/main.cpp", "content": "test"}, "routine")
+    assert result["path"] == "src/main.cpp"
+    assert result["resolved_path"] == str(build / "src/main.cpp")
+    assert lsp.calls == [build / "src/main.cpp"]
+
+
 def test_edit_file_no_diagnostics_when_none(tmp_path: Path) -> None:
     ws = Workspace.from_path(tmp_path)
     (tmp_path / "x.py").write_text("a = 1\n", encoding="utf-8")
@@ -97,3 +116,27 @@ def test_no_diagnostics_for_failed_edit(tmp_path: Path) -> None:
     assert "error" in out
     assert "diagnostics" not in out
     assert lsp.calls == []
+
+
+def test_edit_reports_single_line_indentation_mismatch(tmp_path: Path) -> None:
+    ws = Workspace.from_path(tmp_path)
+    path = tmp_path / "snake.cpp"
+    line = '    Game() : window_(sf::VideoMode(WINDOW_W, WINDOW_H), "Snake — SFML"), step_clock_() {'
+    original = f"class Game {{\npublic:\n{line}\n    }}\n}};\n"
+    path.write_bytes(original.encode("utf-8"))
+    reg = _build_registry(ws, lsp=None)
+    edit = reg.handler("edit_file")
+    args = {"path": path.name, "old_text": "    " + line, "new_text": line.replace("—", "-")}
+
+    result = edit(args)
+
+    assert result["error"] == "old_text not found in file"
+    assert result["hint"] == (
+        "Line 3 matches apart from leading spaces or tabs. "
+        "Re-read it with read_file (offset=3, limit=1, for_edit=true) "
+        "and retry with selection_id or exact old_text."
+    )
+    assert path.read_bytes() == original.encode("utf-8")
+    assert "pending_edit_id" not in result
+    assert edit({**args, "old_text": line})["status"] == "edited"
+    assert path.read_bytes() == original.replace("—", "-").encode("utf-8")

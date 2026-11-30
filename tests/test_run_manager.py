@@ -39,6 +39,7 @@ def test_run_streams_events_with_seq_and_persists(tmp_path: Path) -> None:
         "user_text": "hi there",
         "mode": "plan",
         "model": "qwen-x",
+        "permission_level": "default",
     }
     assert events[-1]["status"] == "completed"
     assert manager.status(chat.id) == "idle"
@@ -592,3 +593,184 @@ def test_status_events_and_chat_updated(tmp_path: Path) -> None:
     }
     # The run used the project's root as its workspace.
     assert manager.chat_store.load(chat.id).meta["workspace"] == project.root
+
+
+def test_parallel_followup_forks_the_live_prefix(tmp_path):
+    gate = Gate()
+    factory = FakeFactory(gate.script)
+    manager = make_manager(tmp_path, factory)
+    parent = manager.chat_store.create(title="parent")
+    manager.start_run(parent.id, text="first")
+    try:
+        assert gate.reached.wait(5)
+        child = manager.start_run(parent.id, text="second", when_busy="parallel")["chat_id"]
+        wait_for(lambda: len(factory.agents) == 2 and bool(factory.agents[1].calls))
+        history = factory.agents[1].calls[0][0]
+        assert history.meta["parent_chat_id"] == parent.id
+        assert [m.text() for m in history.messages] == ["first", "working", "second"]
+        assert manager.cancel(child)
+        assert manager.is_active(parent.id)
+    finally:
+        gate.release.set()
+    assert manager.wait_idle(parent.id)
+    assert manager.wait_idle(child)
+    assert manager.chat_store.load(parent.id).messages[-1].text() == "working more and more"
+
+
+def test_after_fifo_handoff_races_another_submit(tmp_path, monkeypatch):
+    """Stop the second turn inside preparation while a third POST arrives."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    gate = Gate()
+    factory = FakeFactory(gate.script)
+    manager = make_manager(tmp_path, factory)
+    chat_id = manager.chat_store.create(title="FIFO").id
+    manager.start_run(chat_id, text="first")
+    assert gate.reached.wait(5)
+    second = manager.start_run(chat_id, text="second", mode="plan", model="second-model", when_busy="after")
+    assert second["queued"] and second["chat_id"] == chat_id
+    assert [m.text() for m in manager.chat_store.load(chat_id).messages if m.role == "user"] == ["first"]
+
+    preparing, resume, submitting = threading.Event(), threading.Event(), threading.Event()
+    prepare = manager._prepare
+
+    def pause_prepare(chat_id, submission):
+        if submission.run_id == second["run_id"]:
+            preparing.set()
+            assert resume.wait(5)
+        return prepare(chat_id, submission)
+
+    def send_third():
+        submitting.set()
+        return manager.start_run(chat_id, text="third", when_busy="after")
+
+    monkeypatch.setattr(manager, "_prepare", pause_prepare)
+    factory.script = say("next answer")
+    gate.release.set()
+    assert preparing.wait(5)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        third = pool.submit(send_third)
+        assert submitting.wait(5)
+        try:
+            receipt = third.result(timeout=2)
+            assert receipt["queued"] and receipt["chat_id"] == chat_id
+            with pytest.raises(ChatBusyError):
+                manager.start_run(chat_id, text="jump the queue")
+        finally:
+            resume.set()
+    assert manager.wait_idle(chat_id)
+    assert [m.text() for m in manager.chat_store.load(chat_id).messages] == [
+        "first", "working more and more", "second", "next answer", "third", "next answer",
+    ]
+    second_chat, task = factory.agents[0].calls[1]
+    assert task == "second-model" and second_chat.meta["mode"] == "plan"
+
+
+def test_shutdown_discards_after_queue(tmp_path):
+    gate = Gate()
+    factory = FakeFactory(gate.script)
+    manager = make_manager(tmp_path, factory)
+    chat_id = manager.chat_store.create(title="quit").id
+    manager.start_run(chat_id, text="active")
+    assert gate.reached.wait(5)
+    manager.start_run(chat_id, text="queued", when_busy="after")
+    manager.shutdown(timeout=0)
+    gate.release.set()
+    assert manager.wait_idle(chat_id)
+    with pytest.raises(ChatBusyError):
+        manager.start_run(chat_id, text="late", when_busy="after")
+    assert len(factory.agents[0].calls) == 1
+    restarted = make_manager(tmp_path, FakeFactory())
+    assert not restarted.is_active(chat_id)
+    assert [m.text() for m in restarted.chat_store.load(chat_id).messages if m.role == "user"] == ["active"]
+
+
+def test_failed_queued_preparation_does_not_block_next_turn(tmp_path, monkeypatch):
+    gate = Gate()
+    manager = make_manager(tmp_path, FakeFactory(gate.script))
+    chat_id = manager.chat_store.create(title="queue").id
+    manager.start_run(chat_id, text="one")
+    assert gate.reached.wait(5)
+    bad = manager.start_run(chat_id, text="two", when_busy="after")
+    good = manager.start_run(chat_id, text="three", when_busy="after")
+    prepare = manager._prepare
+
+    def fail_once(chat_id, submission):
+        if submission.run_id == bad["run_id"]:
+            raise OSError("unreadable attachment")
+        return prepare(chat_id, submission)
+
+    monkeypatch.setattr(manager, "_prepare", fail_once)
+    gate.release.set()
+    assert manager.wait_idle(chat_id)
+    events = manager._state(chat_id).events
+    failed = [row for row in events if row["run_id"] == bad["run_id"]]
+    assert _types(failed) == ["run_start", "error", "run_end"]
+    assert failed[-1]["status"] == "error"
+    assert events[-1]["run_id"] == good["run_id"] and events[-1]["status"] == "completed"
+
+
+def test_after_accepted_during_initial_preparation_survives_failure(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    manager = make_manager(tmp_path, FakeFactory(say("queued answer")))
+    chat_id = manager.chat_store.create(title="first start").id
+    preparing, release = threading.Event(), threading.Event()
+    prepare = manager._prepare
+
+    def fail_first(chat_id, submission):
+        if submission.text == "first":
+            preparing.set()
+            assert release.wait(5)
+            raise ValueError("initial preparation failed")
+        return prepare(chat_id, submission)
+
+    monkeypatch.setattr(manager, "_prepare", fail_first)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(manager.start_run, chat_id, text="first")
+        try:
+            assert preparing.wait(5)
+            receipt = manager.start_run(chat_id, text="after", when_busy="after")
+            assert receipt["queued"]
+        finally:
+            release.set()
+        with pytest.raises(ValueError, match="initial preparation failed"):
+            first.result(timeout=5)
+    assert manager.wait_idle(chat_id)
+    assert [m.text() for m in manager.chat_store.load(chat_id).messages] == ["after", "queued answer"]
+    assert collect(manager, chat_id)[0]["run_id"] == receipt["run_id"]
+
+
+def test_interrupt_replays_partial_reasoning_and_text_in_same_chat(tmp_path):
+    from codeagents.core.stream_events import StreamDeltaEvent, StreamThinkingEvent
+
+    ready = threading.Event()
+    received = []
+
+    def script(agent, chat, task):
+        if len(chat.messages) == 1:
+            yield StreamThinkingEvent(content="compare versions")
+            yield StreamDeltaEvent(content="Found version ")
+            ready.set()
+            assert agent.should_stop is not None
+            wait_for(agent.should_stop)
+        else:
+            received.append(chat.to_openai_messages())
+            yield StreamDeltaEvent(content="continued here")
+
+    manager = make_manager(tmp_path, FakeFactory(script))
+    chat = manager.chat_store.create(title="test interrupt")
+    manager.start_run(chat.id, text="inspect")
+    assert ready.wait(3)
+    followup = manager.start_run(chat.id, text="focus on macOS", when_busy="interrupt")
+    assert followup["chat_id"] == chat.id
+    assert manager.wait_idle(chat.id)
+    history = manager.chat_store.load(chat.id).messages
+    assert [m.role for m in history] == ["user", "assistant", "user", "assistant"]
+    assert isinstance(history[1], AssistantMessage)
+    assert history[1].content[0].meta == {"interrupted": True}
+    assert [p.type for p in history[1].content] == ["thinking", "text"]
+    assert "compare versions" in received[0][1]["content"]
+    assert "Found version " in received[0][1]["content"]
+    assert received[0][2]["content"] == "focus on macOS"
+    assert len(manager.chat_store.list()) == 1

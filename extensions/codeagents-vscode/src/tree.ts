@@ -5,7 +5,7 @@
  */
 import * as os from "os";
 import * as vscode from "vscode";
-import { ChatSummary } from "./api";
+import { MODE_LABELS, type ChatSummary } from "./api";
 import {
     formatRelativeTime,
     sessionContextValue,
@@ -139,7 +139,7 @@ export class SessionsTreeProvider implements vscode.TreeDataProvider<SessionNode
         if (chat.inbox_unread > 0 && chat.status !== "idle") {
             md.appendMarkdown(` · $(mail) ${chat.inbox_unread} unread`);
         }
-        md.appendMarkdown(`\n\nMode: \`${chat.mode}\``);
+        md.appendMarkdown(`\n\nMode: \`${MODE_LABELS[chat.mode]}\``);
         if (chat.last_model) {
             md.appendMarkdown(` · Model: ${code(chat.last_model)}`);
         }
@@ -149,7 +149,7 @@ export class SessionsTreeProvider implements vscode.TreeDataProvider<SessionNode
         md.appendMarkdown(`\n\nProject: ${escapeMd(group.project.name)}${open ? " · open in a panel" : ""}`);
         md.appendMarkdown(`\n\n${code(chat.id)}`);
         item.tooltip = md;
-        item.accessibilityInformation = { label: `${chat.title}, ${p.label}, ${chat.mode}` };
+        item.accessibilityInformation = { label: `${chat.title}, ${p.label}, ${MODE_LABELS[chat.mode]}` };
         item.command = { command: "codeagents.openSession", title: "Open Session", arguments: [{ kind: "session", chat, group }] };
         return item;
     }

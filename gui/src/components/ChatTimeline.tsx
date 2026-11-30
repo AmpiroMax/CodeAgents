@@ -14,13 +14,19 @@ import remarkGfm from "remark-gfm";
 import { StatusIcon } from "../design-system/primitives";
 import { formatDuration } from "../lib/audio";
 import { parseFileRef, type FileRef } from "../lib/embed";
+import { toolArgumentPreview } from "../lib/fileToolPreview";
 import { isSlowNotice, slowNoticeText } from "../lib/runInsights";
-import { summarizeToolArgs, type AudioRef, type TimelineItem } from "../lib/timeline";
+import { fileWriteResult, summarizeToolArgs, type AudioRef, type TimelineItem } from "../lib/timeline";
+import { WorkspaceImage } from "./WorkspaceImage";
+import { remarkWorkspaceImageSpaces, workspaceImagePath, type FetchWorkspaceImage } from "../lib/workspaceImage";
+import { ToolImage } from "./ToolImage";
+import { toolImageRef, type FetchToolImage } from "../lib/toolImage";
+import { useScrollFollow } from "../hooks/useScrollFollow";
 import { EditReviewControls } from "./EditReviewControls";
 import { IconWave } from "./Icons";
 import { TranscriptBlock, TranscriptEditContext, type TranscriptEditApi } from "./TranscriptEditor";
+import "./ChatTimeline.css";
 
-const STICK_THRESHOLD_PX = 80;
 const PIN_TOP_OFFSET_PX = 12;
 
 /** When set (embedded in VS Code / Cursor), file references in markdown and
@@ -31,6 +37,35 @@ export type AudioSrcFor = (attachmentId: string, opts?: { wav?: boolean }) => st
 
 /** Playback URL of a chat attachment (``GET /chats/{id}/attachments/{aid}``). */
 const AudioSrcContext = createContext<AudioSrcFor | null>(null);
+
+const FetchImageContext = createContext<FetchToolImage | null>(null);
+
+type ImagePreview = { path: string; label: string };
+const WorkspaceImageContext = createContext<{
+  fetchImage: FetchWorkspaceImage | null;
+  open: (preview: ImagePreview) => void;
+}>({ fetchImage: null, open: () => {} });
+
+function WorkspaceImagePreview({ preview, fetchImage, onClose }: {
+  preview: ImagePreview;
+  fetchImage: FetchWorkspaceImage;
+  onClose: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    dialog.current?.showModal();
+  }, []);
+  return (
+    <dialog ref={dialog} className="workspace-image-preview" aria-label={preview.label} onClose={onClose}
+      onKeyDown={(event) => event.stopPropagation()}>
+      <div className="workspace-image-preview-header">
+        <span>{preview.label}</span>
+        <form method="dialog"><button type="submit">Close</button></form>
+      </div>
+      <WorkspaceImage path={preview.path} alt={preview.label} fetchImage={fetchImage} />
+    </dialog>
+  );
+}
 
 function AudioClip({ clip, messageIndex }: { clip: AudioRef; messageIndex?: number }) {
   const srcFor = useContext(AudioSrcContext);
@@ -93,7 +128,25 @@ function textOf(children: ReactNode): string {
 }
 
 const MARKDOWN_LINKS: Components = {
+  img({ src, alt, title }) {
+    const { fetchImage } = useContext(WorkspaceImageContext);
+    const path = typeof src === "string" ? workspaceImagePath(src, false) : null;
+    if (path) return <WorkspaceImage path={path} alt={alt ?? ""} fetchImage={fetchImage} />;
+    return typeof src === "string" && /^(?:https?:)?\/\//i.test(src)
+      ? <img className="workspace-image" src={src} alt={alt} title={title} referrerPolicy="no-referrer" />
+      : <span>{alt}</span>;
+  },
   a({ href, children }) {
+    const { open, fetchImage } = useContext(WorkspaceImageContext);
+    const path = href ? workspaceImagePath(href) : null;
+    if (path) {
+      return (
+        <button className="file-ref workspace-image-link" type="button" disabled={!fetchImage}
+          onClick={(event) => open({ path, label: event.currentTarget.textContent || path })}>
+          {children}
+        </button>
+      );
+    }
     const ref = href ? parseFileRef(href) : null;
     if (ref) return <FileRefButton fileRef={ref}>{children}</FileRefButton>;
     return (
@@ -126,7 +179,7 @@ function Markdown({ source }: { source: string }) {
     <div className="md">
       <ReactMarkdown
         components={open ? MARKDOWN_FILE_REFS : MARKDOWN_LINKS}
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkWorkspaceImageSpaces]}
       >
         {source}
       </ReactMarkdown>
@@ -150,9 +203,12 @@ export function ChatTimeline({
   onRejectTool,
   onOpenFile,
   audioSrc,
+  fetchImage = null,
+  fetchWorkspaceImage = null,
   emptyState,
   transcriptEdit = null,
   footer = null,
+  awaitingModel = false,
 }: {
   items: TimelineItem[];
   onApproveTool: (decisionId: string) => void;
@@ -160,119 +216,58 @@ export function ChatTimeline({
   onOpenFile?: (ref: FileRef) => void;
   /** Playback URL for a recording of this chat. */
   audioSrc?: AudioSrcFor;
+  fetchImage?: FetchToolImage | null;
+  fetchWorkspaceImage?: FetchWorkspaceImage | null;
   emptyState?: ReactNode;
   /** Correcting voice transcripts («Исправить расшифровку»); ``null``
    *  while a run is active. */
   transcriptEdit?: Pick<TranscriptEditApi, "submit"> | null;
   /** Rendered after the last item (the stop banner). */
   footer?: ReactNode;
+  awaitingModel?: boolean;
 }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  // Spacer at the very bottom of the timeline. We size it imperatively so
-  // that, after a new user message arrives, there's always enough room
-  // *below* that message for it to scroll up to the viewport's top edge —
-  // even when the chat is short. Without this spacer, ``scrollHeight ==
-  // clientHeight`` and our pin computation clamps to 0 (no movement).
   const tailRef = useRef<HTMLDivElement | null>(null);
-  // When the user opens a chat from history we want the bottom in view; when
-  // they send a new message we instead pin that message to the TOP of the
-  // viewport (Cursor-style), so the assistant's response grows downward into
-  // an empty area and the user can naturally scroll up to re-read context.
-  const stickBottomRef = useRef(true);
-  const pinnedUserIdRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    const node = scrollRef.current;
-    if (!node) {
-      return;
-    }
-    const onWheel = (event: WheelEvent) => {
-      if (event.deltaY < 0) {
-        stickBottomRef.current = false;
-      } else {
-        const distanceFromBottom =
-          node.scrollHeight - node.scrollTop - node.clientHeight;
-        stickBottomRef.current = distanceFromBottom <= STICK_THRESHOLD_PX;
-      }
-    };
-    const onScroll = () => {
-      const distanceFromBottom =
-        node.scrollHeight - node.scrollTop - node.clientHeight;
-      stickBottomRef.current = distanceFromBottom <= STICK_THRESHOLD_PX;
-    };
-    node.addEventListener("wheel", onWheel, { passive: true });
-    node.addEventListener("scroll", onScroll, { passive: true });
-    return () => {
-      node.removeEventListener("wheel", onWheel);
-      node.removeEventListener("scroll", onScroll);
-    };
-  }, []);
+  const lastTurn = useRef({ id: null as string | null, count: 0 });
+  const follow = useScrollFollow();
 
   useLayoutEffect(() => {
     const node = scrollRef.current;
-    if (!node) {
-      return;
+    const tail = tailRef.current;
+    if (!node || !tail) return;
+
+    const id = lastUserMessageId(items);
+    let pin = false;
+    if (id !== lastTurn.current.id) {
+      // The optimistic echo acquires a different DOM id when saved. Only a
+      // new user turn should take control of the reader's viewport.
+      const count = items.filter(item => item.kind === "message" && item.role === "user").length;
+      pin = count > lastTurn.current.count && (lastTurn.current.count > 0 || items.length === 1);
+      lastTurn.current = { id, count };
     }
-    const lastUserId = lastUserMessageId(items);
-    const isNewPin = !!lastUserId && lastUserId !== pinnedUserIdRef.current;
-
-    // Recompute the spacer on every items change while a user message is
-    // pinned. The spacer height is "viewport − everything-below-the-pin"
-    // (clamped to ≥0) so the pin can always be at the top.
-    const sizeTail = () => {
-      const tail = tailRef.current;
-      if (!tail) return;
-      const target = lastUserId
-        ? node.querySelector<HTMLElement>(
-            `[data-message-id="${CSS.escape(lastUserId)}"]`,
-          )
-        : null;
-      if (!target) {
-        tail.style.height = "0px";
-        return;
-      }
-      const tRect = target.getBoundingClientRect();
-      const cRect = node.getBoundingClientRect();
-      const distFromTopOfPin = tRect.top - cRect.top + node.scrollTop;
-      const totalContent = node.scrollHeight - tail.offsetHeight;
-      const belowPin = totalContent - distFromTopOfPin - target.offsetHeight;
-      const want = node.clientHeight - target.offsetHeight - belowPin - PIN_TOP_OFFSET_PX;
-      tail.style.height = `${Math.max(0, want)}px`;
-    };
-
-    if (isNewPin) {
-      pinnedUserIdRef.current = lastUserId;
-      stickBottomRef.current = false;
-    }
-
-    sizeTail();
-
-    if (isNewPin) {
-      const target = node.querySelector<HTMLElement>(
-        `[data-message-id="${CSS.escape(lastUserId!)}"]`,
-      );
+    if (id && (pin || parseFloat(tail.style.height) > 0)) {
+      const target = node.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`);
       if (target) {
-        const apply = () => {
-          sizeTail();
-          const tRect = target.getBoundingClientRect();
-          const cRect = node.getBoundingClientRect();
-          const targetTop = node.scrollTop + (tRect.top - cRect.top);
-          const max = node.scrollHeight - node.clientHeight;
-          node.scrollTo({
-            top: Math.min(max, Math.max(0, targetTop - PIN_TOP_OFFSET_PX)),
-            behavior: "auto",
-          });
-        };
-        apply();
-        requestAnimationFrame(apply);
-        return;
+        const top = target.getBoundingClientRect().top - node.getBoundingClientRect().top + node.scrollTop;
+        // Leave room for a new question at the top. The spacer disappears
+        // as the answer grows, and costs no writes for the rest of the run.
+        const contentEnd = tail.parentElement!.getBoundingClientRect().bottom - node.getBoundingClientRect().top + node.scrollTop;
+        const height = Math.max(0, node.clientHeight - (contentEnd - tail.offsetHeight - top) - PIN_TOP_OFFSET_PX);
+        tail.style.height = `${height}px`;
+        if (pin) {
+          follow.pin(node, top - PIN_TOP_OFFSET_PX);
+          return;
+        }
       }
     }
-    if (stickBottomRef.current) {
-      node.scrollTop = node.scrollHeight;
-    }
-  }, [items]);
+    follow.update(node);
+  }, [items, follow]);
 
+  const [imagePreview, setImagePreview] = useState<ImagePreview | null>(null);
+  const imageContext = useMemo(
+    () => ({ fetchImage: fetchWorkspaceImage, open: setImagePreview }),
+    [fetchWorkspaceImage],
+  );
   const openFile = useMemo(() => onOpenFile ?? null, [onOpenFile]);
   const srcFor = useMemo(() => audioSrc ?? null, [audioSrc]);
   const editApi = useMemo<TranscriptEditApi | null>(
@@ -285,8 +280,10 @@ export function ChatTimeline({
   return (
     <OpenFileContext.Provider value={openFile}>
       <AudioSrcContext.Provider value={srcFor}>
+        <FetchImageContext.Provider value={fetchImage}>
+        <WorkspaceImageContext.Provider value={imageContext}>
         <TranscriptEditContext.Provider value={editApi}>
-        <div className="timeline" ref={scrollRef}>
+        <div className="timeline" ref={scrollRef} onWheel={follow.onWheel} onScroll={follow.onScroll}>
           <div className="timeline-inner">
             {items.length === 0
               ? (emptyState ?? (
@@ -304,6 +301,7 @@ export function ChatTimeline({
                 onRejectTool={onRejectTool}
               />
             ))}
+            {awaitingModel && items.length > 0 && <ModelStreamActivity lastItem={items.at(-1)} />}
             {items.length > 0 ? footer : null}
             {/* Empty growth area beneath the chat: lets the pinned user message
                 scroll to the top edge of the viewport on short conversations. */}
@@ -311,6 +309,12 @@ export function ChatTimeline({
           </div>
         </div>
         </TranscriptEditContext.Provider>
+        {imagePreview && fetchWorkspaceImage && (
+          <WorkspaceImagePreview preview={imagePreview} fetchImage={fetchWorkspaceImage}
+            onClose={() => setImagePreview(null)} />
+        )}
+        </WorkspaceImageContext.Provider>
+        </FetchImageContext.Provider>
       </AudioSrcContext.Provider>
     </OpenFileContext.Provider>
   );
@@ -448,6 +452,24 @@ const TimelineEntry = memo(function TimelineEntry({
   }
 });
 
+function ModelStreamActivity({ lastItem }: { lastItem: TimelineItem | undefined }) {
+  const [quietSince, setQuietSince] = useState<number | null>(null);
+  useEffect(() => {
+    setQuietSince(null);
+    if (lastItem?.kind === "tool" && lastItem.status === "running") return;
+    const startedAt = Date.now();
+    const timer = window.setTimeout(() => setQuietSince(startedAt), 2500);
+    return () => window.clearTimeout(timer);
+  }, [lastItem]);
+  if (quietSince === null) return null;
+  return (
+    <div className="model-stream-activity" role="status">
+      <span className="tool-spinner" aria-hidden="true" />
+      <span>Ожидание данных от модели<ToolElapsed startedAt={quietSince} /></span>
+    </div>
+  );
+}
+
 function ToolCard({
   item,
   onApproveTool,
@@ -457,49 +479,49 @@ function ToolCard({
   onApproveTool: (decisionId: string) => void;
   onRejectTool: (decisionId: string) => void;
 }) {
+  const fetchImage = useContext(FetchImageContext);
+  const image = item.status === "done" ? toolImageRef(item.name, item.output) : null;
   const isRunning = item.status === "running";
-  // Persisted tools come from saved chats with ``startedAt: 0`` (we don't
-  // know the original wall-clock). Showing ``Date.now() / 1000 sec`` would
-  // print a 10-digit unix timestamp, so suppress elapsed in that case.
-  const elapsedKnown = item.startedAt > 0;
-  const elapsed = elapsedKnown
-    ? Math.max(
-        0,
-        Math.round(((item.completedAt ?? Date.now()) - item.startedAt) / 1000),
-      )
-    : null;
-  const summary = summarizeToolArgs(item.name, item.args || item.deltas);
-  const fullArgs = item.deltas || item.args || "";
+  const generating = isRunning && item.args === "";
+  const fullArgs = item.args || item.deltas || "";
+  const writeResult = fileWriteResult(item.name, item.output);
+  const needsTarget = writeResult?.needsTarget === true;
+  const summary = generating ? "" : writeResult?.path ?? summarizeToolArgs(item.name, fullArgs);
+  const liveArgs = generating ? toolArgumentPreview(item.name, item.deltas) : null;
+  const preview = liveArgs?.text.slice(-6000);
+  const previewRef = useRef<HTMLPreElement | null>(null);
+  const follow = useScrollFollow();
+  useLayoutEffect(() => {
+    if (previewRef.current) follow.update(previewRef.current);
+  }, [preview, follow]);
   return (
     <article className={`tool-card tool-card-${item.status}`}>
       <div className="tool-tree">
         <span className="tree-glyph">└─</span>
-        <StatusIcon
-          status={
-            item.status === "done"
-              ? "done"
-              : item.status === "pending"
-                ? "pending"
-                : item.status === "error"
-                  ? "error"
-                  : "running"
-          }
-        />
+        {isRunning ? <span aria-hidden="true" className="tool-spinner" />
+          : !needsTarget && <StatusIcon status={item.status} />}
         <strong className="tool-name">{item.name}</strong>
-        {summary ? <ToolSummary summary={summary} /> : null}
+        {summary && <ToolSummary summary={summary} writtenPath={writeResult?.path} link={!needsTarget} />}
         <span className="tool-meta">
-          {isRunning ? "running" : item.status}
-          {elapsed !== null ? ` · ${elapsed}s` : null}
+          {generating ? "Генерация вызова" : needsTarget ? "Выбор файла" : item.status}
+          {item.startedAt > 0 && (isRunning || item.completedAt !== undefined) ? (
+            <ToolElapsed startedAt={item.startedAt} completedAt={item.completedAt} />
+          ) : null}
         </span>
       </div>
-      {fullArgs && fullArgs !== summary ? (
+      {preview ? (
+        <pre ref={previewRef} onScroll={follow.onScroll} onWheel={follow.onWheel} aria-label={liveArgs?.label} className="tool-live-source">{preview}</pre>
+      ) : null}
+      {!generating && fullArgs && fullArgs !== summary ? (
         <details className="tool-details">
           <summary>arguments</summary>
           <pre className="tool-input">{fullArgs}</pre>
         </details>
       ) : null}
       {item.warning ? <div className="tool-warning">{item.warning}</div> : null}
-      {item.output ? <pre className="tool-output">{item.output}</pre> : null}
+      {image && fetchImage ? (
+        <ToolImage key={`${image.id}:${image.mime}`} image={image} fetchImage={fetchImage} />
+      ) : item.output ? <pre className="tool-output">{item.output}</pre> : null}
       {item.diff ? <DiffCard diff={item.diff} /> : null}
       {item.status === "pending" && item.decisionId ? (
         <div className="tool-actions">
@@ -515,9 +537,20 @@ function ToolCard({
   );
 }
 
-function ToolSummary({ summary }: { summary: string }) {
+function ToolElapsed({ startedAt, completedAt }: { startedAt: number; completedAt?: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (completedAt !== undefined) return;
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [completedAt]);
+  const seconds = Math.max(0, Math.floor(((completedAt ?? now) - startedAt) / 1000));
+  return <> · {seconds}s</>;
+}
+
+function ToolSummary({ summary, writtenPath, link }: { summary: string; writtenPath?: string; link: boolean }) {
   const open = useContext(OpenFileContext);
-  const ref = open ? parseFileRef(summary) : null;
+  const ref = open && link ? (writtenPath ? { path: writtenPath } : parseFileRef(summary)) : null;
   if (ref) {
     return (
       <span className="tool-summary">

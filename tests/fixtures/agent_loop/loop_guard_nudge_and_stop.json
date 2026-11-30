@@ -36,7 +36,7 @@
      "event": "StreamToolResultEvent",
      "type": "tool_result",
      "name": "read_file",
-     "result": "{\"status\": \"unchanged\", \"same_as_step\": 1, \"message_to_model\": \"Same read_file call as step 1 of this task, and the result is identical — it is still above in this conversation. Use that result instead of calling the tool again.\"}",
+     "result": "{\"status\": \"unchanged\", \"same_as_step\": 1, \"message_to_model\": \"The same read_file result is visible at step 1. Use it for the next action.\"}",
      "_id": "call_#2"
     },
     {
@@ -50,7 +50,7 @@
      "event": "StreamToolResultEvent",
      "type": "tool_result",
      "name": "read_file",
-     "result": "{\"status\": \"unchanged\", \"same_as_step\": 1, \"message_to_model\": \"Same read_file call as step 1 of this task, and the result is identical — it is still above in this conversation. Use that result instead of calling the tool again.\", \"loop_guard\": \"You have now called read_file 3 times with the same arguments and got the same result every time; repeating it will not change anything. Change approach: use the result you already have, try different arguments or a different tool, or give your answer if you are done.\"}",
+     "result": "{\"status\": \"unchanged\", \"same_as_step\": 1, \"message_to_model\": \"The same read_file result is visible at step 1. Use it for the next action.\", \"loop_guard\": \"You have now called read_file 3 times with the same arguments and got the same result every time; repeating it will not change anything. Change approach: use the result you already have, try different arguments or a different tool, or give your answer if you are done.\"}",
      "_id": "call_#3"
     },
     {
@@ -70,7 +70,7 @@
      "event": "StreamToolResultEvent",
      "type": "tool_result",
      "name": "read_file",
-     "result": "{\"status\": \"unchanged\", \"same_as_step\": 1, \"message_to_model\": \"Same read_file call as step 1 of this task, and the result is identical — it is still above in this conversation. Use that result instead of calling the tool again.\"}",
+     "result": "{\"status\": \"unchanged\", \"same_as_step\": 1, \"message_to_model\": \"The same read_file result is visible at step 1. Use it for the next action.\"}",
      "_id": "call_#4"
     },
     {
@@ -150,7 +150,7 @@
        "trainable": false,
        "meta": null,
        "type": "function",
-       "function": "{\"status\": \"unchanged\", \"same_as_step\": 1, \"message_to_model\": \"Same read_file call as step 1 of this task, and the result is identical — it is still above in this conversation. Use that result instead of calling the tool again.\"}"
+       "function": "{\"status\": \"unchanged\", \"same_as_step\": 1, \"message_to_model\": \"The same read_file result is visible at step 1. Use it for the next action.\"}"
       }
      ],
      "index": 4,
@@ -185,7 +185,7 @@
        "trainable": false,
        "meta": null,
        "type": "function",
-       "function": "{\"status\": \"unchanged\", \"same_as_step\": 1, \"message_to_model\": \"Same read_file call as step 1 of this task, and the result is identical — it is still above in this conversation. Use that result instead of calling the tool again.\", \"loop_guard\": \"You have now called read_file 3 times with the same arguments and got the same result every time; repeating it will not change anything. Change approach: use the result you already have, try different arguments or a different tool, or give your answer if you are done.\"}"
+       "function": "{\"status\": \"unchanged\", \"same_as_step\": 1, \"message_to_model\": \"The same read_file result is visible at step 1. Use it for the next action.\", \"loop_guard\": \"You have now called read_file 3 times with the same arguments and got the same result every time; repeating it will not change anything. Change approach: use the result you already have, try different arguments or a different tool, or give your answer if you are done.\"}"
       }
      ],
      "index": 6,
@@ -220,7 +220,7 @@
        "trainable": false,
        "meta": null,
        "type": "function",
-       "function": "{\"status\": \"unchanged\", \"same_as_step\": 1, \"message_to_model\": \"Same read_file call as step 1 of this task, and the result is identical — it is still above in this conversation. Use that result instead of calling the tool again.\"}"
+       "function": "{\"status\": \"unchanged\", \"same_as_step\": 1, \"message_to_model\": \"The same read_file result is visible at step 1. Use it for the next action.\"}"
       }
      ],
      "index": 8,
@@ -322,7 +322,7 @@
     {
      "role": "tool",
      "tool_call_id": "call_#2",
-     "content": "{\"status\": \"unchanged\", \"same_as_step\": 1, \"message_to_model\": \"Same read_file call as step 1 of this task, and the result is identical — it is still above in this conversation. Use that result instead of calling the tool again.\"}"
+     "content": "{\"status\": \"unchanged\", \"same_as_step\": 1, \"message_to_model\": \"The same read_file result is visible at step 1. Use it for the next action.\"}"
     }
    ],
    "tools": true,
@@ -372,7 +372,7 @@
     {
      "role": "tool",
      "tool_call_id": "call_#2",
-     "content": "{\"status\": \"unchanged\", \"same_as_step\": 1, \"message_to_model\": \"Same read_file call as step 1 of this task, and the result is identical — it is still above in this conversation. Use that result instead of calling the tool again.\"}"
+     "content": "{\"status\": \"unchanged\", \"same_as_step\": 1, \"message_to_model\": \"The same read_file result is visible at step 1. Use it for the next action.\"}"
     },
     {
      "role": "assistant",
@@ -390,7 +390,7 @@
     {
      "role": "tool",
      "tool_call_id": "call_#3",
-     "content": "{\"status\": \"unchanged\", \"same_as_step\": 1, \"message_to_model\": \"Same read_file call as step 1 of this task, and the result is identical — it is still above in this conversation. Use that result instead of calling the tool again.\", \"loop_guard\": \"You have now called read_file 3 times with the same arguments and got the same result every time; repeating it will not change anything. Change approach: use the result you already have, try different arguments or a different tool, or give your answer if you are done.\"}"
+     "content": "{\"status\": \"unchanged\", \"same_as_step\": 1, \"message_to_model\": \"The same read_file result is visible at step 1. Use it for the next action.\", \"loop_guard\": \"You have now called read_file 3 times with the same arguments and got the same result every time; repeating it will not change anything. Change approach: use the result you already have, try different arguments or a different tool, or give your answer if you are done.\"}"
     }
    ],
    "tools": true,

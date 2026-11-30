@@ -145,7 +145,7 @@ args = ["mcp-server-time"]
     remote, local = load_mcp_specs(p)
     assert remote.url == "https://mcp.example/v1"
     assert remote.headers == {"Authorization": "Bearer s3cret"}
-    assert remote.modes == ("research", "agent")
+    assert remote.modes == ("ask", "agent")
     assert remote.permission == Permission.NETWORK and remote.timeout == 30
     assert local.modes == ("agent",) and local.url is None and local.enabled is False
 
@@ -154,7 +154,7 @@ def test_registry_mcp_toml_is_valid() -> None:
     registry = Path(__file__).resolve().parents[1] / "registry" / "mcp.toml"
     specs = {s.name: s for s in load_mcp_specs(registry)}
     assert {"time", "playwright", "fetch", "git", "alphaxiv"} <= set(specs)
-    assert specs["time"].modes == ("agent", "ask", "plan", "research")
+    assert specs["time"].modes == ("agent", "ask", "plan")
     assert specs["playwright"].args[-1] == "--headless" and not specs["playwright"].enabled
     assert specs["alphaxiv"].url == "https://api.alphaxiv.org/mcp/v1"
 
@@ -177,7 +177,7 @@ def test_filter_for_mode_shows_mcp_tools_in_declared_modes(monkeypatch: pytest.M
     }
     assert {s.name for s in modes.filter_for_mode("plan", specs)} == {"read_file"}
     agent = {s.name for s in modes.filter_for_mode("agent", specs)}
-    assert "mcp__time__get_current_time" in agent and "mcp__other__tool" not in agent
+    assert "mcp__time__get_current_time" in agent and "mcp__other__tool" in agent
 
 
 # ── A real stdio server ───────────────────────────────────────────────
@@ -312,3 +312,169 @@ command = "definitely-not-an-mcp-server-binary"
     started = time.monotonic()
     assert mcp_bridge.register_mcp_tools(reg, cfg) == 0
     assert time.monotonic() - started < 1.0
+
+
+def test_cold_boot_inventory_and_first_turns_do_not_wait_for_discovery(
+    tmp_path, mcp_host, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from types import SimpleNamespace
+
+    from codeagents.core.orchestrator import AgentCore
+    from codeagents.core.schemas import Chat
+    from codeagents.surfaces.http.runs import AgentPool
+    from codeagents.surfaces.http.server import AgentRequestHandler
+
+    cfg = _demo_config(tmp_path)
+    specs = load_mcp_specs(cfg)
+    monkeypatch.setattr(mcp_bridge, "load_mcp_specs", lambda _: specs)
+    started, release = Event(), Event()
+    calls = []
+
+    def slow_list(spec):
+        calls.append(spec.name)
+        started.set()
+        assert release.wait(5)
+        return [SimpleNamespace(name="clock", description="Clock", inputSchema={})]
+
+    monkeypatch.setattr(mcp_host, "list_tools", slow_list)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        try:
+            agent = pool.submit(AgentCore.from_workspace, tmp_path).result(timeout=2)
+            assert not started.is_set()
+            chats = AgentPool()
+            other = chats.get(tmp_path, "asking")
+            ask = pool.submit(other._agent_tools_as_specs, mode="ask")
+            assert started.wait(2)
+            payloads = []
+            request = SimpleNamespace(
+                agent=agent, path="/tools", _send_json=payloads.append,
+                _log_request=lambda *args: None, _req_started=0,
+            )
+            pool.submit(AgentRequestHandler._get_tools, request).result(timeout=2)
+            assert payloads[0]["modes"]["ask"]
+            assert all(t["kind"] != "mcp" for t in payloads[0]["tools"])
+            for mode in ("quick", "maintain"):
+                chat_agent = pool.submit(chats.get, tmp_path, mode).result(timeout=2)
+                monkeypatch.setattr(chat_agent.router, "_installed_names", lambda *_: None)
+                monkeypatch.setattr(chat_agent.runtime, "context_window_hint", lambda *_: None)
+                monkeypatch.setattr(chat_agent.runtime, "chat_stream", lambda **_: [
+                    {"type": "delta", "content": "ok"}, {"type": "done"},
+                ])
+                chat = Chat.from_prompt("hello", meta={"mode": mode})
+                events = pool.submit(list, chat_agent.complete_chat_stream(chat)).result(timeout=2)
+                assert any(event.type == "delta" and event.content == "ok" for event in events)
+                assert events[-1].type == "done"
+            explicit = pool.submit(agent.tools.get, "mcp__demo__clock")
+            with pytest.raises(TimeoutError):
+                explicit.result(timeout=0.05)
+        finally:
+            release.set()
+        assert explicit.result(timeout=2).kind == "mcp"
+        assert "mcp__demo__clock" in {tool.name for tool in ask.result(timeout=2)}
+        assert calls == ["demo"]
+
+
+def test_refresh_replaces_shared_catalog_and_retries_failure(tmp_path, mcp_host, monkeypatch):
+    from types import SimpleNamespace
+
+    from codeagents.core.orchestrator import AgentCore
+    from codeagents.surfaces.http.server import AgentRequestHandler
+
+    specs = load_mcp_specs(_demo_config(tmp_path, modes='["ask"]'))
+    monkeypatch.setattr(mcp_bridge, "load_mcp_specs", lambda _: specs)
+    responses = iter(["old", RuntimeError("offline"), "new"])
+
+    def list_tools(spec):
+        response = next(responses)
+        if isinstance(response, Exception):
+            raise response
+        return [SimpleNamespace(name=response, description="test", inputSchema={})]
+
+    monkeypatch.setattr(mcp_host, "list_tools", list_tools)
+    first = AgentCore.from_workspace(tmp_path)
+    second = AgentCore.from_workspace(tmp_path)
+    assert first.tools.get("mcp__demo__old").kind == "mcp"
+    payloads = []
+    request = SimpleNamespace(
+        agent=second, path="/tools?refresh=1", _send_json=payloads.append,
+        _log_request=lambda *args: None, _req_started=0,
+    )
+    AgentRequestHandler._get_tools(request)
+    # A transient failure retains the last usable schemas during cooldown.
+    assert any(s.name == "mcp__demo__old" for s in first._agent_tools_as_specs(mode="ask"))
+    AgentRequestHandler._get_tools(request)
+    request.path = "/tools"
+    AgentRequestHandler._get_tools(request)
+    assert payloads[-2] == payloads[-1]
+    assert {t["name"] for t in payloads[-1]["tools"] if t["kind"] == "mcp"} == {"mcp__demo__new"}
+    assert any(t["kind"] == "mcp" for t in payloads[-1]["modes"]["ask"])
+    assert any(t["kind"] == "mcp" for t in payloads[-1]["modes"]["agent"])
+    assert any(s.name == "mcp__demo__new" for s in first._agent_tools_as_specs(mode="ask"))
+    assert mcp_bridge.mcp_tool_origin("mcp__demo__old") is None
+    with pytest.raises(ValueError, match="Unknown tool"):
+        first.tools.get("mcp__demo__old")
+
+
+def test_close_during_stdio_startup_reaps_child(tmp_path, mcp_host):
+    from concurrent.futures import ThreadPoolExecutor
+
+    pid_file = tmp_path / "pid"
+    # No handshake. The fake server stays in initialize until its pipe closes.
+    cfg = _demo_config(tmp_path)
+    (tmp_path / "demo_server.py").write_text(
+        "import os, pathlib, sys\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "sys.stdin.buffer.read()\n",
+        encoding="utf-8",
+    )
+    reg = mcp_bridge.MCPToolRegistry(cfg)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        discovering = pool.submit(reg.list)
+        try:
+            deadline = time.monotonic() + 3
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert pid_file.exists()
+            thread = mcp_host._thread
+        finally:
+            mcp_bridge.close_mcp_host()
+        assert discovering.result(timeout=2) == []
+        assert not thread.is_alive()
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pid_file.read_text()), 0)
+        assert reg.list() == []  # a late chat cannot restart the closed host
+        mcp_bridge.close_mcp_host()
+
+
+def test_cold_named_tool_via_cli_and_http(tmp_path, mcp_host, monkeypatch, capsys):
+    import http.client
+    import threading
+
+    from codeagents.cli import call_tool
+    from codeagents.core.orchestrator import AgentCore
+    from codeagents.observability.request_log import ServiceRequestLogger
+    from codeagents.surfaces.http.server import AgentRequestHandler, ReusableThreadingHTTPServer
+
+    specs = load_mcp_specs(_demo_config(tmp_path))
+    monkeypatch.setattr(mcp_bridge, "load_mcp_specs", lambda _: specs)
+
+    class Handler(AgentRequestHandler):
+        agent = AgentCore.from_workspace(tmp_path)
+        request_logger = ServiceRequestLogger(tmp_path / "requests.jsonl")
+
+    with ReusableThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = threading.Thread(target=server.handle_request)
+        worker.start()
+        conn = http.client.HTTPConnection(*server.server_address, timeout=5)
+        try:
+            conn.request("POST", "/tool", json.dumps({"name": "mcp__demo__counter", "arguments": {}}))
+            response = conn.getresponse()
+            assert response.status == 200
+            assert json.loads(response.read())["result"]["content"] == "1"
+        finally:
+            conn.close()
+            worker.join(2)
+    call_tool("mcp__demo__counter", "{}", workspace=tmp_path)
+    assert json.loads(capsys.readouterr().out)["content"] == "2"

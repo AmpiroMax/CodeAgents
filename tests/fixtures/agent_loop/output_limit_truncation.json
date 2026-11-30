@@ -32,7 +32,7 @@
      "event": "StreamToolResultEvent",
      "type": "tool_result",
      "name": "write_file",
-     "result": "{\"error\": \"invalid_tool_arguments\", \"status\": \"rejected_invalid_arguments\", \"tool\": \"write_file\", \"reason\": \"The arguments are not valid JSON.\", \"allowed_arguments\": [\"content\", \"path\"], \"example\": \"write_file {\\\"path\\\":\\\"notes.md\\\",\\\"content\\\":\\\"# Notes\\\\n\\\"}\", \"message_to_model\": \"The arguments are not valid JSON. Retry write_file with one JSON object matching the tool schema, for example: write_file {\\\"path\\\":\\\"notes.md\\\",\\\"content\\\":\\\"# Notes\\\\n\\\"}\"}",
+     "result": "{\"error\": \"invalid_tool_arguments\", \"status\": \"rejected_invalid_arguments\", \"tool\": \"write_file\", \"reason\": \"The arguments are not valid JSON.\", \"allowed_arguments\": [\"content\", \"draft_id\", \"path\"], \"example\": \"write_file {\\\"path\\\":\\\"notes.md\\\",\\\"content\\\":\\\"# Notes\\\\n\\\"}\", \"message_to_model\": \"The arguments are not valid JSON. Retry write_file with one JSON object matching the tool schema, for example: write_file {\\\"path\\\":\\\"notes.md\\\",\\\"content\\\":\\\"# Notes\\\\n\\\"}\"}",
      "_id": "call_#1"
     },
     {
@@ -49,7 +49,7 @@
      "event": "StreamDoneEvent",
      "type": "done",
      "model": "<model>",
-     "stop_reason": "completed"
+     "stop_reason": "output_limit"
     }
    ],
    "persisted": [
@@ -83,7 +83,7 @@
        "trainable": false,
        "meta": null,
        "type": "function",
-       "function": "{\"error\": \"invalid_tool_arguments\", \"status\": \"rejected_invalid_arguments\", \"tool\": \"write_file\", \"reason\": \"The arguments are not valid JSON.\", \"allowed_arguments\": [\"content\", \"path\"], \"example\": \"write_file {\\\"path\\\":\\\"notes.md\\\",\\\"content\\\":\\\"# Notes\\\\n\\\"}\", \"message_to_model\": \"The arguments are not valid JSON. Retry write_file with one JSON object matching the tool schema, for example: write_file {\\\"path\\\":\\\"notes.md\\\",\\\"content\\\":\\\"# Notes\\\\n\\\"}\"}"
+       "function": "{\"error\": \"invalid_tool_arguments\", \"status\": \"rejected_invalid_arguments\", \"tool\": \"write_file\", \"reason\": \"The arguments are not valid JSON.\", \"allowed_arguments\": [\"content\", \"draft_id\", \"path\"], \"example\": \"write_file {\\\"path\\\":\\\"notes.md\\\",\\\"content\\\":\\\"# Notes\\\\n\\\"}\", \"message_to_model\": \"The arguments are not valid JSON. Retry write_file with one JSON object matching the tool schema, for example: write_file {\\\"path\\\":\\\"notes.md\\\",\\\"content\\\":\\\"# Notes\\\\n\\\"}\"}"
       }
      ],
      "index": 2,
@@ -149,7 +149,7 @@
     {
      "role": "tool",
      "tool_call_id": "call_#1",
-     "content": "{\"error\": \"invalid_tool_arguments\", \"status\": \"rejected_invalid_arguments\", \"tool\": \"write_file\", \"reason\": \"The arguments are not valid JSON.\", \"allowed_arguments\": [\"content\", \"path\"], \"example\": \"write_file {\\\"path\\\":\\\"notes.md\\\",\\\"content\\\":\\\"# Notes\\\\n\\\"}\", \"message_to_model\": \"The arguments are not valid JSON. Retry write_file with one JSON object matching the tool schema, for example: write_file {\\\"path\\\":\\\"notes.md\\\",\\\"content\\\":\\\"# Notes\\\\n\\\"}\"}"
+     "content": "{\"error\": \"invalid_tool_arguments\", \"status\": \"rejected_invalid_arguments\", \"tool\": \"write_file\", \"reason\": \"The arguments are not valid JSON.\", \"allowed_arguments\": [\"content\", \"draft_id\", \"path\"], \"example\": \"write_file {\\\"path\\\":\\\"notes.md\\\",\\\"content\\\":\\\"# Notes\\\\n\\\"}\", \"message_to_model\": \"The arguments are not valid JSON. Retry write_file with one JSON object matching the tool schema, for example: write_file {\\\"path\\\":\\\"notes.md\\\",\\\"content\\\":\\\"# Notes\\\\n\\\"}\"}"
     }
    ],
    "tools": true,

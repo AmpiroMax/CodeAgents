@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from codeagents.core.conversation.loop_guard import LoopGuard
+from codeagents.core.runtime.activation_capture import ActivationCapture
 
 if TYPE_CHECKING:
+    from codeagents.core.loop.discovery import ToolDiscovery
+    from codeagents.core.loop.planning import PlanRun
     from codeagents.core.orchestrator import AgentCore
 
 
@@ -33,9 +37,16 @@ class RunState:
     tool_schemas: list[dict[str, Any]] | None
     # The request history; context fitting may replace the list.
     messages: list[dict[str, Any]]
-    # Consecutive empty/errored turns tolerated before giving up; reset
+    activation_capture: ActivationCapture = field(default_factory=ActivationCapture)
+    discovery: ToolDiscovery | None = None
+    plan_run: PlanRun | None = None
+    vision_supported: bool = False
+    model_prepare_seconds: float | None = None
+    context_fit_seconds: float | None = None
+    # Consecutive runtime errors tolerated before giving up; reset
     # whenever the model makes progress.
     auto_continues_used: int = 0
+    context_recovery_used: bool = False
     # Provider notices (e.g. "audio sent as a placeholder") repeat on
     # every tool turn; surface each one once per request.
     runtime_notices: set[str] = field(default_factory=set)
@@ -51,7 +62,6 @@ class TurnOutput:
     """What one model request produced."""
 
     full_content: str = ""
-    had_thinking: bool = False
     thinking_parts: list[str] = field(default_factory=list)
     collected_tool_calls: list[dict[str, Any]] = field(default_factory=list)
     # Calls announced with ``tool_call_start`` (complete or not).
@@ -60,5 +70,10 @@ class TurnOutput:
     # call"). When set, we feed it back to the model as a
     # corrective nudge instead of stalling the chat.
     stream_error_msg: str | None = None
+    context_overflow: bool = False
+    overflow_context_window: int | None = None
+    output_context_exhausted: bool = False
+    output_limit_reached: bool = False
     stall_msg: str | None = None
+    request_started_at: float = field(default_factory=monotonic)
     first_token_at: float | None = None

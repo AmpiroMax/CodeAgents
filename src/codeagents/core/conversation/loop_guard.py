@@ -37,7 +37,7 @@ ERROR_STOP = 3
 # Read-only by permission but with side effects (plans, KG, mail, sub-agents):
 # their output is never replaced, even when it repeats.
 STATEFUL_READ_ONLY_TOOLS = frozenset(
-    {"task", "create_plan", "patch_plan", "mark_step", "kg_add", "send_to_session"}
+    {"task", "create_plan", "patch_plan", "mark_step", "kg_add", "send_to_session", "view_image", "show_image"}
 )
 # Tools whose identical repeats are expected (polling a background process
 # until it changes); add names here instead of special-casing call sites.
@@ -161,7 +161,7 @@ class LoopGuard:
         if name in LOOP_EXEMPT_TOOLS:
             return LoopVerdict(result_text)
 
-        text = _unchanged_result(name, ref_step) if short_circuit else result_text
+        text = _unchanged_result(name, ref_step, result_text) if short_circuit else result_text
         if count >= REPEAT_STOP:
             return LoopVerdict(
                 text,
@@ -229,19 +229,21 @@ class LoopGuard:
         return LoopVerdict(result_text)
 
 
-def _unchanged_result(name: str, step: int) -> str:
-    return json.dumps(
-        {
-            "status": "unchanged",
-            "same_as_step": step,
-            "message_to_model": (
-                f"Same {name} call as step {step} of this task, and the result is identical "
-                "— it is still above in this conversation. Use that result instead of "
-                "calling the tool again."
-            ),
-        },
-        ensure_ascii=False,
-    )
+def _unchanged_result(name: str, step: int, result_text: str) -> str:
+    stub = {
+        "status": "unchanged",
+        "same_as_step": step,
+        "message_to_model": f"The same {name} result is visible at step {step}. Use it for the next action.",
+    }
+    if name == "read_file":
+        try:
+            result = json.loads(result_text)
+        except ValueError:
+            result = None
+        if isinstance(result, dict) and isinstance(result.get("selection_id"), str):
+            # The lines are still visible. The next edit needs its exact version token.
+            stub.update({k: result[k] for k in ("path", "selection_id", "selection_scope") if k in result})
+    return json.dumps(stub, ensure_ascii=False)
 
 
 def _with_note(result_text: str, note: str) -> str:

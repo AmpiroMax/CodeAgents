@@ -3,12 +3,14 @@
   &nbsp;CodeAgents
 </h1>
 
+[Карта структуры CodeAgents и путь запроса](#codebase-map)
+
 <p align="center">
   <img src="media/app_screen_shot.png" alt="CodeAgents screenshot" width="100%"/>
 </p>
 
 A local-first agent platform for macOS (Apple Silicon). One desktop app
-hosts four agent modes — **agent**, **plan**, **ask**, **research** —
+hosts three public modes — **agent**, **plan**, **ask** —
 that share the same workspace, tool registry and HTTP backend. All
 inference is routed through an OpenAI-compatible local runtime
 ([Ollama](https://ollama.com), [llama.cpp](https://github.com/ggerganov/llama.cpp)
@@ -18,6 +20,19 @@ key needed for the core flow.
 The product surface (chat, command palette, plans, deep research,
 Markdown rendering) was inspired by [opencode](https://github.com/opencode-ai/opencode);
 the LSP / RAG / KG / MCP layers are our own.
+
+<a name="codebase-map"></a>
+
+## Карта структуры CodeAgents
+
+- **UI** — [React-приложение](gui/src/App.tsx) в [оболочке macOS](scripts/macos/CodeAgentsApp.swift). [HTTP-сервер](src/codeagents/surfaces/http/server.py) обслуживает чаты и потоки событий.
+- **Модели** — [ModelRouter](src/codeagents/core/runtime/router.py) выбирает профиль. [RoutedRuntime](src/codeagents/core/runtime/providers/registry.py) передаёт запрос провайдеру.
+- **Представление и контекст** — [Chat](src/codeagents/core/schemas.py) хранит типизированные сообщения. [Подготовка запуска](src/codeagents/core/loop/prepare.py) преобразует историю в сообщения для модели. [Политика сжатия](src/codeagents/core/conversation/context_fitting.py) задаёт пороги с учётом бюджета входа и стадии запуска. На стартовом проходе превышение 85% бюджета входа может привести к запросу резюме, если историю требуется свернуть. [Условия и локальная выжимка](docs/architecture.md#когда-сжимается-контекст).
+- **Аналитика** — [наблюдаемость](src/codeagents/observability/) собирает метрики и наблюдения. HTTP сохраняет компактную историю в метаданных чата, а [GUI](gui/src/components/ObservationWidget.tsx) сопоставляет её с событиями текущего запуска.
+- **Индексы** — [индекс рабочей области](src/codeagents/rag/workspace_index.py) обслуживает поиск по коду, [индекс сообщений](src/codeagents/rag/chat_embeddings.py) — поиск по истории чата.
+- **Инструменты** — [реестр](src/codeagents/tools/_registry.py) описывает доступные вызовы, [цикл агента](src/codeagents/core/loop/tool_exec.py) передаёт их на исполнение с учётом разрешений.
+
+Обычный ход чата проходит от GUI через `POST /chats/{id}/messages` к `RunManager` и циклу агента. Цикл подготавливает контекст, вызывает модель и при необходимости исполняет инструменты. GUI получает события через `GET /chats/{id}/events` и читает сохранённую историю через `GET /chats/{id}`. [Подробная карта и путь запроса](docs/architecture.md#codebase-map).
 
 ## Use
 
@@ -66,7 +81,7 @@ more inference providers (see "Using another provider" below).
 
 ## Modes
 
-Four modes live side-by-side. They share the workspace and chat history
+Three public modes live side-by-side. They share the workspace and chat history
 but differ in **(a)** which tools are exposed, **(b)** which permission
 classes are allowed, and **(c)** the system prompt. All three live in
 code/JSON files you can edit — see "Tools" and "Prompts" below.
@@ -76,15 +91,13 @@ code/JSON files you can edit — see "Tools" and "Prompts" below.
 | **agent** | blue | read / write / network / safe shell / propose | full-power coding agent (default mode on launch). |
 | **plan** | orange | read / propose | designs a multi-step plan and pins it to the chat banner; cannot mutate files. |
 | **ask** | green | read | strict read-only Q&A over the workspace + the web. |
-| **research** | pink | read / propose | structured deep-research pipeline (clarify → outline → search/extract → drafts → assembled report). |
 
 Tab cycles between modes; the accent colour, available tools and system
 prompt swap automatically.
 
-### research mode in detail
+### Historical research workflow
 
-`research` is the most opinionated mode. It implements a 4-phase
-pipeline driven entirely through chat (no popups):
+The former `research` mode used a four-phase chat workflow. The current registry maps the legacy mode name to `ask`.
 
 1. **Clarify (chat-only).** On the very first turn the model replies
    with 3-4 short clarifying questions and stops. No tool calls. The
@@ -269,6 +282,9 @@ python -c "import codeagents; print(codeagents.__version__)"
 
 # Smoke-check that the tool subsystems wire together.
 python -c "from codeagents.tools import native_code, web, shell, filesystem; print('ok')"
+
+# Verify the desktop release. Use ./set_version MAJOR MINOR PATCH to bump it.
+./set_version --check
 
 # Rebuild the GUI after changing anything under gui/.
 (cd gui && npm run build)

@@ -1,9 +1,9 @@
-import { useCallback, useRef, type MouseEvent as ReactMouseEvent, type PointerEvent } from "react";
+import { useCallback, type MouseEvent as ReactMouseEvent } from "react";
 import type { Project } from "../lib/sessionsApi";
 import { relativeTime, type SidebarChat, type SidebarGroup } from "../lib/sidebar";
 import type { MenuItem, MenuRequest } from "./ContextMenu";
 import { versionLabel } from "./StatusBar";
-import { IconChevron, IconFolder, IconMore, IconPlus, IconSearch, IconSidebar } from "./Icons";
+import { IconChevron, IconFolder, IconMore, IconPlus, IconSearch } from "./Icons";
 
 export const SIDEBAR_MIN = 200;
 export const SIDEBAR_MAX = 480;
@@ -16,18 +16,15 @@ export function clampSidebarWidth(width: number): number {
 
 export type SidebarProps = {
   groups: SidebarGroup[];
-  width: number;
   loaded: boolean;
   error: string | null;
   connected: boolean;
   healthOk: boolean | null;
   serverVersion: string;
   draftProjectId: string | null;
-  onResize: (width: number) => void;
-  onCollapse: () => void;
   onToggleGroup: (key: string) => void;
   onSelectChat: (chat: SidebarChat) => void;
-  onNewChat: (projectId: string) => void;
+  onNewChat: (projectId: string | null) => void;
   onNewProject: () => void;
   onOpenPalette: () => void;
   onOpenMenu: (menu: MenuRequest) => void;
@@ -59,29 +56,10 @@ function ChatStatus({ chat }: { chat: SidebarChat }) {
 export function Sidebar(props: SidebarProps) {
   const {
     groups,
-    width,
-    onResize,
     onOpenMenu,
     chatMenuItems,
     projectMenuItems,
   } = props;
-  const drag = useRef<{ startX: number; startWidth: number } | null>(null);
-
-  const onPointerDown = (event: PointerEvent<HTMLDivElement>) => {
-    drag.current = { startX: event.clientX, startWidth: width };
-    event.currentTarget.setPointerCapture(event.pointerId);
-    document.body.classList.add("resizing");
-  };
-  const onPointerMove = (event: PointerEvent<HTMLDivElement>) => {
-    if (!drag.current) return;
-    onResize(clampSidebarWidth(drag.current.startWidth + event.clientX - drag.current.startX));
-  };
-  const onPointerUp = (event: PointerEvent<HTMLDivElement>) => {
-    drag.current = null;
-    event.currentTarget.releasePointerCapture(event.pointerId);
-    document.body.classList.remove("resizing");
-  };
-
   const openMenuAt = useCallback(
     (event: ReactMouseEvent, items: MenuItem[]) => {
       event.preventDefault();
@@ -98,7 +76,7 @@ export function Sidebar(props: SidebarProps) {
   );
 
   return (
-    <aside className="sidebar" style={{ width }}>
+    <aside className="sidebar">
       <div className="sidebar-top">
         <div className="sidebar-brand">
           <span className="brand-mark" aria-hidden>
@@ -115,17 +93,12 @@ export function Sidebar(props: SidebarProps) {
         >
           <IconSearch />
         </button>
-        <button
-          aria-label="Hide sidebar"
-          className="icon-button"
-          onClick={props.onCollapse}
-          title="Hide sidebar (⌘B)"
-          type="button"
-        >
-          <IconSidebar />
-        </button>
       </div>
 
+      <button className="sidebar-new-project" onClick={() => props.onNewChat(null)} title="New chat in a separate Documents folder (⌘N)" type="button">
+        <IconPlus size={14} />
+        <span>New chat</span>
+      </button>
       <button className="sidebar-new-project" onClick={props.onNewProject} type="button">
         <IconPlus size={14} />
         <span>New project</span>
@@ -136,7 +109,7 @@ export function Sidebar(props: SidebarProps) {
           <div className="sidebar-empty error">Can't load projects: {props.error}</div>
         ) : null}
         {props.loaded && !props.error && groups.length === 0 ? (
-          <div className="sidebar-empty">No projects yet. Create one to start a chat.</div>
+          <div className="sidebar-empty">Your workspaces will appear here.</div>
         ) : null}
         {groups.map((group) => {
           const project = group.project;
@@ -174,7 +147,7 @@ export function Sidebar(props: SidebarProps) {
                       aria-label={`New chat in ${group.name}`}
                       className="icon-button small"
                       onClick={() => props.onNewChat(project.id)}
-                      title="New chat"
+                      title={`New chat in ${group.name}`}
                       type="button"
                     >
                       <IconPlus size={14} />
@@ -277,16 +250,6 @@ export function Sidebar(props: SidebarProps) {
         </button>
       </div>
 
-      <div
-        aria-label="Resize sidebar"
-        aria-orientation="vertical"
-        className="sidebar-resizer"
-        onDoubleClick={() => onResize(SIDEBAR_DEFAULT)}
-        onPointerDown={onPointerDown}
-        onPointerMove={onPointerMove}
-        onPointerUp={onPointerUp}
-        role="separator"
-      />
     </aside>
   );
 }

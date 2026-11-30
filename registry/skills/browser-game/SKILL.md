@@ -1,26 +1,20 @@
 ---
 name: browser-game
-description: Build a small browser game (Tetris, Pac-Man, Snake, Breakout…) with an HTML5 canvas and plain JavaScript, and check that it works without opening a browser.
+description: Build a small HTML5 canvas game in plain JavaScript and verify it with Node and a headless browser.
 ---
 # Browser canvas game
 
 ## Order of work (time is limited)
 1. Write a playable version first: index.html plus the JS files, all of them, then
-   `node --check` and `browser_check`. Keep planning short; the code is the plan.
-2. Only then add node tests (below) and polish. A game that runs beats a test suite
-   for a game that does not exist.
-3. No helper scripts or generators (maze builders, asset tools): hand-write data such
-   as the maze and check it with one `node -e` line.
-4. When browser_check reports ok with `changed_after_keys: true` and no warnings,
-   the game works: finish with the summary instead of rewriting it.
+   run the syntax and browser checks below. Add rule tests and polish after the first playable build.
+2. No helper scripts or generators (maze builders, asset tools). Write game data by hand.
 
 ## Files (no build step, no frameworks, no CDN)
 - `index.html` — a `<canvas id="game" width=… height=…>` and `<script src="game.js"></script>`.
 - `game.js` — the game. If it grows past ~300 lines, split it: `logic.js` (pure rules,
   no DOM) + `game.js` (drawing, input, loop), loaded in that order. Smaller files mean
   smaller write_file calls and fewer broken JSON strings.
-- Check it in a headless browser with `browser_check` (below). Never start a web server in
-  the foreground; if the page needs one, use bash with `"background": true`.
+- If the page needs a web server, use bash with `"background": true`.
 
 ## Structure
 1. Constants first: grid/cell size, colors, speeds.
@@ -29,19 +23,9 @@ description: Build a small browser game (Tetris, Pac-Man, Snake, Breakout…) wi
    `clearLines(grid)`, `step(state, dtMs)` — so node can test them.
 4. `draw(ctx, state)` only reads state. Draw the HUD (score, level, lives) with
    `ctx.fillText`, and "Game over — press R" when `state.over`.
-5. Loop with a fixed timestep:
-   ```js
-   const STEP = 1000 / 60;
-   let last = performance.now(), acc = 0;
-   function frame(now) {
-     acc += Math.min(now - last, 250); last = now;
-     while (acc >= STEP) { step(state, STEP); acc -= STEP; }
-     draw(ctx, state);
-     requestAnimationFrame(frame);
-   }
-   requestAnimationFrame(frame);
-   ```
-   Grid games move on a timer inside `step`: `state.dropMs += dt; if (state.dropMs >= state.speed) { …; state.dropMs = 0; }`.
+5. In each `requestAnimationFrame`, cap elapsed time at 250 ms, add it to an accumulator,
+   and call `step(state, 1000 / 60)` while subtracting fixed steps. Draw once per frame.
+   For grid movement, accumulate time separately in `step` and move when the interval expires.
 6. Input: one `keydown` listener using `e.key` (`ArrowLeft`, `ArrowUp`, `' '`, `p`, `r`);
    `e.preventDefault()` for arrows/space. Discrete actions on press (Tetris rotate/drop);
    for continuous movement (Pac-Man) store the wanted direction and apply it when legal.
@@ -63,7 +47,8 @@ description: Build a small browser game (Tetris, Pac-Man, Snake, Breakout…) wi
   Enter, Space and the arrows, and reports JS errors (file:line), freezes (infinite loops),
   a blank canvas and "Game Over" at load. `ok: false` means the game is broken, even if
   node tests pass: fix it and run browser_check again. Pass your game's keys if they
-  differ (`"keys": "Enter p ArrowLeft"`) and look at the screenshots it saves.
+  differ (`"keys": "Enter p ArrowLeft"`) and look at the screenshots it saves. After the
+  gameplay check passes with `changed_after_keys: true` and no warnings, summarize.
 
 ## Pitfalls
 - Check collision before moving or rotating; out of bounds counts as a collision.

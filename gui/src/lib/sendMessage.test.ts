@@ -106,5 +106,59 @@ describe("POST /chat/upload body", () => {
       subdir: "uploads",
       chat_id: "c 1",
     });
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ saved: ".codeagents/uploads-123/n.txt" })));
+    await expect(api.uploadFile("c 1", "n.txt", "aGk=", "uploads-123")).resolves.toBe(".codeagents/uploads-123/n.txt");
+    expect(JSON.parse(fetchMock.mock.calls[1]![1].body)).toMatchObject({ chat_id: "c 1", subdir: "uploads-123" });
   });
+});
+
+it("queues the uploaded file path and voice recording in the original chat", async () => {
+  const api = new MockSessionsApi();
+  const project = await api.createProject("/work/fifo");
+  const { id } = await api.createChat(project.id);
+  const first = api.startRun(id, "one");
+  const voice = new File([new Uint8Array(512)], "voice.webm", { type: "audio/webm" });
+  const sent = await submitMessage({ api, createChat: vi.fn() }, {
+    chatId: id, text: "two", whenBusy: "after", files: [notes()],
+    clips: [{ file: voice, key: "clip", durationS: 1, recorded: true }], model: "m2", mode: "plan",
+  });
+  expect(sent.chatId).toBe(id);
+  expect(sent.queuedRunId).toBeTruthy();
+  expect(api.uploads[0]!.saved).toMatch(/^\.codeagents\/uploads-[\d-]+\/notes\.txt$/);
+  await submitMessage({ api, createChat: vi.fn() }, {
+    chatId: id, text: "three", whenBusy: "after", files: [notes()], clips: [], model: "", mode: "plan",
+  });
+  expect(api.uploads[1]!.saved).not.toBe(api.uploads[0]!.saved);
+  expect((await api.loadChat(id)).messages).toHaveLength(1);
+  api.endRun(id, "completed", "first answer");
+  expect(await api.cancelRun(id, first)).toBe(false);
+  const history = (await api.loadChat(id)).messages;
+  expect(history.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
+  expect(history[2]?.content).toEqual([
+    { type: "text", text: `two\n\nAttached files:\n- ${api.uploads[0]!.saved}` },
+    expect.objectContaining({ type: "audio", name: "voice.webm" }),
+  ]);
+  expect(await api.cancelRun(id, sent.queuedRunId)).toBe(true);
+});
+
+
+it.each([
+  ["agent", "minimal", "minimal"],
+  ["agent", "full_access", "full_access"],
+  ["agent", "default", "default"],
+  ["plan", "full_access", undefined],
+] as const)("submits and steers in %s with %s selected", async (mode, permissionLevel, sentLevel) => {
+  const sendMessage = vi.fn().mockResolvedValue({ chat_id: "test", run_id: "next" });
+  const api = { uploadFile: vi.fn(), uploadAttachment: vi.fn(), sendMessage };
+  for (const whenBusy of [undefined, "interrupt", "after", "parallel"] as const) {
+    await submitMessage({ api, createChat: vi.fn() }, {
+      chatId: "test", text: "next", files: [], clips: [], model: "", mode, permissionLevel, whenBusy,
+    });
+    expect(sendMessage).toHaveBeenLastCalledWith("test", {
+      text: "next",
+      mode,
+      ...(whenBusy ? { when_busy: whenBusy } : {}),
+      ...(sentLevel ? { permission_level: sentLevel } : {}),
+    });
+  }
 });

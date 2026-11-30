@@ -111,9 +111,6 @@
 [data-mode="plan"] {
   --mode-accent: #ff9b3d;
 }
-[data-mode="research"] {
-  --mode-accent: #ff5fb0;
-}
 [data-mode] {
   --mode-soft: color-mix(in srgb, var(--mode-accent) 14%, transparent);
   --mode-strong: color-mix(in srgb, var(--mode-accent) 45%, transparent);
@@ -138,11 +135,6 @@ body {
   font-size: 13px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
-}
-
-body.resizing {
-  cursor: col-resize;
-  user-select: none;
 }
 
 button,
@@ -195,7 +187,9 @@ kbd {
 }
 
 .chat-body {
-  position: relative; /* anchor for the floating .plan-banner */
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
   display: flex;
   flex: 1 1 auto;
   flex-direction: column;
@@ -446,13 +440,12 @@ kbd {
 }
 
 .row-actions {
-  display: none;
+  display: inline-flex;
   align-items: center;
   gap: 1px;
 }
-.project-header:hover .row-actions,
-.project-header:focus-within .row-actions {
-  display: inline-flex;
+.project-header:not(:hover):not(:focus-within) .row-actions > :last-child {
+  opacity: 0;
 }
 
 .chat-list {
@@ -621,28 +614,13 @@ kbd {
   color: var(--text);
 }
 
-.sidebar-resizer {
-  position: absolute;
-  top: 0;
-  right: -3px;
-  z-index: 5;
-  width: 6px;
-  height: 100%;
-  cursor: col-resize;
-}
-.sidebar-resizer:hover,
-body.resizing .sidebar-resizer {
-  background: linear-gradient(
-    to right,
-    transparent 2px,
-    color-mix(in srgb, var(--accent) 60%, transparent) 2px,
-    color-mix(in srgb, var(--accent) 60%, transparent) 4px,
-    transparent 4px
-  );
-}
-
 /* ── chat header ──────────────────────────────────────────────────── */
 .chat-header {
+  /* Keep the wrapped controls at their intrinsic height as the transcript grows. */
+  position: relative;
+  z-index: 4;
+  flex: 0 0 auto;
+  background: var(--bg);
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -732,6 +710,26 @@ body.resizing .sidebar-resizer {
   background: color-mix(in srgb, var(--mode-accent) 16%, transparent);
   color: var(--mode-accent);
   font-weight: 500;
+}
+
+.agent-permissions {
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+}
+.agent-permissions.is-full-access {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.current-permissions {
+  color: var(--text-muted);
+  font-size: 12px;
 }
 
 /* model picker (grouped by provider) */
@@ -908,7 +906,7 @@ body.resizing .sidebar-resizer {
 
 /* ── timeline ─────────────────────────────────────────────────────── */
 .timeline {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-height: 0;
   overflow-x: hidden;
   overflow-y: auto;
@@ -1360,7 +1358,8 @@ body.resizing .sidebar-resizer {
 .composer-box textarea {
   display: block;
   width: 100%;
-  min-height: 40px;
+  height: 2lh;
+  min-height: 2lh;
   max-height: 260px;
   padding: 0;
   border: 0;
@@ -1370,6 +1369,9 @@ body.resizing .sidebar-resizer {
   font-size: 13.5px;
   line-height: 1.5;
   resize: none;
+}
+.composer-box textarea:placeholder-shown {
+  overflow-y: hidden;
 }
 .composer-box textarea::placeholder {
   color: var(--text-dim);
@@ -2083,17 +2085,21 @@ body.resizing .sidebar-resizer {
 
 /* ── plans ────────────────────────────────────────────────────────── */
 .plan-banner {
-  position: absolute;
-  top: 12px;
-  right: 12px;
-  z-index: 20;
-  display: flex;
-  flex-direction: column;
+  display: grid;
   gap: 8px;
-  width: 220px;
-  max-height: calc(100% - 24px);
-  overflow-y: auto;
+  padding: 8px;
 }
+.plan-card-summary {
+  cursor: pointer;
+  padding: 6px 10px;
+  font-weight: 600;
+}
+.plan-card-summary small { margin-left: 8px; color: var(--text-muted); }
+.plan-checklist { list-style: none; margin: 0; padding: 0 12px 6px; }
+.plan-checklist li { display: flex; gap: 8px; font-size: 13px; overflow-wrap: anywhere; }
+.plan-checklist li[data-status="in_progress"] { color: var(--accent); font-weight: 600; }
+.plan-checklist li[data-status="done"] > span { color: var(--success); }
+.plan-checklist small { display: block; color: var(--text-muted); }
 
 .plan-card {
   display: flex;
@@ -2111,89 +2117,6 @@ body.resizing .sidebar-resizer {
 }
 .plan-card[data-status="rejected"] {
   border-left-color: var(--text-dim);
-}
-
-.plan-card-body {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 8px 10px 6px;
-  border: 0;
-  background: transparent;
-  color: var(--text);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-.plan-card-body:hover {
-  background: var(--surface-2);
-}
-.plan-card-title {
-  display: -webkit-box;
-  overflow: hidden;
-  font-size: 12.5px;
-  font-weight: 600;
-  line-height: 1.3;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-}
-.plan-card-meta {
-  color: var(--text-muted);
-  font-size: 11px;
-}
-
-.plan-card-actions {
-  display: flex;
-  align-items: stretch;
-  border-top: 1px solid var(--border-subtle);
-}
-.plan-build-btn {
-  display: flex;
-  flex: 1 1 auto;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 5px 10px;
-  border: 0;
-  background: color-mix(in srgb, #ff9b3d 14%, transparent);
-  color: #ff9b3d;
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
-}
-.plan-build-btn:hover:not(:disabled) {
-  background: color-mix(in srgb, #ff9b3d 24%, transparent);
-}
-.plan-build-btn:disabled {
-  opacity: 0.55;
-  cursor: progress;
-}
-.plan-card[data-status="completed"] .plan-build-btn {
-  background: color-mix(in srgb, var(--success) 14%, transparent);
-  color: var(--success);
-}
-.plan-build-count {
-  color: var(--text-muted);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-}
-.plan-build-label {
-  font-weight: 600;
-}
-.plan-dismiss-btn {
-  padding: 0 10px;
-  border: 0;
-  border-left: 1px solid var(--border-subtle);
-  background: transparent;
-  color: var(--text-muted);
-  font: inherit;
-  font-size: 15px;
-  line-height: 1;
-  cursor: pointer;
-}
-.plan-dismiss-btn:hover {
-  background: color-mix(in srgb, var(--danger) 10%, transparent);
-  color: var(--danger);
 }
 
 .plan-viewer-backdrop {
@@ -2457,9 +2380,6 @@ body.resizing .sidebar-resizer {
 }
 .app-shell.embedded .status-bar {
   padding: 2px 10px 6px;
-}
-.app-shell.embedded .plan-banner {
-  width: 180px;
 }
 
 @media (max-width: 760px) {

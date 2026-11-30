@@ -86,6 +86,18 @@ def test_family_fallback_then_default(
     assert system_prompt_addendum("qwen3.6:27b-coding-nvfp4", "plan") == ""
 
 
+def test_quantized_repository_uses_most_specific_family(tmp_path, monkeypatch):
+    _patch_dir(tmp_path, monkeypatch)
+    _write_mode(tmp_path, "agent", default="DEF", models={
+        "qwen3.6": "FAMILY", "qwen3.6-35b": "SIZE",
+        "org/Qwen3.6-35B-A3B:q4": "EXACT",
+    })
+    assert system_prompt_addendum("org/Qwen3.6-35B-A3B:q4", "agent").endswith("EXACT")
+    assert system_prompt_addendum("org/Qwen3.6-35B-A3B:latest", "agent").endswith("SIZE")
+    assert system_prompt_addendum("org/Qwen3.6-27B:q4", "agent").endswith("FAMILY")
+    assert system_prompt_addendum("org/Qwen3.60-35B:q4", "agent") == ""
+
+
 def test_unknown_model_falls_to_default(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -113,7 +125,7 @@ def test_unknown_mode_falls_back_to_agent(
 def test_real_registry_has_default_for_every_mode() -> None:
     """The shipped per-mode JSONs must each ship a non-empty ``default``."""
     reload_prompts()
-    for mode in ("agent", "plan", "ask", "research"):
+    for mode in ("agent", "plan", "ask"):
         prompt = resolve_prompt(mode, "totally-unknown-model:1b")
         assert prompt and isinstance(prompt, str), f"{mode}: empty default"
 
@@ -148,5 +160,16 @@ def test_gemma4_edits_with_old_text_not_the_edits_array() -> None:
     bugfix ended with no fix. Flat old_text/new_text strings parse."""
     reload_prompts()
     prompt = resolve_prompt("agent", "gemma4:31b")
-    assert "old_text" in prompt.split(MODEL_PROFILE_HEADING, 1)[1]
+    default, gemma = prompt.split(MODEL_PROFILE_HEADING, 1)
+    assert all(word in default for word in ("for_edit=true", "selection_id", "new_text"))
+    assert "selection_id" in gemma and "old_text" in gemma
     assert "do not use the edits array" in prompt
+
+
+def test_agent_permission_instruction_matches_selected_grant() -> None:
+
+    assert "ask_user_reason" in resolve_prompt("agent", "sage")
+    full = resolve_prompt("agent", "sage", permission_level="full_access")
+    assert "ask_user_reason" not in full
+    assert "Use the Trash tool" in full
+    assert "before each call" in resolve_prompt("agent", "sage", permission_level="minimal")

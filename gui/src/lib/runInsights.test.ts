@@ -53,6 +53,11 @@ const runEvents = (stopReason: string, status = "completed"): RunEvent[] => [
 ];
 
 describe("stopInfo", () => {
+  it("keeps the actual runtime error visible after reloading a failed chat", () => {
+    const meta = { last_run: { status: "error", stop_reason: "error", error_message: "Connection refused" } };
+    expect(stopInfo(lastRunOutcome(null, meta))?.detail).toBe("Connection refused");
+  });
+
   it("says nothing for a normal finish", () => {
     expect(stopInfo(null)).toBeNull();
     expect(stopInfo(outcome())).toBeNull();
@@ -211,7 +216,7 @@ describe("slow notices", () => {
   });
 
   it("finds the run's latest one", () => {
-    expect(latestSlowNotice(feed(runEvents("completed")).items)).toBe(SLOW);
+    expect(feed(runEvents("completed")).inferenceNotices).toContain(SLOW);
     expect(latestSlowNotice(feed(runEvents("completed").slice(0, 4)).items)).toBeNull();
   });
 });

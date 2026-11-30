@@ -3,7 +3,7 @@
 * ``PATCH /chats/{chat_id}/messages/{index}`` ``{transcript, attachment_id?}``
   — correct the speech-to-text transcript of a voice message; the recording
   stays attached. ``200 {message}``.
-* ``POST /chats/{chat_id}/messages/{index}/rerun`` ``{mode?, model?}`` — drop
+* ``POST /chats/{chat_id}/messages/{index}/rerun`` ``{mode?, model?, permission_level?}`` — drop
   everything after user message ``index`` and start a run for it again (a
   corrected voice message, or «Повторить» after a stalled run).
   ``202 {run_id, chat_id}`` like ``POST /chats/{id}/messages``.
@@ -61,9 +61,12 @@ class MessagesApiMixin:
         mode, model = payload.get("mode"), payload.get("model")
         if model is not None and not isinstance(model, str):
             raise ValueError("model must be a string")
+        if "permission_level" in payload and payload["permission_level"] is None:
+            raise ValueError("unknown permission_level option")
         try:
             started = self._runs().start_run(  # type: ignore[attr-defined]
-                chat_id, mode=mode, model=model or None, rerun_index=_message_index(index)
+                chat_id, mode=mode, model=model or None, rerun_index=_message_index(index),
+                permission_level=payload.get("permission_level"),
             )
         except ChatBusyError:
             self._respond_error(HTTPStatus.CONFLICT, "busy")  # type: ignore[attr-defined]

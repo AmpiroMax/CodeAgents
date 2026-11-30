@@ -1,5 +1,7 @@
 import { useCallback, useMemo } from "react";
+import { agentPermissionPayload, type PermissionLevel } from "../lib/agentPermissions";
 import type { WireChat } from "../lib/api";
+import { readInferenceHistory, type InferenceHistory } from "../lib/inferenceHistory";
 import { AUTO_MODEL } from "../lib/models";
 import {
   CONTINUE_PROMPT,
@@ -21,18 +23,27 @@ export type RunInsights = {
   turn: TurnStats | null;
   /** The run's "generation slowed" notice, if it had one. */
   slowNotice: string | null;
+  inferenceHistory: InferenceHistory;
 };
 
 /** Derived view of the open chat's run for the status line and banner. */
 export function useRunInsights(run: ChatRunState | null, chat: WireChat | null): RunInsights {
+  const meta = chat?.meta;
+  const liveUsage = run?.usageHistory;
+  const liveNotices = run?.inferenceNoticeRows;
+  const inferenceHistory = useMemo(
+    () => readInferenceHistory(meta, liveUsage, liveNotices),
+    [meta, liveUsage, liveNotices],
+  );
   return useMemo(() => {
-    const outcome = lastRunOutcome(run, chat?.meta);
+    const outcome = lastRunOutcome(run, meta);
     return {
       outcome,
       turn: turnStats(run, outcome),
       slowNotice: run && run.runId ? latestSlowNotice(run.items) : null,
+      inferenceHistory,
     };
-  }, [chat, run]);
+  }, [inferenceHistory, meta, run]);
 }
 
 export type RunActions = {
@@ -59,12 +70,14 @@ export function useRunActions(opts: {
   chatId: string | null;
   chat: WireChat | null;
   mode: string;
+  selectedPermission: PermissionLevel;
   model: string;
   reload: () => Promise<void>;
   onStarted: (chatId: string) => void;
   sendText: (text: string) => Promise<{ ok: boolean }>;
 }): RunActions {
   const { api, chatId, chat, mode, model, reload, onStarted, sendText } = opts;
+  const permissionLevel = opts.selectedPermission;
   const runModel = model || AUTO_MODEL;
 
   const retryLast = useCallback(async () => {
@@ -72,7 +85,7 @@ export function useRunActions(opts: {
     const last = lastUserMessage(chat?.messages ?? []);
     if (!last) throw new Error("Нет сообщения, которое можно повторить.");
     try {
-      await api.rerunMessage(chatId, last.index, { mode, model: runModel });
+      await api.rerunMessage(chatId, last.index, { mode, model: runModel, ...agentPermissionPayload(mode, permissionLevel) });
     } catch (e) {
       // An older server without the rerun endpoint: send the text again.
       if (!isMissingEndpoint(e) || !last.text) throw e;
@@ -81,7 +94,7 @@ export function useRunActions(opts: {
     }
     onStarted(chatId);
     void reload();
-  }, [api, chat, chatId, mode, onStarted, reload, runModel, sendText]);
+  }, [api, chat, chatId, mode, permissionLevel, onStarted, reload, runModel, sendText]);
 
   const continueRun = useCallback(async () => {
     await sendText(CONTINUE_PROMPT);
@@ -92,14 +105,14 @@ export function useRunActions(opts: {
       if (!chatId) return;
       const started = await submitTranscriptEdit(
         { api, reload },
-        { chatId, ...req, mode, model: runModel },
+        { chatId, ...req, mode, model: runModel, permissionLevel },
       );
       if (started) {
         onStarted(chatId);
         void reload();
       }
     },
-    [api, chatId, mode, onStarted, reload, runModel],
+    [api, chatId, mode, permissionLevel, onStarted, reload, runModel],
   );
 
   return useMemo(

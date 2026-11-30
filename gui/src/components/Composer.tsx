@@ -1,16 +1,28 @@
 import { useLayoutEffect, useRef, type RefObject } from "react";
+import { MODE_LABELS, normalizeMode, type SessionMode } from "../lib/sessionModes";
 import { Kbd } from "../design-system/primitives";
 import { AUDIO_ACCEPT, formatDuration, isAudioFile, isCapturing, type PendingAudio } from "../lib/audio";
 import { IconPaperclip, IconSend, IconStop, IconWave } from "./Icons";
 import { MicControls, RecordingStrip, type VoiceControls } from "./VoiceInput";
 import "./RunInsights.css";
 
-const PLACEHOLDERS: Record<string, string> = {
-  agent: "Ask the agent to build, fix or change something…",
+const PLACEHOLDERS: Record<SessionMode, string> = {
+  agent: "Describe a change, or reference lines with @src/main.py:10-20…",
   plan: "Describe what to plan…",
   ask: "Ask a question about this project…",
-  research: "What should the agent research?",
 };
+
+function resizeTextarea(el: HTMLTextAreaElement) {
+  const scrollTop = el.scrollTop;
+  el.style.height = "";
+  if (!el.value) return;
+
+  // Measure wrapping at the full width before the height cap can add a scrollbar.
+  el.style.overflowY = "hidden";
+  el.style.height = `${el.scrollHeight}px`;
+  el.style.overflowY = "";
+  el.scrollTop = scrollTop;
+}
 
 export function Composer({
   input,
@@ -19,7 +31,7 @@ export function Composer({
   error,
   canSend,
   running,
-  mode,
+  mode: rawMode,
   disabled,
   inputRef,
   compact,
@@ -30,6 +42,8 @@ export function Composer({
   onAddAudio,
   onRemoveAudio,
   onSend,
+  onSendAfter,
+  onUndo,
   onStop,
   onDismissError,
   notice = null,
@@ -54,21 +68,35 @@ export function Composer({
   onAddAudio: (files: File[]) => void;
   onRemoveAudio: (key: string) => void;
   onSend: () => void;
+  onSendAfter: () => void;
+  onUndo?: () => void;
   onStop: () => void;
   onDismissError: () => void;
   /** A quiet, self-clearing line above the box (not an error). */
   notice?: string | null;
 }) {
+  const mode = normalizeMode(rawMode);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const capturing = voice ? isCapturing(voice.state) : false;
 
-  // Grow with the content up to a cap.
+  useLayoutEffect(() => {
+    const el = inputRef.current;
+    if (el) resizeTextarea(el);
+  }, [input, inputRef]);
+
   useLayoutEffect(() => {
     const el = inputRef.current;
     if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 260)}px`;
-  }, [input, inputRef]);
+    let width: number | undefined;
+    const observer = new ResizeObserver(([entry]) => {
+      const nextWidth = entry.contentRect.width;
+      if (nextWidth === width) return;
+      width = nextWidth;
+      resizeTextarea(el);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [inputRef]);
 
   return (
     <footer className="composer" data-mode={mode}>
@@ -83,6 +111,7 @@ export function Composer({
       {notice && !error ? (
         <div className="composer-notice" role="status">
           {notice}
+          {onUndo && <button className="ca-button" type="button" onClick={onUndo}>Undo</button>}
         </div>
       ) : null}
       <div className={`composer-box${capturing ? " capturing" : ""}`}>
@@ -132,11 +161,11 @@ export function Composer({
             // Enter sends; Shift+Enter (or Alt+Enter) inserts a newline.
             if (e.key !== "Enter" || e.shiftKey || e.altKey || e.nativeEvent.isComposing) return;
             e.preventDefault();
-            onSend();
+            if (canSend && !capturing) onSend();
           }}
-          placeholder={PLACEHOLDERS[mode] ?? "Message the agent…"}
+          placeholder={PLACEHOLDERS[mode]}
           ref={inputRef}
-          rows={compact ? 2 : 3}
+          rows={2}
           value={input}
         />
         {voiceNote ? (
@@ -172,13 +201,24 @@ export function Composer({
           </button>
           {voice ? <MicControls disabled={!!disabled} voice={voice} /> : null}
           <span className="composer-mode" title="Tab cycles the mode">
-            {mode}
+            {MODE_LABELS[mode]}
           </span>
           <span className="composer-spacer" />
           {compact ? null : (
             <span className="composer-hint">
-              <Kbd>Enter</Kbd> send · <Kbd>⇧Enter</Kbd> newline · <Kbd>⌘K</Kbd> commands
+              <Kbd>Enter</Kbd> {running ? "interrupt and send" : "send"} · <Kbd>⇧Enter</Kbd> newline · <Kbd>⌘K</Kbd> commands
             </span>
+          )}
+          {running && canSend && (
+            <button
+              className="ca-button"
+              disabled={disabled || capturing}
+              onClick={onSendAfter}
+              title="Send in this chat after the current reply"
+              type="button"
+            >
+              Send after reply
+            </button>
           )}
           {running ? (
             <button
@@ -190,13 +230,14 @@ export function Composer({
             >
               <IconStop size={14} />
             </button>
-          ) : (
+          ) : null}
+          {(!running || canSend) && (
             <button
-              aria-label="Send"
+              aria-label={running ? "Interrupt and send" : "Send"}
               className="send-button"
               disabled={!canSend || disabled || capturing}
               onClick={onSend}
-              title="Send (Enter)"
+              title={running ? "Stop the current reply and send in this chat (Enter)" : "Send (Enter)"}
               type="button"
             >
               <IconSend size={14} />

@@ -27,11 +27,12 @@ from __future__ import annotations
 import difflib
 import json
 import re
-import unicodedata
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Collection, Iterable, Mapping
 from urllib.parse import parse_qsl, urlencode, urlparse
+
+from codeagents.core.text import fold
 
 # ── Identifiers ───────────────────────────────────────────────────────
 
@@ -129,21 +130,6 @@ def source_identities(source: Mapping[str, Any]) -> set[str]:
 
 
 # ── Text helpers ──────────────────────────────────────────────────────
-
-_CYRILLIC = dict(
-    zip(
-        "абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
-        "a b v g d e e zh z i y k l m n o p r s t u f kh ts ch sh shch  y  e yu ya".split(" "),
-    )
-)
-
-
-def fold(text: str) -> str:
-    """Lower-case ASCII approximation (diacritics stripped, Cyrillic transliterated)."""
-    text = unicodedata.normalize("NFKD", text or "")
-    text = "".join(ch for ch in text if not unicodedata.combining(ch)).lower()
-    return "".join(_CYRILLIC.get(ch, ch) for ch in text)
-
 
 def norm_title(text: str) -> str:
     text = fold(text).replace("&", " and ")

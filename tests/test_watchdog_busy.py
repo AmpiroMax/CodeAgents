@@ -450,7 +450,7 @@ def test_the_probe_is_only_for_a_local_ollama(monkeypatch: pytest.MonkeyPatch) -
 # ── the native Ollama provider over a real socket ───────────────────────
 
 
-def _serve(lines: list[str], pause: float) -> ThreadingHTTPServer:
+def _serve(lines: list[str], pause: float | threading.Event) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_: Any) -> None:
             pass
@@ -462,7 +462,11 @@ def _serve(lines: list[str], pause: float) -> ThreadingHTTPServer:
             self.end_headers()
             self.wfile.write((lines[0] + "\n").encode())
             self.wfile.flush()
-            time.sleep(pause)
+            if isinstance(pause, threading.Event):
+                if self.path == "/api/chat":
+                    pause.wait(10)
+            else:
+                time.sleep(pause)
             try:
                 for line in lines[1:]:
                     self.wfile.write((line + "\n").encode())
@@ -498,8 +502,11 @@ def _profile() -> ModelProfile:
 def test_native_stream_and_a_silent_tool_call(
     fixed_params: None, monkeypatch: pytest.MonkeyPatch, busy: bool
 ) -> None:
-    monkeypatch.setenv(STALL_TIMEOUT_ENV, "0.3")
-    server = _serve(_TOOL_TURN, pause=1.0)
+    # The provider summarizes a busy wait of at least one second. Release
+    # the tool call after the consumer observes that silence on its own clock.
+    monkeypatch.setenv(STALL_TIMEOUT_ENV, "1" if busy else "0.3")
+    release = threading.Event()
+    server = _serve(_TOOL_TURN, pause=release)
     probes: list[int] = []
 
     def probe() -> bool:
@@ -511,8 +518,13 @@ def test_native_stream_and_a_silent_tool_call(
             ProviderConfig(id="p", kind="ollama", base_url=f"http://127.0.0.1:{server.server_address[1]}")
         )
         monkeypatch.setattr(provider, "_activity_probe", lambda _name: probe)
-        events = list(provider.chat_stream(model=_profile(), messages=[{"role": "user", "content": "x"}]))
+        events = []
+        for event in provider.chat_stream(model=_profile(), messages=[{"role": "user", "content": "x"}]):
+            events.append(event)
+            if event.get("progress"):
+                release.set()
     finally:
+        release.set()
         server.shutdown()
         server.server_close()
     assert probes
@@ -525,7 +537,7 @@ def test_native_stream_and_a_silent_tool_call(
         # One progress notice while it waited (the next is a minute away),
         # before the tool call; then the summary.
         assert [n.get("progress", False) for n in notices] == [True, False]
-        assert events.index(notices[0]) < events.index(call)
+        assert events.index(notices[0]) < events.index(call) < events.index(notices[1])
         assert "was not a stall" in notices[1]["message"]
     else:
         assert errors[0]["stalled"] is True and "mid-reply" in errors[0]["message"]

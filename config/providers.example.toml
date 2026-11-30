@@ -33,6 +33,10 @@
 #     send_back_reasoning  replay captured reasoning on assistant turns (DeepSeek + tools)
 #     supports_tool_choice / tool_choice   send `tool_choice` (e.g. "auto") when tools are present
 #     supports_reasoning_effort            false = never send `reasoning_effort`
+#     reasoning_values   supported values, either an array or a table keyed by
+#                        runtime model name. Per-profile declarations take precedence.
+#     reasoning_effort_on   OpenAI-compatible wire value for a declared boolean On
+#                           (Ollama and llama.cpp already have adapter mappings).
 #     stream_usage         false = don't send stream_options.include_usage
 #     context_window       window to budget for (cloud default: the profile's context_tokens)
 #     extra_body           table merged into every request body
@@ -62,10 +66,10 @@ base_url = "http://127.0.0.1:11434"
 keep_alive = "30m"
 quirks = { max_num_ctx = 65536 }
 
-# llama.cpp: llama-server -m model.gguf -c 65536 --jinja --cache-reuse 256 --port 8080
+# Local llama.cpp endpoint. For app-managed startup, choose a free loopback port.
 [providers.llamacpp]
 kind = "openai_compat"
-base_url = "http://127.0.0.1:8080/v1"
+base_url = "http://127.0.0.1:18089/v1"
 quirks = { server = "llama.cpp" }
 
 # LM Studio: Developer → Start server (port 1234).
@@ -143,15 +147,34 @@ api_key_env = "ANTHROPIC_API_KEY"
 # quirks = { thinking = "adaptive" }
 
 # ── Model profiles ──────────────────────────────────────────────────────
-# Profile keys: reasoning_effort ("none".."xhigh", mapped to the levels the
+# Profile keys: reasoning_effort (mapped to the levels the
 # model reports) and fallback (profiles/models used when it isn't installed);
 # see docs/runtime.md.
+
+# Native Ollama 0.40.18, for a model with an MTP head or compatible drafter.
+# Omit the option for Ollama's default. 0 disables drafting. Changing it can reload the runner.
+# [models.qwen_mtp]
+# name = "rafw007/Qwen3.6-35B-A3B-mlx-claude-coder-abliterated:latest"
+# provider = "ollama"
+# options.draft_num_predict = 1
 
 [models.general]
 name = "gemma4:31b"
 role = "general"
 context_tokens = 32768
 temperature = 0.4
+
+# Opt in by copying [providers.llamacpp] and this profile into config/models.toml.
+# With the app open: codeagents model-start qwen35_parallel (POST /inference/start).
+# The fully qualified Ollama ref doubles as a distinct llama.cpp alias, so the
+# bare Ollama name in existing chats continues to route to its original provider.
+# Two slots each get context_tokens. The backend owns the server until shutdown.
+[models.qwen35_parallel]
+name = "registry.ollama.ai/library/qwen3.5:9b-q4_K_M"
+provider = "llamacpp"
+context_tokens = 2048
+reasoning_values = [false, true]
+reasoning_effort = "on"
 
 # Meta Muse Glimmer 30B (open weights, Apache 2.0): `ollama pull muse-glimmer:30b-mlx`.
 [models.glimmer]
@@ -194,3 +217,21 @@ notes = "Planner for plan mode ([routing].plan_model)."
 
 [routing]
 plan_model = "architect"
+
+# Hosted comparison for the locally runnable GPT-OSS weights. This opt-in profile
+# sends requests to Groq only when explicitly selected.
+[models.gpt_oss_groq]
+name = "openai/gpt-oss-20b"
+provider = "groq"
+role = "coding"
+context_tokens = 32768
+reasoning_effort = "low"
+
+# Load JetBrains/Mellum2.1-12B-A2.5B-Thinking-GGUF in LM Studio, set its
+# model identifier to mellum-thinking (or use its exact /v1/models id below).
+# The GGUF publisher requires llama.cpp b11747+; check the LM Studio engine.
+[models.mellum_thinking_lmstudio]
+name = "mellum-thinking"
+provider = "lmstudio"
+role = "coding"
+context_tokens = 8192

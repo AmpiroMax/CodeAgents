@@ -14,9 +14,10 @@ from __future__ import annotations
 
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
+from codeagents.core.modes import normalize_mode
 from codeagents.core.config import AppConfig, ModelProfile, split_provider_prefix
 from codeagents.core.runtime.autoroute import (
     CLASSIFIER_PROMPT,
@@ -24,6 +25,7 @@ from codeagents.core.runtime.autoroute import (
     latest_turn,
     parse_classifier_answer,
 )
+from codeagents.core.runtime.reasoning import CHAT_REASONING_KEY
 
 AUTO = "auto"
 AUTO_ALIASES = frozenset({"auto", "router", "default (router decides)"})
@@ -32,6 +34,7 @@ UTILITY_ROLES = frozenset({"fim", "autocomplete", "embedding", "embeddings", "ti
 # Auto-route labels → profile keys (first configured one wins).
 ROUTE_PROFILES: dict[str, tuple[str, ...]] = {
     "code": ("code",),
+    "maintenance": ("maintenance", "code"),
     "general": ("general",),
     "reasoning": ("reasoning",),
     "fast": ("fast", "titles"),
@@ -155,14 +158,21 @@ class ModelRouter:
         requested = (task or "").strip()
         if mode is None:
             mode = str(((getattr(chat, "meta", None) or {}).get("mode")) or "agent")
-        if mode == "general":
-            mode = "agent"
+        mode = normalize_mode(mode)
         is_auto = requested.lower() in AUTO_ALIASES
         if not is_auto:
             profile = self.for_task(requested or None)
             if mode == "plan" and not requested and self.config.routing.plan_model:
                 return self._with_fallback(self._plan_decision(requested), auto=False)
-            return self._with_fallback(RouteDecision(profile=profile, requested=requested), auto=False)
+            decision = self._with_fallback(RouteDecision(profile=profile, requested=requested), auto=False)
+            meta = getattr(chat, "meta", None) or {}
+            preferences = meta.get(CHAT_REASONING_KEY)
+            if requested and not decision.fallback_from and isinstance(preferences, dict):
+                effort = preferences.get(profile.key)
+                reasoning_options = getattr(self.runtime, "reasoning_options", None)
+                if isinstance(effort, str) and reasoning_options and effort in reasoning_options(profile).choices():
+                    decision = replace(decision, profile=replace(profile, reasoning_effort=effort))
+            return decision
         return self._with_fallback(self._auto(chat, mode=mode, requested=requested), auto=True)
 
     def _plan_decision(self, requested: str) -> RouteDecision:
@@ -200,8 +210,6 @@ class ModelRouter:
                 )
         if mode == "plan" and self.config.routing.plan_model:
             return self._plan_decision(requested)
-        if mode == "research":
-            return decide("general", "research mode")
         voice = " (voice transcript)" if turn.recordings and turn.text else ""
         verdict = classify_text(turn.text, first_turn=not turn.previous_model)
         if verdict.label is not None:
@@ -211,6 +219,7 @@ class ModelRouter:
         sticky = (
             previous is not None
             and previous.key not in ROUTE_PROFILES["fast"]
+            and self.config.provider_for(previous).kind != "llama_activations"
             and not self._is_planner(previous, mode)
         )
         if previous is not None and sticky:
@@ -315,6 +324,8 @@ class ModelRouter:
         for candidate in candidates:
             alt = self.for_task(candidate)
             if alt.name in tried or alt.role in UTILITY_ROLES:
+                continue
+            if self.config.provider_for(alt).kind == "llama_activations":
                 continue
             tried.add(alt.name)
             if self._available(alt) is not False:

@@ -1,0 +1,5 @@
+[generation]
+num_ctx = 16384
+temperature = 0.6
+top_k = 20
+top_p = 0.95

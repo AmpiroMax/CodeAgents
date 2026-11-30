@@ -14,11 +14,12 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
 # Provider id of the endpoint described by ``[runtime]`` (always present).
 DEFAULT_PROVIDER_ID = "default"
-PROVIDER_KINDS = ("openai_compat", "ollama", "anthropic")
+PROVIDER_KINDS = ("openai_compat", "ollama", "anthropic", "llama_activations")
 _KIND_ALIASES = {"openai": "openai_compat", "openai-compat": "openai_compat"}
 _AUTH_SCHEMES = ("bearer", "api-key", "x-api-key", "none")
 _PROVIDER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 _DEFAULT_BASE_URLS = {
+    "llama_activations": "gguf://localhost",
     "ollama": "http://127.0.0.1:11434",
     "anthropic": "https://api.anthropic.com",
 }
@@ -120,6 +121,22 @@ class ProviderConfig:
 
 
 @dataclass(frozen=True)
+class LlamaServerConfig:
+    """Local launcher settings from models.toml, independent of wire parameters."""
+    binary: str = "llama-server"
+    mtp_draft_tokens: int = 0
+    mtp_min_probability: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.binary, str) or not self.binary:
+            raise ValueError("llama_server.binary must be a non-empty path")
+        if type(self.mtp_draft_tokens) is not int or self.mtp_draft_tokens < 0:
+            raise ValueError("llama_server.mtp_draft_tokens must be a non-negative integer")
+        if not 0 <= self.mtp_min_probability <= 1:
+            raise ValueError("llama_server.mtp_min_probability must be between 0 and 1")
+
+
+@dataclass(frozen=True)
 class ModelProfile:
     key: str
     name: str
@@ -132,16 +149,21 @@ class ModelProfile:
     # Declared capabilities that override runtime detection, e.g.
     # ``caps = ["audio_in"]`` for a model that accepts audio input.
     caps: tuple[str, ...] = ()
-    # Thinking level sent when the caller asks for none: "none" | "low" |
-    # "medium" | "high" | "xhigh" (mapped to what the model supports).
+    # Default for requests that leave the effort unset.
     reasoning_effort: str | None = None
     # Profile keys or model names tried in order when this model is not
     # installed (see ModelRouter).
     fallback: tuple[str, ...] = ()
+    llama_server: LlamaServerConfig = field(default_factory=LlamaServerConfig)
+    # Accepted reasoning controls where the backend cannot discover them.
+    reasoning_values: tuple[bool | str, ...] | None = None
+    # Explicit native Ollama runner option. Omission keeps the model's default.
+    draft_num_predict: int | None = None
 
 
-# Thinking levels a profile may ask for (``reasoning_effort``).
-REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+# Shared names for legacy defaults and approximate level mapping.
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+_REASONING_LEVEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 
 
 @dataclass(frozen=True)
@@ -255,6 +277,28 @@ def load_app_config(path: Path | None = None) -> AppConfig:
             context_tokens = _default_context_tokens(
                 str(value["name"]), provider or runtime.default_provider, providers, runtime
             )
+        reasoning_values = parse_reasoning_values(
+            value.get("reasoning_values"), f"[models.{key}].reasoning_values"
+        )
+        provider_config = (
+            ProviderConfig.from_runtime(runtime)
+            if (provider or runtime.default_provider) == DEFAULT_PROVIDER_ID
+            else providers[provider or runtime.default_provider]
+        )
+        options = value.get("options", {})
+        if not isinstance(options, dict):
+            raise ValueError(f"[models.{key}.options] must be a table")
+        draft = options.get("draft_num_predict")
+        if draft is not None:
+            where = f"[models.{key}.options].draft_num_predict"
+            if provider_config.kind != "ollama":
+                raise ValueError(f"{where} requires a native Ollama provider")
+            # The llama-server runner parses --spec-draft-n-max as a C++ int.
+            if type(draft) is not int or not 0 <= draft <= 2**31 - 1:
+                raise ValueError(f"{where} must be an integer from 0 to 2147483647")
+        configured_values = reasoning_values
+        if configured_values is None:
+            configured_values = provider_reasoning_values(provider_config, value["name"])
         models[key] = ModelProfile(
             key=key,
             name=value["name"],
@@ -267,8 +311,12 @@ def load_app_config(path: Path | None = None) -> AppConfig:
             reasoning_effort=_parse_effort(
                 value.get("reasoning_effort", value.get("think")),
                 f"[models.{key}].reasoning_effort",
+                configured_values,
             ),
             fallback=_parse_names(value.get("fallback"), f"[models.{key}].fallback"),
+            llama_server=LlamaServerConfig(**value.get("llama_server", {})),
+            reasoning_values=reasoning_values,
+            draft_num_predict=draft,
         )
 
     if not models:
@@ -283,7 +331,25 @@ def load_app_config(path: Path | None = None) -> AppConfig:
     )
 
 
-def _parse_effort(raw: Any, where: str) -> str | None:
+def parse_reasoning_values(raw: Any, where: str) -> tuple[bool | str, ...] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, (list, tuple)) or any(
+        not isinstance(v, bool) and not (isinstance(v, str) and _REASONING_LEVEL.fullmatch(v))
+        for v in raw
+    ):
+        raise ValueError(f"{where} must be a list of booleans or level names")
+    return tuple(dict.fromkeys(raw))
+
+
+def provider_reasoning_values(provider: ProviderConfig, model_name: str) -> tuple[bool | str, ...] | None:
+    raw = provider.quirks.get("reasoning_values")
+    if isinstance(raw, dict):
+        raw = raw.get(model_name)
+    return parse_reasoning_values(raw, f"[providers.{provider.id}].quirks.reasoning_values")
+
+
+def _parse_effort(raw: Any, where: str, values: tuple[bool | str, ...] | None = None) -> str | None:
     """``reasoning_effort`` (alias ``think``): a level; ``false`` = "none",
     ``true`` = the model's default."""
     if raw is None or raw == "" or raw is True:
@@ -293,8 +359,9 @@ def _parse_effort(raw: Any, where: str) -> str | None:
     level = str(raw).strip().lower()
     if level in {"off", "false", "disabled"}:
         level = "none"
-    if level not in REASONING_EFFORTS:
-        raise ValueError(f"{where} must be one of {', '.join(REASONING_EFFORTS)}")
+    declared = {v.lower() for v in values or () if isinstance(v, str)}
+    if level not in {*REASONING_EFFORTS, "on", *declared}:
+        raise ValueError(f"{where} must be a standard or explicitly declared reasoning level")
     return level
 
 

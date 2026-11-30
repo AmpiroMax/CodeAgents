@@ -199,6 +199,7 @@ describe("useRunActions", () => {
         chat,
         mode: "agent",
         model: "",
+        selectedPermission: "default",
         ...deps,
         ...over,
       });
@@ -212,10 +213,21 @@ describe("useRunActions", () => {
     const rerunMessage = vi.fn().mockResolvedValue({ run_id: "r2", chat_id: "c1" });
     const p = probe({ rerunMessage });
     await p.actions.retryLast();
-    expect(rerunMessage).toHaveBeenCalledWith("c1", 0, { mode: "agent", model: "auto" });
+    expect(rerunMessage).toHaveBeenCalledWith("c1", 0, { mode: "agent", model: "auto", permission_level: "default" });
     expect(p.onStarted).toHaveBeenCalledWith("c1");
     expect(p.reload).toHaveBeenCalled();
     expect(p.sendText).not.toHaveBeenCalled();
+  });
+
+  it.each(["minimal", "full_access"] as const)("uses %s for retry and transcript rerun", async (selectedPermission) => {
+    const setTranscript = vi.fn().mockResolvedValue(undefined);
+    const rerunMessage = vi.fn().mockResolvedValue({ run_id: "r2", chat_id: "c1" });
+    const p = probe({ setTranscript, rerunMessage }, { selectedPermission });
+    await p.actions.retryLast();
+    await p.actions.submitTranscript({ messageIndex: 0, attachmentId: "a_1", text: "corrected", rerun: true });
+    const opts = { mode: "agent", model: "auto", permission_level: selectedPermission };
+    expect(rerunMessage).toHaveBeenNthCalledWith(1, "c1", 0, opts);
+    expect(rerunMessage).toHaveBeenNthCalledWith(2, "c1", 0, opts);
   });
 
   it("falls back to sending the text again on an older server", async () => {
@@ -244,7 +256,7 @@ describe("useRunActions", () => {
     const p = probe({ setTranscript, rerunMessage }, { model: "qwen3:8b" });
     await p.actions.submitTranscript({ messageIndex: 0, attachmentId: "a_1", text: "в Москве", rerun: true });
     expect(setTranscript).toHaveBeenCalledWith("c1", 0, "в Москве", "a_1");
-    expect(rerunMessage).toHaveBeenCalledWith("c1", 0, { mode: "agent", model: "qwen3:8b" });
+    expect(rerunMessage).toHaveBeenCalledWith("c1", 0, { mode: "agent", model: "qwen3:8b", permission_level: "default" });
     expect(p.onStarted).toHaveBeenCalledWith("c1");
 
     const q = probe({ setTranscript, rerunMessage: vi.fn() });

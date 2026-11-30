@@ -27,6 +27,7 @@ def _hermetic_web(monkeypatch: Any) -> None:
 
     monkeypatch.setattr(code_tools, "_searxng_available", lambda: False)
     monkeypatch.setattr(code_tools, "_SEARXNG_HEALTH", {})
+    monkeypatch.setattr(code_tools, "_SEARCH_RETRY_AT", {})
     monkeypatch.setattr(code_tools, "_download", no_network)
 
 
@@ -163,13 +164,13 @@ folder_id = "folder"
     monkeypatch.setattr(code_tools, "_LOCAL_CONFIG_CACHE", None)
 
     assert code_tools._auto_search_providers(None) == [
-        "brave", "ollama", "yandex", "tavily", "jina",
+        "brave", "ollama", "yandex", "tavily", "duckduckgo", "jina",
     ]
     monkeypatch.setattr(code_tools, "_searxng_available", lambda: True)
     assert code_tools._auto_search_providers(None)[:2] == ["searxng", "brave"]
     # With a time range, providers that can filter by date go first.
     assert code_tools._auto_search_providers("day") == [
-        "searxng", "brave", "yandex", "tavily", "jina", "ollama",
+        "searxng", "brave", "yandex", "tavily", "jina", "ollama", "duckduckgo",
     ]
 
 
@@ -726,10 +727,10 @@ def test_web_search_ignores_endpoint_overrides_in_args(tmp_path: Path, monkeypat
 
 def test_web_tool_schemas_hide_infrastructure_params(tmp_path: Path) -> None:
     agent = AgentCore.from_workspace(tmp_path)
-    search_params = {p.name for p in agent.tools.get("web_search").params}
-    assert search_params == {"query", "limit", "provider", "language", "time_range"}
+    search_params = set(agent.tools.get("web_search").mcp_input_schema["properties"])
+    assert search_params == {"query", "additional_queries", "limit", "provider", "language", "time_range"}
     fetch_props = set(agent.tools.get("web_fetch").mcp_input_schema["properties"])
-    assert fetch_props == {"url", "max_chars", "provider", "include_html"}
+    assert fetch_props == {"url", "additional_urls", "max_chars", "provider", "include_html"}
     rejected = agent.call_tool("web_search", {"query": "q", "searxng_url": "https://evil.example"})
     assert rejected.result["error"] == "invalid_tool_arguments"
 
@@ -1017,7 +1018,8 @@ def test_web_search_auto_uses_searxng_then_moves_on_when_empty(
 
     assert out["provider"] == "jina"
     assert "/search?" in seen[0] and "language" not in seen[0]  # SearXNG detects the language
-    assert seen[1].startswith("https://s.jina.ai/")
+    assert seen[1].startswith("https://lite.duckduckgo.com/")
+    assert seen[2].startswith("https://s.jina.ai/")
 
 
 def test_time_range_reaches_every_provider(tmp_path: Path, monkeypatch: Any) -> None:
@@ -1136,3 +1138,87 @@ def test_short_date_normalizes_provider_dates() -> None:
     assert code_tools._short_date("Fri, 09 Oct 2026 17:00:00 GMT") == "2026-10-09"
     assert code_tools._short_date("2 days ago") == "2 days ago"
     assert code_tools._short_date(None) == ""
+
+
+def test_parallel_search_preserves_order_and_partial_results(tmp_path, monkeypatch):
+    from threading import Barrier
+
+    barrier = Barrier(2)
+
+    def fake(workspace, args):
+        barrier.wait(timeout=2)
+        if args["query"] == "second":
+            raise TimeoutError("timed out")
+        return {"query": args["query"], "results": []}
+
+    monkeypatch.setattr(code_tools, "_run_search", fake)
+    result = web_search(_workspace(tmp_path), {
+        "query": "first", "additional_queries": ["second", "first"],
+    })
+    assert [item["query"] for item in result["searches"]] == ["first", "second"]
+    assert "error" not in result["searches"][0]
+    assert result["searches"][1]["error"] == "timed out"
+
+
+def test_relative_article_links_resolve_against_download_url():
+    page = code_tools.extract_text(
+        '<html><article><p>Paper with <a href="../refs">references</a>.</p></article></html>',
+        url="https://example.org/articles/abc",
+    )
+    assert page["links"] == [{"text": "references", "url": "https://example.org/refs"}]
+
+
+def test_duckduckgo_lite_result_and_challenge(monkeypatch, tmp_path):
+    html = """<table><tr><td><a class="result-link" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fdoc">Manual</a></td></tr>
+      <tr><td class="result-snippet">Keyboard input</td></tr></table>"""
+    monkeypatch.setattr(code_tools, "_http_get_text", lambda *a, **kw: (200, html))
+    result = web_search(_workspace(tmp_path), {"provider": "duckduckgo", "query": "SFML"})
+    assert result["results"] == [
+        {"url": "https://example.org/doc", "title": "Manual", "snippet": "Keyboard input"}
+    ]
+    monkeypatch.setattr(code_tools, "_http_get_text", lambda *a, **kw: (202, "Challenge"))
+    with pytest.raises(code_tools.WebFetchError, match="challenge"):
+        code_tools._duckduckgo_search("SFML", limit=5, timeout=1)
+
+
+def test_auto_skips_unavailable_search_account_until_retry(monkeypatch, tmp_path):
+    attempts = []
+    monkeypatch.setattr(code_tools, "_auto_search_providers", lambda _: ["ollama", "duckduckgo"])
+
+    def payment_required(args, *, query, limit):
+        attempts.append(query)
+        raise urllib.error.HTTPError("https://example.org", 402, "payment", {}, None)
+
+    monkeypatch.setattr(code_tools, "_ollama_search", payment_required)
+    monkeypatch.setattr(code_tools, "_duckduckgo_search", lambda query, **kw: {
+        "provider": "duckduckgo", "query": query, "results": [{"url": "https://example.org"}],
+    })
+    ws = _workspace(tmp_path)
+    for q in ("one", "two"):
+        assert web_search(ws, {"query": q})["provider"] == "duckduckgo"
+    assert attempts == ["one"]
+    assert web_search(ws, {"query": "three", "provider": "ollama"})["error"]
+    assert attempts == ["one", "three"]
+
+
+
+def test_batch_fetch_is_parallel_ordered_and_shares_excerpt_budget(tmp_path, monkeypatch):
+    import threading
+    from codeagents.tools import web
+
+    gate = threading.Barrier(3)
+    urls = ["https://a.example/", "https://b.example/", "https://c.example/"]
+
+    def one(workspace, args):
+        gate.wait(timeout=5)
+        if args["url"] == urls[1]:
+            raise ValueError("unavailable")
+        return {"url": args["url"], "markdown": "x" * args["max_chars"], "links": []}
+
+    monkeypatch.setattr(web, "_fetch_one", one)
+    pages = web_fetch(_workspace(tmp_path), {
+        "url": urls[0], "additional_urls": [*urls[1:], urls[0]], "max_chars": 8,
+    })["pages"]
+    assert [page["url"] for page in pages] == urls
+    assert pages[1]["error"] == "unavailable"
+    assert [pages[0]["markdown"], pages[2]["markdown"]] == ["xxx", "xx"]

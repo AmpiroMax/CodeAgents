@@ -147,3 +147,46 @@ def test_skips_when_chat_dir_missing(tmp_path: Path) -> None:
         embedding_model="fake",
     )
     assert res.system_text == ""
+
+
+@pytest.mark.parametrize("multimodal", [False, True])
+def test_recall_attaches_to_user_without_changing_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, multimodal: bool
+) -> None:
+    from codeagents.core.orchestrator import AgentCore
+
+    agent = AgentCore.from_workspace(tmp_path)
+    text = "Inspect the recording."
+    parts = [{"type": "text", "text": text}, {"type": "input_audio", "input_audio": {"data": "AQ=="}}]
+    original = {"role": "user", "content": parts if multimodal else text}
+    messages = [{"role": "system", "content": "Instructions"}, original]
+
+    def recall(**kwargs):
+        assert kwargs["last_user_text"] == text
+        return AutoRecallResult("Earlier context", 1, 0.9, 15)
+
+    monkeypatch.setattr("codeagents.core.conversation.auto_recall.maybe_recall", recall)
+    agent._inject_auto_recall(messages)
+    assert [m["role"] for m in messages] == ["system", "user"]
+    expected = [{"type": "text", "text": "Earlier context"}, *parts] if multimodal else f"Earlier context\n\n{text}"
+    assert messages[-1]["content"] == expected
+    assert original["content"] == (parts if multimodal else text)
+
+
+def test_cold_ollama_keeps_automatic_recall_lexical(tmp_path, monkeypatch):
+    from codeagents.core.config import load_app_config
+    from codeagents.core.runtime.providers.registry import ProviderRegistry, warm_embedding_runtime
+
+    config = load_app_config()
+    registry = ProviderRegistry(config)
+    embedder = registry.embedding_provider()
+    probes = []
+    monkeypatch.setattr(embedder, "loaded_context_length", lambda name: probes.append(name))
+    assert warm_embedding_runtime(config, registry) is None
+    assert probes == [config.runtime.embedding_model]
+    _seed_chat_store(tmp_path, [(1, "user", "Keep the SFML build reproducible")])
+    recalled = maybe_recall(
+        chat_dir=tmp_path, history_len=MIN_HISTORY, last_user_text="SFML",
+        embedding_client=None, embedding_model=config.runtime.embedding_model,
+    )
+    assert recalled.hit_count == 1 and "SFML" in recalled.system_text

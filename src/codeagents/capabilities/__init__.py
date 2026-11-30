@@ -18,7 +18,7 @@ from codeagents.capabilities.project_instructions import project_instructions_se
 from codeagents.capabilities.skills import discover_skills, skills_prompt_section
 
 
-def capability_prompt_sections(workspace: Any) -> str:
+def capability_prompt_sections(workspace: Any, *, include_skills: bool = True) -> str:
     """``## Skills`` + ``## Project instructions`` for the system prompt.
 
     Returns "" or the sections followed by a blank line. Both only change
@@ -26,7 +26,7 @@ def capability_prompt_sections(workspace: Any) -> str:
     """
     sections: list[str] = []
     try:
-        skills = skills_prompt_section(discover_skills(workspace.root))
+        skills = skills_prompt_section(discover_skills(workspace.root)) if include_skills else ""
     except Exception:
         skills = ""
     if skills:

@@ -4,12 +4,22 @@ import App from "./App";
 import "./App.css";
 import { defaultApiBase } from "./lib/api";
 import { installAuthFetch } from "./lib/auth";
+import { parseEmbedParams } from "./lib/embed";
+import { createHttpSessionsApi } from "./lib/sessionsApi";
 
-// Every API request carries the token the server put into this page.
-installAuthFetch(defaultApiBase());
+async function start() {
+  const base = defaultApiBase();
+  installAuthFetch(base);
+  const params = parseEmbedParams(window.location.search);
+  const mock = params.mock || import.meta.env.VITE_MOCK === "1";
+  const api = mock
+    ? (await import("./lib/sessionsMock")).createMockSessionsApi({ autoRun: true, seed: true, managedLlama: true })
+    : createHttpSessionsApi(base);
+  createRoot(document.getElementById("root")!).render(
+    <StrictMode>
+      <App api={api} base={base} params={params} mock={mock} />
+    </StrictMode>,
+  );
+}
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-);
+void start();

@@ -40,9 +40,9 @@ test("sessionContextValue drives the menus", () => {
 });
 
 test("sessionDescription is mode · last model, with unread first", () => {
-    assert.equal(sessionDescription({ mode: "agent", last_model: "qwen3-coder:30b", inbox_unread: 0 }), "agent · qwen3-coder:30b");
-    assert.equal(sessionDescription({ mode: "plan", last_model: null, inbox_unread: 0 }), "plan");
-    assert.equal(sessionDescription({ mode: "ask", last_model: "m", inbox_unread: 2 }), "✉ 2 · ask · m");
+    assert.equal(sessionDescription({ mode: "agent", last_model: "qwen3-coder:30b", inbox_unread: 0 }), "Agent · qwen3-coder:30b");
+    assert.equal(sessionDescription({ mode: "plan", last_model: null, inbox_unread: 0 }), "Plan");
+    assert.equal(sessionDescription({ mode: "ask", last_model: "m", inbox_unread: 2 }), "✉ 2 · Ask · m");
 });
 
 test("formatSelectionMessage builds the header and fenced block", () => {

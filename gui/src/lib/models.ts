@@ -34,6 +34,8 @@ export type ProviderInfo = {
   default: boolean;
   embeddings: boolean;
   models: string[];
+  canStartLocal?: boolean;
+  activeModel?: string | null;
   healthy?: boolean;
   error?: string;
 };
@@ -122,6 +124,8 @@ export function normalizeProviderInfo(raw: unknown): ProviderInfo | null {
     embeddings: r.embeddings === true,
     models: Array.isArray(r.models) ? r.models.filter((m): m is string => typeof m === "string") : [],
   };
+  if (r.can_start_local === true) out.canStartLocal = true;
+  if (r.active_model === null || typeof r.active_model === "string") out.activeModel = r.active_model;
   if (typeof r.healthy === "boolean") out.healthy = r.healthy;
   if (typeof r.error === "string" && r.error) out.error = r.error;
   return out;

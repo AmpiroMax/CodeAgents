@@ -1,4 +1,4 @@
-"""Chat file uploads: plain workspace uploads and audio attachments.
+"""Workspace uploads and chat-owned audio and image attachments.
 
 * :func:`save_chat_base64_upload` — ``<workspace>/.codeagents/<subdir>/<name>``
   (legacy ``POST /chat/upload``).
@@ -10,7 +10,8 @@
       a_<12 hex>.json        metadata (name, mime, duration, …)
 
   A message refers to one with :class:`~codeagents.core.schemas.AudioContent`
-  (``path`` relative to that folder); deleting the chat deletes its folder.
+  (``path`` relative to that folder). Tool results refer to image snapshots by
+  attachment ID. Deleting the chat deletes its folder.
 """
 
 from __future__ import annotations
@@ -142,6 +143,32 @@ def store_audio_bytes(
     return meta
 
 
+def store_image_snapshot(directory: Path, data: bytes, *, mime: str, name: str) -> dict[str, str]:
+    """Store a bounded, re-encoded raster from the workspace image tool."""
+    ext = {"image/png": ".png", "image/jpeg": ".jpg"}[mime]
+    if directory.parent.is_symlink() or directory.is_symlink():
+        raise ValueError("Invalid chat attachment directory.")
+    directory.mkdir(parents=True, exist_ok=True)
+    attachment_id = f"a_{uuid.uuid4().hex[:12]}"
+    source = directory / f"{attachment_id}.src{ext}"
+    result = {"attachment_id": attachment_id, "mime": mime, "name": Path(name).stem + ext}
+    meta = {**result, "kind": "image", "bytes": len(data), "source": source.name}
+    metadata = directory / f"{attachment_id}.json"
+    staging = directory / f".{attachment_id}.tmp"
+    with source.open("xb") as file:
+        try:
+            file.write(data)
+            file.flush()
+            with staging.open("x", encoding="utf-8") as pending:
+                json.dump(meta, pending, ensure_ascii=False)
+            staging.replace(metadata)
+        except BaseException:
+            source.unlink(missing_ok=True)
+            staging.unlink(missing_ok=True)
+            raise
+    return result
+
+
 def load_attachment(directory: Path, attachment_id: Any) -> dict[str, Any]:
     if not isinstance(attachment_id, str) or not _ATTACHMENT_ID_RE.fullmatch(attachment_id):
         raise AttachmentNotFoundError(attachment_id)
@@ -156,6 +183,8 @@ def load_attachment(directory: Path, attachment_id: Any) -> dict[str, Any]:
 
 def attachment_file(directory: Path, meta: dict[str, Any], *, normalized: bool = False) -> Path:
     """Stored file of an attachment (the original upload unless ``normalized``)."""
+    if normalized and meta.get("kind") == "image":
+        raise AttachmentNotFoundError(meta.get("attachment_id"))
     name = str(meta.get("path" if normalized else "source") or "")
     if not name or Path(name).name != name:
         raise AttachmentNotFoundError(meta.get("attachment_id"))
@@ -282,4 +311,5 @@ __all__ = [
     "save_chat_base64_upload",
     "save_workspace_audio",
     "store_audio_bytes",
+    "store_image_snapshot",
 ]

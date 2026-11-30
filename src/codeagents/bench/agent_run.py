@@ -190,6 +190,9 @@ class ScriptedRuntime:
     def context_window_hint(self, model: Any) -> int:
         return 32768
 
+    def count_prompt_tokens(self, model: Any, **_: Any) -> None:
+        return None
+
     def loaded_context_length(self, model: Any) -> int:
         return 0
 

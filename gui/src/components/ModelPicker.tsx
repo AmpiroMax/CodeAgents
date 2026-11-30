@@ -10,6 +10,8 @@ import {
   type PickerModel,
 } from "../lib/models";
 import { IconChevronDown, IconMic } from "./Icons";
+import { fetchRuntimeModels, unloadRuntimeModel, type RuntimeModel } from "../lib/runtimeTelemetry";
+import "./ModelPicker.css";
 
 type Option = { id: string; model: PickerModel | null; label: string };
 
@@ -41,12 +43,14 @@ export function ModelPicker({
   groups,
   onChange,
   openRequest = 0,
+  runtimeBase,
 }: {
   value: string;
   groups: ModelGroup[];
   onChange: (model: string) => void;
   /** Bump to open the menu from elsewhere (the stop banner's «Сменить модель»). */
   openRequest?: number;
+  runtimeBase?: string;
 }) {
   const [open, setOpen] = useState(false);
   const seenRequest = useRef(openRequest);
@@ -58,6 +62,11 @@ export function ModelPicker({
   const [active, setActive] = useState(0);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const [loadedModels, setLoadedModels] = useState<RuntimeModel[] | null>(null);
+  const [inventoryError, setInventoryError] = useState("");
+  const [unloadError, setUnloadError] = useState("");
+  const [unloading, setUnloading] = useState<string | null>(null);
+  const [refresh, setRefresh] = useState(0);
   const auto = isAutoModel(value);
   const current = auto ? null : findPickerModel(groups, value);
   const hostOf = useMemo(() => new Map(groups.map((g) => [g.provider, g.host])), [groups]);
@@ -96,6 +105,29 @@ export function ModelPicker({
   }, [open]);
 
   useEffect(() => {
+    if (!open || runtimeBase === undefined) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        const status = await fetchRuntimeModels(runtimeBase, null, controller.signal);
+        if (controller.signal.aborted) return;
+        setLoadedModels(status.models.filter((model) => model.loaded));
+        setInventoryError("");
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        setInventoryError(error instanceof Error ? error.message : "Runtime status unavailable");
+      }
+      timer = setTimeout(poll, 2500);
+    };
+    void poll();
+    return () => {
+      controller.abort();
+      clearTimeout(timer);
+    };
+  }, [open, refresh, runtimeBase]);
+
+  useEffect(() => {
     if (!open) return;
     menuRef.current
       ?.querySelector<HTMLElement>(`[data-option-index="${active}"]`)
@@ -107,9 +139,26 @@ export function ModelPicker({
     if (id !== selectedId) onChange(id);
   };
 
+  const unload = async (row: RuntimeModel, id: string) => {
+    if (runtimeBase === undefined) return;
+    setUnloading(id);
+    setUnloadError("");
+    try {
+      await unloadRuntimeModel(runtimeBase, row.model, row.provider);
+      setLoadedModels((current) => current?.filter((model) => (
+        model.model !== row.model || model.provider !== row.provider
+      )) ?? null);
+    } catch (error) {
+      setUnloadError(error instanceof Error ? error.message : "Could not unload model");
+    } finally {
+      setUnloading(null);
+      setRefresh((value) => value + 1);
+    }
+  };
+
   const onMenuKey = (event: KeyboardEvent<HTMLDivElement>) => {
     const last = options.length - 1;
-    if (event.key === "Escape" || event.key === "Tab") {
+    if (event.key === "Escape") {
       event.preventDefault();
       setOpen(false);
       rootRef.current?.querySelector<HTMLButtonElement>(".model-picker-button")?.focus();
@@ -152,6 +201,7 @@ export function ModelPicker({
         onClick={() => choose(option.id)}
         onMouseEnter={() => setActive(i)}
         role="option"
+        tabIndex={-1}
         title={m ? `${m.runtimeName} · ${m.provider}` : undefined}
         type="button"
       >
@@ -188,20 +238,60 @@ export function ModelPicker({
         <IconChevronDown size={12} />
       </button>
       {open ? (
-        <div
-          aria-label="Models by provider"
-          className="model-picker-menu"
-          onKeyDown={onMenuKey}
-          ref={menuRef}
-          role="listbox"
-          tabIndex={-1}
-        >
+        <div className="model-picker-menu" onKeyDown={(event) => {
+          if (event.key !== "Escape" || event.defaultPrevented) return;
+          event.preventDefault();
+          setOpen(false);
+          rootRef.current?.querySelector<HTMLButtonElement>(".model-picker-button")?.focus();
+        }} onBlur={(event) => {
+          if (event.relatedTarget && !rootRef.current?.contains(event.relatedTarget as Node)) setOpen(false);
+        }}>
+          {runtimeBase !== undefined ? (
+            <section aria-label="Loaded models" className="model-picker-runtime">
+              <div className="model-picker-runtime-heading">Loaded models</div>
+              {unloadError ? <div className="model-picker-runtime-note" role="alert">{unloadError}</div> : null}
+              {inventoryError ? <div className="model-picker-runtime-note" title={inventoryError}>Runtime status unavailable</div> : (
+                <>
+                  {!loadedModels?.length ? (
+                    <div className="model-picker-runtime-note">{loadedModels ? "No loaded models reported" : "Checking loaded models…"}</div>
+                  ) : null}
+                  {loadedModels?.map((row) => {
+                    const id = `${row.provider}/${row.model}`;
+                    const inUse = row.active_requests > 0 || row.context.busy;
+                    return (
+                      <div className="model-picker-runtime-row" key={id}>
+                        <span title={`${row.model} · ${row.provider}`}>{row.model}</span>
+                        {inUse ? <small>In use</small> : null}
+                        {row.can_unload || inUse || unloading === id ? (
+                          <button
+                            aria-label={`Unload ${row.model}`}
+                            disabled={unloading !== null || !row.can_unload || inUse}
+                            title={inUse ? "Available when the current request finishes" : undefined}
+                            onClick={() => void unload(row, id)}
+                            type="button"
+                          >{unloading === id ? "Unloading…" : "Unload"}</button>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </>
+              )}
+            </section>
+          ) : null}
+          <div
+            aria-label="Models by provider"
+            className="model-picker-options"
+            onKeyDown={onMenuKey}
+            ref={menuRef}
+            role="listbox"
+            tabIndex={0}
+          >
           {optionButton(options[0]!, { detail: "picks a model per message" })}
           {!auto && !current ? optionButton(options[1]!, { detail: "not in the catalog" }) : null}
           {groups.map((g) => (
             <div aria-label={`${g.provider} (${g.locality})`} className="model-group" key={g.provider} role="group">
               <div className="model-group-header" title={g.kind ? `${g.kind} · ${g.host}` : g.host}>
-                <span className="model-group-name">{g.provider}</span>
+                <span className="model-group-name">{g.kind === "llama_activations" ? "Профилирование GGUF" : g.provider}</span>
                 {g.host ? <span className="model-group-host">{g.host}</span> : null}
                 <span className={`locality-tag ${g.locality}`}>{g.locality}</span>
               </div>
@@ -211,6 +301,7 @@ export function ModelPicker({
             </div>
           ))}
           {groups.length === 0 ? <div className="model-picker-empty">Loading models…</div> : null}
+          </div>
         </div>
       ) : null}
     </div>

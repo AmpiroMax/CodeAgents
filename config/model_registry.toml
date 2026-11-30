@@ -7,6 +7,15 @@ weights_path = ""
 source = "ollama:gemma4:31b"
 notes = "General knowledge, Russian, world questions and fact checking."
 
+# This installation retains the gpt-oss runner manifest even without the public tag.
+[models.gpt_oss_llamacpp]
+display_name = "gpt-oss 20B (llama.cpp)"
+backend = "llama_cpp"
+runtime_model = "gpt-oss-20b-llamacpp"
+profile = "gpt_oss_llamacpp"
+source = "ollama:llamacpp:9ba9cc2b4e02463b933096090530aef679d534dd91ecc9afadfb2dbfdc59f3c5"
+notes = "Reuses the installed MXFP4 text layer from the gpt-oss:20b runner manifest."
+
 [models.qwen38_code]
 display_name = "Qwen 3.8"
 backend = "ollama"
@@ -51,3 +60,27 @@ profile = "general"
 weights_path = ""
 source = "ollama:qwen3-embedding:0.6b"
 notes = "Embeddings for the workspace index and chat recall (1024 dims)."
+
+[models.muse_glimmer_q4]
+display_name = "Meta Muse Glimmer 30B Q4_K_M"
+backend = "llama_cpp"
+runtime_model = "muse-glimmer-30b-q4_k_m"
+profile = "muse_glimmer_q4"
+weights_path = "~/.codeagents/weights/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf"
+source = "https://huggingface.co/meta-models/Muse-Glimmer-30B-GGUF/resolve/b44f1072cf75e918a1b82a3a17b45c4389b076e7/Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf"
+
+[models.inkling_2_mini_3d_coder]
+display_name = "Inkling 2 Mini 3D Coder Q4_K_M"
+backend = "llama_cpp"
+runtime_model = "inkling-2-mini-3d-coder-q4_k_m"
+profile = "inkling_2_mini_3d_coder"
+weights_path = "~/.codeagents/weights/gguf/Inkling-2-Mini-3D-Coder-Q4_K_M.gguf"
+source = "https://huggingface.co/ccore/Inkling-2-Mini-3D-Coder/resolve/7b099bcc9c09102e3dbf1941154123a15dfd40b6/gguf/Inkling-2-Mini-3D-Coder-Q4_K_M.gguf"
+
+[models.bonsai25_mtp]
+display_name = "Ternary Bonsai 2.5 27B (MTP)"
+backend = "llama_cpp"
+runtime_model = "bonsai-2.5-27b-mtp"
+profile = "bonsai25_mtp"
+weights_path = "~/.codeagents/weights/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf"
+source = "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF/resolve/28a7093cc25bc151cc2b284c5570f12ce343fdcf/Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf"

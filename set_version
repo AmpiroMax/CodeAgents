@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Set the application release or check that package metadata matches it."""
+
+import argparse
+import json
+import re
+import runpy
+from pathlib import Path
+
+root = Path(__file__).resolve().parent
+version_file = root / "src/codeagents/_version.py"
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--check", action="store_true", help="verify package versions and print the release")
+parser.add_argument("parts", nargs="*", metavar="N", help="major minor patch")
+args = parser.parse_args()
+current = runpy.run_path(str(version_file))["__version__"]
+if args.check:
+    if args.parts:
+        parser.error("--check takes no version")
+    version = current
+else:
+    if len(args.parts) != 3 or not all(re.fullmatch(r"0|[1-9][0-9]*", part) for part in args.parts):
+        parser.error("supply a numeric major minor patch, or --check")
+    version = ".".join(args.parts)
+
+changes = {}
+for filename in ("package.json", "package-lock.json"):
+    path = root / "gui" / filename
+    original = path.read_text(encoding="utf-8")
+    package = json.loads(original)
+    entries = [package]
+    if filename == "package-lock.json":
+        entries.append(package["packages"][""])
+    if any(entry["version"] != version for entry in entries):
+        if args.check:
+            parser.exit(1, f"{path.relative_to(root)} does not match CodeAgents {version}\n")
+        for entry in entries:
+            entry["version"] = version
+        changes[path] = json.dumps(package, indent=2, ensure_ascii=False) + "\n"
+
+if version != current:
+    original = version_file.read_text(encoding="utf-8")
+    changes[version_file] = original.replace(f'__version__ = "{current}"', f'__version__ = "{version}"')
+for path, content in changes.items():
+    path.write_text(content, encoding="utf-8")
+print(version)

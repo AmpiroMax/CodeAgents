@@ -30,6 +30,15 @@ class ParamSpec:
     description: str = ""
     required: bool = True
     enum: tuple[str, ...] | None = None
+    items: dict[str, Any] | None = None
+
+    def json_schema(self) -> dict[str, Any]:
+        schema: dict[str, Any] = {"type": self.type}
+        if self.enum:
+            schema["enum"] = list(self.enum)
+        if self.items is not None:
+            schema["items"] = self.items
+        return schema
 
 
 @dataclass(frozen=True)

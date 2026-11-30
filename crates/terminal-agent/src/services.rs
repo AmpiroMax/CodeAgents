@@ -316,15 +316,14 @@ fn ollama_spec(root: &Path, log_dir: &Path, port: u16, set_host: bool) -> Servic
     //   OLLAMA_KEEP_ALIVE=30m      — keep recently used model warm so
     //                                follow-up requests don't eat the
     //                                multi-second cold-load latency.
-    //   OLLAMA_NUM_PARALLEL=1      — one in-flight request per model;
-    //                                avoids GPU contention on M-series.
-    //   OLLAMA_MAX_LOADED_MODELS=2 — fits comfortably in 36 GB unified.
+    // A 35B model can occupy over 20 GiB before its context buffers.
+    // Serialize requests and keep only one model resident by default.
     let defaults = [
         ("OLLAMA_FLASH_ATTENTION", "1"),
         ("OLLAMA_KV_CACHE_TYPE", "q8_0"),
         ("OLLAMA_KEEP_ALIVE", "30m"),
         ("OLLAMA_NUM_PARALLEL", "1"),
-        ("OLLAMA_MAX_LOADED_MODELS", "2"),
+        ("OLLAMA_MAX_LOADED_MODELS", "1"),
     ];
     let mut env_vars: Vec<(String, String)> = defaults
         .iter()
@@ -1858,6 +1857,19 @@ mod tests {
             Some("0.12.3".into())
         );
         assert_eq!(parse_ollama_version(r#"{"ok":true}"#), None);
+    }
+
+    #[test]
+    fn ollama_defaults_to_one_resident_model_and_one_request_slot() {
+        let spec = ollama_spec(Path::new("."), Path::new("."), 11434, false);
+        for key in ["OLLAMA_NUM_PARALLEL", "OLLAMA_MAX_LOADED_MODELS"] {
+            let supplied = spec.env.iter().find(|(name, _)| name == key);
+            if env::var_os(key).is_some() {
+                assert!(supplied.is_none(), "keep the caller's {key}");
+            } else {
+                assert_eq!(supplied.map(|(_, value)| value.as_str()), Some("1"), "{key}");
+            }
+        }
     }
 
     #[test]
