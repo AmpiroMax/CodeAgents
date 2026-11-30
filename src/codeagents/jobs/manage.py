@@ -27,19 +27,24 @@ from typing import Any, Iterator
 from codeagents.jobs.runner import (
     Job,
     JobsPaths,
+    _JOB_FIELDS,
+    _JOB_KEYS,
+    _finish_run,
     _iso,
     _no_timeout,
     _now,
+    _read_config,
+    _started_fields,
     default_paths,
     describe_job,
     drop_state,
     ensure_jobs_file,
+    find_job,
     launch_detached,
     load_state,
     parse_clock,
     parse_job,
     parse_jobs,
-    read_jobs,
     STOP_GRACE,
     tail_log,
     update_state,
@@ -56,8 +61,6 @@ MAX_DESCRIPTION = 300
 MAX_LOG_LINES = 2000
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-_FIELDS = ("name", "description", "command", "every", "cron", "timeout", "max_delay",
-           "require_ac", "catchup_before", "catchup_idle", "cwd", "env", "enabled")
 
 HEADER = """\
 # Your scheduled jobs for `codeagents jobs run` (launchd, every 15 min).
@@ -135,7 +138,7 @@ def dump_jobs(items: list[dict[str, Any]]) -> str:
     parts = [HEADER]
     for item in items:
         lines = ["", "[[job]]"]
-        for key in _FIELDS:
+        for key in _JOB_FIELDS:
             if key in item and item[key] is not None:
                 lines.append(f"{key} = {_toml_value(item[key])}")
         parts.append("\n".join(lines) + "\n")
@@ -144,12 +147,7 @@ def dump_jobs(items: list[dict[str, Any]]) -> str:
 
 def load_items(paths: JobsPaths) -> list[dict[str, Any]]:
     """The ``[[job]]`` tables of the user's file, as written."""
-    source = ensure_jobs_file(paths)
-    if source is None or not source.exists():
-        return []
-    with source.open("rb") as handle:
-        raw = tomllib.load(handle)
-    return [dict(item) for item in raw.get("job") or []]
+    return [dict(item) for item in _read_config(ensure_jobs_file(paths)).get("job") or []]
 
 
 def save_items(paths: JobsPaths, items: list[dict[str, Any]]) -> None:
@@ -186,13 +184,15 @@ def _blank(value: Any) -> bool:
 def _duration(value: Any, field: str, *, minimum: float = 0.0) -> str | int | float:
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
         raise JobError(f"{field} must be a duration such as 90s, 30m, 2h or 1d", field=field)
+    if isinstance(value, str):
+        value = value.strip()
     try:
-        seconds = parse_duration(value.strip() if isinstance(value, str) else value)
+        seconds = parse_duration(value)
     except ValueError as exc:
         raise JobError(f"{field}: {exc}", field=field) from None
     if seconds < minimum:
         raise JobError(f"{field} must be at least {int(minimum)} s", field=field)
-    return value.strip() if isinstance(value, str) else value
+    return value
 
 
 def validate_name(name: Any) -> str:
@@ -210,6 +210,52 @@ def validate_name(name: Any) -> str:
     return name
 
 
+def _optional_value(field: str, value: Any) -> Any:
+    """Normalize optional scalar fields while keeping the API's field errors."""
+    if field == "require_ac":
+        if value in (None, False):
+            return None
+        if value is True:
+            return True
+        raise JobError("require_ac must be true or false", field=field)
+    if field == "env":
+        if value is None or value == {}:
+            return None
+        if not isinstance(value, dict) or not all(
+            isinstance(k, str) and _ENV_NAME_RE.match(k) and isinstance(v, str)
+            for k, v in value.items()
+        ):
+            raise JobError("env must map variable names to strings", field=field)
+        return dict(value)
+    if field in {"cwd", "description"} and value is not None and not isinstance(value, str):
+        raise JobError(f"{field} must be a string", field=field)
+    if _blank(value):
+        return None
+    if field in {"cwd", "description"}:
+        text = value.strip()
+        if field == "description" and len(text) > MAX_DESCRIPTION:
+            raise JobError(f"description is longer than {MAX_DESCRIPTION} characters", field=field)
+        return text
+    if field == "timeout" and _no_timeout(value):
+        return "0"
+    if field == "catchup_before":
+        try:
+            return parse_clock(value)
+        except ValueError as exc:
+            raise JobError(str(exc), field=field) from None
+    return _duration(value, field)
+
+
+def _apply_optional_fields(item: dict[str, Any], spec: dict[str, Any], *fields: str) -> None:
+    for field in fields:
+        if field in spec:
+            value = _optional_value(field, spec[field])
+            if value is None:
+                item.pop(field, None)
+            else:
+                item[field] = value
+
+
 def build_item(spec: dict[str, Any], base: dict[str, Any] | None = None) -> dict[str, Any]:
     """Merge ``spec`` (API / CLI fields) into ``base`` (the job as written,
     None to create one) and validate it; returns the new ``[[job]]`` table.
@@ -220,8 +266,8 @@ def build_item(spec: dict[str, Any], base: dict[str, Any] | None = None) -> dict
     """
     if not isinstance(spec, dict):
         raise JobError("expected a JSON object")
-    unknown = sorted(set(spec) - set(_FIELDS))
-    if unknown:
+    if not _JOB_KEYS.issuperset(spec):
+        unknown = sorted(spec.keys() - _JOB_KEYS)
         raise JobError(f"unknown field(s): {', '.join(unknown)}", field=unknown[0])
     item = dict(base or {})
     if base is None or "name" in spec:
@@ -230,18 +276,7 @@ def build_item(spec: dict[str, Any], base: dict[str, Any] | None = None) -> dict
             raise JobError("a job cannot be renamed; remove it and add a new one", field="name")
         item["name"] = name
 
-    if "description" in spec:
-        text = spec["description"]
-        if text is not None and not isinstance(text, str):
-            raise JobError("description must be a string", field="description")
-        text = (text or "").strip()
-        if len(text) > MAX_DESCRIPTION:
-            raise JobError(f"description is longer than {MAX_DESCRIPTION} characters",
-                           field="description")
-        if text:
-            item["description"] = text
-        else:
-            item.pop("description", None)
+    _apply_optional_fields(item, spec, "description")
 
     if base is None or "command" in spec:
         command = spec.get("command")
@@ -280,67 +315,9 @@ def build_item(spec: dict[str, Any], base: dict[str, Any] | None = None) -> dict
                 raise JobError(f"cron: {exc}", field="cron") from None
             item["cron"] = " ".join(cron.split())
 
-    if "timeout" in spec:
-        timeout = spec["timeout"]
-        if _blank(timeout):
-            item.pop("timeout", None)  # default (1 h)
-        elif _no_timeout(timeout):
-            item["timeout"] = "0"
-        else:
-            item["timeout"] = _duration(timeout, "timeout")
-
-    if "max_delay" in spec:
-        delay = spec["max_delay"]
-        if _blank(delay):
-            item.pop("max_delay", None)
-        else:
-            item["max_delay"] = _duration(delay, "max_delay")
-
-    if "require_ac" in spec:
-        if spec["require_ac"] in (None, False):
-            item.pop("require_ac", None)
-        elif spec["require_ac"] is True:
-            item["require_ac"] = True
-        else:
-            raise JobError("require_ac must be true or false", field="require_ac")
-
-    if "catchup_before" in spec:
-        clock = spec["catchup_before"]
-        if _blank(clock):
-            item.pop("catchup_before", None)
-        else:
-            try:
-                item["catchup_before"] = parse_clock(clock)
-            except ValueError as exc:
-                raise JobError(str(exc), field="catchup_before") from None
-
-    if "catchup_idle" in spec:
-        idle = spec["catchup_idle"]
-        if _blank(idle):
-            item.pop("catchup_idle", None)
-        else:
-            item["catchup_idle"] = _duration(idle, "catchup_idle")
-
-    if "cwd" in spec:
-        cwd = spec["cwd"]
-        if cwd is not None and not isinstance(cwd, str):
-            raise JobError("cwd must be a string", field="cwd")
-        if _blank(cwd):
-            item.pop("cwd", None)
-        else:
-            item["cwd"] = cwd.strip()
-
-    if "env" in spec:
-        env = spec["env"]
-        if env is None or env == {}:
-            item.pop("env", None)
-        elif not isinstance(env, dict) or not all(
-            isinstance(k, str) and _ENV_NAME_RE.match(k) and isinstance(v, str)
-            for k, v in env.items()
-        ):
-            raise JobError("env must map variable names to strings", field="env")
-        else:
-            item["env"] = dict(env)
+    _apply_optional_fields(
+        item, spec, "timeout", "max_delay", "require_ac", "catchup_before", "catchup_idle", "cwd", "env",
+    )
 
     if "enabled" in spec:
         if not isinstance(spec["enabled"], bool):
@@ -372,10 +349,10 @@ def get_job_row(paths: JobsPaths | None, name: str) -> dict[str, Any]:
 
 def get_job(paths: JobsPaths | None, name: str) -> Job:
     paths = _paths(paths)
-    for job in read_jobs(paths):
-        if job.name == name:
-            return job
-    raise JobNotFoundError(f"no job named {name!r}", field="name")
+    job = find_job(paths, name)
+    if job is None:
+        raise JobNotFoundError(f"no job named {name!r}", field="name")
+    return job
 
 
 def list_jobs(paths: JobsPaths | None = None) -> list[dict[str, Any]]:
@@ -451,8 +428,7 @@ def start_job(paths: JobsPaths | None, name: str) -> dict[str, Any]:
     paths = _paths(paths)
     job = get_job(paths, name)
     try:
-        pid = launch_detached(job, paths, last_started=_iso(_now()), last_status="started",
-                              stop_requested=None)
+        pid = launch_detached(job, paths, **_started_fields(_now()))
     except LockBusyError:
         raise JobConflictError(f"{name} is already running", code="job_running") from None
     except OSError as exc:
@@ -523,9 +499,7 @@ def stop_job(paths: JobsPaths | None, name: str, *, timeout: float | None = None
     if entry.get("last_status") in {"started", "running"} or entry.get("child_pid"):
         if entry.get("child_pid"):
             _kill_group_pid(entry["child_pid"])
-        update_state(paths, name, last_status="stopped", last_finished=_iso(_now()), pid=None,
-                     child_pid=None, running_since=None, stop_requested=None,
-                     increment=["runs"])
+        _finish_run(paths, name, "stopped", _now())
     return {"job": name, "stopped": True, "forced": forced}
 
 

@@ -46,7 +46,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, ContextManager
+from typing import Any, Callable, ContextManager, TextIO
 
 from codeagents.core.config import PROJECT_ROOT
 from codeagents.jobs.schedule import Schedule, format_duration, parse_duration
@@ -148,8 +148,12 @@ def ensure_jobs_file(paths: JobsPaths) -> Path | None:
     return ensure_seeded(paths.jobs_file, paths.seed)
 
 
-_JOB_KEYS = {"name", "command", "every", "cron", "enabled", "description", "timeout",
-             "max_delay", "cwd", "env", "require_ac", "catchup_before", "catchup_idle"}
+# Shared format order for the editor and accepted keys for the runner.
+_JOB_FIELDS = (
+    "name", "description", "command", "every", "cron", "timeout", "max_delay",
+    "require_ac", "catchup_before", "catchup_idle", "cwd", "env", "enabled",
+)
+_JOB_KEYS = frozenset(_JOB_FIELDS)
 
 
 def parse_clock(value: Any) -> str:
@@ -218,17 +222,20 @@ def parse_jobs(raw: dict[str, Any]) -> list[Job]:
     return jobs
 
 
-def load_jobs(path: Path) -> list[Job]:
-    if not path.exists():
-        return []
+def _read_config(path: Path | None) -> dict[str, Any]:
+    if path is None or not path.exists():
+        return {}
     with path.open("rb") as handle:
-        return parse_jobs(tomllib.load(handle))
+        return tomllib.load(handle)
+
+
+def load_jobs(path: Path) -> list[Job]:
+    return parse_jobs(_read_config(path))
 
 
 def read_jobs(paths: JobsPaths) -> list[Job]:
     """The user's jobs (seeding the file from the shipped default if needed)."""
-    source = ensure_jobs_file(paths)
-    return load_jobs(source) if source is not None else []
+    return parse_jobs(_read_config(ensure_jobs_file(paths)))
 
 
 def find_job(paths: JobsPaths, name: str) -> Job | None:
@@ -298,6 +305,30 @@ def drop_state(paths: JobsPaths, name: str) -> None:
         state = load_state(paths)
         if state.pop(name, None) is not None:
             _write_state(paths, state)
+
+
+def _started_fields(started: datetime, *, scheduled: datetime | None = None) -> dict[str, Any]:
+    fields: dict[str, Any] = {"last_started": _iso(started), "last_status": "started"}
+    if scheduled is None:
+        return {**fields, "stop_requested": None}
+    return {"last_scheduled": _iso(scheduled), **fields, "waiting": None}
+
+
+def _finish_run(
+    paths: JobsPaths, name: str, status: str, finished: datetime, *,
+    result: tuple[int | None, float] | None = None,
+) -> dict[str, Any]:
+    """Record completion. A fallback stop has no fresh exit code or duration."""
+    fields: dict[str, Any] = {"last_status": status}
+    if result is not None:
+        fields["exit_code"] = result[0]
+    fields["last_finished"] = _iso(finished)
+    if result is not None:
+        fields["duration"] = round(result[1], 1)
+    return update_state(
+        paths, name, **fields, pid=None, child_pid=None, running_since=None, stop_requested=None,
+        increment=["runs"] if status in {"ok", "stopped"} else ["runs", "failures"],
+    )
 
 
 # ── due evaluation ───────────────────────────────────────────────────
@@ -565,7 +596,18 @@ def execute_job(job: Job, paths: JobsPaths) -> dict[str, Any]:
         except LockBusyError:
             return {"job": job.name, "status": "busy", "note": "already running"}
         return _execute_locked(job, paths)
-    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def _spawn_process(
+    argv: list[str], cwd: Path, env: dict[str, str], *,
+    log: TextIO | None = None, pass_fds: tuple[int, ...] = (),
+) -> subprocess.Popen:
+    return subprocess.Popen(
+        argv, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL if log is None else log,
+        stderr=subprocess.DEVNULL if log is None else subprocess.STDOUT,
+        cwd=str(cwd), env=env, start_new_session=True, pass_fds=pass_fds,
+    )
 
 
 def _execute_locked(job: Job, paths: JobsPaths) -> dict[str, Any]:
@@ -589,15 +631,7 @@ def _execute_locked(job: Job, paths: JobsPaths) -> dict[str, Any]:
             status = "stopped"
         else:
             try:
-                proc = subprocess.Popen(
-                    command_argv(job, env),
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    stdin=subprocess.DEVNULL,
-                    cwd=str(cwd),
-                    env=env,
-                    start_new_session=True,
-                )
+                proc = _spawn_process(command_argv(job, env), cwd, env, log=log)
             except OSError as exc:
                 log.write(f"=== could not start: {exc}\n")
         if proc is not None:
@@ -605,19 +639,7 @@ def _execute_locked(job: Job, paths: JobsPaths) -> dict[str, Any]:
             status, code = _wait(proc, job.timeout, stop)
         duration = time.time() - started
         log.write(f"=== {status} (exit {code}) after {duration:.1f}s\n")
-    entry = update_state(
-        paths,
-        job.name,
-        last_status=status,
-        exit_code=code,
-        last_finished=_iso(_now()),
-        duration=round(duration, 1),
-        pid=None,
-        child_pid=None,
-        running_since=None,
-        stop_requested=None,
-        increment=["runs"] + (["failures"] if status not in {"ok", "stopped"} else []),
-    )
+    entry = _finish_run(paths, job.name, status, _now(), result=(code, duration))
     return {"job": job.name, "status": status, "exit_code": code, "duration": entry["duration"],
             "log": str(log_path)}
 
@@ -637,15 +659,9 @@ def spawn_detached(job: Job, paths: JobsPaths, lock_fd: int | None = None) -> in
     if lock_fd is not None:
         env[LOCK_FD_ENV] = f"{lock_fd}:{job.name}"
         pass_fds = (lock_fd,)
-    proc = subprocess.Popen(
+    proc = _spawn_process(
         [sys.executable, "-m", "codeagents.cli", "jobs", "exec", job.name],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        cwd=str(PROJECT_ROOT),
-        env=env,
-        start_new_session=True,
-        pass_fds=pass_fds,
+        PROJECT_ROOT, env, pass_fds=pass_fds,
     )
     if lock_fd is not None:
         set_owner(lock_fd, proc.pid)
@@ -735,8 +751,7 @@ def run_due(
                 actions.append({"job": job.name, "action": "would_run", "reason": decision.reason,
                                 "scheduled": _iso(scheduled)})
                 continue
-            started = {"last_scheduled": _iso(scheduled), "last_started": _iso(now),
-                       "last_status": "started", "waiting": None}
+            started = _started_fields(now, scheduled=scheduled)
             if wait:
                 update_state(paths, job.name, **started)
                 result = execute(job, paths)

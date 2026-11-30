@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from operator import gt, le
 
 _DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(s|sec|m|min|h|hr|d|day|w)?s?\s*$", re.I)
 _UNITS = {"s": 1, "sec": 1, "m": 60, "min": 60, "h": 3600, "hr": 3600, "d": 86400,
@@ -127,35 +128,29 @@ class CronSpec:
             return dom
         return dom or dow
 
-    def _times(self) -> list[tuple[int, int]]:
-        return sorted((h, m) for h in self.hours for m in self.minutes)
-
     def prev(self, now: datetime) -> datetime | None:
         """Latest fire time ``<= now`` (seconds dropped)."""
-        now = now.replace(second=0, microsecond=0)
-        times = self._times()
-        for offset in range(_SEARCH_DAYS):
-            day = now.date() - timedelta(days=offset)
-            if not self.day_matches(day):
-                continue
-            for h, m in reversed(times):
-                candidate = datetime(day.year, day.month, day.day, h, m, tzinfo=now.tzinfo)
-                if candidate <= now:
-                    return candidate
-        return None
+        return self._nearest(now.replace(second=0, microsecond=0), backwards=True)
 
     def next(self, now: datetime) -> datetime | None:
         """Earliest fire time ``> now``."""
-        base = now.replace(second=0, microsecond=0)
-        times = self._times()
+        return self._nearest(now, backwards=False)
+
+    def _nearest(self, now: datetime, *, backwards: bool) -> datetime | None:
+        hours = sorted(self.hours, reverse=backwards)
+        minutes = sorted(self.minutes, reverse=backwards)
+        compare = le if backwards else gt
+        step = -1 if backwards else 1
+        today = now.date()
         for offset in range(_SEARCH_DAYS):
-            day = base.date() + timedelta(days=offset)
+            day = today + timedelta(days=offset * step)
             if not self.day_matches(day):
                 continue
-            for h, m in times:
-                candidate = datetime(day.year, day.month, day.day, h, m, tzinfo=now.tzinfo)
-                if candidate > now:
-                    return candidate
+            for hour in hours:
+                for minute in minutes:
+                    candidate = datetime(day.year, day.month, day.day, hour, minute, tzinfo=now.tzinfo)
+                    if compare(candidate, now):
+                        return candidate
         return None
 
 

@@ -351,12 +351,15 @@ def test_stop_kills_a_holder_that_ignores_sigterm(paths: JobsPaths) -> None:
     job = subprocess.Popen(["sleep", "30"], start_new_session=True)
     try:
         assert holder.stdout.readline().strip() == "held"
-        update_state(paths, "stuck", last_status="running", child_pid=job.pid)
+        update_state(paths, "stuck", last_status="running", child_pid=job.pid,
+                     duration=2.5, exit_code=3)
         out = manage.stop_job(paths, "stuck", timeout=0.5)
         assert out["forced"] is True
         assert holder.wait(5) == -signal.SIGKILL
         assert job.wait(5) in (-signal.SIGKILL, -signal.SIGTERM)
-        assert manage.get_job_row(paths, "stuck")["status"] == "stopped"
+        row = manage.get_job_row(paths, "stuck")
+        assert (row["status"], row["duration"], row["exit_code"]) == ("stopped", 2.5, 3)
+        assert row["runs"] == 1 and row["failures"] == 0
         assert not is_locked(lock)
     finally:
         for proc in (holder, job):

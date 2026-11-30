@@ -105,9 +105,7 @@ def _spec(args: argparse.Namespace) -> dict[str, Any]:
         value = getattr(args, key, None)
         if value is not None:
             spec[key] = value
-    if getattr(args, "max_delay", None) is not None:
-        spec["max_delay"] = None if args.max_delay.lower() in {"none", ""} else args.max_delay
-    for key in ("catchup_before", "catchup_idle"):
+    for key in ("max_delay", "catchup_before", "catchup_idle"):
         value = getattr(args, key, None)
         if value is not None:
             spec[key] = None if value.lower() in {"none", ""} else value
