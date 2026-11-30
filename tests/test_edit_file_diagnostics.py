@@ -140,3 +140,54 @@ def test_edit_reports_single_line_indentation_mismatch(tmp_path: Path) -> None:
     assert "pending_edit_id" not in result
     assert edit({**args, "old_text": line})["status"] == "edited"
     assert path.read_bytes() == original.replace("—", "-").encode("utf-8")
+
+
+def test_reroot_rebinds_edit_and_lookup_handlers(tmp_path, monkeypatch):
+    from codeagents.core.orchestrator import AgentCore
+
+    class Server(_StubLsp):
+        def for_path(self, path):
+            return self
+
+        def shutdown_all(self):
+            self.stopped = True
+
+    first = Server([{"message": "first project"}])
+    second = Server([{"message": "second project"}])
+    fourth = Server([{"message": "fourth project"}])
+    managers = iter((first, second, None, fourth))
+    monkeypatch.setattr(AgentCore, "_build_lsp_manager", staticmethod(lambda ws: next(managers)))
+    (tmp_path / "one").mkdir()
+    agent = AgentCore.from_workspace(tmp_path / "one")
+    def diagnostics():
+        return agent.tools.handler("lsp_diagnostics")({"path": "test.py"})["diagnostics"]
+
+    def write():
+        return agent.tools.handler("write_file")({"path": "test.py", "content": "# ok\n"})
+
+    try:
+        budget = agent.token_budget
+        budget.observe_context_window("fixture", 16384)
+        budget.record(model="fixture", predicted=50, actual=60)
+        previous_calibration = budget.storage_path.read_bytes()
+        agent.reroot(tmp_path / "two")
+        assert budget.storage_path.parent.parent == agent.workspace.root
+        assert budget.context_window("fixture") == 16384
+        assert budget.calibration("fixture")["samples"] == 0
+        budget.record(model="fixture", predicted=100, actual=200)
+        assert (tmp_path / "one/.codeagents/token_calibration.json").read_bytes() == previous_calibration
+
+        assert first.stopped
+        assert write()["diagnostics"] == diagnostics() == second.payload
+        assert first.calls == []
+        assert all(path.parent == agent.workspace.root for path in second.calls)
+        agent.reroot(tmp_path / "three")
+        assert second.stopped
+        assert "diagnostics" not in write()
+        for name in ("lsp_hover", "code_context"):
+            with pytest.raises(ValueError, match="no local handler"):
+                agent.tools.handler(name)
+        agent.reroot(tmp_path / "four")
+        assert diagnostics() == fourth.payload
+    finally:
+        agent.shutdown()

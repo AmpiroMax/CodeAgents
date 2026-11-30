@@ -18,7 +18,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from codeagents.lsp import LspManager
-from codeagents.lsp.diagnostics import from_lsp
+from codeagents.tools._native_specs import NATIVE_SPECS_BY_NAME
 from codeagents.tools._registry import ToolRegistry
 from codeagents.core.workspace import Workspace
 
@@ -284,28 +284,8 @@ def lsp_diagnostics(
 def register_lsp_lookup_tools(
     registry: ToolRegistry, workspace: Workspace, lsp: LspManager
 ) -> None:
-    """Wire the five narrow LSP tools to ``lsp``.
-
-    ToolSpecs already exist in ``_native_specs.NATIVE_TOOL_SPECS`` and have
-    been registered by ``register_native_specs``; we only attach handlers
-    here. We re-register with the existing spec (the registry's merge
-    keeps the description/params untouched) and pass the new handler.
-    """
-    from codeagents.core.permissions import Permission
-    from codeagents.tools._registry import ToolSpec
-
-    handlers = {
-        "lsp_definition": lsp_definition,
-        "lsp_references": lsp_references,
-        "lsp_hover": lsp_hover,
-        "lsp_workspace_symbol": lsp_workspace_symbol,
-        "lsp_diagnostics": lsp_diagnostics,
-    }
-    for name, handler in handlers.items():
-        registry.register(
-            ToolSpec(name=name, kind="native", permission=Permission.READ_ONLY, description=""),
-            handler=partial(handler, workspace, lsp),
-        )
+    for handler in (lsp_definition, lsp_references, lsp_hover, lsp_workspace_symbol, lsp_diagnostics):
+        registry.register(NATIVE_SPECS_BY_NAME[handler.__name__], handler=partial(handler, workspace, lsp))
 
 
 __all__ = [

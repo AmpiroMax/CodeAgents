@@ -23,10 +23,12 @@ lines) to keep the prompt budget under control.
 from __future__ import annotations
 
 import re
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from codeagents.lsp import LspManager
+from codeagents.tools._native_specs import NATIVE_SPECS_BY_NAME
 from codeagents.tools._registry import ToolRegistry
 from codeagents.tools.lsp import (
     lsp_definition,
@@ -98,43 +100,34 @@ def _search_results(
         return []
 
 
-def _rag_neighbors(results: list[dict[str, Any]], k: int) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    for item in (results or [])[:k]:
-        if not isinstance(item, dict):
-            continue
-        out.append(
-            {
-                "file": item.get("path", ""),
-                "score": item.get("score"),
-                "kind": item.get("kind"),
-                "start_line": item.get("start_line"),
-                "end_line": item.get("end_line"),
-                "snippet": _trim_snippet(str(item.get("preview") or "")),
-            }
-        )
-    return out
-
-
-def _nearest_tests(results: list[dict[str, Any]], k: int) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    for item in results or []:
-        if not isinstance(item, dict):
-            continue
-        path = str(item.get("path") or "")
-        if "test" not in path.lower():
-            continue
-        out.append(
-            {
-                "file": path,
-                "score": item.get("score"),
-                "start_line": item.get("start_line"),
-                "snippet": _trim_snippet(str(item.get("preview") or "")),
-            }
-        )
-        if len(out) >= k:
+def _group_search_hits(
+    rows: list[dict[str, Any]], k: int, *, neighbors: bool, tests: bool,
+) -> dict[str, list[dict[str, Any]]]:
+    nearby, related_tests = [], []
+    for index, item in enumerate(rows):
+        want_neighbor = neighbors and index < k
+        if not want_neighbor and (not tests or len(related_tests) >= k):
             break
-    return out
+        if not isinstance(item, dict):
+            continue
+        path = item.get("path", "")
+        test_path = str(path or "")
+        want_test = tests and len(related_tests) < k and "test" in test_path.lower()
+        if not (want_neighbor or want_test):
+            continue
+        score, start = item.get("score"), item.get("start_line")
+        snippet = _trim_snippet(str(item.get("preview") or ""))
+        if want_neighbor:
+            nearby.append({"file": path, "score": score, "kind": item.get("kind"), "start_line": start,
+                           "end_line": item.get("end_line"), "snippet": snippet})
+        if want_test:
+            related_tests.append({"file": test_path, "score": score, "start_line": start, "snippet": snippet})
+    groups = {}
+    if neighbors:
+        groups["rag_neighbors"] = nearby
+    if tests:
+        groups["nearest_tests"] = related_tests
+    return groups
 
 
 def code_context(
@@ -159,11 +152,8 @@ def code_context(
         return {**payload, "error": parsed.get("error", "invalid_target")}
 
     if parsed["kind"] == "point":
-        path = parsed["path"]
-        line = parsed["line"]
-        char = parsed["character"]
-        # Definition.
-        defn = lsp_definition(workspace, lsp, {"path": path, "line": line, "character": char})
+        position = {key: parsed[key] for key in ("path", "line", "character")}
+        defn = lsp_definition(workspace, lsp, position)
         locs = _safe(defn, "locations") or []
         if locs:
             first = locs[0]
@@ -172,17 +162,13 @@ def code_context(
                 "line": first.get("line"),
                 "snippet": _trim_snippet(str(first.get("snippet") or "")),
             }
-        # References (capped at 10).
-        refs_out = lsp_references(
-            workspace, lsp, {"path": path, "line": line, "character": char, "limit": 10}
-        )
+        refs_out = lsp_references(workspace, lsp, {**position, "limit": 10})
         refs = _safe(refs_out, "references") or []
         payload["references"] = [
             {"file": r.get("file"), "line": r.get("line"), "snippet": r.get("snippet")}
             for r in refs[:10]
         ]
-        # Hover.
-        hov = lsp_hover(workspace, lsp, {"path": path, "line": line, "character": char})
+        hov = lsp_hover(workspace, lsp, position)
         hover_text = _safe(hov, "hover")
         if hover_text:
             payload["hover"] = _trim_snippet(str(hover_text))
@@ -203,10 +189,7 @@ def code_context(
     if rag_query and (include_rag or include_tests):
         limit = max(k * 4, 12) if include_tests else k
         rows = _search_results(workspace, str(rag_query), limit)
-        if include_rag:
-            payload["rag_neighbors"] = _rag_neighbors(rows, k)
-        if include_tests:
-            payload["nearest_tests"] = _nearest_tests(rows, k)
+        payload.update(_group_search_hits(rows, k, neighbors=include_rag, tests=include_tests))
 
     return payload
 
@@ -214,13 +197,7 @@ def code_context(
 def register_code_context_tool(
     registry: ToolRegistry, workspace: Workspace, lsp: LspManager
 ) -> None:
-    from codeagents.core.permissions import Permission
-    from codeagents.tools._registry import ToolSpec
-
-    registry.register(
-        ToolSpec(name="code_context", kind="native", permission=Permission.READ_ONLY, description=""),
-        handler=lambda args: code_context(workspace, lsp, args),
-    )
+    registry.register(NATIVE_SPECS_BY_NAME["code_context"], handler=partial(code_context, workspace, lsp))
 
 
 __all__ = ["code_context", "register_code_context_tool"]

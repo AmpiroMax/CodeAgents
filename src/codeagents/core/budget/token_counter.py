@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -33,6 +32,7 @@ from typing import Any
 
 from codeagents.core.audio import AUDIO_TOKENS_PER_SECOND, audio_ref_tokens
 from codeagents.core.conversation.tool_images import TOOL_IMAGE
+from codeagents.platform.fileio import replace_text
 
 # tiktoken is a hard dep in pyproject; guard against import errors so unit
 # tests that skip it (e.g. minimal CI) still pass.
@@ -196,10 +196,17 @@ class TokenBudget:
 
     @classmethod
     def for_workspace(cls, workspace_root: Path | str) -> "TokenBudget":
-        path = Path(workspace_root) / ".codeagents" / "token_calibration.json"
-        budget = cls(storage_path=path)
-        budget._load()
+        budget = cls()
+        budget.use_workspace(workspace_root)
         return budget
+
+    def use_workspace(self, workspace_root: Path | str) -> None:
+        """Switch calibration files while retaining the tokenizer, counts and live model window."""
+        path = Path(workspace_root) / ".codeagents" / "token_calibration.json"
+        with self._lock:
+            if path != self.storage_path:
+                self.storage_path = path
+                self._calibrations = _read_calibrations(path)
 
     def context_window(self, model: str) -> int:
         """Return the context window for a model name.
@@ -357,20 +364,6 @@ class TokenBudget:
 
     # ── Persistence ───────────────────────────────────────────────────
 
-    def _load(self) -> None:
-        if self.storage_path is None or not self.storage_path.exists():
-            return
-        try:
-            data = json.loads(self.storage_path.read_text(encoding="utf-8"))
-        except Exception:
-            return
-        models = data.get("models")
-        if not isinstance(models, dict):
-            return
-        for model, raw in models.items():
-            if isinstance(raw, dict):
-                self._calibrations[str(model)] = _ModelCalibration.from_dict(raw)
-
     def _save(self) -> None:
         if self.storage_path is None:
             return
@@ -380,11 +373,20 @@ class TokenBudget:
                 "version": 1,
                 "models": {m: cal.to_dict() for m, cal in self._calibrations.items()},
             }
-            tmp = self.storage_path.with_suffix(self.storage_path.suffix + ".tmp")
-            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            os.replace(tmp, self.storage_path)
+            replace_text(self.storage_path, json.dumps(payload, indent=2))
         except Exception:  # pragma: no cover - best-effort persistence
             pass
+
+
+def _read_calibrations(path: Path) -> dict[str, _ModelCalibration]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        models = data.get("models") if isinstance(data, dict) else None
+        if isinstance(models, dict):
+            return {name: _ModelCalibration.from_dict(raw) for name, raw in models.items() if isinstance(raw, dict)}
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+        pass
+    return {}
 
 
 def _message_parts(msg: dict[str, Any]) -> tuple[str, int]:

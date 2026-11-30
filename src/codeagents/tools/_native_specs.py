@@ -1,14 +1,4 @@
-"""Native tool specifications: descriptions and parameter schemas.
-
-Single source of truth for what the model sees. Lives in code so the
-description that appears in the OpenAI ``tools`` payload is exactly
-what the file says — no TOML side-loading. The permission set here is
-the one the tool runs with: :mod:`codeagents.tools.native_code` attaches
-handlers to these specs by name and carries no descriptions of its own.
-
-Generated once during the Stage-2 refactor from the legacy
-``config/tools.toml``. Edit this file directly going forward.
-"""
+"""Model-visible schemas, descriptions and permissions for the core native tools."""
 
 from __future__ import annotations
 
@@ -586,4 +576,7 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
 )
 
-__all__ = ['NATIVE_TOOL_SPECS']
+NATIVE_SPECS_BY_NAME = {spec.name: spec for spec in NATIVE_TOOL_SPECS}
+LSP_TOOL_NAMES = frozenset(name for name in NATIVE_SPECS_BY_NAME if name.startswith("lsp_") or name == "code_context")
+
+__all__ = ["NATIVE_TOOL_SPECS", "NATIVE_SPECS_BY_NAME", "LSP_TOOL_NAMES"]

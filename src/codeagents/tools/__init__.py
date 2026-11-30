@@ -7,7 +7,9 @@ register their own schemas and handlers. MCP tools are attached separately.
 
 from __future__ import annotations
 
-from codeagents.tools._native_specs import NATIVE_TOOL_SPECS
+from contextlib import suppress
+
+from codeagents.tools._native_specs import LSP_TOOL_NAMES, NATIVE_TOOL_SPECS
 from codeagents.tools._registry import (
     ParamSpec,
     ToolHandler,
@@ -38,19 +40,7 @@ def register_all_native_tools(registry: ToolRegistry, workspace, *, lsp=None) ->
     register_process_tools(registry, workspace)
     register_vision_tools(registry, workspace)
     register_repo_map_tools(registry, workspace)
-    if lsp is not None:
-        try:
-            from codeagents.tools.lsp import register_lsp_lookup_tools
-
-            register_lsp_lookup_tools(registry, workspace, lsp)
-        except Exception:  # pragma: no cover - optional dep failure path
-            pass
-        try:
-            from codeagents.tools.code_context import register_code_context_tool
-
-            register_code_context_tool(registry, workspace, lsp)
-        except Exception:  # pragma: no cover
-            pass
+    register_language_lookups(registry, workspace, lsp)
     try:
         from codeagents.tools.kg import register_kg_tools
 
@@ -67,6 +57,20 @@ def register_all_native_tools(registry: ToolRegistry, workspace, *, lsp=None) ->
     from codeagents.tools.evidence import register_evidence_tools
 
     register_evidence_tools(registry, workspace)
+
+
+def register_language_lookups(registry: ToolRegistry, workspace, lsp) -> None:
+    """Replace all lookups tied to the previous workspace's server."""
+    for name in LSP_TOOL_NAMES:
+        registry.detach_handler(name)
+    if lsp is None:
+        return
+    with suppress(Exception):  # Optional integrations may be unavailable independently.
+        from codeagents.tools.lsp import register_lsp_lookup_tools
+        register_lsp_lookup_tools(registry, workspace, lsp)
+    with suppress(Exception):
+        from codeagents.tools.code_context import register_code_context_tool
+        register_code_context_tool(registry, workspace, lsp)
 
 
 def build_native_registry(workspace, *, lsp=None) -> ToolRegistry:

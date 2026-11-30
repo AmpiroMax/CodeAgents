@@ -122,15 +122,15 @@ from codeagents.core.loop.tool_calls import (  # noqa: F401
 )
 from codeagents.core.budget.token_counter import TokenBudget
 from codeagents.tools import (
+    LSP_TOOL_NAMES,
     NATIVE_TOOL_SPECS,
     ToolSpec,
     register_all_native_tools,
+    register_language_lookups,
     register_native_specs,
 )
 from codeagents.core.workspace import Workspace
 from codeagents.rag.workspace_index import build_index, index_summary, search_index
-
-
 from codeagents.core.conversation.policies import WORKING_CHECKLIST_ADDENDUM
 from codeagents.core.conversation.tool_results import (
     ELIDED_MARK as _ELIDED_MARK, ELIDE_KEEP_LAST_TOOL_RESULTS, TOOL_RESULT_MAX_CHARS,
@@ -150,17 +150,6 @@ SPEED_DROP_FRACTION = 0.5
 _SPEED_MIN_TOKENS = 32  # shorter replies time too noisily
 _SPEED_MIN_SAMPLES = 3
 _SPEED_EMA_ALPHA = 0.3
-
-_LSP_TOOL_NAMES = frozenset(
-    {
-        "lsp_definition",
-        "lsp_references",
-        "lsp_hover",
-        "lsp_workspace_symbol",
-        "lsp_diagnostics",
-        "code_context",
-    }
-)
 
 
 def _tool_message_content(messages: list[dict[str, Any]], tool_call_id: str) -> str | None:
@@ -225,12 +214,10 @@ class AgentCore:
         self.policy = policy or load_permission_policy(
             PROJECT_ROOT / "registry" / "permissions.toml"
         )
-        self.approvals = WorkspaceApprovalStore(workspace.root)
         # Dispatches every call to the provider of the model it is for.
         self.runtime = RoutedRuntime(self.config)
         self.router = ModelRouter(self.config, runtime=self.runtime)
-        self.audit = AuditLog(workspace.root / ".codeagents" / "audit.jsonl")
-        self.lsp = self._build_lsp_manager(workspace)
+        self._open_workspace(workspace)
         self.tools = MCPToolRegistry(PROJECT_ROOT / "registry" / "mcp.toml")
         register_native_specs(self.tools, NATIVE_TOOL_SPECS)
         register_all_native_tools(self.tools, workspace, lsp=self.lsp)
@@ -285,18 +272,20 @@ class AgentCore:
         # React to change_workspace tool calls: refresh per-workspace state.
         workspace.on_root_change.append(self._on_workspace_root_change)
 
-    def _on_workspace_root_change(self, workspace: Workspace) -> None:
-        """Refresh per-workspace state after change_workspace."""
+    def _open_workspace(self, workspace: Workspace) -> None:
         self.approvals = WorkspaceApprovalStore(workspace.root)
         self.audit = AuditLog(workspace.root / ".codeagents" / "audit.jsonl")
-        self._tool_specs_cache.clear()
-        try:
-            old = getattr(self, "lsp", None)
-            if old is not None:
-                old.shutdown_all()
-        except Exception:
-            pass
         self.lsp = self._build_lsp_manager(workspace)
+
+    def _on_workspace_root_change(self, workspace: Workspace) -> None:
+        from codeagents.tools.native_code import register_edit_tools
+
+        self._close_lsp()
+        self._open_workspace(workspace)
+        self.token_budget.use_workspace(workspace.root)
+        self._tool_specs_cache.clear()
+        register_edit_tools(self.tools, workspace, self.lsp)
+        register_language_lookups(self.tools, workspace, self.lsp)
 
     @staticmethod
     def _build_lsp_manager(workspace: Workspace):
@@ -314,13 +303,16 @@ class AgentCore:
         except Exception:
             return None
 
-    def shutdown(self) -> None:
-        """Best-effort cleanup; safe to call multiple times."""
+    def _close_lsp(self) -> None:
         try:
             if getattr(self, "lsp", None) is not None:
                 self.lsp.shutdown_all()
         except Exception:
             pass
+
+    def shutdown(self) -> None:
+        """Best-effort cleanup; safe to call multiple times."""
+        self._close_lsp()
         # Background processes (bash background=true) end with their chat.
         try:
             from codeagents.tools.processes import kill_chat_processes
@@ -1366,7 +1358,7 @@ class AgentCore:
                 for tool in tools
                 if tool.name != "show_image"  # SDK clients may still invoke it directly.
                 and (permissions is None or tool.permission in permissions)
-                and (self.lsp is not None or tool.name not in _LSP_TOOL_NAMES)
+                and (self.lsp is not None or tool.name not in LSP_TOOL_NAMES)
             ]
 
         if native is None:

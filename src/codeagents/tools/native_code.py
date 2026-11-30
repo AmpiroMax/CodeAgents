@@ -1,22 +1,4 @@
-"""Registers the native tool surface (filesystem / shell / web / plans /
-workspace control / RAG / sessions).
-
-The actual handler implementations live in dedicated subsystem modules:
-
-- ``codeagents.tools.filesystem``      — read/write/edit/ls/grep/glob/rm
-- ``codeagents.tools.shell``           — bash + subprocess helpers
-- ``codeagents.tools.web``             — web_fetch, web_search
-- ``codeagents.tools.papers``          — paper_search
-- ``codeagents.tools.plans``           — create_plan / patch_plan / mark_step / list_plans
-- ``codeagents.tools.workspace_ctl``   — cd / change_workspace
-- ``codeagents.tools.rag``             — recall_chat / search_code
-- ``codeagents.tools.sessions``        — list_sessions / read_session / send_to_session
-- ``codeagents.tools.capabilities``    — use_skill / task (sub-agent)
-
-Descriptions, parameter schemas and permissions come from
-:data:`codeagents.tools._native_specs.NATIVE_TOOL_SPECS`; this module only
-attaches handlers to those specs by name.
-"""
+"""Bind core tool schemas to the current workspace and its language server."""
 
 from __future__ import annotations
 
@@ -25,7 +7,7 @@ from typing import Any
 
 from codeagents.core.workspace import Workspace
 from codeagents.tools import ToolRegistry
-from codeagents.tools._native_specs import NATIVE_TOOL_SPECS
+from codeagents.tools._native_specs import NATIVE_SPECS_BY_NAME
 from codeagents.tools.capabilities import register_capability_tools
 from codeagents.tools.filesystem import (
     FileTool,
@@ -75,43 +57,23 @@ __all__ = [
     "write_file",
 ]
 
-_SPECS = {spec.name: spec for spec in NATIVE_TOOL_SPECS}
+def register_edit_tools(registry: ToolRegistry, workspace: Workspace, lsp: Any | None) -> None:
+    for operation in (write_file, edit_file):
+        registry.register(NATIVE_SPECS_BY_NAME[operation.__name__], handler=FileTool(operation, workspace, lsp))
 
 
 def register_code_tools(
     registry: ToolRegistry, workspace: Workspace, *, lsp: Any | None = None
 ) -> None:
-    handlers = {
-        "read_file": read_file,
-        "pwd": pwd,
-        "ls": ls,
-        "grep": grep,
-        "glob_files": glob_files,
-        "cd": cd,
-        "change_workspace": change_workspace,
-        "web_search": web_search,
-        "web_fetch": web_fetch,
-        "paper_search": paper_search,
-        "recall_chat": recall_chat,
-        "search_code": search_code,
-        "create_plan": create_plan_tool,
-        "patch_plan": patch_plan_tool,
-        "mark_step": mark_step_tool,
-        "list_plans": list_plans_tool,
-        "list_sessions": list_sessions,
-        "read_session": read_session,
-        "send_to_session": send_to_session,
-        "rm": rm,
-    }
-    for name, handler in handlers.items():
-        registry.register(_SPECS[name], handler=partial(handler, workspace))
-    for name, handler in (("write_file", write_file), ("edit_file", edit_file)):
-        registry.register(_SPECS[name], handler=FileTool(handler, workspace, lsp))
-    registry.register(_SPECS["bash"], handler=partial(dangerous_shell, workspace))
-
-    # When ``lsp`` is None the agent simply has no LSP tools (degrades to
-    # read_file / search_code).
-
-    # Capability layer: use_skill (load a SKILL.md on demand) and task
-    # (sub-agent in an isolated context; driven by the agent loop).
+    for handler in (
+        read_file, pwd, ls, grep, glob_files, cd, change_workspace, web_search, web_fetch,
+        paper_search, recall_chat, search_code, list_sessions, read_session, send_to_session, rm,
+    ):
+        registry.register(NATIVE_SPECS_BY_NAME[handler.__name__], handler=partial(handler, workspace))
+    for name, handler in (
+        ("create_plan", create_plan_tool), ("patch_plan", patch_plan_tool),
+        ("mark_step", mark_step_tool), ("list_plans", list_plans_tool), ("bash", dangerous_shell),
+    ):
+        registry.register(NATIVE_SPECS_BY_NAME[name], handler=partial(handler, workspace))
+    register_edit_tools(registry, workspace, lsp)
     register_capability_tools(registry, workspace)

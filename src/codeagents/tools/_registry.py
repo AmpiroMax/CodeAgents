@@ -70,10 +70,13 @@ class ToolRegistry:
         if handler is not None:
             self._handlers[spec.name] = handler
 
+    def detach_handler(self, name: str) -> None:
+        self._handlers.pop(name, None)
+
     def unregister(self, name: str) -> None:
         if self._tools.pop(name, None) is not None:
             self.revision += 1
-        self._handlers.pop(name, None)
+        self.detach_handler(name)
 
     def list(self, *, include_disabled: bool = False) -> list[ToolSpec]:
         tools = self._tools.values()
