@@ -267,12 +267,8 @@ struct PendingResponse {
     done_status: Option<String>,
     /// Stream events received for this prompt.
     events_seen: usize,
-    /// Currently open assistant-text block (for appending Delta chunks).
-    /// Reset to None whenever the role flips to thinking / tool / notice so
-    /// the next Delta starts a fresh block right after.
-    assistant_index: Option<usize>,
-    /// Currently open thinking block. Same flip semantics as above.
-    thinking_index: Option<usize>,
+    /// Open assistant or thinking block. A role change starts a fresh block.
+    open_block: Option<(Role, usize)>,
     /// In-flight calls keyed by the API's tool index.
     tools: HashMap<u32, LiveToolCall>,
     /// Tells the worker to stop reading and forward nothing more.
@@ -283,6 +279,14 @@ struct PendingResponse {
     last_event_at: std::time::Instant,
     /// Total characters/tokens received in this turn (for status bar).
     total_chars: usize,
+}
+
+impl PendingResponse {
+    fn assistant_index(&self) -> Option<usize> {
+        self.open_block
+            .filter(|(role, _)| *role == Role::Assistant)
+            .map(|(_, idx)| idx)
+    }
 }
 
 struct PendingConfirmation {
@@ -752,7 +756,7 @@ impl TuiApp {
         let streaming_idx = self
             .pending_response
             .as_ref()
-            .and_then(|p| p.assistant_index);
+            .and_then(PendingResponse::assistant_index);
 
         for (line_idx, item) in self.transcript.iter().enumerate() {
             let role = item.role;
@@ -891,7 +895,7 @@ impl TuiApp {
         };
         pending.detach.store(true, Ordering::Relaxed);
         while pending.receiver.try_recv().is_ok() {}
-        self.mark_stopped(pending.assistant_index);
+        self.mark_stopped(pending.assistant_index());
         self.pending_confirm = None;
         self.status = "ready".into();
         self.scroll_offset = u16::MAX;
@@ -1389,8 +1393,7 @@ impl TuiApp {
             stop_requested: false,
             done_status: None,
             events_seen: 0,
-            assistant_index: None,
-            thinking_index: None,
+            open_block: None,
             tools: HashMap::new(),
             detach,
             started_at: now,
@@ -1479,8 +1482,7 @@ impl TuiApp {
     /// Close the current text/thinking blocks: the next delta starts fresh.
     fn close_blocks(&mut self) {
         if let Some(pending) = self.pending_response.as_mut() {
-            pending.assistant_index = None;
-            pending.thinking_index = None;
+            pending.open_block = None;
         }
     }
 
@@ -1491,16 +1493,13 @@ impl TuiApp {
         let Some(pending) = self.pending_response.as_mut() else {
             return len;
         };
-        let (current, other) = if role == Role::Thinking {
-            (&mut pending.thinking_index, &mut pending.assistant_index)
-        } else {
-            (&mut pending.assistant_index, &mut pending.thinking_index)
-        };
-        *other = None;
-        if let Some(idx) = current.filter(|idx| *idx < len) {
+        if let Some((open_role, idx)) = pending.open_block
+            && open_role == role
+            && idx < len
+        {
             return idx;
         }
-        *current = Some(len);
+        pending.open_block = Some((role, len));
         self.transcript.push(ChatLine {
             role,
             text: String::new(),
@@ -1528,32 +1527,22 @@ impl TuiApp {
 
     /// Drop the empty bubble lazy creation may leave when the stream ends
     /// right after a tool call.
-    fn drop_empty_open_blocks(&mut self) {
-        let Some(pending) = self.pending_response.as_mut() else {
-            return;
-        };
-        let mut indices: Vec<(usize, Role)> = Vec::new();
-        if let Some(idx) = pending.assistant_index.take() {
-            indices.push((idx, Role::Assistant));
-        }
-        if let Some(idx) = pending.thinking_index.take() {
-            indices.push((idx, Role::Thinking));
-        }
-        // Highest index first so removals don't shift the others.
-        indices.sort_by_key(|&(idx, _)| std::cmp::Reverse(idx));
-        for (idx, role) in indices {
-            if self
+    fn drop_empty_open_block(&mut self) {
+        if let Some((role, idx)) = self
+            .pending_response
+            .as_mut()
+            .and_then(|pending| pending.open_block.take())
+            && self
                 .transcript
                 .get(idx)
                 .is_some_and(|line| line.text.is_empty() && line.role == role)
-            {
-                self.transcript.remove(idx);
-            }
+        {
+            self.transcript.remove(idx);
         }
     }
 
     fn finish_response(&mut self, status: String) {
-        self.drop_empty_open_blocks();
+        self.drop_empty_open_block();
         if let Some(pending) = self.pending_response.take() {
             pending.detach.store(true, Ordering::Relaxed);
         }
@@ -1694,7 +1683,7 @@ impl TuiApp {
                 if v2 {
                     // A v2 run may still persist / emit notices; it ends at
                     // `run_end`.
-                    self.drop_empty_open_blocks();
+                    self.drop_empty_open_block();
                     if let Some(pending) = self.pending_response.as_mut() {
                         pending.done_status = Some(status.clone());
                     }
@@ -1769,7 +1758,7 @@ impl TuiApp {
                         let open = self
                             .pending_response
                             .as_ref()
-                            .and_then(|p| p.assistant_index);
+                            .and_then(PendingResponse::assistant_index);
                         self.mark_stopped(open);
                         self.push_system(if stop_requested {
                             "Generation stopped."
@@ -3222,8 +3211,7 @@ mod tests {
             stop_requested: false,
             done_status: None,
             events_seen: 0,
-            assistant_index: None,
-            thinking_index: None,
+            open_block: None,
             tools: HashMap::new(),
             detach: Arc::new(AtomicBool::new(false)),
             started_at: now,
