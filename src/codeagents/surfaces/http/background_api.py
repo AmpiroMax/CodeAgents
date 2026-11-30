@@ -38,7 +38,6 @@ import threading
 import time
 from http import HTTPStatus
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlsplit
 
 from codeagents.jobs.manage import JobError
 
@@ -54,7 +53,7 @@ class BackgroundApiMixin:
     # ── helpers ────────────────────────────────────────────────────────
 
     def _lines_param(self, default: int, maximum: int) -> int:
-        raw = (parse_qs(urlsplit(self.path).query).get("lines") or [""])[0]  # type: ignore[attr-defined]
+        raw = self._query_value("lines")  # type: ignore[attr-defined]
         if not raw:
             return default
         try:
@@ -67,14 +66,7 @@ class BackgroundApiMixin:
         try:
             body = fn()
         except JobError as exc:
-            self._send_json(exc.payload(), status=HTTPStatus(exc.status))  # type: ignore[attr-defined]
-            self._log_request(  # type: ignore[attr-defined]
-                self.command,  # type: ignore[attr-defined]
-                getattr(self, "_payload", {}),
-                exc.status,
-                self._req_started,  # type: ignore[attr-defined]
-                error=exc.code,
-            )
+            self._respond(exc.payload(), HTTPStatus(exc.status), error=exc.code)  # type: ignore[attr-defined]
             return
         self._respond(body, status)  # type: ignore[attr-defined]
 

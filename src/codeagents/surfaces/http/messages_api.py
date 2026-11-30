@@ -36,11 +36,9 @@ class MessagesApiMixin:
     def _patch_chat_message(self, chat_id: str, index: str) -> None:
         payload = self._payload  # type: ignore[attr-defined]
         transcript = payload.get("transcript")
-        attachment_id = payload.get("attachment_id")
         if not isinstance(transcript, str) or not transcript.strip():
             raise ValueError("transcript must be a non-empty string")
-        if attachment_id is not None and not isinstance(attachment_id, str):
-            raise ValueError("attachment_id must be a string")
+        attachment_id = self._optional_string("attachment_id")  # type: ignore[attr-defined]
         try:
             message = self._runs().set_transcript(  # type: ignore[attr-defined]
                 chat_id,
@@ -58,9 +56,8 @@ class MessagesApiMixin:
 
     def _post_chat_message_rerun(self, chat_id: str, index: str) -> None:
         payload = self._payload  # type: ignore[attr-defined]
-        mode, model = payload.get("mode"), payload.get("model")
-        if model is not None and not isinstance(model, str):
-            raise ValueError("model must be a string")
+        mode = payload.get("mode")
+        model = self._optional_string("model")  # type: ignore[attr-defined]
         if "permission_level" in payload and payload["permission_level"] is None:
             raise ValueError("unknown permission_level option")
         try:

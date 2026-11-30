@@ -9,6 +9,7 @@ import signal
 import socket
 import threading
 import time
+from collections.abc import Iterable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -213,23 +214,23 @@ class AgentRequestHandler(
             pass
         return list(dict.fromkeys(roots))
 
-    def _serve_gui_static(self, started: float) -> bool:
+    def _serve_gui_static(self) -> bool:
         """Serve the built SPA from ``Handler.gui_static_dir`` under ``/ui/``."""
         base = type(self).gui_static_dir
         if base is None:
             return False
+        req_path = self.path.split("?", 1)[0]
+        if req_path != "/ui" and not req_path.startswith("/ui/"):
+            return False
         root = Path(base)
         if not root.is_dir():
             return False
-        req_path = self.path.split("?", 1)[0]
         if req_path == "/ui":
             self.send_response(HTTPStatus.MOVED_PERMANENTLY)
             self.send_header("Location", "/ui/")
             self.end_headers()
-            self._log_request("GET", {}, 301, started)
+            self._log_request("GET", {}, 301, self._req_started)
             return True
-        if not req_path.startswith("/ui/"):
-            return False
         rel = req_path.removeprefix("/ui/").strip()
         if not rel or rel.endswith("/"):
             rel = "index.html"
@@ -239,18 +240,18 @@ class AgentRequestHandler(
             candidate.relative_to(root_r)
         except ValueError:
             self.send_error(HTTPStatus.NOT_FOUND)
-            self._log_request("GET", {}, 404, started, error="gui_bad_path")
+            self._log_request("GET", {}, 404, self._req_started, error="gui_bad_path")
             return True
         if candidate.is_file():
-            return self._send_static_file(candidate, started)
+            return self._send_static_file(candidate)
         index = root_r / "index.html"
         if index.is_file():
-            return self._send_static_file(index, started)
+            return self._send_static_file(index)
         self.send_error(HTTPStatus.NOT_FOUND)
-        self._log_request("GET", {}, 404, started, error="gui_missing")
+        self._log_request("GET", {}, 404, self._req_started, error="gui_missing")
         return True
 
-    def _send_static_file(self, path: Path, started: float) -> bool:
+    def _send_static_file(self, path: Path) -> bool:
         data = path.read_bytes()
         ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         if ctype.startswith("text/") or ctype == "application/javascript":
@@ -265,19 +266,14 @@ class AgentRequestHandler(
         )
         if hand_token:
             data = api_auth.inject_meta(data, token)
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("X-Content-Type-Options", "nosniff")
+        headers = [("X-Content-Type-Options", "nosniff")]
         if hand_token:
-            self.send_header("Set-Cookie", api_auth.cookie_header(token))
-            self.send_header("Cache-Control", "no-store")
-        # No clickjacking: only our own pages and the VS Code webview (the
-        # extension's session panel iframes the GUI) may frame the GUI.
-        self.send_header("Content-Security-Policy", GUI_FRAME_ANCESTORS)
-        self.end_headers()
-        self.wfile.write(data)
-        self._log_request("GET", {}, 200, started)
+            headers.extend((
+                ("Set-Cookie", api_auth.cookie_header(token)),
+                ("Cache-Control", "no-store"),
+            ))
+        headers.append(("Content-Security-Policy", GUI_FRAME_ANCESTORS))
+        self._respond_bytes(data, ctype, headers=headers)
         return True
 
     def end_headers(self) -> None:
@@ -368,46 +364,25 @@ class AgentRequestHandler(
                 token, api_auth.presented_token(self.headers, self.path, self.command)
             )
         ):
-            self._send_json(
-                {
-                    "error": "unauthorized",
-                    "message": (
-                        "Missing or wrong API token. Send 'Authorization: Bearer <token>'; "
-                        f"the token is in {api_auth.token_path()}."
-                    ),
-                },
-                status=HTTPStatus.UNAUTHORIZED,
-            )
-            self._log_request(
-                self.command, {}, int(HTTPStatus.UNAUTHORIZED), self._req_started,
-                error="unauthorized",
+            self._respond_coded(
+                HTTPStatus.UNAUTHORIZED, "unauthorized",
+                "Missing or wrong API token. Send 'Authorization: Bearer <token>'; "
+                f"the token is in {api_auth.token_path()}.",
             )
             return True
         return False
 
-    def do_GET(self) -> None:
-        self._dispatch_request(self._GET_INDEX)
-
-    def do_POST(self) -> None:
-        self._dispatch_request(self._POST_INDEX)
-
-    def do_PATCH(self) -> None:
-        self._dispatch_request(self._PATCH_INDEX)
-
-    def do_DELETE(self) -> None:
-        self._dispatch_request(self._DELETE_INDEX)
-
-    def _dispatch_request(self, routes: RouteIndex) -> None:
+    def _dispatch_request(self) -> None:
         if self._reject_untrusted_request():
             return
         method = self.command
         self._req_started = time.perf_counter()
-        if method == "GET" and self._serve_gui_static(self._req_started):
+        if method == "GET" and self._serve_gui_static():
             return
-        self._payload = {}
         try:
             if method in ("POST", "PATCH"):
                 self._payload = self._read_json()
+            routes = self._ROUTE_INDEX[method]
             if dispatch(self, routes.candidates(self.path), method, self.path):
                 return
             self._respond_error(HTTPStatus.NOT_FOUND, "not_found")
@@ -439,12 +414,9 @@ class AgentRequestHandler(
         except ValueError as exc:
             self._respond_error(HTTPStatus.BAD_REQUEST, str(exc))
 
+    do_GET = do_POST = do_PATCH = do_DELETE = _dispatch_request
+
     # ── GET route handlers ─────────────────────────────────────────────
-    # The route table at the bottom of this class maps each path to one
-    # of these methods. Add a new endpoint by:
-    #   1. writing a ``_get_<name>`` method here,
-    #   2. registering a ``Route("GET", "_get_<name>", path=..., prefix=...)``
-    #      in :data:`_GET_ROUTES`.
 
     def _get_health(self) -> None:
         from codeagents import __version__ as _v
@@ -514,7 +486,7 @@ class AgentRequestHandler(
 
         # The desktop requests this during boot. Show the same published
         # catalog to every section; explicit refresh waits for rediscovery.
-        refresh = (parse_qs(urlsplit(self.path).query).get("refresh") or [""])[0] == "1"
+        refresh = self._query_value("refresh") == "1"
         remote = self.agent.tools.remote_tools(discover=refresh, refresh=refresh)
         inventory = {t.name: t for t in self.agent.tools.native_tools(include_disabled=True)}
         inventory.update((name, tool.spec) for name, tool in remote.items())
@@ -627,9 +599,6 @@ class AgentRequestHandler(
         )
         self._respond({"samples": sampler.history()})
 
-    def _get_metrics_stream(self) -> None:
-        self._stream_metrics_ndjson(self._req_started)
-
     def _get_budget_preview(self) -> None:
         # Phase 2.A.5: report last observed prompt_tokens and a quick
         # estimate for the next turn so the GUI can show
@@ -737,7 +706,7 @@ class AgentRequestHandler(
 
     def _get_chat_events(self, chat_id: str) -> None:
         validate_chat_id(chat_id)
-        raw_after = (parse_qs(urlsplit(self.path).query).get("after") or ["0"])[0]
+        raw_after = self._query_value("after", "0")
         try:
             after = int(raw_after)
         except ValueError:
@@ -787,9 +756,7 @@ class AgentRequestHandler(
         standalone = payload.get("new_workspace") is True
         if standalone and root is not None:
             raise ValueError("Specify either root or new_workspace")
-        name = payload.get("name")
-        if name is not None and not isinstance(name, str):
-            raise ValueError("name must be a string")
+        name = self._optional_string("name")
         store = self._projects()
         if standalone:
             project = store.create_workspace(name)
@@ -802,14 +769,9 @@ class AgentRequestHandler(
         self._respond(project.to_dict())
 
     def _patch_project(self, project_id: str) -> None:
-        name = self._payload.get("name")
         store = self._projects()
-        if name is None:
-            project = store.get(project_id)
-        elif not isinstance(name, str):
-            raise ValueError("name must be a string")
-        else:
-            project = store.rename(project_id, name)
+        name = self._optional_string("name")
+        project = store.get(project_id) if name is None else store.rename(project_id, name)
         self._respond(project.to_dict())
 
     def _delete_project(self, project_id: str) -> None:
@@ -837,13 +799,11 @@ class AgentRequestHandler(
     def _post_project_chats(self, project_id: str) -> None:
         project = self._projects().get(project_id)
         payload = self._payload
-        title, mode, model = payload.get("title"), payload.get("mode"), payload.get("model")
-        if title is not None and not isinstance(title, str):
-            raise ValueError("title must be a string")
+        title = self._optional_string("title")
+        mode = payload.get("mode")
         if mode is not None:
             mode = normalize_mode(mode)
-        if model is not None and not isinstance(model, str):
-            raise ValueError("model must be a string")
+        model = self._optional_string("model")
         meta: dict[str, Any] = {
             "project_id": project.id,
             "workspace": project.root,
@@ -877,18 +837,14 @@ class AgentRequestHandler(
 
     def _post_chat_messages(self, chat_id: str) -> None:
         payload = self._payload
-        text, attachments = payload.get("text"), payload.get("attachments")
-        if text is not None and not isinstance(text, str):
-            raise ValueError("text must be a string")
+        text, attachments = self._optional_string("text"), payload.get("attachments")
         if attachments is not None and (
             not isinstance(attachments, list) or not all(isinstance(a, str) for a in attachments)
         ):
             raise ValueError("attachments must be a list of attachment ids")
         if not (text or "").strip() and not attachments:
             raise ValueError("Missing required string field: text")
-        mode, model = payload.get("mode"), payload.get("model")
-        if model is not None and not isinstance(model, str):
-            raise ValueError("model must be a string")
+        mode, model = payload.get("mode"), self._optional_string("model")
         try:
             started = self._runs().start_run(
                 chat_id,
@@ -914,11 +870,7 @@ class AgentRequestHandler(
         validate_chat_id(chat_id)
         if not self.chat_store.exists(chat_id):
             raise ChatNotFoundError(chat_id)
-        filename, mime = payload.get("filename"), payload.get("mime")
-        if filename is not None and not isinstance(filename, str):
-            raise ValueError("filename must be a string")
-        if mime is not None and not isinstance(mime, str):
-            raise ValueError("mime must be a string")
+        filename, mime = self._optional_string("filename"), self._optional_string("mime")
         meta = save_audio_attachment(
             chat_attachments_dir(self.chat_store.root, chat_id),
             content_base64=content,
@@ -931,7 +883,7 @@ class AgentRequestHandler(
         # The original upload (``?format=wav``: the 16 kHz copy models get),
         # usable as ``<audio src>``; single byte ranges for WebKit players.
         directory = chat_attachments_dir(self.chat_store.root, validate_chat_id(chat_id))
-        wav = (parse_qs(urlsplit(self.path).query).get("format") or [""])[0] == "wav"
+        wav = self._query_value("format") == "wav"
         try:
             meta = load_attachment(directory, attachment_id)
             path = attachment_file(directory, meta, normalized=wav)
@@ -941,17 +893,14 @@ class AgentRequestHandler(
         data = path.read_bytes()
         ctype = "audio/wav" if wav else str(meta.get("mime") or "application/octet-stream")
         status, body, content_range = _byte_range(data, self.headers.get("Range"))
-        self.send_response(status)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Accept-Ranges", "bytes")
+        headers = [("Accept-Ranges", "bytes")]
         if content_range:
-            self.send_header("Content-Range", content_range)
-        self.send_header("Cache-Control", "private, max-age=3600")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(body)
-        self._log_request("GET", {}, int(status), self._req_started)
+            headers.append(("Content-Range", content_range))
+        headers.extend((
+            ("Cache-Control", "private, max-age=3600"),
+            ("X-Content-Type-Options", "nosniff"),
+        ))
+        self._respond_bytes(body, ctype, status, headers=headers)
 
     def _get_chat_workspace_image(self, chat_id: str) -> None:
         from codeagents.tools.vision import render_workspace_image
@@ -977,22 +926,15 @@ class AgentRequestHandler(
                 self._respond_error(HTTPStatus.BAD_REQUEST, "workspace_image_unreadable")
             return
 
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", mime)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "private, no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(data)
-        self._log_request("GET", {}, 200, self._req_started)
+        self._respond_bytes(data, mime, headers=(
+            ("Cache-Control", "private, no-store"),
+            ("X-Content-Type-Options", "nosniff"),
+        ))
 
     def _post_audio_transcribe(self) -> None:
         payload = self._payload
         data, data_mime = decode_base64_payload(_take_base64(payload))
-        fields = {key: payload.get(key) for key in ("model", "language", "filename", "mime")}
-        for key, value in fields.items():
-            if value is not None and not isinstance(value, str):
-                raise ValueError(f"{key} must be a string")
+        fields = {key: self._optional_string(key) for key in ("model", "language", "filename", "mime")}
         try:
             if fields["model"]:
                 # A named model transcribes itself (it must be able to listen).
@@ -1058,7 +1000,7 @@ class AgentRequestHandler(
         # Which models can listen (``?model=<name or key>`` for one). Probes
         # Ollama ``/api/show`` / llama-server ``/props``; never loads a model.
         agent = self.agent
-        wanted = (parse_qs(urlsplit(self.path).query).get("model") or [""])[0]
+        wanted = self._query_value("model")
         if wanted:
             profiles = [agent.router.for_task(wanted)]
         else:
@@ -1118,10 +1060,8 @@ class AgentRequestHandler(
         *,
         error: str | None = None,
     ) -> None:
-        self._send_json(body, status=status)
-        self._log_request(
-            self.command, getattr(self, "_payload", {}), int(status), self._req_started, error=error
-        )
+        data = json.dumps(body, ensure_ascii=False, indent=2).encode("utf-8")
+        self._respond_bytes(data, "application/json; charset=utf-8", status, error=error)
 
     def _respond_error(self, status: HTTPStatus, error: str) -> None:
         self._respond({"error": error}, status, error=error)
@@ -1381,9 +1321,7 @@ class AgentRequestHandler(
         if not isinstance(raw_b64, str):
             raise ValueError("content_base64 must be a string")
         sub = str(payload.get("subdir", "uploads"))
-        chat_id = payload.get("chat_id")
-        if chat_id is not None and not isinstance(chat_id, str):
-            raise ValueError("chat_id must be a string")
+        chat_id = self._optional_string("chat_id")
         # With a chat id the file lands where that chat's runs work
         # (its project's root), not in the server's pinned workspace.
         ws = (
@@ -1531,17 +1469,11 @@ class AgentRequestHandler(
         chat_id = self.path.removeprefix("/chats/").strip("/")
         if not chat_id:
             raise ValueError("Missing chat id in path")
-        title = payload.get("title")
+        title = self._optional_string("title")
         meta = payload.get("meta")
-        if title is not None and not isinstance(title, str):
-            raise ValueError("title must be a string")
         if meta is not None and not isinstance(meta, dict):
             raise ValueError("meta must be an object")
-        chat = self.chat_store.update_meta(
-            chat_id,
-            title=title if isinstance(title, str) else None,
-            meta=meta if isinstance(meta, dict) else None,
-        )
+        chat = self.chat_store.update_meta(chat_id, title=title, meta=meta)
         self._publish_chat_updated(chat)
         self._respond({"chat": chat.model_dump(mode="json", exclude_none=True)})
 
@@ -1630,6 +1562,16 @@ class AgentRequestHandler(
         # Keep stdout useful for API responses and explicit logs.
         return
 
+    def _query_value(self, name: str, default: str = "") -> str:
+        values = parse_qs(urlsplit(self.path).query).get(name)
+        return values[0] if values else default
+
+    def _optional_string(self, name: str) -> str | None:
+        value = self._payload.get(name)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"{name} must be a string")
+        return value
+
     def _read_json(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length).decode("utf-8")
@@ -1705,7 +1647,7 @@ class AgentRequestHandler(
             read_activation_capture.reset(capture)
         _try_persist(final=True)
 
-    def _stream_metrics_ndjson(self, started: float) -> None:
+    def _get_metrics_stream(self) -> None:
         """NDJSON stream for ``GET /metrics/stream`` — one snapshot per second.
 
         Writes are best-effort: any pipe error breaks the loop cleanly so the
@@ -1727,15 +1669,22 @@ class AgentRequestHandler(
                     break
         finally:
             stop.set()
-        self._log_request("GET", {}, 200, started)
+        self._log_request("GET", {}, 200, self._req_started)
 
-    def _send_json(self, payload: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
-        body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    def _respond_bytes(
+        self, body: bytes, content_type: str, status: HTTPStatus = HTTPStatus.OK,
+        *, headers: Iterable[tuple[str, str]] = (), error: str | None = None,
+    ) -> None:
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        for key, value in headers:
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
+        self._log_request(
+            self.command, getattr(self, "_payload", {}), int(status), self._req_started, error=error
+        )
 
     def _log_request(
         self,
@@ -1804,6 +1753,16 @@ AgentRequestHandler._GET_ROUTES = (  # type: ignore[attr-defined]
     _Route("GET", "_get_chat_workspace_image", pattern="/chats/{chat_id}/workspace-image"),
     _Route("GET", "_get_chat_preview", pattern="/chats/{chat_id}/preview"),
     _Route("GET", "_get_preview_file", prefix=PREVIEW_PREFIX),
+    _Route("GET", "_get_news_status", path="/news/status"),
+    _Route("GET", "_get_news_clusters", path="/news/clusters"),
+    _Route("GET", "_get_news_digest", path="/news/digest"),
+    _Route("GET", "_get_news_digests", path="/news/digests"),
+    _Route("GET", "_get_news_watchlists", path="/news/watchlists"),
+    _Route("GET", "_get_jobs", path="/jobs"),
+    _Route("GET", "_get_jobs_scheduler", path="/jobs/scheduler"),
+    _Route("GET", "_get_job_log", pattern="/jobs/{name}/log"),
+    _Route("GET", "_get_processes", path="/processes"),
+    _Route("GET", "_get_process_log", pattern="/processes/{proc_id}/log"),
 )
 
 AgentRequestHandler._POST_ROUTES = (  # type: ignore[attr-defined]
@@ -1821,65 +1780,15 @@ AgentRequestHandler._POST_ROUTES = (  # type: ignore[attr-defined]
     _Route("POST", "_post_runtime_unload", path="/runtime/unload"),
     _Route("POST", "_post_chat_edit_accept", pattern="/chats/{chat_id}/edits/{edit_id}/accept"),
     _Route("POST", "_post_chat_edit_reject", pattern="/chats/{chat_id}/edits/{edit_id}/reject"),
-)
-
-AgentRequestHandler._PATCH_ROUTES = (  # type: ignore[attr-defined]
-    _Route("PATCH", "_patch_run_permissions", pattern="/chats/{chat_id}/runs/{run_id}/permissions"),
-    _Route("PATCH", "_patch_project", pattern="/projects/{project_id}"),
-    _Route("PATCH", "_patch_chat_reasoning", pattern="/chats/{chat_id}/reasoning"),
-    _Route("PATCH", "_patch_chat_activation_capture", pattern="/chats/{chat_id}/activation-capture"),
-    _Route("PATCH", "_patch_chat_message", pattern="/chats/{chat_id}/messages/{index}"),
-    _Route("PATCH", "_patch_chats_legacy", prefix="/chats/"),
-)
-
-AgentRequestHandler._DELETE_ROUTES = (  # type: ignore[attr-defined]
-    _Route("DELETE", "_delete_project", pattern="/projects/{project_id}"),
-    _Route("DELETE", "_delete_plans_legacy", prefix="/plans/"),
-    _Route("DELETE", "_delete_chats_legacy", prefix="/chats/"),
-)
-
-# News feed («Лента»); handlers live in .news_routes.
-AgentRequestHandler._GET_ROUTES += (  # type: ignore[attr-defined]
-    _Route("GET", "_get_news_status", path="/news/status"),
-    _Route("GET", "_get_news_clusters", path="/news/clusters"),
-    _Route("GET", "_get_news_digest", path="/news/digest"),
-    _Route("GET", "_get_news_digests", path="/news/digests"),
-    _Route("GET", "_get_news_watchlists", path="/news/watchlists"),
-)
-AgentRequestHandler._POST_ROUTES += (  # type: ignore[attr-defined]
     _Route("POST", "_post_news_watchlists", path="/news/watchlists"),
     _Route("POST", "_post_news_fetch", path="/news/fetch"),
     _Route("POST", "_post_news_digest", path="/news/digest"),
-)
-AgentRequestHandler._DELETE_ROUTES += (  # type: ignore[attr-defined]
-    _Route("DELETE", "_delete_news_watchlist", pattern="/news/watchlists/{name}"),
-)
-
-# «Фоновые задачи»: scheduled jobs and agent background processes; handlers
-# live in .background_api. ``/jobs/scheduler`` comes before ``/jobs/{name}``.
-AgentRequestHandler._GET_ROUTES += (  # type: ignore[attr-defined]
-    _Route("GET", "_get_jobs", path="/jobs"),
-    _Route("GET", "_get_jobs_scheduler", path="/jobs/scheduler"),
-    _Route("GET", "_get_job_log", pattern="/jobs/{name}/log"),
-    _Route("GET", "_get_processes", path="/processes"),
-    _Route("GET", "_get_process_log", pattern="/processes/{proc_id}/log"),
-)
-AgentRequestHandler._POST_ROUTES += (  # type: ignore[attr-defined]
     _Route("POST", "_post_jobs", path="/jobs"),
     _Route("POST", "_post_jobs_scheduler", path="/jobs/scheduler"),
     _Route("POST", "_post_job_run", pattern="/jobs/{name}/run"),
     _Route("POST", "_post_job_stop", pattern="/jobs/{name}/stop"),
     _Route("POST", "_post_process_kill", pattern="/processes/{proc_id}/kill"),
-)
-AgentRequestHandler._PATCH_ROUTES += (  # type: ignore[attr-defined]
-    _Route("PATCH", "_patch_job", pattern="/jobs/{name}"),
-)
-AgentRequestHandler._DELETE_ROUTES += (  # type: ignore[attr-defined]
-    _Route("DELETE", "_delete_job", pattern="/jobs/{name}"),
-)
-
-# Legacy endpoints match the raw target, including its query string.
-AgentRequestHandler._POST_ROUTES += (  # type: ignore[attr-defined]
+    # Legacy endpoints match the raw target, including its query string.
     _Route("POST", "_post_chat", path="/chat", allow_query=False),
     _Route("POST", "_post_chats", path="/chats", allow_query=False),
     _Route("POST", "_post_chats_save", path="/chats/save", allow_query=False),
@@ -1902,10 +1811,30 @@ AgentRequestHandler._POST_ROUTES += (  # type: ignore[attr-defined]
     _Route("POST", "_post_chat_title", prefix="/chats/", suffix="/title"),
 )
 
-AgentRequestHandler._GET_INDEX = RouteIndex(AgentRequestHandler._GET_ROUTES)  # type: ignore[attr-defined]
-AgentRequestHandler._POST_INDEX = RouteIndex(AgentRequestHandler._POST_ROUTES)  # type: ignore[attr-defined]
-AgentRequestHandler._PATCH_INDEX = RouteIndex(AgentRequestHandler._PATCH_ROUTES)  # type: ignore[attr-defined]
-AgentRequestHandler._DELETE_INDEX = RouteIndex(AgentRequestHandler._DELETE_ROUTES)  # type: ignore[attr-defined]
+AgentRequestHandler._PATCH_ROUTES = (  # type: ignore[attr-defined]
+    _Route("PATCH", "_patch_run_permissions", pattern="/chats/{chat_id}/runs/{run_id}/permissions"),
+    _Route("PATCH", "_patch_project", pattern="/projects/{project_id}"),
+    _Route("PATCH", "_patch_chat_reasoning", pattern="/chats/{chat_id}/reasoning"),
+    _Route("PATCH", "_patch_chat_activation_capture", pattern="/chats/{chat_id}/activation-capture"),
+    _Route("PATCH", "_patch_chat_message", pattern="/chats/{chat_id}/messages/{index}"),
+    _Route("PATCH", "_patch_chats_legacy", prefix="/chats/"),
+    _Route("PATCH", "_patch_job", pattern="/jobs/{name}"),
+)
+
+AgentRequestHandler._DELETE_ROUTES = (  # type: ignore[attr-defined]
+    _Route("DELETE", "_delete_project", pattern="/projects/{project_id}"),
+    _Route("DELETE", "_delete_plans_legacy", prefix="/plans/"),
+    _Route("DELETE", "_delete_chats_legacy", prefix="/chats/"),
+    _Route("DELETE", "_delete_news_watchlist", pattern="/news/watchlists/{name}"),
+    _Route("DELETE", "_delete_job", pattern="/jobs/{name}"),
+)
+
+AgentRequestHandler._ROUTE_INDEX = {  # type: ignore[attr-defined]
+    "GET": RouteIndex(AgentRequestHandler._GET_ROUTES),
+    "POST": RouteIndex(AgentRequestHandler._POST_ROUTES),
+    "PATCH": RouteIndex(AgentRequestHandler._PATCH_ROUTES),
+    "DELETE": RouteIndex(AgentRequestHandler._DELETE_ROUTES),
+}
 
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):

@@ -13,7 +13,6 @@ files of the project it belongs to. Logic: :mod:`codeagents.core.pending_edits`.
 from __future__ import annotations
 
 from http import HTTPStatus
-from urllib.parse import parse_qs, urlsplit
 
 from codeagents.core.pending_edits import (
     EditConflict,
@@ -27,7 +26,7 @@ from codeagents.core.pending_edits import (
 class EditsApiMixin:
     def _get_chat_edits(self, chat_id: str) -> None:
         root = self._runs().workspace_for_chat(chat_id)  # type: ignore[attr-defined]
-        raw = (parse_qs(urlsplit(self.path).query).get("ids") or [""])[0]  # type: ignore[attr-defined]
+        raw = self._query_value("ids")  # type: ignore[attr-defined]
         ids = [validate_edit_id(part) for part in raw.split(",") if part.strip()] if raw else None
         if ids is not None and len(ids) > 500:
             raise ValueError("too many ids")

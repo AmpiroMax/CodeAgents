@@ -1097,24 +1097,13 @@ class RunManager:
                 content: list[Any] = [TextContent(text=text)] if user_text else []
                 content.extend(audio_content_from_attachment(item) for item in files)
                 messages.append(UserMessage(index=len(messages), content=content))
-            meta["mode"] = run_mode
-            if run_model:
-                meta["last_model"] = run_model
-            workspace = self._workspace_for(meta)
-            meta.setdefault("workspace", str(workspace))
-            requested = submission.permission_level
             # An inbox-only wake-up has no caller selecting permissions.
-            if requested is None and not user_text and not files and _previous_minimal(meta):
-                requested = "minimal"
-            level = _effective_permission(requested, run_mode)
-            meta[IN_FLIGHT_RUN_KEY] = _in_flight(submission.run_id, len(messages), level)
+            self._prepare_run_meta(
+                submission, meta, resolved, mode=run_mode, model=run_model,
+                output_start=len(messages), keep_minimal=not user_text and not files,
+            )
             resolved.update(
-                permission_level=level,
-                output_start=len(messages),
                 base_len=len(chat.messages),
-                mode=run_mode,
-                model=run_model,
-                workspace=workspace,
                 user_text=(
                     text if user_text or files else format_inbox_message(unread[-1])
                 ),
@@ -1127,8 +1116,6 @@ class RunManager:
                     }
                     for item in unread
                 ],
-                project_id=meta.get("project_id") or None,
-                task=run_model or str(meta.get("task") or "general"),
             )
             return Chat(id=chat.id, messages=messages, meta=meta, functions=chat.functions)
 
@@ -1151,24 +1138,13 @@ class RunManager:
             meta = dict(chat.meta or {})
             run_mode = submission.mode or normalize_mode(meta.get("mode", "agent"))
             run_model = submission.model or meta.get("last_model") or None
-            meta["mode"] = run_mode
-            if run_model:
-                meta["last_model"] = run_model
-            workspace = self._workspace_for(meta)
-            meta.setdefault("workspace", str(workspace))
-            requested = submission.permission_level
-            # An implicit retry of the same input must retain its restriction.
-            if requested is None and _previous_minimal(meta, output_start=pos + 1):
-                requested = "minimal"
-            level = _effective_permission(requested, run_mode)
-            meta[IN_FLIGHT_RUN_KEY] = _in_flight(submission.run_id, pos + 1, level)
+            # An implicit retry retains a restriction for the same input only.
+            self._prepare_run_meta(
+                submission, meta, resolved, mode=run_mode, model=run_model,
+                output_start=pos + 1, keep_minimal=True, previous_output_start=pos + 1,
+            )
             resolved.update(
-                permission_level=level,
-                output_start=pos + 1,
                 base_len=pos,
-                mode=run_mode,
-                model=run_model,
-                workspace=workspace,
                 user_text="\n\n".join(
                     c.text for c in message.content if isinstance(c, TextContent)
                 ),
@@ -1177,8 +1153,6 @@ class RunManager:
                     for c in message.content
                     if isinstance(c, AudioContent) and c.path and c.attachment_id
                 ],
-                project_id=meta.get("project_id") or None,
-                task=run_model or str(meta.get("task") or "general"),
             )
             return Chat(
                 id=chat.id,
@@ -1190,6 +1164,31 @@ class RunManager:
         chat = self.chat_store.mutate(chat_id, _apply)
         _forget_embeddings(self.chat_store.root / chat_id, message_index + 1)
         return chat, self._prepared_run(chat_id, submission, resolved)
+
+    def _prepare_run_meta(
+        self, submission: _Submission, meta: dict[str, Any], resolved: dict[str, Any],
+        *, mode: str, model: str | None, output_start: int, keep_minimal: bool,
+        previous_output_start: int | None = None,
+    ) -> None:
+        meta["mode"] = mode
+        if model:
+            meta["last_model"] = model
+        workspace = self._workspace_for(meta)
+        meta.setdefault("workspace", str(workspace))
+        requested = submission.permission_level
+        if requested is None and keep_minimal and _previous_minimal(meta, output_start=previous_output_start):
+            requested = "minimal"
+        level = _effective_permission(requested, mode)
+        meta[IN_FLIGHT_RUN_KEY] = _in_flight(submission.run_id, output_start, level)
+        resolved.update(
+            permission_level=level,
+            output_start=output_start,
+            mode=mode,
+            model=model,
+            workspace=workspace,
+            project_id=meta.get("project_id") or None,
+            task=model or str(meta.get("task") or "general"),
+        )
 
     @staticmethod
     def _prepared_run(chat_id: str, submission: _Submission, resolved: dict[str, Any]) -> _Run:

@@ -16,7 +16,6 @@ from __future__ import annotations
 
 from http import HTTPStatus
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
 
 from codeagents.core.budget.context_overrides import CONTEXT_FIELDS
 from codeagents.core.config import ModelProfile, ProviderConfig
@@ -34,7 +33,6 @@ from codeagents.core.runtime.model_manager import (
     manifest_url,
     validate_model_name,
 )
-from codeagents.core.runtime.model_usage import RuntimeModelBusy
 from codeagents.core.runtime.providers.openai_compat import detect_server
 from codeagents.core.runtime.telemetry import RuntimeOperationUnsupported
 from codeagents.platform.filelock import LockBusyError
@@ -81,7 +79,7 @@ class ModelsApiMixin:
         return manager if manager is not None else OllamaModelManager()
 
     def _get_models_reasoning(self) -> None:
-        model = (parse_qs(urlsplit(self.path).query).get("model") or [""])[0]  # type: ignore[attr-defined]
+        model = self._query_value("model")  # type: ignore[attr-defined]
         if not model or model.lower() in AUTO_ALIASES:
             self._respond({"key": None, "levels": [], "default": None})  # type: ignore[attr-defined]
             return
@@ -127,7 +125,7 @@ class ModelsApiMixin:
     def _activation_capture_status(self, chat: Chat) -> dict[str, Any]:
         config = self.model_service.app_config  # type: ignore[attr-defined]
         preference = ActivationCapture.from_meta(chat.meta)
-        model = (parse_qs(urlsplit(self.path).query).get("model") or [""])[0].strip()  # type: ignore[attr-defined]
+        model = self._query_value("model").strip()  # type: ignore[attr-defined]
         model = model or str(chat.meta.get("last_model") or chat.meta.get("task") or "general")
         profile = None if model.lower() in AUTO_ALIASES else ModelRouter(config).for_task(model)
         provider = config.provider_for(profile) if profile else None
@@ -224,7 +222,7 @@ class ModelsApiMixin:
         self._respond(self._activation_capture_status(chat))  # type: ignore[attr-defined]
 
     def _get_runtime_models(self) -> None:
-        model = (parse_qs(urlsplit(self.path).query).get("model") or [""])[0]  # type: ignore[attr-defined]
+        model = self._query_value("model")  # type: ignore[attr-defined]
         self._respond(self.model_service.telemetry.inventory(model))  # type: ignore[attr-defined]
 
     def _post_runtime_context(self) -> None:
@@ -235,9 +233,6 @@ class ModelsApiMixin:
             raise ValueError("context_window or safe_max_tokens is required")
         try:
             result = self.model_service.telemetry.set_context(model, updates)  # type: ignore[attr-defined]
-        except RuntimeModelBusy as exc:
-            self._respond_coded(HTTPStatus.CONFLICT, "model_busy", str(exc))  # type: ignore[attr-defined]
-            return
         except RuntimeOperationUnsupported as exc:
             self._respond_coded(HTTPStatus.CONFLICT, "unsupported_runtime_operation", str(exc))  # type: ignore[attr-defined]
             return
@@ -255,9 +250,6 @@ class ModelsApiMixin:
         provider = self._runtime_string(payload, "provider")
         try:
             result = self.model_service.telemetry.unload(model, provider)  # type: ignore[attr-defined]
-        except RuntimeModelBusy as exc:
-            self._respond_coded(HTTPStatus.CONFLICT, "model_busy", str(exc))  # type: ignore[attr-defined]
-            return
         except RuntimeOperationUnsupported as exc:
             self._respond_coded(HTTPStatus.CONFLICT, "unsupported_runtime_operation", str(exc))  # type: ignore[attr-defined]
             return
@@ -274,7 +266,7 @@ class ModelsApiMixin:
         return value.strip()
 
     def _get_models_local(self) -> None:
-        raw = (parse_qs(urlsplit(self.path).query).get("ctx") or [""])[0]  # type: ignore[attr-defined]
+        raw = self._query_value("ctx")  # type: ignore[attr-defined]
         num_ctx: int | None = None
         if raw:
             try:
@@ -293,7 +285,7 @@ class ModelsApiMixin:
         try:
             first = next(stream)
         except DiskSpaceError as exc:
-            self._send_json(  # type: ignore[attr-defined]
+            self._respond(  # type: ignore[attr-defined]
                 {
                     "error": "disk_space",
                     "message": str(exc),
@@ -301,9 +293,7 @@ class ModelsApiMixin:
                     "free_bytes": exc.free_bytes,
                 },
                 status=HTTPStatus.INSUFFICIENT_STORAGE,
-            )
-            self._log_request(  # type: ignore[attr-defined]
-                "POST", payload, 507, self._req_started, error="disk_space"  # type: ignore[attr-defined]
+                error="disk_space",
             )
             return
         self._begin_ndjson()  # type: ignore[attr-defined]

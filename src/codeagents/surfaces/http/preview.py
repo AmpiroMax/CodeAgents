@@ -249,17 +249,16 @@ class PreviewApiMixin:
     def _get_preview_file(self) -> None:
         from codeagents.surfaces.http.server import GUI_FRAME_ANCESTORS
 
-        started = self._req_started  # type: ignore[attr-defined]
         path_only = urlsplit(self.path).path  # type: ignore[attr-defined]
         token, _, rel = path_only[len(PREVIEW_PREFIX):].partition("/")
         root = TOKENS.resolve(token) if token else None
         if root is None:
-            self._preview_error(HTTPStatus.NOT_FOUND, "preview_expired", started)
+            self._preview_error(HTTPStatus.NOT_FOUND, "preview_expired")
             return
         try:
             target = resolve_in_root(root, rel)
         except PreviewPathError:
-            self._preview_error(HTTPStatus.FORBIDDEN, "path_not_allowed", started)
+            self._preview_error(HTTPStatus.FORBIDDEN, "path_not_allowed")
             return
         if target.is_dir():
             if not path_only.endswith("/"):
@@ -268,7 +267,7 @@ class PreviewApiMixin:
                 self.send_header("Location", f"{path_only}/")  # type: ignore[attr-defined]
                 self.send_header("Content-Length", "0")  # type: ignore[attr-defined]
                 self.end_headers()  # type: ignore[attr-defined]
-                self._log_request("GET", {}, 301, started)  # type: ignore[attr-defined]
+                self._log_request("GET", {}, 301, self._req_started)  # type: ignore[attr-defined]
                 return
             target = target / "index.html"
         try:
@@ -276,10 +275,10 @@ class PreviewApiMixin:
         except OSError:
             size = -1
         if not target.is_file() or size < 0:
-            self._preview_error(HTTPStatus.NOT_FOUND, "not_found", started)
+            self._preview_error(HTTPStatus.NOT_FOUND, "not_found")
             return
         if size > MAX_FILE_BYTES:
-            self._preview_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "file_too_large", started)
+            self._preview_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "file_too_large")
             return
         data = target.read_bytes()
         ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
@@ -289,32 +288,22 @@ class PreviewApiMixin:
             ctype = f"{ctype}; charset=utf-8"
         host = (self.headers.get("Host") or "").strip()  # type: ignore[attr-defined]
         origin = f"http://{host}" if host else ""
-        self.send_response(HTTPStatus.OK)  # type: ignore[attr-defined]
-        self.send_header("Content-Type", ctype)  # type: ignore[attr-defined]
-        self.send_header("Content-Length", str(len(data)))  # type: ignore[attr-defined]
-        self.send_header("Cache-Control", "no-store")  # type: ignore[attr-defined]
-        self.send_header("X-Content-Type-Options", "nosniff")  # type: ignore[attr-defined]
-        self.send_header("Referrer-Policy", "no-referrer")  # type: ignore[attr-defined]
-        self.send_header(  # type: ignore[attr-defined]
-            "Content-Security-Policy", preview_csp(origin, GUI_FRAME_ANCESTORS)
-        )
-        # The sandboxed page has an opaque origin ("null"): module scripts
-        # and fetch() of its own files are CORS requests from it.
-        if (self.headers.get("Origin") or "") == "null":  # type: ignore[attr-defined]
-            self.send_header("Access-Control-Allow-Origin", "null")  # type: ignore[attr-defined]
-        self.end_headers()  # type: ignore[attr-defined]
-        self.wfile.write(data)  # type: ignore[attr-defined]
-        self._log_request("GET", {}, 200, started)  # type: ignore[attr-defined]
+        headers = [
+            ("Cache-Control", "no-store"),
+            ("X-Content-Type-Options", "nosniff"),
+            ("Referrer-Policy", "no-referrer"),
+            ("Content-Security-Policy", preview_csp(origin, GUI_FRAME_ANCESTORS)),
+        ]
+        # An opaque sandbox origin needs CORS for its own module files.
+        if self.headers.get("Origin") == "null":  # type: ignore[attr-defined]
+            headers.append(("Access-Control-Allow-Origin", "null"))
+        self._respond_bytes(data, ctype, headers=headers)  # type: ignore[attr-defined]
 
-    def _preview_error(self, status: HTTPStatus, error: str, started: float) -> None:
-        body = error.encode("utf-8")
-        self.send_response(status)  # type: ignore[attr-defined]
-        self.send_header("Content-Type", "text/plain; charset=utf-8")  # type: ignore[attr-defined]
-        self.send_header("Content-Length", str(len(body)))  # type: ignore[attr-defined]
-        self.send_header("X-Content-Type-Options", "nosniff")  # type: ignore[attr-defined]
-        self.end_headers()  # type: ignore[attr-defined]
-        self.wfile.write(body)  # type: ignore[attr-defined]
-        self._log_request("GET", {}, int(status), started, error=error)  # type: ignore[attr-defined]
+    def _preview_error(self, status: HTTPStatus, error: str) -> None:
+        self._respond_bytes(  # type: ignore[attr-defined]
+            error.encode("utf-8"), "text/plain; charset=utf-8", status,
+            headers=(("X-Content-Type-Options", "nosniff"),), error=error,
+        )
 
 
 __all__ = [
