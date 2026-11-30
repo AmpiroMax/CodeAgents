@@ -96,13 +96,17 @@ const mockProviders: ProviderInfo[] = MOCK_PROVIDERS.map((provider) => ({
   models: MOCK_MODELS.filter((model) => model.provider === provider.id).map((model) => model.key),
 }));
 
+type QueuedMessage = { body: SendMessageBody; files: Attachment[]; runId: string };
+type MessageSource =
+  | { files: Attachment[]; runId: string }
+  | { text: string; recordings: Record<string, unknown>[] };
+
 type StoredAttachment = { attachment: Attachment; dataUrl: string };
 
 type Subscriber<T> = {
   queue: T[];
   wake: (() => void) | null;
   error: Error | null;
-  closed: boolean;
 };
 
 type ChatRecord = {
@@ -112,14 +116,13 @@ type ChatRecord = {
   /** Events of the current (or most recent) run. */
   runEvents: RunEvent[];
   previousEvents: RunEvent[];
-  queued: { body: SendMessageBody; files: Attachment[]; runId: string }[];
+  queued: QueuedMessage[];
   attachments: Map<string, StoredAttachment>;
   running: boolean;
   runId: string | null;
   subscribers: Set<Subscriber<RunEvent>>;
   permissionLevel?: PermissionLevel;
   pendingDecision: { id: string; resolve: (approved: boolean) => void } | null;
-  cancel: (() => void) | null;
 };
 
 export type MockOptions = {
@@ -151,16 +154,16 @@ function subscribe<T>(
   subscribers?: Set<Subscriber<T>>,
   isLast?: (item: T) => boolean,
 ): AsyncGenerator<T> {
-  const sub: Subscriber<T> = { queue, wake: null, error: null, closed: !subscribers };
+  const sub: Subscriber<T> = { queue, wake: null, error: null };
   subscribers?.add(sub);
-  return drain(sub, signal, isLast, () => subscribers?.delete(sub));
+  return drain(sub, signal, subscribers, isLast);
 }
 
 async function* drain<T>(
   sub: Subscriber<T>,
   signal: AbortSignal,
-  isLast: ((item: T) => boolean) | undefined,
-  unsubscribe: () => void,
+  subscribers?: Set<Subscriber<T>>,
+  isLast?: (item: T) => boolean,
 ): AsyncGenerator<T> {
   let head = 0;
   try {
@@ -182,7 +185,7 @@ async function* drain<T>(
         if (isLast?.(item)) return;
         continue;
       }
-      if (sub.closed) return;
+      if (!subscribers) return;
       await new Promise<void>((resolve) => {
         const onAbort = () => resolve();
         sub.wake = () => {
@@ -194,7 +197,7 @@ async function* drain<T>(
       sub.wake = null;
     }
   } finally {
-    unsubscribe();
+    subscribers?.delete(sub);
   }
 }
 
@@ -309,7 +312,7 @@ export class MockSessionsApi implements SessionsApi {
     rec.permissionLevel = mode === "agent" ? permissionLevel : "default";
     this.emit(rec.summary.id, {
       type: "run_start",
-      permission_level: mode === "agent" ? permissionLevel : "default",
+      permission_level: rec.permissionLevel,
       user_text: userText,
       mode,
       model: rec.summary.last_model || "mock-model",
@@ -369,15 +372,17 @@ export class MockSessionsApi implements SessionsApi {
         },
       },
     };
+    this.closeRun(rec);
+    this.emit(chatId, { type: "run_end", status });
+    this.setStatus(rec, status === "error" ? "error" : "idle");
+    const next = rec.queued.shift();
+    if (next) this.startMessage(rec, next.body, next);
+  }
+
+  private closeRun(rec: ChatRecord): void {
     rec.running = false;
     rec.pendingDecision?.resolve(false);
     rec.pendingDecision = null;
-    rec.cancel = null;
-    this.emit(chatId, { type: "run_end", status });
-    for (const sub of rec.subscribers) sub.closed = true;
-    this.setStatus(rec, status === "error" ? "error" : "idle");
-    const next = rec.queued.shift();
-    if (next) this.startMessage(rec, next.body, next.files, next.runId);
   }
 
   private failStreams(rec: ChatRecord, message: string): void {
@@ -404,16 +409,12 @@ export class MockSessionsApi implements SessionsApi {
     for (const rec of this.chats.values()) {
       this.failStreams(rec, "server restarted");
       rec.subscribers.clear();
-      rec.cancel?.();
       rec.queued = [];
       rec.previousEvents = [];
-      rec.pendingDecision?.resolve(false);
+      this.closeRun(rec);
       rec.seq = 0;
       rec.runEvents = [];
-      rec.running = false;
       rec.runId = null;
-      rec.pendingDecision = null;
-      rec.cancel = null;
       if (rec.summary.status !== "idle") rec.summary = { ...rec.summary, status: "idle" };
     }
   }
@@ -482,7 +483,6 @@ export class MockSessionsApi implements SessionsApi {
       runId: null,
       subscribers: new Set(),
       pendingDecision: null,
-      cancel: null,
     };
     this.chats.set(id, rec);
     return rec;
@@ -693,7 +693,7 @@ export class MockSessionsApi implements SessionsApi {
       rec = child;
       this.broadcast({ type: "chat_updated", chat_id: child.summary.id, project_id: child.summary.project_id, title: child.summary.title });
     }
-    this.startMessage(rec, body, files, runId);
+    this.startMessage(rec, body, { files, runId });
     return { run_id: runId, chat_id: rec.summary.id };
   }
 
@@ -708,18 +708,20 @@ export class MockSessionsApi implements SessionsApi {
     return text;
   }
 
-  private startMessage(rec: ChatRecord, body: SendMessageBody, files: Attachment[], runId: string): void {
+  private startMessage(rec: ChatRecord, body: SendMessageBody, source: MessageSource): string {
     const chatId = rec.summary.id;
     const mode = normalizeMode(body.mode ?? rec.summary.mode);
-    rec.summary = {
-      ...rec.summary,
-      last_model: body.model || rec.summary.last_model,
-    };
-    this.startRun(chatId, body.text ?? "", mode, files, runId, body.permission_level);
+    rec.summary = { ...rec.summary, last_model: body.model || rec.summary.last_model };
+    const runId = "files" in source
+      ? this.startRun(chatId, body.text ?? "", mode, source.files, source.runId, body.permission_level)
+      : this.beginRun(rec, source.text, mode, source.recordings, undefined, body.permission_level);
     if (this.opts.autoRun) {
-      const said = body.text || `(voice message: ${files.map((f) => f.name).join(", ")})`;
-      void this.script(chatId, runId, said, mode, body.model ?? "", files.length);
+      const said = "files" in source
+        ? body.text || `(voice message: ${source.files.map((f) => f.name).join(", ")})`
+        : source.text || source.recordings.map((r) => String(r.transcript ?? r.name)).join(", ");
+      void this.script(rec, said, mode, body.model ?? "", "files" in source ? source.files.length : 0);
     }
+    return runId;
   }
 
   private userMessageAt(rec: ChatRecord, messageIndex: number): { pos: number; message: WireMessage } {
@@ -789,16 +791,7 @@ export class MockSessionsApi implements SessionsApi {
         duration_s: b.duration_s,
         ...(typeof b.audio === "string" && b.audio ? { transcript: b.audio } : {}),
       }));
-    const mode = normalizeMode(opts.mode ?? rec.summary.mode);
-    rec.summary = {
-      ...rec.summary,
-      last_model: opts.model || rec.summary.last_model,
-    };
-    const runId = this.beginRun(rec, text, mode, recordings, undefined, opts.permission_level);
-    if (this.opts.autoRun) {
-      const said = text || recordings.map((r) => String(r.transcript ?? r.name)).join(", ");
-      void this.script(chatId, runId, said, mode, opts.model ?? "", 0);
-    }
+    const runId = this.startMessage(rec, opts, { text, recordings });
     return { run_id: runId, chat_id: chatId };
   }
 
@@ -814,7 +807,7 @@ export class MockSessionsApi implements SessionsApi {
 
   // ── audio + model catalog ──────────────────────────────────────────
   async uploadAttachment(chatId: string, body: UploadAttachmentBody): Promise<Attachment> {
-    this.record(chatId);
+    const rec = this.record(chatId);
     const parsed = splitDataUrl(body.content_base64);
     const base64 = parsed ? parsed.base64 : body.content_base64.trim();
     const mime = baseMime(body.mime) || parsed?.mime || "audio/webm";
@@ -833,7 +826,7 @@ export class MockSessionsApi implements SessionsApi {
       bytes,
       duration_s: duration,
     };
-    this.record(chatId).attachments.set(attachment.attachment_id, {
+    rec.attachments.set(attachment.attachment_id, {
       attachment,
       dataUrl: `data:${mime};base64,${base64}`,
     });
@@ -876,13 +869,17 @@ export class MockSessionsApi implements SessionsApi {
       max_clip_s: null,
       source: "family",
     };
+    return this.withListeners(row);
+  }
+
+  private withListeners(row: AudioModelRow): AudioModelRow {
     return this.opts.listeners ? row : { ...row, can_listen: false };
   }
 
   async audioModels(model?: string): Promise<AudioModelsResult> {
-    const rows = model ? [this.audioRow(model)] : MOCK_AUDIO.map((r) => this.audioRow(r.key));
-    const all = MOCK_AUDIO.map((r) => this.audioRow(r.key));
-    return { models: rows, transcribe_model: all.find((r) => r.can_listen)?.name ?? null };
+    const rows = model ? [this.audioRow(model)] : MOCK_AUDIO.map((r) => this.withListeners(r));
+    const listener = this.opts.listeners ? MOCK_AUDIO.find((r) => r.can_listen) : undefined;
+    return { models: rows, transcribe_model: listener?.name ?? null };
   }
 
   async listModels(): Promise<ModelInfo[]> {
@@ -940,7 +937,6 @@ export class MockSessionsApi implements SessionsApi {
       if (rec.runId !== runId) return false;
     }
     if (!rec.running) return false;
-    rec.cancel?.();
     this.endRun(chatId, "cancelled");
     return true;
   }
@@ -992,24 +988,16 @@ export class MockSessionsApi implements SessionsApi {
 
   // ── scripted fake agent (dev) ──────────────────────────────────────
   private async script(
-    chatId: string,
-    runId: string,
-    text: string,
-    mode: string,
-    model = "",
-    audioCount = 0,
+    rec: ChatRecord, text: string, mode: string, model: string, audioCount: number,
   ): Promise<void> {
-    let cancelled = false;
-    const rec = this.record(chatId);
-    rec.cancel = () => {
-      cancelled = true;
-    };
-    const live = () => !cancelled && this.chats.has(chatId) && rec.runId === runId && rec.running;
-    const wait = (ms = this.opts.stepMs) => new Promise((r) => setTimeout(r, ms));
+    const chatId = rec.summary.id;
+    // A new run or restart replaces the buffer, even if a test reuses a run id.
+    const events = rec.runEvents;
+    const live = () => rec.running && rec.runEvents === events && this.chats.has(chatId);
     const step = async (row: { type: string } & Record<string, unknown>) => {
       if (!live()) return false;
       this.emit(chatId, row);
-      await wait();
+      await new Promise((resolve) => setTimeout(resolve, this.opts.stepMs));
       return live();
     };
 
@@ -1018,10 +1006,14 @@ export class MockSessionsApi implements SessionsApi {
       const message = `${audioCount} audio attachment sent to '${model || "gemma4:31b"}' as a text placeholder: this model cannot listen to audio`;
       if (!(await step({ type: "notice", level: "warn", message }))) return;
     }
-    if (!(await step({ type: "thinking", content: `Looking at the request (${mode} mode)…` }))) return;
-    if (!(await step({ type: "tool_call_start", index: 0, name: "list_dir" }))) return;
-    if (!(await step({ type: "tool_call", name: "list_dir", arguments: '{"path": "src"}' }))) return;
-    if (!(await step({ type: "tool_result", name: "list_dir", result: '["App.tsx", "main.tsx", "lib/"]' }))) return;
+    for (const event of [
+      { type: "thinking", content: `Looking at the request (${mode} mode)…` },
+      { type: "tool_call_start", index: 0, name: "list_dir" },
+      { type: "tool_call", name: "list_dir", arguments: '{"path": "src"}' },
+      { type: "tool_result", name: "list_dir", result: '["App.tsx", "main.tsx", "lib/"]' },
+    ]) {
+      if (!(await step(event))) return;
+    }
 
     if (mode === "agent") {
       const args = JSON.stringify({ path: "notes/todo.md", content: `- ${text.slice(0, 60)}` });
@@ -1047,24 +1039,23 @@ export class MockSessionsApi implements SessionsApi {
     }
 
     if (text.includes("#stall")) {
-      // A slow model that goes silent (core/loop/model_call.py): partial
-      // text, the speed warning; the request is cancelled, its output
-      // retracted and re-sent once; the retry stalls too and the run stops.
-      const usage = { prompt_tokens: 21500, completion_tokens: 12, total_tokens: 21512, context_window: 32768 };
-      if (!(await step({ type: "context_usage", ...usage, tokens_per_second: 4.2 }))) return;
-      const slow =
-        "Generation slowed to 4.2 tok/s (usually ~24 tok/s for mock-model). The Mac may be thermally " +
-        "throttling, swapping, or running another model at the same time.";
-      if (!(await step({ type: "notice", level: "warn", message: slow }))) return;
-      for (const chunk of ["Сейчас ", "посмотрю…"]) {
-        if (!(await step({ type: "delta", content: chunk }))) return;
+      // A stalled generation retracts partial output and retries once.
+      for (const event of [
+        { type: "context_usage", prompt_tokens: 21500, completion_tokens: 12, total_tokens: 21512, context_window: 32768, tokens_per_second: 4.2 },
+        {
+          type: "notice", level: "warn",
+          message: "Generation slowed to 4.2 tok/s (usually ~24 tok/s for mock-model). The Mac may be thermally " +
+            "throttling, swapping, or running another model at the same time.",
+        },
+        { type: "delta", content: "Сейчас " },
+        { type: "delta", content: "посмотрю…" },
+        { type: "retract", reason: "stalled", text: "Сейчас посмотрю…", thinking: "", tool_calls: 0 },
+        { type: "notice", level: "warn", message: "Model stalled (no tokens for 120 s). Retrying once." },
+        { type: "notice", level: "error", message: "The model stalled twice in a row, so the run was stopped." },
+        { type: "done", model: "mock-model", stop_reason: "stalled" },
+      ]) {
+        if (!(await step(event))) return;
       }
-      const retract = { type: "retract", reason: "stalled", text: "Сейчас посмотрю…", thinking: "", tool_calls: 0 };
-      if (!(await step(retract))) return;
-      if (!(await step({ type: "notice", level: "warn", message: "Model stalled (no tokens for 120 s). Retrying once." }))) return;
-      const stopped = "The model stalled twice in a row, so the run was stopped.";
-      if (!(await step({ type: "notice", level: "error", message: stopped }))) return;
-      if (!(await step({ type: "done", model: "mock-model", stop_reason: "stalled" }))) return;
       this.endRun(chatId, "error");
       return;
     }
