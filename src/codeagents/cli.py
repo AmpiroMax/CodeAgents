@@ -4,7 +4,9 @@ import argparse
 import json
 import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
+from typing import Any, Callable, TypeVar
 
 from codeagents.bench.nightly import add_nightly_arguments, run_from_args as run_nightly_from_args
 from codeagents.core.config import PROJECT_ROOT, load_app_config
@@ -22,55 +24,70 @@ from codeagents.core.runtime.router import ModelRouter
 from codeagents.core.schemas import BatchInferenceRequest, Chat, InferenceRequest
 
 
+def _command(
+    subparsers: Any, name: str, help_text: str, handler: Callable[..., None], *positional: str,
+) -> argparse.ArgumentParser:
+    """Pass parsed arguments to a leaf command's handler."""
+    parser = subparsers.add_parser(name, help=help_text)
+
+    def run(args: argparse.Namespace) -> None:
+        options = vars(args).copy()
+        del options["command"], options["run"]
+        arguments = [options.pop(key) for key in positional]
+        handler(*arguments, **options)
+
+    parser.set_defaults(run=run)
+    return parser
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="codeagents")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    subparsers.add_parser("models", help="List configured model profiles.")
-    subparsers.add_parser("runtime", help="List models of every configured inference provider.")
-    subparsers.add_parser("tools", help="List configured tools and MCP providers.")
+    _command(subparsers, "models", "List configured model profiles.", list_models)
+    _command(subparsers, "runtime", "List models of every configured inference provider.", check_runtime)
+    _command(subparsers, "tools", "List configured tools and MCP providers.", list_tools)
 
-    ask_parser = subparsers.add_parser("ask", help="Ask the local general agent.")
-    ask_parser.add_argument("prompt", nargs="?", default="", help="User prompt.")
-    ask_parser.add_argument("--model", default=None, help="Model profile key or model name.")
-    ask_parser.add_argument(
-        "--audio",
-        action="append",
-        default=[],
-        metavar="FILE",
-        help="Attach a recording (wav/mp3/m4a/ogg/webm/flac/aiff); repeatable. "
-        "Sent natively to models that can listen (see docs/audio.md).",
-    )
+    for command, help_text in (("ask", "Ask the local general agent."), ("chat", "Alias for ask.")):
+        question = subparsers.add_parser(command, help=help_text)
+        question.add_argument("prompt", nargs="?", default="", help="User prompt.")
+        question.add_argument("--model", default=None, help="Model profile key or model name.")
+        audio_help = (
+            "Attach a recording (wav/mp3/m4a/ogg/webm/flac/aiff); repeatable. "
+            "Sent natively to models that can listen (see docs/audio.md)."
+        ) if command == "ask" else None
+        question.add_argument("--audio", action="append", default=[], metavar="FILE", help=audio_help)
 
-    chat_parser = subparsers.add_parser("chat", help="Alias for ask.")
-    chat_parser.add_argument("prompt", nargs="?", default="", help="User prompt.")
-    chat_parser.add_argument("--model", default=None, help="Model profile key or model name.")
-    chat_parser.add_argument("--audio", action="append", default=[], metavar="FILE")
-
-    audio_caps_parser = subparsers.add_parser(
-        "audio-caps", help="Show which models can listen to audio (no model is loaded)."
+    audio_caps_parser = _command(
+        subparsers, "audio-caps", "Show which models can listen to audio (no model is loaded).", audio_caps, "models",
     )
     audio_caps_parser.add_argument(
         "models", nargs="*", help="Model profile keys or names (default: configured models)."
     )
 
-    index_parser = subparsers.add_parser("index", help="Build a lightweight workspace index.")
-    index_parser.add_argument("path", nargs="?", default=".", help="Workspace path.")
-    index_parser.add_argument("--json", action="store_true", help="Print full JSON index.")
+    index_parser = _command(
+        subparsers, "index", "Build a lightweight workspace index.", index_workspace, "path",
+    )
+    index_parser.add_argument("path", nargs="?", default=".", type=Path, help="Workspace path.")
+    index_parser.add_argument("--json", dest="print_json", action="store_true", help="Print full JSON index.")
     index_parser.add_argument(
         "--embeddings",
         action="store_true",
         help="Also build semantic embeddings using the configured runtime.",
     )
 
-    search_parser = subparsers.add_parser("search", help="Search the workspace index.")
+    search_parser = _command(
+        subparsers, "search", "Search the workspace index.", search_workspace, "query",
+    )
     search_parser.add_argument("query", help="Search query.")
-    search_parser.add_argument("--workspace", default=".", help="Workspace root.")
+    search_parser.add_argument("--workspace", default=".", type=Path, help="Workspace root.")
     search_parser.add_argument("--semantic", action="store_true", help="Use semantic vector search.")
     search_parser.add_argument("--limit", type=int, default=10, help="Maximum results.")
-    search_parser.add_argument("--json", action="store_true", help="Print JSON results.")
+    search_parser.add_argument("--json", dest="print_json", action="store_true", help="Print JSON results.")
 
-    tool_parser = subparsers.add_parser("tool", help="Call a local tool by name.")
+    tool_parser = _command(
+        subparsers, "tool", "Call a local tool by name.", call_tool, "name", "arguments",
+    )
     tool_parser.add_argument("name", help="Tool name.")
     tool_parser.add_argument(
         "arguments",
@@ -78,11 +95,13 @@ def main() -> None:
         default="{}",
         help="JSON object with tool arguments.",
     )
-    tool_parser.add_argument("--workspace", default=".", help="Workspace root.")
+    tool_parser.add_argument("--workspace", default=".", type=Path, help="Workspace root.")
 
-    code_parser = subparsers.add_parser("code", help="Ask the coding model about a workspace.")
+    code_parser = _command(
+        subparsers, "code", "Ask the coding model about a workspace.", ask_code, "prompt",
+    )
     code_parser.add_argument("prompt", help="Coding prompt.")
-    code_parser.add_argument("--workspace", default=".", help="Workspace root.")
+    code_parser.add_argument("--workspace", default=".", type=Path, help="Workspace root.")
     code_parser.add_argument("--fast", action="store_true", help="Use the fast coding profile.")
 
     serve_parser = subparsers.add_parser("serve", help="Run the local chat/tool HTTP API.")
@@ -96,14 +115,15 @@ def main() -> None:
         help="Optional directory with built web UI (index.html + assets) served at /ui/.",
     )
 
-    infer_parser = subparsers.add_parser("infer", help="Run one structured inference request.")
-    infer_parser.add_argument("request", help="JSON request or path to request JSON.")
+    for command, help_text, request_help, handler in (
+        ("infer", "Run one structured inference request.", "JSON request or path to request JSON.", infer),
+        ("infer-batch", "Run batch structured inference.", "JSON request or path to batch JSON.", infer_batch),
+    ):
+        inference = _command(subparsers, command, help_text, handler, "request")
+        inference.add_argument("request", help=request_help)
 
-    batch_parser = subparsers.add_parser("infer-batch", help="Run batch structured inference.")
-    batch_parser.add_argument("request", help="JSON request or path to batch JSON.")
-
-    registry_parser = subparsers.add_parser("model-registry", help="List registered local models.")
-    registry_parser.add_argument("--json", action="store_true", help="Print JSON.")
+    registry = _command(subparsers, "model-registry", "List registered local models.", model_registry)
+    registry.add_argument("--json", dest="print_json", action="store_true", help="Print JSON.")
 
     model_start_parser = subparsers.add_parser("model-start", help="Start a model backend wrapper.")
     model_start_parser.add_argument("model", help="Registered model or local llama.cpp profile key.")
@@ -166,32 +186,12 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    if args.command == "models":
-        list_models()
-    elif args.command == "runtime":
-        check_runtime()
-    elif args.command == "tools":
-        list_tools()
+    if hasattr(args, "run"):
+        args.run(args)
     elif args.command in {"ask", "chat"}:
         if not args.prompt and not args.audio:
             parser.error("a prompt or --audio is required")
         ask(args.prompt, model_key=args.model, audio=[Path(item) for item in args.audio])
-    elif args.command == "audio-caps":
-        audio_caps(args.models)
-    elif args.command == "index":
-        index_workspace(Path(args.path), print_json=args.json, embeddings=args.embeddings)
-    elif args.command == "search":
-        search_workspace(
-            args.query,
-            workspace=Path(args.workspace),
-            semantic=args.semantic,
-            limit=args.limit,
-            print_json=args.json,
-        )
-    elif args.command == "tool":
-        call_tool(args.name, args.arguments, workspace=Path(args.workspace))
-    elif args.command == "code":
-        ask_code(args.prompt, workspace=Path(args.workspace), fast=args.fast)
     elif args.command == "serve":
         from codeagents.surfaces.http.server import serve
 
@@ -201,12 +201,6 @@ def main() -> None:
             workspace=Path(args.workspace),
             gui_dir=args.gui_dir,
         )
-    elif args.command == "infer":
-        infer(args.request)
-    elif args.command == "infer-batch":
-        infer_batch(args.request)
-    elif args.command == "model-registry":
-        model_registry(print_json=args.json)
     elif args.command == "model-start":
         service = LocalModelService()
         if service.llama_profile(args.model) is None:
@@ -243,8 +237,6 @@ def main() -> None:
         raise SystemExit(run_nightly_from_args(args))
     elif args.command == "secrets" and args.secrets_command == "migrate":
         sys.exit(secrets_migrate(args.config, service=args.service, dry_run=args.dry_run))
-    elif args.command in {"news", "jobs"}:
-        args.run(args)
 
 
 def secrets_migrate(path: Path, *, service: str, dry_run: bool) -> int:
@@ -333,45 +325,39 @@ def ask(prompt: str, *, model_key: str | None, audio: list[Path] | None = None) 
     runtime = RoutedRuntime(config)
     from codeagents.core.modes.prompts import resolve_prompt
 
-    if not audio:
-        chat = Chat.from_prompt(prompt, system=resolve_prompt("agent", model.name))
-        try:
-            answer = runtime.chat(model=model, chat=chat)
-        except RuntimeErrorWithHint as exc:
-            print(str(exc))
-            return
-        print(answer)
-        return
+    with ExitStack() as resources:
+        if audio:
+            from codeagents.core.audio import AudioError
+            from codeagents.core.chat_attachments import save_workspace_audio
+            from codeagents.core.schemas import SystemMessage, TextContent, UserMessage
 
-    from codeagents.core.audio import AudioError
-    from codeagents.core.chat_attachments import save_workspace_audio
-    from codeagents.core.schemas import SystemMessage, TextContent, UserMessage
-
-    caps = runtime.audio_caps(model)
-    if not caps.can_listen:
-        print(
-            f"note: '{model.name}' cannot listen to audio ({caps.source}); it only gets a "
-            "text placeholder. Pick an audio model with --model (see `codeagents audio-caps`).",
-            file=sys.stderr,
-        )
-    # The recordings are normalized into a throwaway workspace, not the cwd.
-    with tempfile.TemporaryDirectory(prefix="codeagents-ask-") as workspace:
-        content: list = [TextContent(text=prompt)] if prompt else []
-        try:
-            for path in audio:
-                clip = save_workspace_audio(Path(workspace), path)
-                print(f"audio: {clip.name}, {clip.duration_s:.1f} s", file=sys.stderr)
-                content.append(clip)
-        except AudioError as exc:
-            print(f"audio: {exc}", file=sys.stderr)
-            raise SystemExit(2) from exc
-        chat = Chat(
-            messages=[
-                SystemMessage(index=0, content=[TextContent(text=AUDIO_ASK_SYSTEM_PROMPT)]),
-                UserMessage(index=1, content=content),
-            ],
-            meta={"workspace": workspace},
-        )
+            caps = runtime.audio_caps(model)
+            if not caps.can_listen:
+                print(
+                    f"note: '{model.name}' cannot listen to audio ({caps.source}); it only gets a "
+                    "text placeholder. Pick an audio model with --model (see `codeagents audio-caps`).",
+                    file=sys.stderr,
+                )
+            # The recordings are normalized into a throwaway workspace, not the cwd.
+            workspace = resources.enter_context(tempfile.TemporaryDirectory(prefix="codeagents-ask-"))
+            content: list = [TextContent(text=prompt)] if prompt else []
+            try:
+                for path in audio:
+                    clip = save_workspace_audio(Path(workspace), path)
+                    print(f"audio: {clip.name}, {clip.duration_s:.1f} s", file=sys.stderr)
+                    content.append(clip)
+            except AudioError as exc:
+                print(f"audio: {exc}", file=sys.stderr)
+                raise SystemExit(2) from exc
+            chat = Chat(
+                messages=[
+                    SystemMessage(index=0, content=[TextContent(text=AUDIO_ASK_SYSTEM_PROMPT)]),
+                    UserMessage(index=1, content=content),
+                ],
+                meta={"workspace": workspace},
+            )
+        else:
+            chat = Chat.from_prompt(prompt, system=resolve_prompt("agent", model.name))
         try:
             answer = runtime.chat(model=model, chat=chat)
         except RuntimeErrorWithHint as exc:
@@ -434,20 +420,10 @@ def index_workspace(path: Path, *, print_json: bool, embeddings: bool = False) -
     from codeagents.observability.audit import AuditLog
     from codeagents.rag.workspace_index import build_index, index_summary
 
-    config = load_app_config()
-    runtime = embedding_runtime(config) if embeddings else None
-    try:
-        index = build_index(
-            path,
-            embeddings=embeddings,
-            embedding_client=runtime,
-            embedding_model=config.runtime.embedding_model if embeddings else None,
-        )
-    except RuntimeErrorWithHint as exc:
-        if not embeddings:
-            raise
-        print(f"Embedding index skipped: {exc}")
-        index = build_index(path)
+    index = _with_embeddings(
+        build_index, path, option="embeddings", enabled=embeddings,
+        warning="Embedding index skipped",
+    )
     AuditLog(Path(index.root) / ".codeagents" / "audit.jsonl").record(
         tool_name="index",
         permission="read_only",
@@ -463,9 +439,8 @@ def index_workspace(path: Path, *, print_json: bool, embeddings: bool = False) -
         print(f"Indexed {len(index.files)} files under {index.root}")
         for language, count in sorted(languages.items()):
             print(f"  {language}: {count}")
-        print(f"  symbols: {summary.get('symbols', 0)}")
-        print(f"  chunks: {summary.get('chunks', 0)}")
-        print(f"  embedded_chunks: {summary.get('embedded_chunks', 0)}")
+        for field in ("symbols", "chunks", "embedded_chunks"):
+            print(f"  {field}: {summary.get(field, 0)}")
 
 
 def search_workspace(
@@ -478,25 +453,12 @@ def search_workspace(
 ) -> None:
     from codeagents.rag.workspace_index import search_index
 
-    config = load_app_config()
-    runtime = embedding_runtime(config) if semantic else None
-    try:
-        results = search_index(
-            workspace,
-            query,
-            semantic=semantic,
-            embedding_client=runtime,
-            embedding_model=config.runtime.embedding_model if semantic else None,
-            limit=limit,
-        )
-    except RuntimeErrorWithHint as exc:
-        if not semantic:
-            raise
-        print(f"Semantic search unavailable: {exc}")
-        results = search_index(workspace, query, semantic=False, limit=limit)
-    payload = [result.__dict__ for result in results]
+    results = _with_embeddings(
+        search_index, workspace, query, option="semantic", enabled=semantic,
+        warning="Semantic search unavailable", limit=limit,
+    )
     if print_json:
-        _print_json(payload)
+        _print_json([result.__dict__ for result in results])
         return
     for result in results:
         location = f"{result.path}:{result.start_line}-{result.end_line}"
@@ -506,15 +468,41 @@ def search_workspace(
             print(f"  {result.preview}")
 
 
+_Result = TypeVar("_Result")
+
+
+def _with_embeddings(
+    operation: Callable[..., _Result], *args: object, option: str, enabled: bool,
+    warning: str, **kwargs: object,
+) -> _Result:
+    config = load_app_config()
+    runtime = embedding_runtime(config) if enabled else None
+    try:
+        return operation(
+            *args, **kwargs, **{option: enabled},
+            embedding_client=runtime,
+            embedding_model=config.runtime.embedding_model if enabled else None,
+        )
+    except RuntimeErrorWithHint as exc:
+        if not enabled:
+            raise
+        print(f"{warning}: {exc}")
+        return operation(*args, **kwargs)
+
+
 def infer(request_ref: str) -> None:
-    request = InferenceRequest.model_validate(_load_json_arg(request_ref))
-    response = LocalModelService().infer(request)
-    print(response.model_dump_json(indent=2, exclude_none=True))
+    _run_inference(request_ref, batch=False)
 
 
 def infer_batch(request_ref: str) -> None:
-    request = BatchInferenceRequest.model_validate(_load_json_arg(request_ref))
-    response = LocalModelService().batch(request)
+    _run_inference(request_ref, batch=True)
+
+
+def _run_inference(request_ref: str, *, batch: bool) -> None:
+    schema = BatchInferenceRequest if batch else InferenceRequest
+    request = schema.model_validate(_load_json_arg(request_ref))
+    service = LocalModelService()
+    response = service.batch(request) if batch else service.infer(request)
     print(response.model_dump_json(indent=2, exclude_none=True))
 
 
