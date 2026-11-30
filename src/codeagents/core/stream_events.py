@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import (
     AliasChoices, BaseModel, ConfigDict, Field, FiniteFloat, SerializerFunctionWrapHandler,
@@ -57,17 +57,18 @@ class StreamToolCallDeltaEvent(BaseModel):
     name: str = ""
 
 
+_ToolCallId = Annotated[str, Field(
+    serialization_alias="_id", validation_alias=AliasChoices("_id", "tool_call_id"),
+)]
+
+
 class StreamToolCallEvent(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     type: Literal["tool_call"] = "tool_call"
     name: str
     arguments: str
-    tool_call_id: str = Field(
-        default="",
-        serialization_alias="_id",
-        validation_alias=AliasChoices("_id", "tool_call_id"),
-    )
+    tool_call_id: _ToolCallId = ""
 
 
 class StreamToolResultEvent(BaseModel):
@@ -77,11 +78,7 @@ class StreamToolResultEvent(BaseModel):
     name: str
     result: str
     parent_tool_call_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    tool_call_id: str = Field(
-        default="",
-        serialization_alias="_id",
-        validation_alias=AliasChoices("_id", "tool_call_id"),
-    )
+    tool_call_id: _ToolCallId = ""
 
 
 class StreamToolAuthorizedEvent(BaseModel):
@@ -102,11 +99,7 @@ class StreamToolPendingEvent(BaseModel):
     # of the exact command.
     remember_pattern: str | None = None
     warning: str = ""
-    tool_call_id: str = Field(
-        default="",
-        serialization_alias="_id",
-        validation_alias=AliasChoices("_id", "tool_call_id"),
-    )
+    tool_call_id: _ToolCallId = ""
 
 
 class StreamNoticeEvent(BaseModel):
@@ -327,6 +320,11 @@ AgentStreamEvent = (
 )
 
 
+_EVENT_BY_TYPE: dict[str, type[AgentStreamEvent]] = {
+    event.model_fields["type"].default: event for event in get_args(AgentStreamEvent)
+}
+
+
 def stream_event_to_json(event: AgentStreamEvent) -> dict[str, Any]:
     return event.model_dump(mode="json", exclude_none=True, by_alias=True)
 
@@ -334,31 +332,10 @@ def stream_event_to_json(event: AgentStreamEvent) -> dict[str, Any]:
 def parse_stream_event(data: dict[str, Any]) -> AgentStreamEvent:
     """Parse a stream event dict (e.g. from NDJSON) into a typed model."""
     t = data.get("type")
-    mapping: dict[str, type[BaseModel]] = {
-        "model_info": StreamModelInfoEvent,
-        "delta": StreamDeltaEvent,
-        "thinking": StreamThinkingEvent,
-        "tool_call_start": StreamToolCallStartEvent,
-        "tool_call_delta": StreamToolCallDeltaEvent,
-        "tool_call": StreamToolCallEvent,
-        "tool_result": StreamToolResultEvent,
-        "tool_pending": StreamToolPendingEvent,
-        "tool_authorized": StreamToolAuthorizedEvent,
-        "notice": StreamNoticeEvent,
-        "error": StreamErrorEvent,
-        "retract": StreamRetractEvent,
-        "done": StreamDoneEvent,
-        "terminal_output": StreamTerminalOutputEvent,
-        "activation_sample": StreamActivationSampleEvent,
-        "context_usage": StreamContextUsageEvent,
-        "inference_progress": StreamInferenceProgressEvent,
-        "research_progress": StreamResearchProgressEvent,
-        "transcript": StreamTranscriptEvent,
-    }
-    cls = mapping.get(str(t))
+    cls = _EVENT_BY_TYPE.get(str(t))
     if cls is None:
         return StreamErrorEvent(message=f"unknown stream event type: {t!r}")
-    return cls.model_validate(data)  # type: ignore[return-value]
+    return cls.model_validate(data)
 
 
 def runtime_dict_to_stream_event(row: dict[str, Any]) -> AgentStreamEvent:
