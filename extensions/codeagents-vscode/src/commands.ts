@@ -76,17 +76,12 @@ export function registerCommands(context: vscode.ExtensionContext, s: Services):
                 if (!(await ensureBackend(s))) {
                     return;
                 }
-                const picked = await pickSession(s, {
+                ref = await pickSession(s, {
                     title,
                     preferLastActive: true,
                     preferUri: vscode.window.activeTextEditor?.document.uri,
                     ...options,
                 });
-                if (picked === "new") {
-                    await newSession(s);
-                    return;
-                }
-                ref = picked;
             }
             if (ref) {
                 await run(ref);
@@ -103,7 +98,13 @@ export function registerCommands(context: vscode.ExtensionContext, s: Services):
             id,
             "Open CodeAgents session",
             (ref) => s.panels.open(ref.chat, { column, moveIfOpen: column === vscode.ViewColumn.Beside }),
-            { allowNew: true, preferLastActive: false }
+            {
+                preferLastActive: false,
+                onNew: async () => {
+                    await newSession(s);
+                    return undefined;
+                },
+            }
         );
     }
     registerSession("codeagents.openSessionInNewWindow", "Open session in a new window",
@@ -204,14 +205,12 @@ interface PickSessionOptions {
     preferUri?: vscode.Uri;
     excludeChatId?: string;
     filter?: (chat: ChatSummary) => boolean;
-    allowNew?: boolean;
+    onNew?: () => Promise<ChatRef | undefined>;
     /** Label of the "New session…" item. */
     newLabel?: string;
-    /** pickTarget: create the new session in this mode right away (no mode/title prompts). */
-    newMode?: ChatMode;
 }
 
-async function pickSession(s: Services, opts: PickSessionOptions): Promise<ChatRef | "new" | undefined> {
+async function pickSession(s: Services, opts: PickSessionOptions): Promise<ChatRef | undefined> {
     const preferChatId = opts.preferLastActive ? s.panels.lastActiveChatId : undefined;
     if (!s.model.loaded) {
         await s.model.refreshAll();
@@ -240,7 +239,7 @@ async function pickSession(s: Services, opts: PickSessionOptions): Promise<ChatR
             ref,
         };
     });
-    if (opts.allowNew) {
+    if (opts.onNew) {
         items.push({ label: `$(add) ${opts.newLabel ?? "New session…"}`, alwaysShow: true, isNew: true });
     }
     if (items.length === 0) {
@@ -248,7 +247,7 @@ async function pickSession(s: Services, opts: PickSessionOptions): Promise<ChatR
         return undefined;
     }
     if (items.length === 1 && items[0]?.isNew) {
-        return "new";
+        return opts.onNew?.();
     }
     const pick = await vscode.window.showQuickPick(items, {
         title: opts.title,
@@ -256,29 +255,26 @@ async function pickSession(s: Services, opts: PickSessionOptions): Promise<ChatR
         matchOnDescription: true,
         matchOnDetail: true,
     });
-    if (!pick) {
-        return undefined;
-    }
-    return pick.isNew ? "new" : pick.ref;
+    return pick?.isNew ? opts.onNew?.() : pick?.ref;
 }
 
-/**
- * pickSession + "New session…" handled: with `newMode` the session is created
- * in that mode (opened later by `deliver`), otherwise via New Session (asks
- * mode and title, opens it).
- */
-async function pickTarget(s: Services, opts: PickSessionOptions): Promise<ChatRef | undefined> {
-    const picked = await pickSession(s, { ...opts, allowNew: true });
-    if (picked === "new") {
-        const preferGroup = opts.preferUri ? s.model.groupForUri(opts.preferUri) : undefined;
-        if (opts.newMode) {
-            const group = preferGroup?.project.id ? preferGroup : await pickProject(s, opts.preferUri);
-            return group ? createSession(s, group, opts.newMode) : undefined;
-        }
-        const created = await newSession(s, preferGroup);
-        return created ? s.model.findChat(created.id) : undefined;
-    }
-    return picked;
+/** Pick a target, offering to create it in the requested mode when supplied. */
+function pickTarget(
+    s: Services,
+    { newMode, ...opts }: Omit<PickSessionOptions, "onNew"> & { newMode?: ChatMode }
+): Promise<ChatRef | undefined> {
+    return pickSession(s, {
+        ...opts,
+        onNew: async () => {
+            const preferGroup = opts.preferUri ? s.model.groupForUri(opts.preferUri) : undefined;
+            if (newMode) {
+                const group = preferGroup?.project.id ? preferGroup : await pickProject(s, opts.preferUri);
+                return group ? createSession(s, group, newMode) : undefined;
+            }
+            const created = await newSession(s, preferGroup);
+            return created ? s.model.findChat(created.id) : undefined;
+        },
+    });
 }
 
 async function createSession(s: Services, group: ProjectGroup, mode: ChatMode, title = ""): Promise<ChatRef> {
@@ -619,7 +615,7 @@ async function forwardMessage(s: Services, arg: unknown): Promise<void> {
         title: "Send a message to which session?",
         preferLastActive: true,
     });
-    if (!to || to === "new") {
+    if (!to) {
         return;
     }
     const clip = (await vscode.env.clipboard.readText()).trim();
@@ -652,7 +648,7 @@ async function forwardMessage(s: Services, arg: unknown): Promise<void> {
                 title: `Forward to «${to.chat.title}» from which session?`,
                 excludeChatId: to.chat.id,
             });
-            if (!source || source === "new") {
+            if (!source) {
                 return;
             }
             const record = await s.client.getChat(source.chat.id);
