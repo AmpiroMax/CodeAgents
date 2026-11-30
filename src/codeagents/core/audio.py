@@ -34,7 +34,7 @@ import tempfile
 import threading
 import wave
 from collections import OrderedDict
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -189,12 +189,8 @@ def read_wav_info(path: Path | str) -> WavInfo | None:
         with wave.open(str(path), "rb") as reader:
             if reader.getcomptype() != "NONE":
                 return None
-            return WavInfo(
-                channels=reader.getnchannels(),
-                rate=reader.getframerate(),
-                sampwidth=reader.getsampwidth(),
-                frames=reader.getnframes(),
-            )
+            params = reader.getparams()
+            return WavInfo(params.nchannels, params.framerate, params.sampwidth, params.nframes)
     except (wave.Error, EOFError, OSError, ValueError):
         return None
 
@@ -222,7 +218,7 @@ def normalize_audio(
     src, dest = Path(src), Path(dest)
     info = read_wav_info(src)
     if info is not None and info.is_normalized:
-        if src.resolve() != dest.resolve():
+        if src != dest and src.resolve() != dest.resolve():
             shutil.copyfile(src, dest)
         converter = "copy"
     else:
@@ -240,7 +236,7 @@ def normalize_audio(
             f"recording is too long ({duration / 60:.1f} min; the limit is {max_s / 60:g} min)"
         )
     if problem:
-        if src.resolve() != dest.resolve():
+        if src != dest and src.resolve() != dest.resolve():
             dest.unlink(missing_ok=True)
         raise AudioError(problem)
     return NormalizedAudio(path=dest, duration_s=round(duration, 3), converter=converter)
@@ -250,32 +246,26 @@ def _convert(src: Path, dest: Path) -> str:
     tmp = dest.with_name(f".{dest.stem}.{os.getpid()}.{threading.get_ident()}.tmp.wav")
     errors: list[str] = []
     try:
-        ffmpeg = find_tool("ffmpeg")
-        if ffmpeg:
-            ok, err = _run(
-                [
-                    ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                    "-i", str(src), "-vn", "-map_metadata", "-1",
-                    "-ac", "1", "-ar", str(TARGET_RATE), "-c:a", "pcm_s16le",
-                    "-fflags", "+bitexact", "-f", "wav", str(tmp),
-                ]
-            )
+        commands = (
+            ("ffmpeg", [
+                "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                "-i", str(src), "-vn", "-map_metadata", "-1",
+                "-ac", "1", "-ar", str(TARGET_RATE), "-c:a", "pcm_s16le",
+                "-fflags", "+bitexact", "-f", "wav", str(tmp),
+            ]),
+            ("afconvert", [
+                "-f", "WAVE", "-d", f"LEI16@{TARGET_RATE}", "-c", "1", str(src), str(tmp),
+            ]),
+        )
+        for name, args in commands:
+            tool = find_tool(name)
+            if tool is None:
+                continue
+            ok, err = _run([tool, *args])
             if ok and tmp.is_file():
                 os.replace(tmp, dest)
-                return "ffmpeg"
-            errors.append(f"ffmpeg: {_last_line(err)}")
-        afconvert = find_tool("afconvert")
-        if afconvert:
-            ok, err = _run(
-                [
-                    afconvert, "-f", "WAVE", "-d", f"LEI16@{TARGET_RATE}", "-c", "1",
-                    str(src), str(tmp),
-                ]
-            )
-            if ok and tmp.is_file():
-                os.replace(tmp, dest)
-                return "afconvert"
-            errors.append(f"afconvert: {_last_line(err)}")
+                return name
+            errors.append(f"{name}: {_last_line(err)}")
     finally:
         tmp.unlink(missing_ok=True)
     if not errors:
@@ -385,24 +375,29 @@ def plan_chunks(
     return [(round(a, 3), round(b, 3)) for a, b in chunks]
 
 
+def _slice_wav(reader: wave.Wave_read, start_s: float, end_s: float) -> bytes:
+    params = reader.getparams()
+    first = min(params.nframes, max(0, int(round(start_s * params.framerate))))
+    last = min(params.nframes, max(first, int(round(end_s * params.framerate))))
+    reader.setpos(first)
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as writer:
+        writer.setparams(params._replace(nframes=last - first))
+        writer.writeframes(reader.readframes(last - first))
+    return buffer.getvalue()
+
+
 def slice_wav(path: Path | str, start_s: float, end_s: float) -> bytes:
     """``[start_s, end_s)`` of a PCM WAV file as a complete WAV file."""
     with wave.open(str(path), "rb") as reader:
-        rate = reader.getframerate()
-        channels = reader.getnchannels()
-        width = reader.getsampwidth()
-        total = reader.getnframes()
-        first = min(total, max(0, int(round(start_s * rate))))
-        last = min(total, max(first, int(round(end_s * rate))))
-        reader.setpos(first)
-        frames = reader.readframes(last - first)
-    buffer = io.BytesIO()
-    with wave.open(buffer, "wb") as writer:
-        writer.setnchannels(channels)
-        writer.setsampwidth(width)
-        writer.setframerate(rate)
-        writer.writeframes(frames)
-    return buffer.getvalue()
+        return _slice_wav(reader, start_s, end_s)
+
+
+def iter_wav_slices(path: Path | str, spans: Iterable[tuple[float, float]]) -> Iterator[bytes]:
+    """Read multiple complete WAV slices through one open file."""
+    with wave.open(str(path), "rb") as reader:
+        for start, end in spans:
+            yield _slice_wav(reader, start, end)
 
 
 @dataclass(frozen=True)
@@ -458,39 +453,17 @@ def _encode_normalized(
     silences: list[tuple[float, float]] = []
     if max_clip_s is not None and duration > max_clip_s:
         silences = detect_silences(path, duration) or []
+    spans = plan_chunks(duration, max_clip_s, silences=silences)
+    if not spans:
+        return ()
     return tuple(
-        AudioChunk(start, end, base64.b64encode(slice_wav(path, start, end)).decode("ascii"))
-        for start, end in plan_chunks(duration, max_clip_s, silences=silences)
+        AudioChunk(start, end, base64.b64encode(data).decode("ascii"))
+        for (start, end), data in zip(spans, iter_wav_slices(path, spans), strict=True)
     )
 
 
 # ── uploads ─────────────────────────────────────────────────────────────
 
-AUDIO_EXTENSIONS = frozenset(
-    {".wav", ".wave", ".mp3", ".m4a", ".mp4", ".aac", ".ogg", ".oga", ".opus",
-     ".webm", ".flac", ".aif", ".aiff", ".caf"}
-)
-AUDIO_MIME_EXTENSIONS = {
-    "audio/wav": ".wav",
-    "audio/x-wav": ".wav",
-    "audio/wave": ".wav",
-    "audio/vnd.wave": ".wav",
-    "audio/mpeg": ".mp3",
-    "audio/mp3": ".mp3",
-    "audio/mp4": ".m4a",
-    "audio/x-m4a": ".m4a",
-    "audio/m4a": ".m4a",
-    "audio/aac": ".aac",
-    "audio/ogg": ".ogg",
-    "audio/opus": ".opus",
-    "audio/webm": ".webm",
-    "video/webm": ".webm",  # some MediaRecorder builds label audio-only webm this way
-    "audio/flac": ".flac",
-    "audio/x-flac": ".flac",
-    "audio/aiff": ".aiff",
-    "audio/x-aiff": ".aiff",
-    "audio/x-caf": ".caf",
-}
 MIME_BY_EXTENSION = {
     ".wav": "audio/wav",
     ".wave": "audio/wav",
@@ -507,6 +480,23 @@ MIME_BY_EXTENSION = {
     ".aiff": "audio/aiff",
     ".caf": "audio/x-caf",
 }
+
+AUDIO_EXTENSIONS = frozenset(MIME_BY_EXTENSION)
+# Use the first canonical extension for each MIME, with explicit exceptions.
+AUDIO_MIME_EXTENSIONS = {mime: ext for ext, mime in reversed(MIME_BY_EXTENSION.items())}
+AUDIO_MIME_EXTENSIONS.update({
+    "audio/x-wav": ".wav",
+    "audio/wave": ".wav",
+    "audio/vnd.wave": ".wav",
+    "audio/mp3": ".mp3",
+    "audio/x-m4a": ".m4a",
+    "audio/m4a": ".m4a",
+    "audio/opus": ".opus",
+    "video/webm": ".webm",  # some MediaRecorder builds label audio-only webm this way
+    "audio/x-flac": ".flac",
+    "audio/aiff": ".aiff",
+    "audio/x-aiff": ".aiff",
+})
 
 
 def base_mime(mime: str | None) -> str:
@@ -529,6 +519,10 @@ def audio_extension(filename: str | None, mime: str | None) -> str:
     )
 
 
+def _upload_too_large(max_bytes: int) -> AudioError:
+    return AudioError(f"upload is too large (limit {max_bytes // (1024 * 1024)} MB)")
+
+
 def decode_base64_payload(
     raw: Any, *, max_bytes: int = MAX_UPLOAD_BYTES
 ) -> tuple[bytes, str | None]:
@@ -542,10 +536,10 @@ def decode_base64_payload(
         header, sep, text = text.partition(",")
         if not sep or ";base64" not in header.lower():
             raise AudioError("data URLs must be base64-encoded")
-        mime = header[5:].split(";", 1)[0].strip().lower() or None
+        mime = base_mime(header[5:]) or None
     text = "".join(text.split())
     if len(text) > (max_bytes * 4) // 3 + 4:
-        raise AudioError(f"upload is too large (limit {max_bytes // (1024 * 1024)} MB)")
+        raise _upload_too_large(max_bytes)
     text += "=" * (-len(text) % 4)
     try:
         if "-" in text or "_" in text:
@@ -557,7 +551,7 @@ def decode_base64_payload(
     if not data:
         raise AudioError("the upload is empty")
     if len(data) > max_bytes:
-        raise AudioError(f"upload is too large (limit {max_bytes // (1024 * 1024)} MB)")
+        raise _upload_too_large(max_bytes)
     return data, mime
 
 
@@ -882,25 +876,10 @@ def transcribe_bytes(
     :class:`NoAudioModelError`, :class:`ModelCannotListenError`,
     :class:`AudioError` or the runtime's error.
     """
-    profile, _ = pick_audio_model(config=config, runtime=runtime, router=router, requested=model)
-    ext = audio_extension(filename, mime)
-    with tempfile.TemporaryDirectory(prefix="codeagents-transcribe-") as tmp:
-        source = Path(tmp) / f"upload{ext}"
-        source.write_bytes(data)
-        normalized = normalize_audio(source, Path(tmp) / "input.wav")
-        text = _transcribe_with(
-            profile,
-            normalized.path,
-            runtime=runtime,
-            name=Path(filename).name if filename else "recording",
-            duration_s=normalized.duration_s,
-            language=language,
-        )
-    return {
-        "text": text,
-        "model": profile.name,
-        "duration_s": round(normalized.duration_s, 2),
-    }
+    return _transcribe(
+        data, runtime=runtime, router=router, config=config, model=model,
+        filename=filename, mime=mime, language=language,
+    )
 
 
 def transcribe_wav(
@@ -914,25 +893,20 @@ def transcribe_wav(
 ) -> dict[str, Any]:
     """:func:`transcribe_bytes` for a 16 kHz WAV already on disk (a chat
     attachment): no conversion. Same result and errors."""
-    profile, _ = pick_audio_model(config=config, runtime=runtime, router=router, requested=model)
-    info = read_wav_info(path)
-    duration = info.duration_s if info is not None else 0.0
-    text = _transcribe_with(
-        profile, Path(path), runtime=runtime, name=Path(path).name, duration_s=duration,
-        language=language,
-    )
-    return {"text": text, "model": profile.name, "duration_s": round(duration, 2)}
+    return _transcribe(Path(path), runtime=runtime, router=router, config=config, model=model, language=language)
 
 
-def _transcribe_with(
-    profile: Any,
-    wav: Path,
+def _transcribe(
+    source: bytes | Path,
     *,
     runtime: Any,
-    name: str,
-    duration_s: float | None,
+    router: Any,
+    config: Any,
+    model: str | None,
     language: str | None,
-) -> str:
+    filename: str | None = None,
+    mime: str | None = None,
+) -> dict[str, Any]:
     from codeagents.core.schemas import (
         AudioContent,
         Chat,
@@ -941,12 +915,24 @@ def _transcribe_with(
         UserMessage,
     )
 
-    # The recording is referenced from a throwaway workspace (audio refs
-    # never point outside a chat's own folders).
+    profile, _ = pick_audio_model(config=config, runtime=runtime, router=router, requested=model)
+    ext = audio_extension(filename, mime) if not isinstance(source, Path) else None
     with tempfile.TemporaryDirectory(prefix="codeagents-transcribe-") as tmp:
-        uploads = Path(tmp) / ".codeagents" / "uploads"
+        workspace = Path(tmp)
+        uploads = workspace / ".codeagents" / "uploads"
         uploads.mkdir(parents=True)
-        shutil.copyfile(wav, uploads / "input.wav")
+        wav = uploads / "input.wav"
+        if isinstance(source, Path):
+            info = read_wav_info(source)
+            duration_s = info.duration_s if info is not None else 0.0
+            name = source.name
+            shutil.copyfile(source, wav)
+        else:
+            upload = workspace / f"upload{ext}"
+            upload.write_bytes(source)
+            duration_s = normalize_audio(upload, upload).duration_s
+            upload.replace(wav)
+            name = Path(filename).name if filename else "recording"
         hint = f" (expected language: {language})" if language else ""
         chat = Chat(
             messages=[
@@ -971,7 +957,7 @@ def _transcribe_with(
             meta={"workspace": tmp, "task": "transcribe"},
         )
         text = runtime.chat(model=profile, chat=chat, reasoning_effort="none")
-    return clean_transcript(text)
+    return {"text": clean_transcript(text), "model": profile.name, "duration_s": round(duration_s, 2)}
 
 
 _QUOTE_PAIRS = {('"', '"'), ("'", "'"), ("«", "»"), ("“", "”"), ("„", "“")}
@@ -1007,6 +993,7 @@ __all__ = [
     "encode_chunks",
     "has_audio_refs",
     "is_audio_ref",
+    "iter_wav_slices",
     "materialize_audio",
     "normalize_audio",
     "parse_silencedetect",

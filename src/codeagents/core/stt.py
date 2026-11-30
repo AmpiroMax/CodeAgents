@@ -32,6 +32,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -91,6 +92,14 @@ class Engine:
 
     def transcribe(self, wav: Path, *, language: str = "", **context: Any) -> Transcript:
         raise NotImplementedError
+
+    def _transcript(
+        self, text: str, started: float, *, language: str, model: str | None = None
+    ) -> Transcript:
+        return Transcript(
+            text, self.name, self.model_name() if model is None else model,
+            language, time.perf_counter() - started,
+        )
 
 
 class _Holder:
@@ -158,12 +167,9 @@ class Qwen3AsrEngine(Engine):
             session = holder.get(self.config.qwen3_asr_model, load, self.config.keep_loaded_s)
             lang = _LANGUAGES.get(language.lower(), language) if language else None
             result = session.transcribe(str(wav), language=lang or None)
-        return Transcript(
-            text=str(getattr(result, "text", "") or "").strip(),
-            engine=self.name,
-            model=self.config.qwen3_asr_model,
+        return self._transcript(
+            str(getattr(result, "text", "") or "").strip(), started,
             language=str(getattr(result, "language", "") or ""),
-            seconds=time.perf_counter() - started,
         )
 
 
@@ -183,7 +189,7 @@ class GigaAmEngine(Engine):
         return f"GigaAM {self.config.gigaam_model}"
 
     def transcribe(self, wav: Path, *, language: str = "", **context: Any) -> Transcript:
-        from codeagents.core.audio import plan_chunks, read_wav_info, slice_wav
+        from codeagents.core.audio import iter_wav_slices, plan_chunks, read_wav_info
 
         def load() -> Any:
             import gigaam  # type: ignore
@@ -200,18 +206,15 @@ class GigaAmEngine(Engine):
                 texts = [str(model.transcribe(str(wav)))]
             else:
                 texts = []
-                with tempfile.TemporaryDirectory(prefix="codeagents-gigaam-") as tmp:
-                    for n, (start, end) in enumerate(plan_chunks(duration, GIGAAM_MAX_CLIP_S)):
+                spans = plan_chunks(duration, GIGAAM_MAX_CLIP_S)
+                with tempfile.TemporaryDirectory(prefix="codeagents-gigaam-") as tmp, closing(
+                    iter_wav_slices(wav, spans)
+                ) as clips:
+                    for n, clip in enumerate(clips):
                         part = Path(tmp) / f"part{n}.wav"
-                        part.write_bytes(slice_wav(wav, start, end))
+                        part.write_bytes(clip)
                         texts.append(str(model.transcribe(str(part))))
-        return Transcript(
-            text=" ".join(t.strip() for t in texts if t.strip()),
-            engine=self.name,
-            model=self.model_name(),
-            language="ru",
-            seconds=time.perf_counter() - started,
-        )
+        return self._transcript(" ".join(t.strip() for t in texts if t.strip()), started, language="ru")
 
 
 class NativeEngine(Engine):
@@ -234,12 +237,9 @@ class NativeEngine(Engine):
             model=self.config.native_model or None,
             language=language or None,
         )
-        return Transcript(
-            text=str(result.get("text") or "").strip(),
-            engine=self.name,
-            model=str(result.get("model") or ""),
-            language=language,
-            seconds=time.perf_counter() - started,
+        return self._transcript(
+            str(result.get("text") or "").strip(), started,
+            language=language, model=str(result.get("model") or ""),
         )
 
 
@@ -255,13 +255,8 @@ def engine_order(config: SttConfig) -> list[str]:
     engine = config.engine
     if engine == "off":
         return []
-    if engine == "auto":
-        chosen = [name for name in IN_PROCESS_ENGINES if ENGINES[name].installed()]
-    elif engine in IN_PROCESS_ENGINES:
-        chosen = [engine] if ENGINES[engine].installed() else []
-    else:
-        chosen = []
-    return [*chosen, "native"]
+    candidates = IN_PROCESS_ENGINES if engine == "auto" else (engine,)
+    return [name for name in candidates if name in IN_PROCESS_ENGINES and ENGINES[name].installed()] + ["native"]
 
 
 def describe(config: SttConfig) -> dict[str, Any] | None:
@@ -314,19 +309,23 @@ def transcribe_file(
 # ── chats ───────────────────────────────────────────────────────────────
 
 
-def pending_recordings(chat: Any) -> list[tuple[int, Any]]:
-    """``(content index, AudioContent)`` of the last user message's
-    recordings that have no transcript yet."""
+def _pending_turn(chat: Any) -> tuple[Any, list[tuple[int, Any]]]:
     from codeagents.core.schemas import AudioContent, UserMessage
 
-    for message in reversed(list(getattr(chat, "messages", None) or [])):
+    messages = getattr(chat, "messages", None) or ()
+    for message in reversed(messages if isinstance(messages, (list, tuple)) else list(messages)):
         if isinstance(message, UserMessage):
-            return [
+            return message, [
                 (i, item)
                 for i, item in enumerate(message.content)
                 if isinstance(item, AudioContent) and item.path and not item.audio.strip()
             ]
-    return []
+    return None, []
+
+
+def pending_recordings(chat: Any) -> list[tuple[int, Any]]:
+    """``(content index, AudioContent)`` for untranscribed clips in the last user message."""
+    return _pending_turn(chat)[1]
 
 
 def transcribe_chat(
@@ -346,18 +345,22 @@ def transcribe_chat(
     alone when only the native engine is left (the chosen model listens
     itself).
     """
-    from codeagents.core.chat_attachments import save_attachment_transcript
-    from codeagents.core.schemas import UserMessage
+    message, pending = _pending_turn(chat)
+    if pending:
+        yield from _transcribe_pending(chat, message, pending, stt=stt, skip_native=skip_native, **context)
 
-    pending = pending_recordings(chat)
-    if not pending:
-        return
+
+def _transcribe_pending(
+    chat: Any, message: Any, pending: list[tuple[int, Any]], *,
+    stt: SttConfig, skip_native: bool, **context: Any,
+) -> Iterator[dict[str, Any]]:
+    from codeagents.core.chat_attachments import save_attachment_transcript
+
     order = engine_order(stt)
     if skip_native:
         order = [name for name in order if name != "native"]
     if not order:
         return
-    message = next(m for m in reversed(chat.messages) if isinstance(m, UserMessage))
     names = ", ".join(order)
     yield {
         "type": "notice",
@@ -377,20 +380,17 @@ def transcribe_chat(
                    "message": f"could not transcribe {content.name or 'the recording'}: {exc}"}
             continue
         message.content[index] = content.model_copy(update={"audio": transcript.text})
+        details = transcript.to_dict()
         if content.attachment_id and (content.base or "chat") == "chat":
             try:
-                save_attachment_transcript(Path(path).parent, content.attachment_id, transcript.to_dict())
+                save_attachment_transcript(Path(path).parent, content.attachment_id, details)
             except Exception:
                 pass
         yield {
             "type": "transcript",
             "message_index": message.index,
             "attachment_id": content.attachment_id,
-            "text": transcript.text,
-            "engine": transcript.engine,
-            "model": transcript.model,
-            "language": transcript.language,
-            "seconds": round(transcript.seconds, 2),
+            **details,
         }
 
 
@@ -411,7 +411,8 @@ def transcribe_turn(
     from codeagents.core.runtime.router import AUTO_ALIASES
     from codeagents.core.stream_events import StreamNoticeEvent, StreamTranscriptEvent
 
-    if not pending_recordings(chat):
+    message, pending = _pending_turn(chat)
+    if not pending:
         return
     skip_native = False
     if (task or "").strip().lower() not in AUTO_ALIASES:
@@ -420,8 +421,9 @@ def transcribe_turn(
         except Exception:
             skip_native = False
     stt = getattr(config, "stt", None) or SttConfig()
-    for row in transcribe_chat(
-        chat, stt=stt, skip_native=skip_native, runtime=runtime, router=router, config=config
+    for row in _transcribe_pending(
+        chat, message, pending, stt=stt, skip_native=skip_native,
+        runtime=runtime, router=router, config=config,
     ):
         if row.get("type") == "transcript":
             yield StreamTranscriptEvent.model_validate(row)
