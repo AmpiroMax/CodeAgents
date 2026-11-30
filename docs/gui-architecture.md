@@ -22,14 +22,14 @@ at `/ui/` by `codeagents serve --gui-dir ...` and bundled into
 | `thirdparty/opencode/packages/app/src/pages/layout.tsx` | sidebar + persisted session layout | [`gui/src/components/Sidebar.tsx`](../gui/src/components/Sidebar.tsx), [`gui/src/hooks/usePersistentState.ts`](../gui/src/hooks/usePersistentState.ts) |
 | `thirdparty/opencode/packages/app/src/pages/session.tsx` | session timeline + composer | [`gui/src/App.tsx`](../gui/src/App.tsx), [`gui/src/components/Composer.tsx`](../gui/src/components/Composer.tsx) |
 | OpenCode `Tab` mode toggle and `Cmd+K` palette | Tab cycles agent/plan/ask, palette as the only chrome | [`gui/src/App.tsx`](../gui/src/App.tsx), [`gui/src/components/CommandPalette.tsx`](../gui/src/components/CommandPalette.tsx) |
-| OpenCode bottom status row | streaming progress bar + context-window readout | [`gui/src/components/StatusBar.tsx`](../gui/src/components/StatusBar.tsx) |
+| OpenCode bottom status row | model speed and context-window readout | [`gui/src/components/InferencePanel.tsx`](../gui/src/components/InferencePanel.tsx) |
 | `thirdparty/opencode/packages/desktop` | future desktop shell direction: main/preload/renderer, packaging | Current: chat-only Swift/WebKit launcher ([`scripts/macos/CodeAgentsApp.swift`](../scripts/macos/CodeAgentsApp.swift)); future: Electron/Tauri-style shell. |
 
 ## UI Shape
 
 The UI is intentionally chat-only: no top-level tabs, no `Workspace` field, no
 `Task` selector. The only chrome is the sidebar (chat list) and the bottom
-composer plus a thin status bar.
+composer, with runtime metrics in the optional Inference dock pane.
 
 ```mermaid
 flowchart TB
@@ -41,7 +41,7 @@ flowchart TB
   Timeline --> ToolCards["tool cards and permission dialog"]
   Timeline --> DiffCards["diff preview cards"]
   Layout --> Composer["composer + MODE badge"]
-  Layout --> StatusBar["progress + context usage"]
+  Layout --> InferencePanel["model speed + context usage"]
   Layout --> Palette["Cmd+K command palette"]
   WebUi --> Api["CodeAgents HTTP API"]
   Tui["ca TUI"] --> Api
@@ -86,7 +86,7 @@ timeline items:
 - `terminal_output` → inline terminal block
 - `notice`, `model_info`, `done`, `error` → timeline status rows
 - `context_usage` (added) → not appended; routed via `contextUsageFromRow()`
-  into the bottom `StatusBar` (`prompt_tokens` / `total_tokens` /
+  into the Inference pane (`prompt_tokens` / `completion_tokens` /
   `context_window`)
 
 ## Audio Input And Model Picker

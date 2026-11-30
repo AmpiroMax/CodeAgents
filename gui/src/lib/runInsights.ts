@@ -2,7 +2,7 @@
  * What the chat shows about the current or last run, besides the timeline:
  * why it stopped (``done.stop_reason`` / ``run_end.status``, or
  * ``meta.last_run`` after a reload — docs/api-sessions-v2.md), the model's
- * speed and context fill (``context_usage``), and the "generation slowed"
+ * final context usage (``context_usage``), and the "generation slowed"
  * notice (``core/orchestrator.py`` → ``_speed_drop_notice``).
  *
  * Pure: everything here runs under vitest.
@@ -216,60 +216,6 @@ export function stopInfo(outcome: RunOutcome | null): StopInfo | null {
   };
 }
 
-// ── speed and context fill ───────────────────────────────────────────
-
-export type TurnStats = {
-  /** The model that answered (``model_info``), if known. */
-  model: string | null;
-  firstTokenSeconds?: number;
-  tokensPerSecond: number | null;
-  promptTokensPerSecond: number | null;
-  /** Tokens in the context after the turn (prompt + reply). */
-  used: number;
-  /** Context window; 0 when unknown. */
-  total: number;
-  /** From the run in progress (vs. the last finished one). */
-  live: boolean;
-};
-
-/** Stats of the run in progress, else of the last finished run. */
-export function turnStats(
-  run: ChatRunState | null | undefined,
-  outcome: RunOutcome | null,
-): TurnStats | null {
-  const live = !!run && run.phase === "running" && !run.settled;
-  const usage = live ? run!.usage : (outcome?.usage ?? null);
-  const model = live ? runModel(run!) : (outcome?.model ?? null);
-  if (!usage && !model) return null;
-  const used = usage
-    ? usage.total_tokens || usage.prompt_tokens + usage.completion_tokens
-    : 0;
-  return {
-    model,
-    firstTokenSeconds: usage?.first_token_seconds,
-    tokensPerSecond: usage?.tokens_per_second ?? null,
-    promptTokensPerSecond: usage?.prompt_tokens_per_second ?? null,
-    used,
-    total: usage?.context_window ?? 0,
-    live,
-  };
-}
-
-/** ``0.42`` → the bar is 42 % full; clamped to 0…1, 0 when unknown. */
-export function contextFill(used: number, total: number): number {
-  if (!(total > 0) || !(used > 0)) return 0;
-  return Math.min(1, used / total);
-}
-
-/** ``12345`` → ``"12k"``, ``1500`` → ``"1.5k"``, ``900`` → ``"900"``. */
-export function formatTokens(value: number): string {
-  if (value >= 1000) {
-    const k = value / 1000;
-    return `${k >= 10 ? Math.round(k) : k.toFixed(1)}k`;
-  }
-  return String(Math.max(0, Math.round(value)));
-}
-
 /** ``23.456`` → ``"23.5"``, ``142.3`` → ``"142"``. */
 export function formatRate(value: number | null | undefined): string {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return "";
@@ -297,7 +243,7 @@ export function isSlowNotice(message: string): boolean {
   return SLOW_RE.test(message) || /\bthrottl|slowed down|generation slowed/i.test(message);
 }
 
-/** Short Russian wording for the status line / timeline. */
+/** Short Russian wording for engine events and the timeline. */
 export function slowNoticeText(message: string): string {
   const parsed = parseSlowNotice(message);
   if (!parsed) return message;
@@ -305,15 +251,6 @@ export function slowNoticeText(message: string): string {
     `Модель замедлилась: ${formatRate(parsed.tps)} ток/с вместо обычных ~${Math.round(parsed.usual)}. ` +
     "Возможно, Mac перегрелся, ушёл в своп или параллельно работает другая модель."
   );
-}
-
-/** The run's latest slow-down notice, if any. */
-export function latestSlowNotice(items: TimelineItem[]): string | null {
-  for (let i = items.length - 1; i >= 0; i -= 1) {
-    const item = items[i]!;
-    if (item.kind === "notice" && isSlowNotice(item.message)) return item.message;
-  }
-  return null;
 }
 
 // ── the message «Повторить» re-runs ──────────────────────────────────

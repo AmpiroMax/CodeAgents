@@ -7,10 +7,7 @@ import {
   CONTINUE_PROMPT,
   lastRunOutcome,
   lastUserMessage,
-  latestSlowNotice,
-  turnStats,
   type RunOutcome,
-  type TurnStats,
 } from "../lib/runInsights";
 import type { ChatRunState } from "../lib/runState";
 import type { SessionsApi } from "../lib/sessionsApi";
@@ -19,14 +16,10 @@ import { isMissingEndpoint, submitTranscriptEdit } from "../lib/transcriptEdit";
 export type RunInsights = {
   /** How the latest finished run ended (``null`` while one is active). */
   outcome: RunOutcome | null;
-  /** Speed / context of the current or last turn (status line). */
-  turn: TurnStats | null;
-  /** The run's "generation slowed" notice, if it had one. */
-  slowNotice: string | null;
   inferenceHistory: InferenceHistory;
 };
 
-/** Derived view of the open chat's run for the status line and banner. */
+/** Derived view of the open chat's run for the inference panel and stop banner. */
 export function useRunInsights(run: ChatRunState | null, chat: WireChat | null): RunInsights {
   const meta = chat?.meta;
   const liveUsage = run?.usageHistory;
@@ -35,15 +28,10 @@ export function useRunInsights(run: ChatRunState | null, chat: WireChat | null):
     () => readInferenceHistory(meta, liveUsage, liveNotices),
     [meta, liveUsage, liveNotices],
   );
-  return useMemo(() => {
-    const outcome = lastRunOutcome(run, meta);
-    return {
-      outcome,
-      turn: turnStats(run, outcome),
-      slowNotice: run && run.runId ? latestSlowNotice(run.items) : null,
-      inferenceHistory,
-    };
-  }, [inferenceHistory, meta, run]);
+  return useMemo(
+    () => ({ outcome: lastRunOutcome(run, meta), inferenceHistory }),
+    [inferenceHistory, meta, run],
+  );
 }
 
 export type RunActions = {

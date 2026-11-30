@@ -1,4 +1,4 @@
-import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode } from "react";
+import type { ButtonHTMLAttributes, ReactNode } from "react";
 
 export function Button({
   className = "",
@@ -13,13 +13,6 @@ export function Button({
       className={`ca-button ca-button-${variant} ${className}`.trim()}
     />
   );
-}
-
-export function Pane({
-  className = "",
-  ...props
-}: HTMLAttributes<HTMLDivElement>) {
-  return <div {...props} className={`ca-pane ${className}`.trim()} />;
 }
 
 export function StatusIcon({

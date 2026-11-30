@@ -4,7 +4,6 @@ import { describe, expect, it, vi } from "vitest";
 import { stopInfo, type RunOutcome } from "../lib/runInsights";
 import type { AudioRef, TimelineItem } from "../lib/timeline";
 import { ChatTimeline, hasItemsAfter } from "./ChatTimeline";
-import { StatusBar } from "./StatusBar";
 import { StopBanner, StopBannerView } from "./StopBanner";
 import { TranscriptBlock, TranscriptEditContext, TranscriptEditorView } from "./TranscriptEditor";
 
@@ -64,67 +63,6 @@ describe("StopBanner", () => {
     expect(html).toContain("Чат ещё работает");
     expect(html).toContain(">…<"); // the retry button is in flight
     expect((html.match(/disabled=""/g) ?? []).length).toBe(2); // retry + switch model
-  });
-});
-
-describe("StatusBar turn stats", () => {
-  const bar = (props: Record<string, unknown>) =>
-    render(
-      createElement(StatusBar, {
-        streaming: false,
-        usage: null,
-        healthOk: true,
-        serverVersion: "3.1.1",
-        model: "auto",
-        ...props,
-      }),
-    );
-
-  it("shows the answering model, tok/s and a context bar", () => {
-    const html = bar({
-      turn: {
-        model: "qwen3:32b",
-        tokensPerSecond: 18.25,
-        promptTokensPerSecond: 400,
-        used: 8192,
-        total: 32768,
-        live: false,
-      },
-    });
-    expect(html).toContain('<span class="turn-model">qwen3:32b</span>');
-    expect(html).toContain("18.3 ток/с");
-    expect(html).toContain('class="ctx-meter-fill" style="width:25%"');
-    expect(html).toContain("8.2k / 33k");
-    expect(html).toContain("Чтение промпта: 400 ток/с");
-    expect(html).not.toContain("медленно");
-  });
-
-  it("marks a slow turn quietly and warns when the context is nearly full", () => {
-    const html = bar({
-      model: "qwen3:32b",
-      turn: { model: "qwen3:32b", tokensPerSecond: 7.1, promptTokensPerSecond: null, used: 30000, total: 32768, live: true },
-      slowNotice: SLOW,
-    });
-    expect(html).not.toContain("turn-model"); // same as the selected model
-    expect(html).toContain('class="turn-rate slow"');
-    expect(html).toContain('<span class="slow-tag">медленно</span>');
-    expect(html).toContain("Модель замедлилась: 7.1 ток/с");
-    expect(html).toContain("status-context warn");
-  });
-
-  it("falls back to the budget preview before any turn", () => {
-    const html = bar({
-      budget: {
-        model: "m",
-        last_prompt_tokens: 0,
-        estimated_next: 2048,
-        context_window: 8192,
-        warn: false,
-        calibration: {},
-      },
-    });
-    expect(html).toContain("2.0k / 8.2k");
-    expect(html).not.toContain("turn-stats");
   });
 });
 

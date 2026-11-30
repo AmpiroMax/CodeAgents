@@ -2,8 +2,12 @@ import { useCallback, type MouseEvent as ReactMouseEvent } from "react";
 import type { Project } from "../lib/sessionsApi";
 import { relativeTime, type SidebarChat, type SidebarGroup } from "../lib/sidebar";
 import type { MenuItem, MenuRequest } from "./ContextMenu";
-import { versionLabel } from "./StatusBar";
 import { IconChevron, IconFolder, IconMore, IconPlus, IconSearch } from "./Icons";
+
+/** Numeric backend versions get a v prefix. Build labels are displayed as supplied. */
+function versionLabel(version: string): string {
+  return /^\d/.test(version) ? `v${version}` : version;
+}
 
 export const SIDEBAR_MIN = 200;
 export const SIDEBAR_MAX = 480;

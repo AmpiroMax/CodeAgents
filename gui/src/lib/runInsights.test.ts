@@ -3,18 +3,14 @@ import type { WireMessage } from "./api";
 import {
   CONTINUE_PROMPT,
   STOP_ACTION_LABELS,
-  contextFill,
   formatRate,
-  formatTokens,
   isSlowNotice,
   lastRunOutcome,
   lastUserMessage,
-  latestSlowNotice,
   outcomeFromMeta,
   parseSlowNotice,
   slowNoticeText,
   stopInfo,
-  turnStats,
   type RunOutcome,
 } from "./runInsights";
 import { applyRunEvent, initialRunState, settleRun, type ChatRunState } from "./runState";
@@ -164,45 +160,11 @@ describe("lastRunOutcome", () => {
   });
 });
 
-describe("turnStats", () => {
-  it("shows the live turn's model, speed and context", () => {
-    const live = feed(runEvents("completed").slice(0, 4));
-    expect(turnStats(live, null)).toEqual({
-      model: "qwen3:32b",
-      tokensPerSecond: 18.25,
-      promptTokensPerSecond: 400,
-      used: 9200,
-      total: 32768,
-      live: true,
-    });
-  });
-
-  it("falls back to the last finished run", () => {
-    const stats = turnStats(
-      null,
-      outcome({
-        model: "gemma",
-        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 0, context_window: 8192 },
-      }),
-    );
-    expect(stats).toMatchObject({ model: "gemma", used: 120, total: 8192, live: false, tokensPerSecond: null });
-    expect(turnStats(null, null)).toBeNull();
-  });
-});
-
-describe("formatting", () => {
-  it("formats rates, token counts and the fill", () => {
-    expect(formatRate(18.25)).toBe("18.3");
-    expect(formatRate(142.4)).toBe("142");
-    expect(formatRate(null)).toBe("");
-    expect(formatRate(0)).toBe("");
-    expect(formatTokens(9200)).toBe("9.2k");
-    expect(formatTokens(32768)).toBe("33k");
-    expect(formatTokens(512)).toBe("512");
-    expect(contextFill(8192, 32768)).toBe(0.25);
-    expect(contextFill(50000, 32768)).toBe(1);
-    expect(contextFill(10, 0)).toBe(0);
-  });
+it("formats rates for speed-drop notices", () => {
+  expect(formatRate(18.25)).toBe("18.3");
+  expect(formatRate(142.4)).toBe("142");
+  expect(formatRate(null)).toBe("");
+  expect(formatRate(0)).toBe("");
 });
 
 describe("slow notices", () => {
@@ -215,9 +177,9 @@ describe("slow notices", () => {
     expect(slowNoticeText("other")).toBe("other");
   });
 
-  it("finds the run's latest one", () => {
+  it("retains the notice in the run's engine events", () => {
     expect(feed(runEvents("completed")).inferenceNotices).toContain(SLOW);
-    expect(latestSlowNotice(feed(runEvents("completed").slice(0, 4)).items)).toBeNull();
+    expect(feed(runEvents("completed").slice(0, 4)).inferenceNotices ?? []).toEqual([]);
   });
 });
 
