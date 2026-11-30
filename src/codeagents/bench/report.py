@@ -146,15 +146,32 @@ def _counts(rows: list[ResultRow]) -> dict[str, int]:
     return counts
 
 
-def _ordered(rows: list[ResultRow]) -> tuple[list[str], list[str]]:
-    tasks: list[str] = []
-    models: list[str] = []
-    for row in rows:
-        if row.task not in tasks:
-            tasks.append(row.task)
-        if row.model not in models:
-            models.append(row.model)
-    return tasks, models
+def _result_matrix(rows: list[ResultRow]) -> tuple[list[str], list[str], dict[tuple[str, str], ResultRow]]:
+    by_key = {row.key: row for row in rows}
+    tasks = list(dict.fromkeys(task for task, _ in by_key))
+    models = list(dict.fromkeys(model for _, model in by_key))
+    return tasks, models, by_key
+
+
+def _changes(diff: NightDiff) -> Iterable[tuple[str, str, list[str]]]:
+    for heading, entries, css in (
+        ("Regressions", diff.regressions, "failed"),
+        ("Improvements", diff.improvements, "passed"),
+    ):
+        if entries:
+            yield heading, css, [_diff_line(entry) for entry in entries]
+    if diff.pin_changes:
+        yield "Environment changes", "", diff.pin_changes
+
+
+def _ollama(meta: dict[str, Any]) -> dict[str, Any]:
+    return (meta.get("environment") or {}).get("ollama") or {}
+
+
+def _model_rows(ollama: dict[str, Any]) -> Iterable[tuple[str, str, str, str]]:
+    for model, info in (ollama.get("models") or {}).items():
+        size = f"{info['size'] / 1e9:.1f} GB" if info.get("size") else ""
+        yield model, str(info.get("digest", ""))[:12], size, info.get("quantization") or ""
 
 
 def _cell(row: ResultRow | None) -> str:
@@ -201,16 +218,11 @@ def _headline(meta: dict[str, Any], rows: list[ResultRow], diff: NightDiff) -> l
 
 
 def render_markdown(rows: list[ResultRow], diff: NightDiff, meta: dict[str, Any]) -> str:
-    tasks, models = _ordered(rows)
-    by_key = {row.key: row for row in rows}
+    tasks, models, by_key = _result_matrix(rows)
     out = [f"# {_title(meta)}", ""]
     out += [f"{line}  " for line in _headline(meta, rows, diff)] + [""]
-    if diff.regressions:
-        out += ["## Regressions", ""] + [f"- {_diff_line(e)}" for e in diff.regressions] + [""]
-    if diff.improvements:
-        out += ["## Improvements", ""] + [f"- {_diff_line(e)}" for e in diff.improvements] + [""]
-    if diff.pin_changes:
-        out += ["## Environment changes", ""] + [f"- {change}" for change in diff.pin_changes] + [""]
+    for heading, _, lines in _changes(diff):
+        out += [f"## {heading}", ""] + [f"- {line}" for line in lines] + [""]
     out += ["## Results", "", "| task | " + " | ".join(models) + " |", "|---" * (len(models) + 1) + "|"]
     for task in tasks:
         out.append(f"| {task} | " + " | ".join(_cell(by_key.get((task, m))) for m in models) + " |")
@@ -233,11 +245,10 @@ def render_markdown(rows: list[ResultRow], diff: NightDiff, meta: dict[str, Any]
 
 
 def _environment_markdown(meta: dict[str, Any]) -> list[str]:
-    ollama = (meta.get("environment") or {}).get("ollama") or {}
+    ollama = _ollama(meta)
     lines = ["## Environment", "", "| model | digest | size | quantization |", "|---|---|---|---|"]
-    for model, info in (ollama.get("models") or {}).items():
-        size = f"{info['size'] / 1e9:.1f} GB" if info.get("size") else ""
-        lines.append(f"| {model} | {str(info.get('digest', ''))[:12]} | {size} | {info.get('quantization') or ''} |")
+    for model, digest, size, quantization in _model_rows(ollama):
+        lines.append(f"| {model} | {digest} | {size} | {quantization} |")
     if ollama.get("missing"):
         lines += ["", f"Not installed: {', '.join(ollama['missing'])}"]
     return lines
@@ -277,8 +288,7 @@ def _html_cell(row: ResultRow | None) -> str:
 
 
 def render_html(rows: list[ResultRow], diff: NightDiff, meta: dict[str, Any]) -> str:
-    tasks, models = _ordered(rows)
-    by_key = {row.key: row for row in rows}
+    tasks, models, by_key = _result_matrix(rows)
     title = _title(meta)
     parts = [
         "<!DOCTYPE html>",
@@ -288,17 +298,10 @@ def render_html(rows: list[ResultRow], diff: NightDiff, meta: dict[str, Any]) ->
         f"<h1>{_esc(title)}</h1>",
     ]
     parts += [f'<p class="meta">{_esc(line)}</p>' for line in _headline(meta, rows, diff)]
-    for heading, entries, css in (
-        ("Regressions", diff.regressions, "failed"),
-        ("Improvements", diff.improvements, "passed"),
-    ):
-        if entries:
-            parts.append(f"<h2>{heading}</h2><ul>")
-            parts += [f'<li class="{css}">{_esc(_diff_line(e))}</li>' for e in entries]
-            parts.append("</ul>")
-    if diff.pin_changes:
-        parts.append("<h2>Environment changes</h2><ul>")
-        parts += [f"<li>{_esc(change)}</li>" for change in diff.pin_changes]
+    for heading, css, lines in _changes(diff):
+        attr = f' class="{css}"' if css else ""
+        parts.append(f"<h2>{heading}</h2><ul>")
+        parts.extend(f"<li{attr}>{_esc(line)}</li>" for line in lines)
         parts.append("</ul>")
     parts.append('<h2>Results</h2><div class="wrap"><table><tr><th>task</th>')
     parts += [f"<th>{_esc(model)}</th>" for model in models]
@@ -325,16 +328,15 @@ def render_html(rows: list[ResultRow], diff: NightDiff, meta: dict[str, Any]) ->
             f"<td>{_minutes(row.thermal_wait_seconds)}</td></tr>"
         )
     parts.append("</table></div>")
-    ollama = (meta.get("environment") or {}).get("ollama") or {}
+    ollama = _ollama(meta)
     parts.append(
         '<h2>Environment</h2><div class="wrap"><table><tr><th>model</th><th>digest</th>'
         "<th>size</th><th>quantization</th></tr>"
     )
-    for model, info in (ollama.get("models") or {}).items():
-        size = f"{info['size'] / 1e9:.1f} GB" if info.get("size") else ""
+    for model, digest, size, quantization in _model_rows(ollama):
         parts.append(
-            f"<tr><td>{_esc(model)}</td><td><code>{_esc(str(info.get('digest', ''))[:12])}</code></td>"
-            f"<td>{_esc(size)}</td><td>{_esc(info.get('quantization') or '')}</td></tr>"
+            f"<tr><td>{_esc(model)}</td><td><code>{_esc(digest)}</code></td>"
+            f"<td>{_esc(size)}</td><td>{_esc(quantization)}</td></tr>"
         )
     parts.append("</table></div>")
     if ollama.get("missing"):

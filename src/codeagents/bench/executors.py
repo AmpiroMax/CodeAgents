@@ -15,7 +15,7 @@ import signal
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Callable, MutableMapping
 
@@ -155,14 +155,10 @@ class SubprocessExecutor:
                 {
                     "tasks_dir": str(self.tasks_dir),
                     "fixtures_dir": str(self.fixtures_dir),
+                    **{field.name: getattr(spec, field.name) for field in fields(AttemptSpec)},
                     "task": spec.task.id,
-                    "model": spec.model,
-                    "attempt": spec.attempt,
-                    "temperature": spec.temperature,
                     "workspace": str(spec.workspace),
                     "run_dir": str(spec.run_dir),
-                    "max_minutes": spec.max_minutes,
-                    "max_tool_calls": spec.max_tool_calls,
                 },
                 indent=2,
             ),

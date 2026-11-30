@@ -184,6 +184,10 @@ def attempt_dir(night_dir: Path, task: TaskSpec, model: str, attempt: int) -> Pa
     return night_dir / task.id / slug(model) / f"attempt-{attempt}"
 
 
+def _task_minutes(task: TaskSpec, cap: float | None) -> float:
+    return task.max_minutes if cap is None else min(task.max_minutes, cap)
+
+
 def run_task_best_of_n(
     task: TaskSpec,
     model: str,
@@ -220,7 +224,7 @@ def run_task_best_of_n(
         waited = before_attempt(index) if before_attempt is not None else 0.0
         run_dir = attempt_dir(out_dir, task, model, index)
         workspace = task.prepare_workspace(run_dir / "workspace", fixtures_dir=fixtures_dir)
-        limit = task.max_minutes if max_minutes is None else min(task.max_minutes, max_minutes)
+        limit = _task_minutes(task, max_minutes)
         if deadline is not None:
             limit = max(min(limit, (deadline - time.monotonic()) / 60), 0.5)
         run = executor(
@@ -310,22 +314,20 @@ def attempt_record(attempt: Attempt[AttemptOutcome], night_dir: Path) -> dict[st
 
 
 def row_from_best_of_n(row: ResultRow, result: BestOfN[AttemptOutcome], night_dir: Path) -> ResultRow:
-    row.attempts = [attempt_record(a, night_dir) for a in result.attempts]
-    statuses = [record["status"] for record in row.attempts]
-    graded = [a for a in result.attempts if attempt_status(a) in ("passed", "failed")]
-    if "passed" in statuses:
-        row.status = "passed"
-    elif graded:
-        row.status = "failed"
-    else:
-        row.status = "error"
-    chosen = next((a for a in result.attempts if attempt_status(a) == "passed"), None)
-    if chosen is None and graded:
-        chosen = max(graded, key=lambda a: (a.score, -a.index))
-    chosen = chosen or (result.attempts[-1] if result.attempts else None)
-    if chosen is not None:
-        record = row.attempts[result.attempts.index(chosen)]
-        row.chosen_attempt = chosen.index
+    return _row_from_attempt_records(row, [attempt_record(a, night_dir) for a in result.attempts])
+
+
+def _row_from_attempt_records(row: ResultRow, records: list[dict[str, Any]]) -> ResultRow:
+    row.attempts = records
+    graded = [record for record in row.attempts if record["status"] in ("passed", "failed")]
+    record = next((record for record in graded if record["status"] == "passed"), None)
+    if record is None:
+        record = max(graded, key=lambda r: (r["score"], -r["attempt"])) if graded else None
+    if record is None and records:
+        record = records[-1]
+    row.status = record["status"] if record is not None else "error"
+    if record is not None:
+        row.chosen_attempt = record["attempt"]
         row.score = float(record.get("score", 0.0) or 0.0)
         row.summary = str(record.get("summary", ""))
         row.error = str(record.get("error") or record.get("grade_error") or "")
@@ -433,7 +435,35 @@ def run_nightly(
                 log=log,
             )
 
-        first_pass: list[tuple[int, TaskSpec, str, BestOfN[AttemptOutcome]]] = []
+        def run_series(task: TaskSpec, model: str, *, retry_at: int | None = None) -> BestOfN[AttemptOutcome]:
+            return run_task_best_of_n(
+                task,
+                model,
+                out_dir=night_dir,
+                attempts=options.attempts if retry_at is None else 1,
+                temperature=options.temperature,
+                executor=executor,
+                grade_context=grade_context,
+                max_minutes=options.max_minutes,
+                deadline=deadline,
+                fixtures_dir=options.fixtures_dir,
+                should_continue=has_budget if retry_at is None else None,
+                before_attempt=between_tasks,
+                on_attempt=lambda attempt: _log_attempt(log, task, model, attempt),
+                first_attempt=retry_at if retry_at is not None else 1,
+            )
+
+        def note_stop(result: BestOfN[AttemptOutcome]) -> bool:
+            nonlocal aborted
+            if not result.stopped:
+                return False
+            aborted = result.stopped
+            log(f"stopping: {aborted}")
+            return True
+
+        def has_budget() -> bool:
+            return deadline - time.monotonic() >= MIN_TASK_SECONDS
+
         for task in tasks:
             for model in options.models:
                 row = ResultRow(night=night_dir.name, task=task.id, model=model, mode=task.mode, family=task.family)
@@ -446,61 +476,31 @@ def run_nightly(
                     row.status, row.summary = "skipped", "night budget exhausted"
                 else:
                     log(f"start {task.id} × {model}")
-                    result = run_task_best_of_n(
-                        task,
-                        model,
-                        out_dir=night_dir,
-                        attempts=options.attempts,
-                        temperature=options.temperature,
-                        executor=executor,
-                        grade_context=grade_context,
-                        max_minutes=options.max_minutes,
-                        deadline=deadline,
-                        fixtures_dir=options.fixtures_dir,
-                        should_continue=lambda: deadline - time.monotonic() >= MIN_TASK_SECONDS,
-                        before_attempt=between_tasks,
-                        on_attempt=lambda attempt, t=task, m=model: _log_attempt(log, t, m, attempt),
-                    )
-                    if result.stopped:
-                        aborted = result.stopped
-                        log(f"stopping: {aborted}")
+                    result = run_series(task, model)
+                    note_stop(result)
                     if result.attempts:
                         row_from_best_of_n(row, result, night_dir)
-                        first_pass.append((len(rows), task, model, result))
                     else:
                         row.status, row.summary = "skipped", f"stopped: {aborted}"
                 rows.append(row)
                 write_results(night_dir / RESULTS_FILE, rows)
         if options.retry_failed and not aborted:
-            for index, task, model, result in first_pass:
-                row = rows[index]
+            tasks_by_id = {task.id: task for task in tasks}
+            for row in rows:
+                task, model = tasks_by_id[row.task], row.model
                 if not task.retry or row.status != "failed":
                     continue
-                slot = task.max_minutes if options.max_minutes is None else min(task.max_minutes, options.max_minutes)
+                slot = _task_minutes(task, options.max_minutes)
                 if deadline - time.monotonic() < slot * 60:
                     log(f"no retry for {task.id} × {model}: less than {slot:g} min of budget left")
                     continue
                 log(f"retry {task.id} × {model} (failed: {row.summary})")
-                extra = run_task_best_of_n(
-                    task,
-                    model,
-                    out_dir=night_dir,
-                    attempts=1,
-                    executor=executor,
-                    grade_context=grade_context,
-                    max_minutes=options.max_minutes,
-                    deadline=deadline,
-                    fixtures_dir=options.fixtures_dir,
-                    before_attempt=between_tasks,
-                    on_attempt=lambda attempt, t=task, m=model: _log_attempt(log, t, m, attempt),
-                    first_attempt=len(result.attempts) + 1,
-                )
+                extra = run_series(task, model, retry_at=len(row.attempts) + 1)
                 if extra.attempts:
-                    row_from_best_of_n(row, BestOfN(attempts=[*result.attempts, *extra.attempts]), night_dir)
+                    records = [attempt_record(attempt, night_dir) for attempt in extra.attempts]
+                    _row_from_attempt_records(row, row.attempts + records)
                     write_results(night_dir / RESULTS_FILE, rows)
-                if extra.stopped:
-                    aborted = extra.stopped
-                    log(f"stopping: {aborted}")
+                if note_stop(extra):
                     break
     except Exception as exc:  # the report and notification must still go out
         aborted = f"runner crashed: {type(exc).__name__}: {exc}"

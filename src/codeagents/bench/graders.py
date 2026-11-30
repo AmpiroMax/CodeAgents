@@ -288,13 +288,17 @@ def _workspace_files(root: Path, suffixes: tuple[str, ...]) -> list[Path]:
     return [
         path
         for path in sorted(root.rglob("*"))
-        if path.is_file() and path.suffix in suffixes and not _SKIP_DIRS & set(path.relative_to(root).parts)
+        if path.suffix in suffixes and path.is_file() and not _SKIP_DIRS & set(path.relative_to(root).parts)
     ]
 
 
 def find_index_html(workspace: Path) -> Path | None:
-    pages = [p for p in _workspace_files(workspace, (".html",)) if p.name == "index.html"]
-    return min(pages, key=lambda p: len(p.parts)) if pages else None
+    return _index_page(_workspace_files(workspace, (".html",)))
+
+
+def _index_page(files: Iterable[Path]) -> Path | None:
+    pages = (path for path in files if path.name == "index.html")
+    return min(pages, key=lambda path: len(path.parts), default=None)
 
 
 def js_syntax_errors(files: list[Path], root: Path) -> list[dict[str, str]] | None:
@@ -358,15 +362,18 @@ def feature_checklist(source: str, features: dict[str, Any]) -> dict[str, bool]:
 def grade_game(art: RunArtifacts, context: GradeContext) -> Grade:
     cfg = art.task.grader
     ws = art.workspace
-    index = find_index_html(ws)
-    scripts = _workspace_files(ws, (".js", ".mjs"))
-    source = "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in [*scripts, *([index] if index else [])])
-    features = feature_checklist(source, cfg.get("features", {}))
-    ratio = round(sum(features.values()) / len(features), 2) if features else 1.0
+    files = _workspace_files(ws, (".html", ".js", ".mjs"))
+    index = _index_page(files)
+    scripts = [path for path in files if path.suffix in (".js", ".mjs")]
+    script_texts = [path.read_text(encoding="utf-8", errors="replace") for path in scripts]
+    html = index.read_text(encoding="utf-8", errors="replace") if index else ""
+    features = feature_checklist("\n".join([*script_texts, html] if index else script_texts), cfg.get("features", {}))
+    hits, total = sum(features.values()), len(features)
+    ratio = round(hits / total, 2) if total else 1.0
     details: dict[str, Any] = {
         "index_html": str(index.relative_to(ws)) if index else None,
         "js_files": len(scripts),
-        "js_lines": sum(len(p.read_text(encoding="utf-8", errors="replace").splitlines()) for p in scripts),
+        "js_lines": sum(len(text.splitlines()) for text in script_texts),
         "features": features,
         "feature_ratio": ratio,
     }
@@ -413,9 +420,9 @@ def grade_game(art: RunArtifacts, context: GradeContext) -> Grade:
     problems = list(broken)
     min_features = float(cfg.get("min_features", 0.5))
     if ratio < min_features:
-        problems.append(f"features {sum(features.values())}/{len(features)}")
+        problems.append(f"features {hits}/{total}")
     passed = not problems
-    summary = f"plays (features {sum(features.values())}/{len(features)})" if passed else "; ".join(problems)
+    summary = f"plays (features {hits}/{total})" if passed else "; ".join(problems)
     return Grade(passed, 0.0 if broken else ratio, summary, details)
 
 

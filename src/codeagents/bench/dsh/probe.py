@@ -10,6 +10,7 @@ import os
 import signal
 import tempfile
 import time
+from contextlib import closing
 from pathlib import Path
 
 
@@ -64,10 +65,8 @@ def run(model: str, port: int, prompt: str) -> dict:
             patches=(str(patch),),
             env={"HOME": str(root), "DSH_BENCH_LOCAL_KEY": "ollama", "NO_PROXY": "127.0.0.1"},
         )
-        try:
+        with closing(harness):
             result = harness.run(prompt, session_id="bench")
-        finally:
-            harness.close()
         return {
             "model": model,
             "finish_reason": result.finish_reason,

@@ -12,7 +12,7 @@ import json
 import sys
 from pathlib import Path
 
-from codeagents.bench.agent_run import run_agent
+from codeagents.bench.executors import AttemptSpec, InProcessExecutor
 from codeagents.bench.tasks import load_tasks
 
 
@@ -26,9 +26,9 @@ def main(argv: list[str] | None = None) -> int:
         Path(spec["tasks_dir"]), only=[spec["task"]], fixtures_dir=Path(spec["fixtures_dir"])
     )
     task = next(task for task in tasks if task.id == spec["task"])
-    run = run_agent(
-        task,
-        spec["model"],
+    attempt = AttemptSpec(
+        task=task,
+        model=spec["model"],
         workspace=Path(spec["workspace"]),
         run_dir=Path(spec["run_dir"]),
         attempt=int(spec.get("attempt", 1)),
@@ -36,6 +36,7 @@ def main(argv: list[str] | None = None) -> int:
         max_minutes=float(spec["max_minutes"]),
         max_tool_calls=int(spec["max_tool_calls"]),
     )
+    run = InProcessExecutor()(attempt)
     print(f"{run.task} × {run.model}: {run.stop_reason}, {run.tool_calls} tools, {run.wall_seconds} s")
     return 0
 
