@@ -196,23 +196,23 @@ def _download_pdf(url: str, *, timeout: int, dest: str | None = None) -> str:
     return dest
 
 
-def _prune_cache(cache: Path) -> None:
-    try:
-        pdfs = sorted(cache.glob("*.pdf"), key=lambda p: p.stat().st_mtime)
-    except OSError:
-        return
-    now = time.time()
-    for idx, pdf in enumerate(pdfs):
+def _prune_cache(cache: Path, pattern: str, limit: int) -> None:
+    entries = []
+    for path in cache.glob(pattern):
         try:
-            stale = now - pdf.stat().st_mtime > CACHE_TTL_SECONDS
+            entries.append((path.stat().st_mtime, path))
         except OSError:
             continue
-        if stale or idx < len(pdfs) - CACHE_MAX_FILES:
-            for p in (pdf, *_sidecars(pdf)):
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
+    cutoff = time.time() - CACHE_TTL_SECONDS
+    for index, (modified, path) in enumerate(sorted(entries)):
+        if modified >= cutoff and index >= len(entries) - limit:
+            continue
+        files = (path, *_sidecars(path)) if path.suffix == ".pdf" else (path,)
+        for file in files:
+            try:
+                file.unlink()
+            except OSError:
+                pass
 
 
 def _sidecars(pdf: Path) -> tuple[Path, ...]:
@@ -230,7 +230,7 @@ def _cached_download(workspace: Workspace, url: str, *, timeout: int) -> tuple[s
         cache.mkdir(parents=True, exist_ok=True)
     except OSError:
         return _download_pdf(url, timeout=timeout), True
-    _prune_cache(cache)
+    _prune_cache(cache, "*.pdf", CACHE_MAX_FILES)
     for sidecar in _sidecars(target):
         sidecar.unlink(missing_ok=True)
     return _download_pdf(url, timeout=timeout, dest=str(target)), False
@@ -255,42 +255,58 @@ def _tidy(text: str) -> str:
     return text.strip()
 
 
-class _PageSource:
-    """Lazy per-page text extraction with an optional JSON page cache."""
-
+class _CachedPages:
     unit = "Page"
     markdown = False
     authors: list[str] = []
+    engine: str | None = None
 
-    def __init__(self, path: str, *, cache_file: Path | None) -> None:
-        from pypdf import PdfReader
-
-        self.reader = PdfReader(path)
-        self.n_pages = len(self.reader.pages)
+    def __init__(self, n_pages: int, cache_file: Path | None) -> None:
+        self.n_pages = n_pages
         self.cache_file = cache_file
         self._pages: dict[int, str] = {}
         self._dirty = False
-        if cache_file is not None and cache_file.exists():
+        if cache_file is not None:
             try:
                 raw = json.loads(cache_file.read_text(encoding="utf-8"))
-                self._pages = {int(k): str(v) for k, v in raw.get("pages", {}).items()}
-            except (OSError, ValueError):
-                self._pages = {}
+                self._pages = {int(k): str(v) for k, v in raw["pages"].items()}
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass  # An incomplete or old cache can be rebuilt from the PDF.
+
+    def extract(self, number: int) -> str:
+        raise NotImplementedError
 
     def page(self, number: int) -> str:
-        """1-based page text (tidied)."""
         if number not in self._pages:
             try:
-                raw = self.reader.pages[number - 1].extract_text() or ""
-                self._pages[number] = _tidy(raw)
-            except Exception as exc:  # bad font, encrypted page, etc.
+                self._pages[number] = self.extract(number)
+            except Exception as exc:
                 self._pages[number] = f"[error extracting page {number}: {exc}]"
             self._dirty = True
         return self._pages[number]
 
-    def plain(self, number: int) -> str:
-        """Text used for ``find`` and the outline (same as :meth:`page` here)."""
-        return self.page(number)
+    def flush(self) -> None:
+        if self._dirty and self.cache_file is not None:
+            payload = {"n_pages": self.n_pages, "pages": self._pages}
+            if self.engine:
+                payload["engine"] = self.engine
+            try:
+                self.cache_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            except OSError:
+                pass
+
+
+class _PageSource(_CachedPages):
+    def __init__(self, path: str, *, cache_file: Path | None) -> None:
+        from pypdf import PdfReader
+
+        self.reader = PdfReader(path)
+        super().__init__(len(self.reader.pages), cache_file)
+
+    def extract(self, number: int) -> str:
+        return _tidy(self.reader.pages[number - 1].extract_text() or "")
+
+    plain = _CachedPages.page
 
     def info(self) -> dict[str, str]:
         try:
@@ -298,17 +314,6 @@ class _PageSource:
             return {k.lstrip("/"): str(v) for k, v in meta.items() if v is not None}
         except Exception:
             return {}
-
-    def flush(self) -> None:
-        if not self._dirty or self.cache_file is None:
-            return
-        try:
-            self.cache_file.write_text(
-                json.dumps({"n_pages": self.n_pages, "pages": self._pages}, ensure_ascii=False),
-                encoding="utf-8",
-            )
-        except OSError:
-            pass
 
 
 _PICTURE_TEXT_RE = re.compile(
@@ -327,7 +332,7 @@ def _tidy_markdown(text: str) -> str:
     return _tidy(text)
 
 
-class _MarkdownPageSource:
+class _MarkdownPageSource(_CachedPages):
     """pymupdf4llm Markdown per page (headings, tables), cached like pypdf text.
 
     ``find`` and the outline scan :meth:`plain` (PyMuPDF's raw text, ~5 ms
@@ -335,26 +340,15 @@ class _MarkdownPageSource:
     (~0.2 s a page with the layout model).
     """
 
-    unit = "Page"
-    markdown = False  # headings are found in plain text, then located in Markdown
-    authors: list[str] = []
+    engine = "pymupdf4llm"
 
     def __init__(self, path: str, *, cache_file: Path | None) -> None:
         import pymupdf
         import pymupdf4llm  # noqa: F401 - fail early when not installed
 
         self.doc = pymupdf.open(path)
-        self.n_pages = self.doc.page_count
-        self.cache_file = cache_file
-        self._pages: dict[int, str] = {}
         self._plain: dict[int, str] = {}
-        self._dirty = False
-        if cache_file is not None and cache_file.exists():
-            try:
-                raw = json.loads(cache_file.read_text(encoding="utf-8"))
-                self._pages = {int(k): str(v) for k, v in raw.get("pages", {}).items()}
-            except (OSError, ValueError):
-                self._pages = {}
+        super().__init__(self.doc.page_count, cache_file)
 
     def plain(self, number: int) -> str:
         if number not in self._plain:
@@ -364,27 +358,18 @@ class _MarkdownPageSource:
                 self._plain[number] = f"[error extracting page {number}: {exc}]"
         return self._plain[number]
 
-    def page(self, number: int) -> str:
-        """1-based page as Markdown; plain text when conversion fails."""
-        if number not in self._pages:
-            import pymupdf4llm
+    def extract(self, number: int) -> str:
+        import pymupdf4llm
 
-            try:
-                chunks = pymupdf4llm.to_markdown(
-                    self.doc,
-                    pages=[number - 1],
-                    page_chunks=True,
-                    use_ocr=False,
-                    header=False,
-                    footer=False,
-                    show_progress=False,
-                )
-                text = _tidy_markdown(str(chunks[0].get("text") or "")) if chunks else ""
-            except Exception:
-                text = ""
-            self._pages[number] = text or self.plain(number)
-            self._dirty = True
-        return self._pages[number]
+        try:
+            chunks = pymupdf4llm.to_markdown(
+                self.doc, pages=[number - 1], page_chunks=True, use_ocr=False,
+                header=False, footer=False, show_progress=False,
+            )
+            text = _tidy_markdown(str(chunks[0].get("text") or "")) if chunks else ""
+        except Exception:
+            text = ""
+        return text or self.plain(number)
 
     def info(self) -> dict[str, str]:
         try:
@@ -394,17 +379,7 @@ class _MarkdownPageSource:
             return {}
 
     def flush(self) -> None:
-        if self._dirty and self.cache_file is not None:
-            try:
-                self.cache_file.write_text(
-                    json.dumps(
-                        {"engine": "pymupdf4llm", "n_pages": self.n_pages, "pages": self._pages},
-                        ensure_ascii=False,
-                    ),
-                    encoding="utf-8",
-                )
-            except OSError:
-                pass
+        super().flush()
         try:
             self.doc.close()
         except Exception:
@@ -717,27 +692,12 @@ def _cached_parts_doc(
     doc = build(text) if text else None
     try:
         cache.parent.mkdir(parents=True, exist_ok=True)
-        _prune_docs(cache.parent)
+        _prune_cache(cache.parent, "*.doc.json", 4 * CACHE_MAX_FILES)
         payload = {**doc.to_json(), "ts": time.time()} if doc else {"missing": True, "ts": time.time()}
         cache.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     except OSError:
         pass
     return doc
-
-
-def _prune_docs(cache: Path) -> None:
-    """Drop stale or surplus parsed HTML/XML papers (``*.doc.json``)."""
-    try:
-        docs = sorted(cache.glob("*.doc.json"), key=lambda p: p.stat().st_mtime)
-    except OSError:
-        return
-    now = time.time()
-    for idx, path in enumerate(docs):
-        try:
-            if idx < len(docs) - 4 * CACHE_MAX_FILES or now - path.stat().st_mtime > CACHE_TTL_SECONDS:
-                path.unlink()
-        except OSError:
-            pass
 
 
 def _guess_title(info: dict[str, str], first_page: str) -> str | None:
@@ -802,7 +762,7 @@ def _md_heading(line: str) -> str | None:
     return re.sub(r"[*_`]+", "", m.group(1)).strip() or None
 
 
-def _outline(pages: list[tuple[int, str]], *, markdown: bool = False) -> list[str]:
+def _outline(pages: Iterable[tuple[int, str]], *, markdown: bool = False) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
     label = "part " if markdown else "p."
@@ -883,7 +843,7 @@ def _needles(needle: str) -> list[str]:
 
 
 def _find_position(
-    pages: list[tuple[int, str]], needle: str, *, markdown: bool = False
+    pages: Iterable[tuple[int, str]], needle: str, *, markdown: bool = False
 ) -> tuple[int, int] | None:
     """Return ``(page_number, line_start_offset)`` of the best match.
 
@@ -893,7 +853,9 @@ def _find_position(
     needles = _needles(needle)
     if not needles:
         return None
+    scanned: list[tuple[int, str]] = []
     for number, text in pages:
+        scanned.append((number, text))
         offset = 0
         for line in text.split("\n"):
             candidate = _md_heading(line) if markdown else line
@@ -902,7 +864,7 @@ def _find_position(
             offset += len(line) + 1
     # "VI. EXPERIMENTAL RESULTS" / "## 4 Main Results": a heading that
     # contains the word beats its first mention in the abstract.
-    for number, text in pages:
+    for number, text in scanned:
         offset = 0
         for line in text.split("\n"):
             candidate = _md_heading(line) if markdown else line
@@ -910,7 +872,7 @@ def _find_position(
                 return number, offset
             offset += len(line) + 1
     for n in needles:
-        for number, text in pages:
+        for number, text in scanned:
             idx = text.lower().find(n)
             if idx >= 0:
                 return number, text.rfind("\n", 0, idx) + 1
@@ -1097,13 +1059,15 @@ def _read(
         return {**result, "error": f"page_start {page_start} is beyond the last page ({n_pages})"}
 
     if find:
-        plain = [(n, doc.plain(n)) for n in range(page_start, last + 1)]
-        hit = _find_position(plain, find, markdown=doc.markdown)
+        def plain_pages():
+            return ((n, doc.plain(n)) for n in range(page_start, last + 1))
+
+        hit = _find_position(plain_pages(), find, markdown=doc.markdown)
         if hit is None:
             return {
                 **result,
                 "error": f"'{find}' not found in pages {page_start}-{last}",
-                "outline": _outline(plain, markdown=doc.markdown),
+                "outline": _outline(plain_pages(), markdown=doc.markdown),
                 "hint": "Retry find with a heading from outline, or read by page_start/page_end.",
             }
         hit_page, hit_offset = hit

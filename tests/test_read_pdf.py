@@ -300,3 +300,22 @@ def test_download_cap_enforced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(pdf_mod, "MAX_DOWNLOAD_BYTES", 10_000)
     path = pdf_mod._download_pdf("https://example.com/ok.pdf", timeout=5, dest=str(tmp_path / "x.pdf"))
     assert Path(path).read_bytes() == big
+
+
+def test_find_early_heading_leaves_later_pages_unread(workspace: Workspace, monkeypatch) -> None:
+    from pypdf._page import PageObject
+
+    pages = [["Results", "result " * 120]] + [["Appendix"]] * 40
+    (workspace.root / "long.pdf").write_bytes(make_pdf(pages))
+    extracted = []
+    extract_text = PageObject.extract_text
+
+    def record(page, *args, **kwargs):
+        extracted.append(page)
+        return extract_text(page, *args, **kwargs)
+
+    monkeypatch.setattr(PageObject, "extract_text", record)
+    result = read_pdf(workspace, {"path": "long.pdf", "find": "Results", "max_chars": 500})
+    assert result["match"] == {"find": "Results", "page": 1}
+    assert result["truncated"]
+    assert len(extracted) == 1
