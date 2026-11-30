@@ -1,32 +1,12 @@
 .overlay-backdrop {
-  position: fixed;
-  inset: 0;
   z-index: 80;
-  display: grid;
-  place-items: center;
   padding: 24px 16px;
-  background: var(--c-backdrop);
-}
-.overlay-panel {
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface);
-  box-shadow: 0 24px 64px var(--c-shadow);
 }
 .overlay-panel-header {
-  display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   padding: 10px 14px;
-  border-bottom: 1px solid var(--border-subtle);
-}
-.overlay-panel-heading {
-  font-size: 14px;
-  font-weight: 600;
 }
 .overlay-panel-body {
   flex: 1;

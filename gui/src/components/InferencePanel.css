@@ -1,15 +1,9 @@
 .inference-panel {
-  width: 304px;
-  flex: 0 0 304px;
   display: flex;
-  min-height: 0;
   flex-direction: column;
   background: var(--surface);
-  border-left: 1px solid var(--border);
   font-size: 12px;
-  z-index: 8;
 }
-.inference-scroll { overflow-y: auto; }
 .inference-section { padding: 12px 14px; border-bottom: 1px solid var(--border); }
 .inference-section h3 { margin: 0 0 7px; color: var(--text); font-size: 12px; font-weight: 600; }
 .inference-section h3 span { margin-inline-start: 3px; font-size: 10px; color: var(--text-muted); }
@@ -31,14 +25,6 @@
 .inference-hint { font-size: 11px; line-height: 1.4; margin: 6px 0 0; }
 .inference-notices { margin: 0; padding: 0; list-style: none; color: var(--text-muted); overflow-wrap: anywhere; }
 .inference-notices li { margin: 0 0 6px; }
-@media (max-width: 1000px) {
-  .inference-panel {
-    position: absolute;
-    inset: 0 0 0 auto;
-    width: min(304px, 88vw);
-    box-shadow: -8px 0 28px #0004;
-  }
-}
 .inference-form { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 7px; }
 .inference-form input { width: 92px; min-width: 0; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 5px; padding: 5px; font: inherit; }
 .inference-loaded { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px; padding: 4px 0; }

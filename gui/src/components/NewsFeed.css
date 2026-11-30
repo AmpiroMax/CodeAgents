@@ -150,13 +150,6 @@
   gap: 8px;
   margin-top: 6px;
 }
-.news-inline {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-muted);
-  font-size: 12px;
-}
 .news-threshold {
   width: 72px;
   flex: 0 0 auto;

@@ -197,17 +197,56 @@ kbd {
 }
 
 /* ── buttons ──────────────────────────────────────────────────────── */
-.ca-button {
+.tool-actions button,
+.research-viewer-actions button,
+.transcript-editor-actions button,
+.stop-banner-actions button,
+.edit-review-buttons button {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-2);
+  font-size: 12px;
+  cursor: pointer;
+}
+.tool-actions button,
+.transcript-editor-actions button,
+.stop-banner-actions button,
+.edit-review-buttons button {
+  color: var(--text);
+}
+.transcript-editor-actions button,
+.stop-banner-actions button,
+.edit-review-buttons button {
+  padding: 3px 10px;
+}
+.ca-button,
+.stop-button {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 12px;
   border: 1px solid var(--border);
   border-radius: 7px;
   background: var(--surface-2);
   color: var(--text);
-  font-size: 13px;
   cursor: pointer;
+}
+.ca-tabs button,
+.mode-switch button,
+.bg-days button {
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.ca-tabs,
+.mode-switch,
+.bg-days {
+  padding: 2px;
+  border: 1px solid var(--border);
+}
+.ca-button {
+  padding: 6px 12px;
+  font-size: 13px;
   white-space: nowrap;
 }
 .ca-button:hover:not(:disabled) {
@@ -284,17 +323,11 @@ kbd {
 .ca-tabs {
   display: flex;
   gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--border);
   border-radius: 8px;
 }
 .ca-tabs button {
   padding: 4px 8px;
-  border: 0;
   border-radius: 6px;
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
 }
 .ca-tabs button.active {
   background: var(--surface-2);
@@ -303,13 +336,9 @@ kbd {
 
 /* ── sidebar ──────────────────────────────────────────────────────── */
 .sidebar {
-  position: relative;
   display: flex;
-  flex: 0 0 auto;
   flex-direction: column;
-  min-width: 0;
   height: 100%;
-  border-right: 1px solid var(--border-subtle);
   background: var(--bg-sidebar);
 }
 
@@ -699,19 +728,13 @@ kbd {
 
 .mode-switch {
   display: inline-flex;
-  padding: 2px;
-  border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--surface);
 }
 .mode-switch button {
   padding: 2px 9px;
-  border: 0;
   border-radius: 6px;
-  background: transparent;
-  color: var(--text-muted);
   font-size: 12px;
-  cursor: pointer;
 }
 .mode-switch button:hover {
   color: var(--text);
@@ -877,17 +900,9 @@ kbd {
 }
 
 .stop-button {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
   height: 26px;
   padding: 0 10px;
-  border: 1px solid var(--border);
-  border-radius: 7px;
-  background: var(--surface-2);
-  color: var(--text);
   font-size: 12px;
-  cursor: pointer;
 }
 .stop-button:hover {
   border-color: color-mix(in srgb, var(--danger) 50%, transparent);
@@ -1214,11 +1229,10 @@ kbd {
 .tool-input,
 .tool-output,
 .terminal-inline pre,
-.diff-card pre {
+.diff-card pre,
+.bg-log {
   overflow: auto;
-  margin: 6px 0 0;
   padding: 8px 10px;
-  border: 1px solid var(--border-subtle);
   border-radius: 6px;
   background: var(--code-bg);
   color: var(--text);
@@ -1226,6 +1240,14 @@ kbd {
   line-height: 1.45;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.tool-input,
+.tool-output,
+.terminal-inline pre,
+.diff-card pre {
+  margin: 6px 0 0;
+  border: 1px solid var(--border-subtle);
 }
 .tool-output {
   max-height: 220px;
@@ -1244,12 +1266,6 @@ kbd {
 }
 .tool-actions button {
   padding: 4px 10px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--surface-2);
-  color: var(--text);
-  font-size: 12px;
-  cursor: pointer;
 }
 .tool-actions button:last-child {
   border-color: transparent;
@@ -1390,13 +1406,17 @@ kbd {
   flex: 1;
 }
 
-.composer-hint {
-  display: flex;
+.composer-hint,
+.rec-hint {
   align-items: center;
   gap: 4px;
   color: var(--text-dim);
   font-size: 11px;
   white-space: nowrap;
+}
+
+.composer-hint {
+  display: flex;
 }
 
 .send-button {
@@ -1554,11 +1574,6 @@ kbd {
 }
 .rec-hint {
   display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--text-dim);
-  font-size: 11px;
-  white-space: nowrap;
 }
 .rec-stop {
   height: 22px;
@@ -1592,27 +1607,89 @@ kbd {
   font-size: 11.5px;
 }
 
-/* providers dialog */
-.providers-list {
+/* Shared model and provider list styles, status badges and inline controls. */
+.providers-list,
+.models-list {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: min(60vh, 520px);
   margin: 10px 0 0;
   padding: 0;
   overflow-y: auto;
   list-style: none;
 }
-.provider-row {
+.provider-row,
+.model-row {
   padding: 8px 10px;
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   background: var(--surface);
 }
-.provider-head {
+.model-row {
+  border-left: 3px solid var(--border);
+}
+.model-row[data-fit="fits"] {
+  border-left-color: var(--success);
+}
+.model-row[data-fit="tight"] {
+  border-left-color: var(--warn);
+}
+.model-row[data-fit="wont_fit"] {
+  border-left-color: var(--danger);
+}
+.provider-head,
+.model-head {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+.provider-meta,
+.model-meta {
+  display: flex;
+  flex-wrap: wrap;
+  margin-top: 4px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+}
+.bg-pill,
+.fit-badge {
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
+.bg-pill.tone-ok,
+.fit-badge.fit-fits {
+  background: color-mix(in srgb, var(--success) 16%, transparent);
+  color: var(--success);
+}
+.bg-pill.tone-warn,
+.fit-badge.fit-tight {
+  background: color-mix(in srgb, var(--warn) 18%, transparent);
+  color: var(--warn);
+}
+.bg-pill.tone-error,
+.fit-badge.fit-wont_fit {
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  color: var(--danger);
+}
+.bg-pill.tone-muted,
+.fit-badge.fit-unknown {
+  background: var(--surface-3);
+  color: var(--text-muted);
+}
+.news-inline,
+.models-ctx {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.providers-list {
+  max-height: min(60vh, 520px);
 }
 .provider-head .locality-tag {
   margin-left: 0;
@@ -1645,12 +1722,7 @@ kbd {
   color: var(--text-dim);
 }
 .provider-meta {
-  display: flex;
-  flex-wrap: wrap;
   gap: 4px 12px;
-  margin-top: 4px;
-  color: var(--text-muted);
-  font-size: 11.5px;
 }
 .provider-url {
   font-family: var(--mono);
@@ -1674,41 +1746,7 @@ kbd {
   overflow-wrap: anywhere;
 }
 
-/* ── status bar ───────────────────────────────────────────────────── */
-.status-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  width: 100%;
-  max-width: calc(var(--content-width) + 32px);
-  margin: 0 auto;
-  padding: 2px 16px 8px;
-  color: var(--text-dim);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-}
-.status-bar-left,
-.status-bar-right {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 14px;
-}
-.status-bar-left {
-  flex: 1;
-  min-width: 0;
-}
-.status-bar-right {
-  overflow: hidden;
-  white-space: nowrap;
-}
-.status-context.warn {
-  color: var(--warn);
-}
-.status-dot.off {
-  color: var(--danger);
-}
+/* Shutdown progress indicator. */
 
 .status-progress {
   display: flex;
@@ -1738,24 +1776,74 @@ kbd {
 }
 
 /* ── modals ───────────────────────────────────────────────────────── */
-.modal-backdrop {
+.modal-backdrop,
+.palette-backdrop,
+.plan-viewer-backdrop,
+.metrics-overlay,
+.research-viewer-overlay,
+.overlay-backdrop {
   position: fixed;
   inset: 0;
+  background: var(--c-backdrop);
+}
+.shutdown-overlay,
+.plan-viewer-backdrop,
+.overlay-backdrop {
+  display: grid;
+  place-items: center;
+}
+.metrics-overlay,
+.research-viewer-overlay {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.modal,
+.palette,
+.shutdown-card,
+.plan-viewer,
+.metrics-panel,
+.research-viewer,
+.overlay-panel {
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.modal,
+.palette,
+.overlay-panel {
+  box-shadow: 0 24px 64px var(--c-shadow);
+}
+.plan-viewer-title,
+.overlay-panel-heading {
+  font-size: 14px;
+  font-weight: 600;
+}
+.plan-viewer-header,
+.metrics-header,
+.research-viewer-header,
+.overlay-panel-header {
+  display: flex;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.plan-viewer,
+.overlay-panel {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 10px;
+}
+.modal-backdrop {
   z-index: 70;
   display: grid;
   place-items: start center;
   padding: 14vh 16px 16px;
-  background: var(--c-backdrop);
 }
 
 .modal {
   max-height: 76vh;
   overflow: auto;
   padding: 18px 18px 14px;
-  border: 1px solid var(--border);
   border-radius: 12px;
-  background: var(--surface);
-  box-shadow: 0 24px 64px var(--c-shadow);
   outline: none;
 }
 
@@ -1914,23 +2002,17 @@ kbd {
 
 /* ── command palette (also Exit / Dismiss-plan confirmations) ─────── */
 .palette-backdrop {
-  position: fixed;
-  inset: 0;
   z-index: 60;
   display: grid;
   align-items: flex-start;
   justify-items: center;
   padding: 12vh 16px;
-  background: var(--c-backdrop);
 }
 
 .palette {
   width: min(580px, 100%);
   overflow: hidden;
-  border: 1px solid var(--border);
   border-radius: 12px;
-  background: var(--surface);
-  box-shadow: 0 24px 64px var(--c-shadow);
 }
 
 .palette-breadcrumb {
@@ -2044,8 +2126,6 @@ kbd {
   position: fixed;
   inset: 0;
   z-index: 90;
-  display: grid;
-  place-items: center;
   background: color-mix(in srgb, var(--bg) 85%, transparent);
   backdrop-filter: blur(4px);
 }
@@ -2054,9 +2134,7 @@ kbd {
   justify-items: center;
   gap: 14px;
   padding: 22px 28px;
-  border: 1px solid var(--border);
   border-radius: 12px;
-  background: var(--surface);
 }
 .shutdown-label {
   color: var(--text-muted);
@@ -2100,35 +2178,18 @@ kbd {
 }
 
 .plan-viewer-backdrop {
-  position: fixed;
-  inset: 0;
   z-index: 80;
-  display: grid;
-  place-items: center;
   padding: 32px;
-  background: var(--c-backdrop);
 }
 .plan-viewer {
-  display: flex;
-  flex-direction: column;
   width: min(820px, 100%);
   max-height: calc(100vh - 64px);
-  overflow: hidden;
-  border: 1px solid var(--border);
   border-left: 3px solid #ff9b3d;
-  border-radius: 10px;
-  background: var(--surface);
 }
 .plan-viewer-header {
-  display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 12px 16px;
-  border-bottom: 1px solid var(--border-subtle);
-}
-.plan-viewer-title {
-  font-size: 14px;
-  font-weight: 600;
 }
 .plan-viewer-meta {
   color: var(--text-muted);
@@ -2151,35 +2212,22 @@ kbd {
   color: var(--danger);
   white-space: pre-wrap;
 }
-.plan-viewer-loading {
-  color: var(--text-muted);
-}
 
 /* ── metrics overlay ──────────────────────────────────────────────── */
 .metrics-overlay {
-  position: fixed;
-  inset: 0;
   z-index: 80;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--c-backdrop);
 }
 .metrics-panel {
   width: min(640px, 96vw);
   max-height: 80vh;
   overflow-y: auto;
-  border: 1px solid var(--border);
   border-radius: 10px;
-  background: var(--surface);
   box-shadow: 0 24px 60px var(--c-shadow);
 }
 .metrics-header {
-  display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 10px 14px;
-  border-bottom: 1px solid var(--border-subtle);
   font-size: 13px;
 }
 .metrics-close {
@@ -2223,32 +2271,22 @@ kbd {
 
 /* ── research viewer ──────────────────────────────────────────────── */
 .research-viewer-overlay {
-  position: fixed;
-  inset: 0;
   z-index: 75;
-  display: flex;
-  align-items: center;
-  justify-content: center;
   padding: 24px;
-  background: var(--c-backdrop);
 }
 .research-viewer {
   width: min(960px, 100%);
   max-height: 92vh;
   overflow-y: auto;
   padding: 20px 24px;
-  border: 1px solid var(--border);
   border-radius: 12px;
-  background: var(--surface);
 }
 .research-viewer-header {
-  display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 14px;
   padding-bottom: 12px;
-  border-bottom: 1px solid var(--border-subtle);
 }
 .research-viewer-title {
   font-size: 16px;
@@ -2265,11 +2303,6 @@ kbd {
 }
 .research-viewer-actions button {
   padding: 5px 10px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--surface-2);
-  font-size: 12px;
-  cursor: pointer;
 }
 .research-viewer-clarify {
   margin-bottom: 16px;
@@ -2357,9 +2390,6 @@ kbd {
 }
 .app-shell.embedded .composer {
   padding: 4px 8px 2px;
-}
-.app-shell.embedded .status-bar {
-  padding: 2px 10px 6px;
 }
 
 @media (max-width: 760px) {

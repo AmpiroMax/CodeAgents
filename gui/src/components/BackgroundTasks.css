@@ -141,32 +141,10 @@
 }
 .bg-pill {
   align-self: flex-start;
-  padding: 0 7px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 18px;
-  white-space: nowrap;
 }
 .bg-pill.tone-running {
   background: color-mix(in srgb, var(--info) 16%, transparent);
   color: var(--info);
-}
-.bg-pill.tone-ok {
-  background: color-mix(in srgb, var(--success) 16%, transparent);
-  color: var(--success);
-}
-.bg-pill.tone-error {
-  background: color-mix(in srgb, var(--danger) 16%, transparent);
-  color: var(--danger);
-}
-.bg-pill.tone-warn {
-  background: color-mix(in srgb, var(--warn) 18%, transparent);
-  color: var(--warn);
-}
-.bg-pill.tone-muted {
-  background: var(--surface-3);
-  color: var(--text-muted);
 }
 .bg-ports {
   display: flex;
@@ -207,16 +185,7 @@
 .bg-log {
   max-height: 280px;
   margin: 0;
-  overflow: auto;
-  padding: 8px 10px;
-  border-radius: 6px;
-  background: var(--code-bg);
-  color: var(--text);
   font-family: var(--mono);
-  font-size: 11.5px;
-  line-height: 1.45;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }
 .bg-log-empty {
   padding: 2px 0;
@@ -263,18 +232,12 @@
 .bg-days {
   display: inline-flex;
   gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--border);
   border-radius: 7px;
 }
 .bg-days button {
   padding: 2px 7px;
-  border: 0;
   border-radius: 5px;
-  background: transparent;
-  color: var(--text-muted);
   font-size: 12px;
-  cursor: pointer;
 }
 .bg-days button.active {
   background: var(--surface-3);
