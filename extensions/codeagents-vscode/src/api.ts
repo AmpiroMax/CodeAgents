@@ -2,10 +2,13 @@
  * Typed client for the CodeAgents backend (Sessions API v2, see
  * docs/api-sessions-v2.md). No vscode imports: runs under plain node too.
  */
-import * as http from "http";
-import * as https from "https";
 import { authHeaders, readApiToken } from "./auth";
+import {
+    ApiError, joinUrl, networkError, openHttp, parseResponse, readResponse, requestJson, responseError,
+} from "./httpTransport";
 import { NdjsonReader, NdjsonParseError } from "./ndjson";
+
+export { ApiError, joinUrl } from "./httpTransport";
 
 // ── Data shapes (contract) ──────────────────────────────────────────────
 
@@ -192,63 +195,6 @@ export function parseSessionEvent(raw: unknown): SessionStreamEvent | undefined 
 
 // ── HTTP plumbing ───────────────────────────────────────────────────────
 
-export class ApiError extends Error {
-    constructor(
-        message: string,
-        /** HTTP status; 0 for network-level failures (refused, timeout…). */
-        readonly status: number,
-        readonly body?: unknown,
-        readonly code?: string
-    ) {
-        super(message);
-        this.name = "ApiError";
-    }
-
-    get isBusy(): boolean {
-        return this.status === 409;
-    }
-
-    get isNetwork(): boolean {
-        return this.status === 0;
-    }
-
-    get isNotFound(): boolean {
-        return this.status === 404;
-    }
-}
-
-/** Join a base URL (possibly with a path prefix) and an API path + query. */
-export function joinUrl(base: string, apiPath: string): URL {
-    const b = base.trim().replace(/\/+$/, "") + "/";
-    return new URL(apiPath.replace(/^\/+/, ""), b);
-}
-
-function errorText(body: unknown, fallback: string): string {
-    if (isObject(body)) {
-        const e = body.error ?? body.detail ?? body.message;
-        if (typeof e === "string" && e) {
-            return e;
-        }
-    }
-    if (typeof body === "string" && body.trim()) {
-        return body.trim().slice(0, 300);
-    }
-    return fallback;
-}
-
-function transport(url: URL): typeof http | typeof https {
-    return url.protocol === "https:" ? https : http;
-}
-
-function networkError(err: unknown, url: URL): ApiError {
-    const e = err as NodeJS.ErrnoException;
-    const code = typeof e?.code === "string" ? e.code : undefined;
-    const msg = code === "ECONNREFUSED"
-        ? `CodeAgents backend is not reachable at ${url.origin}`
-        : `Request to ${url.origin}${url.pathname} failed: ${e?.message ?? String(err)}`;
-    return new ApiError(msg, 0, undefined, code);
-}
-
 export interface StreamHandlers<T> {
     onEvent(event: T): void;
     /** Response headers received with HTTP 200. */
@@ -399,51 +345,12 @@ export class CodeAgentsClient {
         payload?: unknown,
         timeoutMs = this.defaultTimeoutMs
     ): Promise<T> {
-        const url = this.url(apiPath);
-        const data = payload === undefined ? undefined : Buffer.from(JSON.stringify(payload), "utf8");
-        const headers: Record<string, string | number> = {
-            Accept: "application/json",
-            ...authHeaders(this.getToken()),
-        };
-        if (data) {
-            headers["Content-Type"] = "application/json";
-            headers["Content-Length"] = data.length;
-        }
-        const { status, text } = await new Promise<{ status: number; text: string }>((resolve, reject) => {
-            const req = transport(url).request(url, { method, headers }, (res) => {
-                const chunks: Buffer[] = [];
-                res.on("data", (c: Buffer) => chunks.push(c));
-                res.on("end", () =>
-                    resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") })
-                );
-                res.on("error", (err) => reject(networkError(err, url)));
-            });
-            req.setTimeout(timeoutMs, () => {
-                req.destroy(Object.assign(new Error(`timed out after ${timeoutMs} ms`), { code: "ETIMEDOUT" }));
-            });
-            req.on("error", (err) => reject(networkError(err, url)));
-            if (data) {
-                req.write(data);
-            }
-            req.end();
-        });
-        let body: unknown = text;
-        if (text.trim()) {
-            try {
-                body = JSON.parse(text);
-            } catch {
-                /* keep raw text */
-            }
-        } else {
-            body = undefined;
-        }
-        if (status < 200 || status >= 300) {
-            throw new ApiError(
-                `${method} ${url.pathname} → HTTP ${status}: ${errorText(body, http.STATUS_CODES[status] ?? "error")}`,
-                status,
-                body
-            );
-        }
+        const { body } = await requestJson(this.url(apiPath), {
+            method,
+            headers: authHeaders(this.getToken()),
+            payload,
+            timeoutMs,
+        }, "CodeAgents");
         return body as T;
     }
 
@@ -459,31 +366,18 @@ export class CodeAgentsClient {
                 resolveEnded(end);
             }
         };
-        const req = transport(url).request(
+        const onResponseError = (error: Error) =>
+            finish(closedByUs ? { reason: "closed" } : { reason: "error", error });
+        const req = openHttp(
             url,
-            { method: "GET", headers: { Accept: "application/x-ndjson", ...authHeaders(this.getToken()) } },
+            { method: "GET", accept: "application/x-ndjson", headers: authHeaders(this.getToken()) },
             (res) => {
                 const status = res.statusCode ?? 0;
                 if (status !== 200) {
-                    const chunks: Buffer[] = [];
-                    res.on("data", (c: Buffer) => chunks.push(c));
-                    res.on("end", () => {
-                        const text = Buffer.concat(chunks).toString("utf8");
-                        let body: unknown = text;
-                        try {
-                            body = JSON.parse(text);
-                        } catch {
-                            /* raw */
-                        }
-                        finish({
-                            reason: "error",
-                            error: new ApiError(
-                                `GET ${url.pathname} → HTTP ${status}: ${errorText(body, "error")}`,
-                                status,
-                                body
-                            ),
-                        });
-                    });
+                    readResponse(res, (status, text) => finish({
+                        reason: "error",
+                        error: responseError("GET", url, status, parseResponse(text, true), "CodeAgents", "error"),
+                    }), onResponseError);
                     return;
                 }
                 handlers.onOpen?.();
@@ -502,16 +396,14 @@ export class CodeAgentsClient {
                     emit(reader.flush());
                     finish({ reason: "end" });
                 });
-                res.on("error", (err) =>
-                    finish(closedByUs ? { reason: "closed" } : { reason: "error", error: err })
-                );
+                res.on("error", onResponseError);
                 res.on("close", () => finish(closedByUs ? { reason: "closed" } : { reason: "end" }));
-            }
+            },
+            (err) => finish(closedByUs ? { reason: "closed" } : {
+                reason: "error",
+                error: networkError(err, url, "CodeAgents"),
+            })
         );
-        req.on("error", (err) =>
-            finish(closedByUs ? { reason: "closed" } : { reason: "error", error: networkError(err, url) })
-        );
-        req.end();
         return {
             ended,
             close: () => {

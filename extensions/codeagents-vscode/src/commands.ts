@@ -71,8 +71,8 @@ export function registerCommands(context: vscode.ExtensionContext, s: Services):
     register("codeagents.deleteSession", (arg) => deleteSession(s, arg));
     register("codeagents.cancelRun", (arg) => cancelRun(s, arg));
     register("codeagents.refresh", () => refresh(s));
-    register("codeagents.sendSelection", () => sendSelection(s));
-    register("codeagents.insertSelection", () => insertSelection(s));
+    register("codeagents.sendSelection", () => shareSelection(s, "send"));
+    register("codeagents.insertSelection", () => shareSelection(s, "insert"));
     register(SELECTION_ACTIONS.explain.command, (...args) => selectionAction(s, "explain", args));
     register(SELECTION_ACTIONS.fix.command, (...args) => selectionAction(s, "fix", args));
     register(SELECTION_ACTIONS.tests.command, (...args) => selectionAction(s, "tests", args));
@@ -154,8 +154,8 @@ type SessionItem = vscode.QuickPickItem & { ref?: ChatRef; isNew?: boolean };
 interface PickSessionOptions {
     title: string;
     placeHolder?: string;
-    /** Put this chat first (e.g. the last focused panel). */
-    preferChatId?: string;
+    /** Put the last focused panel first. */
+    preferLastActive?: boolean;
     /** Then the chats of the project containing this file. */
     preferUri?: vscode.Uri;
     excludeChatId?: string;
@@ -168,6 +168,7 @@ interface PickSessionOptions {
 }
 
 async function pickSession(s: Services, opts: PickSessionOptions): Promise<ChatRef | "new" | undefined> {
+    const preferChatId = opts.preferLastActive ? s.panels.lastActiveChatId : undefined;
     if (!s.model.loaded) {
         await s.model.refreshAll();
     }
@@ -176,7 +177,7 @@ async function pickSession(s: Services, opts: PickSessionOptions): Promise<ChatR
         .allChats()
         .filter((r) => r.chat.id !== opts.excludeChatId && (!opts.filter || opts.filter(r.chat)));
     const rank = (r: ChatRef): number =>
-        r.chat.id === opts.preferChatId ? 0 : preferGroup && r.group === preferGroup ? 1 : 2;
+        r.chat.id === preferChatId ? 0 : preferGroup && r.group === preferGroup ? 1 : 2;
     const ordered = refs
         .map((r, i) => ({ r, i }))
         .sort((a, b) => rank(a.r) - rank(b.r) || a.i - b.i)
@@ -189,7 +190,7 @@ async function pickSession(s: Services, opts: PickSessionOptions): Promise<ChatR
         return {
             label: `$(${p.icon}) ${ref.chat.title}`,
             description:
-                (ref.chat.id === opts.preferChatId ? "last used · " : "") + sessionDescription(ref.chat),
+                (ref.chat.id === preferChatId ? "last used · " : "") + sessionDescription(ref.chat),
             detail: detailParts.join(" · "),
             ref,
         };
@@ -417,7 +418,7 @@ async function resolveChat(s: Services, arg: unknown, title: string, filter?: (c
     }
     const picked = await pickSession(s, {
         title,
-        ...(s.panels.lastActiveChatId ? { preferChatId: s.panels.lastActiveChatId } : {}),
+        preferLastActive: true,
         ...(vscode.window.activeTextEditor ? { preferUri: vscode.window.activeTextEditor.document.uri } : {}),
         ...(filter ? { filter } : {}),
     });
@@ -536,7 +537,7 @@ async function refresh(s: Services): Promise<void> {
     }
 }
 
-async function sendSelection(s: Services): Promise<void> {
+async function shareSelection(s: Services, action: "send" | "insert"): Promise<void> {
     const editor = vscode.window.activeTextEditor;
     if (!editor || editor.selection.isEmpty) {
         void vscode.window.showWarningMessage("CodeAgents: select some code first.");
@@ -547,40 +548,23 @@ async function sendSelection(s: Services): Promise<void> {
     }
     const { document: doc, selection } = editor;
     const ref = await pickTarget(s, {
-        title: "Send selection to session",
+        title: action === "send" ? "Send selection to session" : "Add selection to the composer of…",
         preferUri: doc.uri,
-        ...(s.panels.lastActiveChatId ? { preferChatId: s.panels.lastActiveChatId } : {}),
+        preferLastActive: true,
     });
     if (!ref) {
         return;
     }
-    const note = await vscode.window.showInputBox({
-        title: `Send to «${ref.chat.title}»`,
-        prompt: "Add a question or instruction (optional) — Enter sends, Esc cancels",
-        placeHolder: "e.g. Why does this fail on empty input?",
-    });
-    if (note === undefined) {
-        return;
-    }
-    await deliver(s, ref, selectionText(doc, selection, ref.group.project.root, note), { focus: true });
-}
-
-async function insertSelection(s: Services): Promise<void> {
-    const editor = vscode.window.activeTextEditor;
-    if (!editor || editor.selection.isEmpty) {
-        void vscode.window.showWarningMessage("CodeAgents: select some code first.");
-        return;
-    }
-    if (!(await ensureBackend(s))) {
-        return;
-    }
-    const { document: doc, selection } = editor;
-    const ref = await pickTarget(s, {
-        title: "Add selection to the composer of…",
-        preferUri: doc.uri,
-        ...(s.panels.lastActiveChatId ? { preferChatId: s.panels.lastActiveChatId } : {}),
-    });
-    if (!ref) {
+    if (action === "send") {
+        const note = await vscode.window.showInputBox({
+            title: `Send to «${ref.chat.title}»`,
+            prompt: "Add a question or instruction (optional) — Enter sends, Esc cancels",
+            placeHolder: "e.g. Why does this fail on empty input?",
+        });
+        if (note === undefined) {
+            return;
+        }
+        await deliver(s, ref, selectionText(doc, selection, ref.group.project.root, note), { focus: true });
         return;
     }
     const text = selectionText(doc, selection, ref.group.project.root);
@@ -608,7 +592,7 @@ async function selectionAction(s: Services, id: SelectionActionId, args: unknown
     const ref = await pickTarget(s, {
         title: `${action.title} — send to which ${MODE_LABELS[action.mode]} session?`,
         preferUri: doc.uri,
-        ...(s.panels.lastActiveChatId ? { preferChatId: s.panels.lastActiveChatId } : {}),
+        preferLastActive: true,
         filter: (c) => c.mode === action.mode,
         newLabel: `New ${MODE_LABELS[action.mode]} session…`,
         newMode: action.mode,
@@ -649,7 +633,7 @@ async function askAboutFile(s: Services, arg: unknown): Promise<void> {
     const ref = await pickTarget(s, {
         title: `Ask about ${path.basename(uri.fsPath)}`,
         preferUri: uri,
-        ...(s.panels.lastActiveChatId ? { preferChatId: s.panels.lastActiveChatId } : {}),
+        preferLastActive: true,
     });
     if (!ref) {
         return;
@@ -674,7 +658,7 @@ async function forwardMessage(s: Services, arg: unknown): Promise<void> {
     if (!target) {
         const picked = await pickSession(s, {
             title: "Send a message to which session?",
-            ...(s.panels.lastActiveChatId ? { preferChatId: s.panels.lastActiveChatId } : {}),
+            preferLastActive: true,
         });
         target = picked === "new" ? undefined : picked;
     }
