@@ -1,5 +1,6 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { Button } from "../design-system/primitives";
+import { useDialogAction } from "./DialogActions";
 import { Modal } from "./Modal";
 
 export type ConfirmRequest = {
@@ -19,10 +20,6 @@ export type PromptRequest = {
   onSubmit: (value: string) => void | Promise<void>;
 };
 
-function errorMessage(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
-
 /** Yes/no dialog (replaces ``window.confirm``). */
 export function ConfirmDialog({
   request,
@@ -31,20 +28,7 @@ export function ConfirmDialog({
   request: ConfirmRequest;
   onClose: () => void;
 }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const confirm = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      await request.onConfirm();
-      onClose();
-    } catch (e) {
-      setError(errorMessage(e));
-      setBusy(false);
-    }
-  };
+  const { busy, error, run } = useDialogAction({ keepBusyOnSuccess: true });
 
   return (
     <Modal onClose={onClose} title={request.title}>
@@ -56,7 +40,7 @@ export function ConfirmDialog({
         </Button>
         <Button
           disabled={busy}
-          onClick={() => void confirm()}
+          onClick={() => void run(() => request.onConfirm(), onClose)}
           type="button"
           variant={request.danger ? "danger" : "primary"}
         >
@@ -76,8 +60,7 @@ export function PromptDialog({
   onClose: () => void;
 }) {
   const [value, setValue] = useState(request.initial);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { busy, error, run } = useDialogAction({ keepBusyOnSuccess: true });
   const trimmed = value.trim();
 
   const submit = async (event: FormEvent) => {
@@ -87,15 +70,7 @@ export function PromptDialog({
       onClose();
       return;
     }
-    setBusy(true);
-    setError(null);
-    try {
-      await request.onSubmit(trimmed);
-      onClose();
-    } catch (e) {
-      setError(errorMessage(e));
-      setBusy(false);
-    }
+    await run(() => request.onSubmit(trimmed), onClose);
   };
 
   return (

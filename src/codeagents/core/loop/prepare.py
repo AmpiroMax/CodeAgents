@@ -10,13 +10,13 @@ summary, output reserve); the goal note is added when the request is sent
 
 from __future__ import annotations
 
-import hashlib
 import time
 from collections.abc import Generator
 from concurrent.futures import CancelledError
 from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any
 
+from codeagents.core.conversation.turn_context import replay_turn_notes
 from codeagents.core.conversation.compaction import PromptTooLarge
 from codeagents.core.loop.discovery import ToolDiscovery
 from codeagents.core.loop.planning import PlanRun
@@ -25,7 +25,7 @@ from codeagents.core.runtime.activation_capture import ActivationCapture
 from codeagents.core.routing import allowed_permissions_for_mode
 from codeagents.core.runtime.model_usage import RequestModel, model_request
 from codeagents.core.runtime.providers.openai_compat import detect_server
-from codeagents.core.schemas import Chat, FunctionSpec, merge_chat_meta, stable_hash
+from codeagents.core.schemas import Chat, FunctionSpec, merge_chat_meta
 from codeagents.core.stream_events import (
     AgentStreamEvent,
     StreamModelInfoEvent,
@@ -38,34 +38,6 @@ from codeagents.tools.vision import VIEW_IMAGE
 
 if TYPE_CHECKING:
     from codeagents.core.orchestrator import AgentCore
-
-
-def _replay_user_context(
-    agent: AgentCore, raw: list[dict[str, Any]], prepared: list[dict[str, Any]], *, scope: tuple[str, ...],
-) -> None:
-    """Keep earlier recall/environment snapshots for matching text turns on a warm agent."""
-    latest = next((i for i in reversed(range(len(raw))) if raw[i]["role"] == "user"), None)
-    if latest is None:
-        return
-    snapshots = dict(agent.user_prompt_cache)
-    prefix = stable_hash(scope)
-    for i, message in enumerate(raw[:latest + 1]):
-        content = message.get("content")
-        if isinstance(content, str) and len(content) >= 4096:
-            # Keep large historical results out of the JSON encoder used for the key.
-            digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
-            fields = {key: value for key, value in message.items() if key != "content"}
-            prefix = stable_hash((prefix, fields, digest))
-        else:
-            prefix = stable_hash((prefix, message))
-        if message["role"] != "user":
-            continue
-        if i == latest:
-            content = prepared[i]["content"]
-            if isinstance(content, str) and len(content) <= 65536:
-                agent.user_prompt_cache.append((prefix, content))
-        elif prefix in snapshots:
-            prepared[i] = {**message, "content": snapshots[prefix]}
 
 
 def prepare_run(
@@ -153,15 +125,16 @@ def prepare_run(
         isinstance(previous, dict) and previous.get("status") == "cancelled"
         and previous.get("model") == model_name and bool(agent.user_prompt_cache)
     )
+    recall = None
     if not steering:
         try:
-            agent._inject_auto_recall(messages)
+            recall = agent._inject_auto_recall(messages)
         except Exception:
             pass
     # After recall, which searches with the user's own words.
-    agent._append_environment_note(messages, mode=mode, plan_checklist=checklist)
-    _replay_user_context(
-        agent, raw, messages,
+    environment = agent._append_environment_note(messages, mode=mode, plan_checklist=checklist)
+    replay_turn_notes(
+        agent.user_prompt_cache, raw, messages, notes=(recall or "", environment or ""),
         scope=(chat.id, str(agent.workspace.root), mode, provider.base_url, model_name,
                agent.workspace.permission_level),
     )

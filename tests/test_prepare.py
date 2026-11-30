@@ -1,11 +1,10 @@
 from collections import deque
-from types import SimpleNamespace
 
-from codeagents.core.loop import prepare
+from codeagents.core.conversation import turn_context
 
 
 def test_followup_hashes_large_tool_output_without_serializing_it(monkeypatch):
-    agent = SimpleNamespace(user_prompt_cache=deque(maxlen=16))
+    cache = deque(maxlen=16)
     scope = ("chat", "workspace", "agent", "provider", "model", "False")
     large_output = 'text with "quotes", \\slashes, and non-ASCII: пример\n' * 200
     previous = [
@@ -16,15 +15,17 @@ def test_followup_hashes_large_tool_output_without_serializing_it(monkeypatch):
         {"role": "user", "content": "Review the result."},
     ]
     contextualized = {**previous[-1], "content": "Recall\n\nReview the result.\n\nEnvironment"}
-    original_hash = prepare.stable_hash
+    encode = turn_context._encode
 
-    def hash_small_payload(value):
-        if isinstance(value[1], dict):
-            assert len(value[1].get("content", "")) < len(large_output)
-        return original_hash(value)
+    def encode_small_payload(value):
+        encoded = encode(value)
+        assert len(encoded) < len(large_output)
+        return encoded
 
-    monkeypatch.setattr(prepare, "stable_hash", hash_small_payload)
-    prepare._replay_user_context(agent, previous, [*previous[:-1], contextualized], scope=scope)
+    monkeypatch.setattr(turn_context, "_encode", encode_small_payload)
+    turn_context.replay_turn_notes(
+        cache, previous, [*previous[:-1], contextualized], scope=scope, notes=("Recall", "Environment"),
+    )
 
     followup = [
         *previous,
@@ -32,12 +33,12 @@ def test_followup_hashes_large_tool_output_without_serializing_it(monkeypatch):
         {"role": "user", "content": "Next question."},
     ]
     replayed = followup.copy()
-    prepare._replay_user_context(agent, followup, replayed, scope=scope)
+    turn_context.replay_turn_notes(cache, followup, replayed, scope=scope, notes=("", ""))
     assert replayed == [*followup[:4], contextualized, *followup[5:]]
     assert followup[4] == previous[-1]
 
     edited = followup.copy()
     edited[3] = {**edited[3], "content": large_output[:-1] + "!"}
     replayed = edited.copy()
-    prepare._replay_user_context(agent, edited, replayed, scope=scope)
+    turn_context.replay_turn_notes(cache, edited, replayed, scope=scope, notes=("", ""))
     assert replayed == edited

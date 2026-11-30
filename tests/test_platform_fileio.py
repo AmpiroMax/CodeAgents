@@ -68,7 +68,11 @@ def test_first_read_preserves_concurrent_publication(tmp_path, monkeypatch, winn
     assert set(tmp_path.iterdir()) == {target, seed, other_seed}
 
 
-def test_publication_failure_leaves_previous_file_and_cleans_up(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("publish", "body"),
+    [(fileio.replace_text, "replacement"), (fileio.replace_bytes, b"replacement")],
+)
+def test_publication_failure_leaves_previous_file_and_cleans_up(tmp_path, monkeypatch, publish, body):
     target = tmp_path / "config"
     target.write_text("old", encoding="utf-8")
     seed = tmp_path / "seed"
@@ -81,7 +85,7 @@ def test_publication_failure_leaves_previous_file_and_cleans_up(tmp_path, monkey
     monkeypatch.setattr(fileio.os, "replace", fail)
     monkeypatch.setattr(fileio.os, "link", fail)
     with pytest.raises(PermissionError, match="publication denied"):
-        fileio.replace_text(target, "replacement")
+        publish(target, body)
     assert fileio.ensure_seeded(missing, seed) == seed
     assert target.read_text(encoding="utf-8") == "old"
     assert set(tmp_path.iterdir()) == {target, seed}

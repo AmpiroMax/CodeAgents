@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import stat
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from codeagents.core.conversation import compaction
 from codeagents.core.conversation.compaction import (
     GOAL_NOTE_TAG,
     apply_saved_summary,
@@ -46,6 +49,42 @@ def test_spill_writes_pageable_text_once(tmp_path: Path) -> None:
     assert path is not None and path.read_text(encoding="utf-8") == text
     path.write_text("kept", encoding="utf-8")
     assert spill(directory, "call_abc", pdf) == path and path.read_text() == "kept"
+
+
+def test_archive_encoding_hash_and_cached_publication(tmp_path, monkeypatch) -> None:
+    messages = [
+        {"role": "user", "content": 'é你好 ☃ "\\' * 80},
+        {"role": "tool", "tool_call_id": "fixture", "content": "output\n" * 40},
+    ]
+    path = compaction.archive_history(tmp_path, messages, previous=Path("previous.jsonl"))
+    assert path is not None
+    body = path.read_bytes()
+    assert path.name == f"history-{hashlib.sha256(body).hexdigest()}.jsonl"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    header, *rows = [json.loads(line) for line in body.splitlines()]
+    assert header["previous"] == "previous.jsonl" and header["tool_results"] == 1
+    for number, message in enumerate(messages, 1):
+        chunks = [row for row in rows if row["message"] == number]
+        assert json.loads("".join(row["json"] for row in chunks)) == message
+        assert all(len(row["json"]) <= 150 for row in chunks)
+        assert all("call_id" not in row for row in chunks[1:])
+    exact = compaction.spill_exact(tmp_path, "fixture", "é\n")
+    assert exact is not None and exact.read_bytes() == "é\n".encode()
+    def unexpected_write(*args, **kwargs):
+        pytest.fail("cached evidence must not open a temporary file")
+    monkeypatch.setattr(compaction.tempfile, "NamedTemporaryFile", unexpected_write)
+    assert compaction.archive_history(tmp_path, messages, previous=Path("previous.jsonl")) == path
+    assert compaction.spill_exact(tmp_path, "fixture", "é\n") == exact
+
+
+@pytest.mark.parametrize("operation", ["fsync", "link"])
+def test_archive_write_failure_leaves_no_partial_file(tmp_path, monkeypatch, operation) -> None:
+    def fail(*args, **kwargs):
+        raise OSError("synthetic publication failure")
+
+    monkeypatch.setattr(compaction.os, operation, fail)
+    assert compaction.archive_history(tmp_path, [{"role": "user", "content": "fixture"}], previous=None) is None
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_elided_results_point_at_their_full_text(tmp_path: Path) -> None:

@@ -113,3 +113,41 @@ def test_ollama_reuses_earlier_environment_note_on_followup(tmp_path, monkeypatc
         assert "new-file" not in resumed[1]["content"]
     finally:
         api.close()
+
+
+@pytest.mark.parametrize("multipart", [False, True])
+def test_followup_keeps_turn_notes_on_large_text_and_attachments(tmp_path, monkeypatch, multipart):
+    from codeagents.core.conversation.auto_recall import AutoRecallResult
+    from codeagents.core.loop.prepare import prepare_run
+    from codeagents.core.schemas import Chat, ImageContent, TextContent, UserMessage
+
+    agent = AgentCore.from_workspace(tmp_path)
+    monkeypatch.setattr(agent.router, "_installed_names", lambda *_: None)
+    monkeypatch.setattr(agent, "_ensure_system_prompt", lambda chat, **_: chat)
+    environment = iter(["first environment", "next environment", "edited environment"])
+    monkeypatch.setattr(agent, "_environment_note", lambda: next(environment))
+    monkeypatch.setattr("codeagents.core.conversation.auto_recall.maybe_recall",
+                        lambda **_: AutoRecallResult("some recall", 1, 1, 11))
+    data = "Z" * 100_000
+    first = UserMessage(index=0, content=[ImageContent(image="data:image/png;base64," + data)]
+                        if multipart else [TextContent(text=data)])
+    chat = Chat(id="synthetic", messages=[first])
+
+    def prepare():
+        with pytest.raises(StopIteration) as stopped:
+            events = prepare_run(agent, chat, task="general")
+            while True:
+                next(events)
+        return stopped.value.value.messages
+
+    try:
+        original = prepare()[0]
+        assert data not in repr(agent.user_prompt_cache)
+        chat.messages.append(UserMessage(index=1, content=[TextContent(text="continue")]))
+        resumed = prepare()
+        assert resumed[0] == original
+        assert "next environment" in resumed[-1]["content"]
+        chat.messages[0] = UserMessage(index=0, content=[TextContent(text="edited")])
+        assert prepare()[0] == {"role": "user", "content": "edited"}
+    finally:
+        agent.shutdown()

@@ -62,6 +62,7 @@ from codeagents.core.stream_events import (
 
 from codeagents.capabilities import capability_prompt_sections
 from codeagents.core.conversation.auto_recall import inject_auto_recall
+from codeagents.core.conversation.turn_context import with_turn_notes
 from codeagents.surfaces.mcp.bridge import Catalog, MCPToolRegistry
 from codeagents.core.modes import filter_for_mode, mcp_visible, normalize_mode
 from codeagents.tools.filesystem import FileTool
@@ -223,8 +224,8 @@ class AgentCore:
         register_all_native_tools(self.tools, workspace, lsp=self.lsp)
         self._tool_specs_cache: dict[tuple[str | None, frozenset[Permission] | None, bool, bool], list[FunctionSpec]] = {}
         self._tool_specs_revision = self.tools.revision
-        # Model-only text of recent user turns, keyed by their raw history prefix.
-        self.user_prompt_cache: deque[tuple[str, str]] = deque(maxlen=16)
+        # Recall and environment notes for recent user turns, keyed by their raw history prefix.
+        self.user_prompt_cache: deque[tuple[bytes, tuple[str, str]]] = deque(maxlen=16)
         self.token_budget = TokenBudget.for_workspace(workspace.root)
         # Last observed real prompt_tokens, surfaced via /budget/preview
         # so the GUI can show "tokens: last X · next ~Y / ctx".
@@ -495,13 +496,8 @@ class AgentCore:
         )
 
     def _append_environment_note(self, messages: list[dict[str, Any]], *, mode: str = "",
-                                 plan_checklist: str | None = None) -> None:
-        """Attach :meth:`_environment_note` to the latest user message.
-
-        For this request only — never persisted, so a replay of the history
-        is byte-identical to what earlier requests sent and the next turn
-        re-prefills only from the previous turn's user message on.
-        """
+                                 plan_checklist: str | None = None) -> str | None:
+        """Attach a request-local workspace snapshot and return it for replay."""
         for i in range(len(messages) - 1, -1, -1):
             message = messages[i]
             if message.get("role") != "user":
@@ -522,14 +518,9 @@ class AgentCore:
                 excerpts = file_mention_note(self.workspace, text)
                 if excerpts:
                     note = f"{note}\n\n{excerpts}"
-            if isinstance(content, list):
-                content = [*content, {"type": "text", "text": note}]
-            elif isinstance(content, str) and content:
-                content = f"{content}\n\n{note}"
-            else:
-                content = note
-            messages[i] = {**message, "content": content}
-            return
+            messages[i] = with_turn_notes(message, after=note)
+            return note
+        return None
 
     def _restore_cwd(self, chat: Chat) -> None:
         """Resume the directory this chat was in at the end of its last turn."""
@@ -1319,8 +1310,8 @@ class AgentCore:
         except Exception:
             return ""
 
-    def _inject_auto_recall(self, messages: list[dict[str, Any]]) -> None:
-        inject_auto_recall(
+    def _inject_auto_recall(self, messages: list[dict[str, Any]]) -> str | None:
+        return inject_auto_recall(
             messages,
             chat_id=self.workspace.chat_id,
             chats_root=self.workspace.chat_store_root,

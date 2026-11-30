@@ -117,7 +117,10 @@ def readable_text(content: str) -> str:
         for line in text.splitlines()
         for start in range(0, max(1, len(line)), _SPILL_LINE_WRAP)
     ]
-    return "\n".join(lines) + "\n"
+    if not lines:
+        return "\n"
+    lines.append("")
+    return "\n".join(lines)
 
 
 def spill(directory: Path, key: str, content: str) -> Path | None:
@@ -130,9 +133,17 @@ def spill(directory: Path, key: str, content: str) -> Path | None:
 def spill_exact(directory: Path, key: str, content: str) -> Path | None:
     """Store exact evidence under a content-specific name alongside pageable previews."""
     name = _SAFE_NAME_RE.sub("_", key)[:90]
-    digest = hashlib.sha256(content.encode("utf-8", errors="surrogatepass")).hexdigest()[:24]
+    try:
+        body: str | bytes = content.encode("utf-8")
+    except UnicodeEncodeError:
+        # Keep the legacy digest and strict publication behavior for surrogates.
+        body = content
+        encoded = content.encode("utf-8", errors="surrogatepass")
+    else:
+        encoded = body
+    digest = hashlib.sha256(encoded).hexdigest()[:24]
     path = directory / f"{name}-{digest}.raw"
-    return path if _write_once(path, content) else None
+    return path if _write_once(path, body) else None
 
 
 _BINARY_CONTROL = re.compile(r"[\x00-\x08\x0e-\x1a\x1c-\x1f]")
@@ -237,12 +248,19 @@ def archive_history(
     rows.write((encode_row(header) + "\n").encode("ascii"))
     for number, message in enumerate(messages, start=1):
         raw = json.dumps(without_tool_image(message), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        for offset in range(0, len(raw), 150):
-            row = {"message": number, "role": message.get("role"), "json": raw[offset:offset + 150]}
-            if offset == 0 and message.get("role") in {"tool", "function"}:
-                row["call_id"] = str(message.get("tool_call_id", ""))[:100]
-                row["outcome"] = tool_preview(str(message.get("content", "")))[:160]
-            rows.write((encode_row(row) + "\n").encode("ascii"))
+        role = message.get("role")
+        row = {"message": number, "role": role, "json": raw[:150]}
+        if role in {"tool", "function"}:
+            row["call_id"] = str(message.get("tool_call_id", ""))[:100]
+            row["outcome"] = tool_preview(str(message.get("content", "")))[:160]
+        rows.write((encode_row(row) + "\n").encode("ascii"))
+        if len(raw) <= 150:
+            continue
+        # Continuation rows repeat the same message number and role.
+        prefix = encode_row({"message": number, "role": role})[:-1] + ', "json": '
+        for start in range(150, len(raw), 150):
+            chunk = json.encoder.encode_basestring_ascii(raw[start:start + 150])
+            rows.write((prefix + chunk + "}\n").encode("ascii"))
     content = rows.getvalue()
     digest = hashlib.sha256(content).hexdigest()
     path = directory / f"history-{digest}.jsonl"

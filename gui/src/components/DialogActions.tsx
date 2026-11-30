@@ -21,7 +21,7 @@ export function useDialogAction({ keepBusyOnSuccess = false, onSettled }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function run(action: () => Promise<unknown>, onSuccess?: () => void) {
+  async function run(action: () => void | Promise<unknown>, onSuccess?: () => void) {
     setBusy(true);
     setError(null);
     let succeeded = false;

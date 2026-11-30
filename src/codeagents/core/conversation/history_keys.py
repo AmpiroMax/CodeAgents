@@ -2,12 +2,11 @@
 
 import hashlib
 import json
-import re
 from typing import Any
 
 from codeagents.core.conversation.tool_images import without_tool_image
 
-_ENV_NOTE_RE = re.compile(r"\n*<environment>.*?</environment>\s*$", re.S)
+_encode_key = json.JSONEncoder(ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode
 
 
 def message_text(message: dict[str, Any]) -> str:
@@ -17,14 +16,18 @@ def message_text(message: dict[str, Any]) -> str:
             part.get("text", "") if isinstance(part, dict) else str(part) for part in content
         )
     text = content if isinstance(content, str) else ""
-    return _ENV_NOTE_RE.sub("", text) if message.get("role") == "user" else text
+    if message.get("role") == "user":
+        start = text.find("<environment>")
+        if start >= 0 and text.rstrip().endswith("</environment>"):
+            return text[:start].rstrip("\n")
+    return text
 
 
 def history_key(message: dict[str, Any], *, legacy_environment: bool = False) -> str:
     message = without_tool_image(message)
     if legacy_environment and message.get("role") == "user" and isinstance(message.get("content"), str):
         message = {**message, "content": message_text(message)}
-    encoded = json.dumps(message, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    encoded = _encode_key(message)
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 

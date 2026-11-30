@@ -7,7 +7,7 @@ import secrets
 from pathlib import Path
 
 
-def _publish_text(path: Path, text: str, *, seed_only: bool = False) -> None:
+def _publish(path: Path, body: str | bytes, *, seed_only: bool = False) -> None:
     # Reuse one directory entry for sequential writes. Exclusive creation
     # keeps an in-progress or leftover file owned by another writer.
     name = ".codeagents-write.tmp"
@@ -16,7 +16,7 @@ def _publish_text(path: Path, text: str, *, seed_only: bool = False) -> None:
             temporary = path.with_name(name)
             try:
                 # Preserve the normal 0666 masked by umask.
-                handle = temporary.open("x", encoding="utf-8")
+                handle = temporary.open("xb")
             except FileExistsError:
                 pass
             else:
@@ -24,7 +24,11 @@ def _publish_text(path: Path, text: str, *, seed_only: bool = False) -> None:
         name = f".codeagents-{secrets.token_hex(12)}.tmp"
     try:
         with handle:
-            handle.write(text)
+            if isinstance(body, str):
+                if os.linesep != "\n":
+                    body = body.replace("\n", os.linesep)
+                body = body.encode("utf-8")
+            handle.write(body)
         if seed_only:
             os.link(temporary, path)
         else:
@@ -37,13 +41,18 @@ def _publish_text(path: Path, text: str, *, seed_only: bool = False) -> None:
 
 def replace_text(path: Path, text: str) -> None:
     """Publish a complete replacement. Callers own any read-modify-write lock."""
-    _publish_text(path, text)
+    _publish(path, text)
+
+
+def replace_bytes(path: Path, body: bytes) -> None:
+    """Publish already-encoded contents as a complete replacement."""
+    _publish(path, body)
 
 
 def create_text(path: Path, text: str) -> None:
     """Publish the initial contents atomically. An existing destination wins."""
     try:
-        _publish_text(path, text, seed_only=True)
+        _publish(path, text, seed_only=True)
     except FileExistsError:
         pass
 

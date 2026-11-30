@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from codeagents.core.conversation.turn_context import with_turn_notes
 from codeagents.core.runtime.providers.registry import warm_embedding_runtime
 from codeagents.core.text import message_content_text
 
@@ -128,7 +129,7 @@ def inject_auto_recall(
     providers: ProviderRegistry | None,
     audit: AuditLog,
     chats_root: Path | None = None,
-) -> None:
+) -> str | None:
     """Prefix the latest user message in the request with recalled history."""
     last_user_idx = next(
         (i for i in reversed(range(len(messages))) if messages[i].get("role") == "user"),
@@ -171,12 +172,7 @@ def inject_auto_recall(
     # backends reject unknown fields. Track auto-recall in the audit log
     # below rather than annotating the message itself.
     message = messages[last_user_idx]
-    content = message["content"]
-    if isinstance(content, list):
-        content = [{"type": "text", "text": result.system_text}, *content]
-    else:
-        content = f"{result.system_text}\n\n{content}"
-    messages[last_user_idx] = {**message, "content": content}
+    messages[last_user_idx] = with_turn_notes(message, before=result.system_text)
     try:
         audit.record(
             tool_name="auto_recall",
@@ -187,5 +183,7 @@ def inject_auto_recall(
         )
     except Exception:
         pass
+    return result.system_text
+
 
 __all__ = ["AutoRecallResult", "maybe_recall", "inject_auto_recall", "MIN_HISTORY", "DEFAULT_THRESHOLD"]

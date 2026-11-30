@@ -242,35 +242,32 @@ def collect_tool_call_deltas(
         fn = tc.get("function") or {}
         is_new = i not in accumulated
         if is_new:
-            accumulated[i] = {
-                "name": fn.get("name", ""),
-                "arguments": "",
-            }
+            accumulated[i] = {"name": "", "arguments": []}
+        tool = accumulated[i]
         if fn.get("name"):
-            accumulated[i]["name"] = fn["name"]
+            tool["name"] = fn["name"]
         arg_chunk = fn.get("arguments", "") or ""
         if not isinstance(arg_chunk, str):
             arg_chunk = json.dumps(arg_chunk, ensure_ascii=False)
-        accumulated[i]["arguments"] += arg_chunk
-
-        if is_new:
-            yield {
-                "type": "tool_call_start",
-                "index": i,
-                "name": accumulated[i]["name"],
-            }
         if arg_chunk:
-            yield tool_call_delta(i, accumulated[i]["name"], arg_chunk)
+            if isinstance(tool["arguments"], str):
+                tool["arguments"] = [tool["arguments"]]
+            tool["arguments"].append(arg_chunk)
+        if is_new:
+            yield {"type": "tool_call_start", "index": i, "name": tool["name"]}
+        if arg_chunk:
+            yield tool_call_delta(i, tool["name"], arg_chunk)
 
 
 def emit_tool_calls(
     accumulated: dict[int, dict[str, Any]],
 ) -> Generator[dict[str, Any], None, None]:
     for _, tc_data in sorted(accumulated.items()):
+        args = tc_data["arguments"]
         yield {
             "type": "tool_call",
             "name": tc_data["name"],
-            "arguments": tc_data["arguments"],
+            "arguments": "".join(args) if isinstance(args, list) else args,
         }
     accumulated.clear()
 

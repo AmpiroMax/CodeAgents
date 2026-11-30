@@ -16,7 +16,7 @@ from pydantic_core import to_json
 from codeagents import __version__ as CODEAGENTS_VERSION
 from codeagents.core.modes import normalize_mode
 from codeagents.core.schemas import AssistantMessage, Chat, TextContent
-from codeagents.platform.fileio import replace_text
+from codeagents.platform.fileio import replace_bytes
 from codeagents.stores._files import iter_jsonl, path_locks, read_json
 
 _GLOBAL_DIR = Path.home() / ".codeagents"
@@ -167,13 +167,13 @@ class ChatStore:
         if isinstance(meta, dict):
             meta.setdefault("codeagents_version", CODEAGENTS_VERSION)
             meta["last_codeagents_version"] = CODEAGENTS_VERSION
-        body = to_json(payload, indent=2).decode("utf-8")
+        body = to_json(payload, indent=2)
         with self.lock(chat.id):
             path = self._path(chat.id, create=True)
             # Write-then-rename: chats are re-saved every ~1.5 s during a run
             # while other threads list/load them, so a reader must never see
             # a half-written file.
-            replace_text(path, body)
+            replace_bytes(path, body)
         meta = chat.meta or {}
         _register_global(
             chat_id=chat.id,

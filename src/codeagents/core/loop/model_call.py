@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Generator
+from io import StringIO
 from typing import Any
 
 from codeagents.core.loop.state import Flow, RunState, TurnOutput
@@ -21,7 +22,6 @@ from codeagents.observability.inference_progress import DecodeProgress, publish_
 from codeagents.observability.prompt_metrics import describe_prompt
 from codeagents.core.stream_events import (
     AgentStreamEvent,
-    StreamActivationSampleEvent,
     StreamContextUsageEvent,
     StreamDeltaEvent,
     StreamDoneEvent,
@@ -30,8 +30,7 @@ from codeagents.core.stream_events import (
     StreamInferenceProgressEvent,
     StreamRetractEvent,
     StreamThinkingEvent,
-    StreamToolCallDeltaEvent,
-    StreamToolCallStartEvent,
+    runtime_dict_to_stream_event,
 )
 
 # ─── Stall watchdog ──────────────────────────────────────────────────
@@ -65,6 +64,7 @@ def stream_turn(state: RunState) -> Generator[AgentStreamEvent, None, TurnOutput
     """Send the next request; forward its events as they arrive."""
     agent = state.agent
     turn = TurnOutput()
+    content = StringIO()
     telemetry = publish_inference_progress.get()
     progress = None
     attribution = {}
@@ -133,27 +133,18 @@ def stream_turn(state: RunState) -> Generator[AgentStreamEvent, None, TurnOutput
                     rates=progress.rates(), **progress_fields,
                 )
         if etype == "delta":
-            turn.full_content += event.get("content", "")
-            yield StreamDeltaEvent(content=event.get("content", ""))
-        elif etype == "activation_sample":
-            yield StreamActivationSampleEvent.model_validate(event)
+            fragment = event.get("content", "")
+            content.write(fragment)
+            yield StreamDeltaEvent(content=fragment)
         elif etype == "thinking":
             turn.thinking_parts.append(str(event.get("content", "")))
             yield StreamThinkingEvent(content=event.get("content", ""))
         elif etype == "tool_call":
             yield from receive_tool_call(state, turn, event)
-        elif etype == "tool_call_start":
-            turn.tool_call_starts += 1
-            yield StreamToolCallStartEvent(
-                index=int(event.get("index", 0)),
-                name=str(event.get("name", "")),
-            )
-        elif etype == "tool_call_delta":
-            yield StreamToolCallDeltaEvent(
-                index=int(event.get("index", 0)),
-                delta=str(event.get("delta", "")),
-                name=str(event.get("name", "")),
-            )
+        elif etype in {"tool_call_start", "tool_call_delta", "activation_sample"}:
+            if etype == "tool_call_start":
+                turn.tool_call_starts += 1
+            yield runtime_dict_to_stream_event(event)
         elif etype == "context_usage":
             yield from _report_usage(
                 state, turn, event, first_text_at=first_text_at, attribution={**attribution, **tool_timing},
@@ -191,6 +182,7 @@ def stream_turn(state: RunState) -> Generator[AgentStreamEvent, None, TurnOutput
                     level=level if level in {"info", "warn", "error"} else "info",
                     message=msg,
                 )
+    turn.full_content = content.getvalue()
     return turn
 
 

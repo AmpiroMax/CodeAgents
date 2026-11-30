@@ -3,11 +3,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import AliasChoices, BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
+from codeagents.core.conversation.wire import wire_tool_call
 from codeagents.core.modes import PublicMode, normalize_mode
 
 
@@ -299,14 +301,8 @@ class UserMessage(BaseMessage):
         it into base64 WAV for models that can listen, or into a text
         placeholder. ``resolve_audio`` maps the content to an absolute path.
         """
-        if not any(
-            isinstance(item, AudioContent) and item.path
-            or isinstance(item, ImageContent) and item.image.startswith(("data:image/", "https://", "http://"))
-            for item in self.content
-        ):
-            return super().to_openai()
-        from codeagents.core.audio import audio_ref_part
-
+        if len(self.content) == 1 and isinstance(self.content[0], TextContent):
+            return {"role": "user", "content": self.content[0].as_text()}
         parts: list[dict[str, Any]] = []
         texts: list[str] = []
 
@@ -318,6 +314,8 @@ class UserMessage(BaseMessage):
 
         for item in self.content:
             if isinstance(item, AudioContent) and item.path:
+                from codeagents.core.audio import audio_ref_part
+
                 _flush()
                 parts.append(
                     audio_ref_part(
@@ -335,6 +333,8 @@ class UserMessage(BaseMessage):
                 parts.append({"type": "image_url", "image_url": {"url": item.image}})
             else:
                 texts.append(item.as_text())
+        if not parts:
+            return {"role": "user", "content": "\n".join(texts)}
         _flush()
         return {"role": "user", "content": parts}
 
@@ -359,6 +359,7 @@ class AssistantMessage(BaseMessage):
         # omit reasoning and tool calls travel as structured ``tool_calls``.
         pieces: list[str] = []
         reasoning: list[str] = []
+        calls = []
         for block in self.content:
             if isinstance(block, TextContent):
                 pieces.append(block.text)
@@ -367,19 +368,10 @@ class AssistantMessage(BaseMessage):
                     reasoning.append(block.thinking)
                 elif preserve_interrupted and (block.meta or {}).get("interrupted"):
                     pieces.append(f"\n[Partial reasoning]\n{block.thinking}\n[/Partial reasoning]\n")
+            elif isinstance(block, (FunctionCallContent, ThinkingFunctionCallContent)):
+                call = block.function_call
+                calls.append(wire_tool_call(call.id, call.name, call.arguments))
         text = "".join(pieces)
-        calls = [
-            {
-                "id": c.function_call.id,
-                "type": "function",
-                "function": {
-                    "name": c.function_call.name,
-                    "arguments": json.dumps(c.function_call.arguments, ensure_ascii=False),
-                },
-            }
-            for c in self.content
-            if isinstance(c, (FunctionCallContent, ThinkingFunctionCallContent))
-        ]
         payload: dict[str, Any] = {"role": "assistant"}
         if reasoning:
             payload["reasoning_content"] = "".join(reasoning)
@@ -496,8 +488,8 @@ class Chat(BaseModel):
           non-tool message and at the end of the list.
         """
         out: list[dict[str, Any]] = []
-        pending: list[str] = []  # calls of the last assistant still unanswered
-        aliases: dict[str, list[str]] = {}  # stored call id -> replayed ids
+        pending: OrderedDict[str, str] = OrderedDict()  # replay id -> stored id, in call order
+        renamed: defaultdict[str, deque[str]] = defaultdict(deque)
         seen: set[str] = set()
         latest = next((m for m in reversed(self.messages) if isinstance(m, AssistantMessage)), None)
 
@@ -507,23 +499,26 @@ class Chat(BaseModel):
                     {"role": "tool", "tool_call_id": call_id, "content": INTERRUPTED_TOOL_RESULT}
                 )
             pending.clear()
+            renamed.clear()
 
         for position, message in enumerate(self.messages):
             if isinstance(message, FunctionMessage):
                 stored = message.function_call_id or ""
-                call_id = next((a for a in aliases.get(stored, ()) if a in pending), "")
-                if not call_id and pending:
-                    call_id = pending[0]
-                if call_id:
-                    pending.remove(call_id)
-                else:
-                    call_id = stored
+                call_id = stored
+                if pending:
+                    if pending.get(stored) != stored:
+                        candidates = renamed.get(stored)
+                        call_id = candidates[0] if candidates else next(iter(pending))
+                    original = pending.pop(call_id)
+                    if original != call_id:
+                        renamed[original].popleft()
                 if call_id:
                     out.append({"role": "tool", "tool_call_id": call_id, "content": message.text()})
                 else:
                     out.append(message.to_openai())
                 continue
-            _answer_pending()
+            if pending or renamed:
+                _answer_pending()
             if isinstance(message, UserMessage):
                 payload = message.to_openai(resolve_audio=self._resolve_audio)
             elif isinstance(message, AssistantMessage):
@@ -533,10 +528,6 @@ class Chat(BaseModel):
                     ),
                     preserve_interrupted=message is latest,
                 )
-            else:
-                payload = message.to_openai()
-            if isinstance(message, AssistantMessage):
-                aliases = {}
                 for k, call in enumerate(payload.get("tool_calls", [])):
                     stored = call["id"]
                     if not stored or stored in seen:
@@ -546,9 +537,11 @@ class Chat(BaseModel):
                             n += 1
                             fresh = f"call_m{position}_{k}_{n}"
                         call["id"] = fresh
+                        renamed[stored].append(fresh)
                     seen.add(call["id"])
-                    pending.append(call["id"])
-                    aliases.setdefault(stored, []).append(call["id"])
+                    pending[call["id"]] = stored
+            else:
+                payload = message.to_openai()
             out.append(payload)
         _answer_pending()
         return out

@@ -22,6 +22,7 @@ import {
   type RunEvent,
   type SendMessageBody,
   type SendMessageResult,
+  type SessionMode,
   type SessionStatus,
   type SessionSummary,
   type SessionsApi,
@@ -30,31 +31,6 @@ import {
   type TranscribeResult,
   type UploadAttachmentBody,
 } from "./sessionsApi";
-
-/** Demo catalog for ``?mock=1``: a local default runtime, a llama-server
- *  with an omni model and a cloud provider. */
-type MockProvider = Omit<ProviderInfo, "models">;
-
-function mockProvider(
-  id: string, base_url: string, key_source = "none",
-  options: Partial<Pick<MockProvider, "locality" | "has_key" | "default" | "embeddings">> = {},
-): MockProvider {
-  return {
-    id, kind: "openai_compat", base_url, locality: options.locality ?? "local",
-    auth_scheme: "bearer", key_source, has_key: options.has_key ?? false,
-    default: options.default ?? false, embeddings: options.embeddings ?? false,
-  };
-}
-
-const MOCK_PROVIDERS = [
-  mockProvider("default", "http://localhost:11434/v1", "env:CODEAGENTS_API_KEY", {
-    default: true, embeddings: true,
-  }),
-  mockProvider("llamacpp", "http://127.0.0.1:8080/v1"),
-  mockProvider("openrouter", "https://openrouter.ai/api/v1", "env:OPENROUTER_API_KEY", {
-    locality: "cloud", has_key: true,
-  }),
-];
 
 const MOCK_MODELS: (ModelInfo & { provider: string })[] = [
   { key: "general", name: "gemma4:31b", role: "general", context_tokens: 32768, provider: "default", locality: "local" },
@@ -78,14 +54,36 @@ const MOCK_AUDIO: AudioModelRow[] = MOCK_MODELS.flatMap(({ key, name, provider }
   const capabilities = audioCapabilities[key];
   return capabilities ? [{ key, name, provider, ...capabilities }] : [];
 });
-const mockProviders: ProviderInfo[] = MOCK_PROVIDERS.map((provider) => ({
-  ...provider,
-  models: MOCK_MODELS.filter((model) => model.provider === provider.id).map((model) => model.key),
-}));
+/** Demo catalog for ``?mock=1``: a local default runtime, a llama-server
+ *  with an omni model and a cloud provider. */
+type MockProvider = Pick<ProviderInfo, "locality" | "has_key" | "default" | "embeddings">;
 
-type QueuedMessage = { body: SendMessageBody; files: Attachment[]; runId: string };
+function mockProvider(
+  id: string, base_url: string, key_source = "none",
+  options: Partial<MockProvider> = {},
+): ProviderInfo {
+  return {
+    id, kind: "openai_compat", base_url, locality: options.locality ?? "local",
+    auth_scheme: "bearer", key_source, has_key: options.has_key ?? false,
+    default: options.default ?? false, embeddings: options.embeddings ?? false,
+    models: MOCK_MODELS.filter((model) => model.provider === id).map((model) => model.key),
+  };
+}
+
+const mockProviders = [
+  mockProvider("default", "http://localhost:11434/v1", "env:CODEAGENTS_API_KEY", {
+    default: true, embeddings: true,
+  }),
+  mockProvider("llamacpp", "http://127.0.0.1:8080/v1"),
+  mockProvider("openrouter", "https://openrouter.ai/api/v1", "env:OPENROUTER_API_KEY", {
+    locality: "cloud", has_key: true,
+  }),
+];
+
+type SentMessage = { files: Attachment[]; runId: string };
+type QueuedMessage = SentMessage & { body: SendMessageBody };
 type MessageSource =
-  | { files: Attachment[]; runId: string }
+  | SentMessage
   | { text: string; recordings: Record<string, unknown>[] };
 
 type StoredAttachment = { attachment: Attachment; dataUrl: string };
@@ -96,21 +94,31 @@ type Subscriber<T> = {
   error: Error | null;
 };
 
-type ChatRecord = {
-  summary: SessionSummary;
-  chat: WireChat;
+type RunState = {
   seq: number;
   /** Events of the current (or most recent) run. */
   runEvents: RunEvent[];
   previousEvents: RunEvent[];
   queued: QueuedMessage[];
-  attachments: Map<string, StoredAttachment>;
   running: boolean;
   runId: string | null;
-  subscribers: Set<Subscriber<RunEvent>>;
-  permissionLevel?: PermissionLevel;
   pendingDecision: { id: string; resolve: (approved: boolean) => void } | null;
 };
+
+type ChatRecord = RunState & {
+  summary: SessionSummary;
+  chat: WireChat;
+  attachments: Map<string, StoredAttachment>;
+  subscribers: Set<Subscriber<RunEvent>>;
+  permissionLevel?: PermissionLevel;
+};
+
+function freshRunState(): RunState {
+  return {
+    seq: 0, runEvents: [], previousEvents: [], queued: [],
+    running: false, runId: null, pendingDecision: null,
+  };
+}
 
 export type MockOptions = {
   /** Scripted fake runs on ``sendMessage`` (dev mode). Default false. */
@@ -128,12 +136,6 @@ export type MockOptions = {
   managedLlama?: boolean;
   now?: () => Date;
 };
-
-function abortError(): Error {
-  const e = new Error("aborted");
-  e.name = "AbortError";
-  return e;
-}
 
 function subscribe<T>(
   queue: T[],
@@ -155,7 +157,7 @@ async function* drain<T>(
   let head = 0;
   try {
     for (;;) {
-      if (signal.aborted) throw abortError();
+      if (signal.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
       if (sub.error) throw sub.error;
       if (head < sub.queue.length) {
         const item = sub.queue[head++];
@@ -191,6 +193,20 @@ async function* drain<T>(
 function push<T>(sub: Subscriber<T>, item: T): void {
   sub.queue.push(item);
   sub.wake?.();
+}
+
+// Uploads use the filename as supplied, including an empty final component.
+function uploadName(path?: string | null): string {
+  return !path || /[\\/]$/.test(path) ? "" : basename(path);
+}
+
+function isRecording(block: WireContent): block is WireContent & { attachment_id: string } {
+  return block.type === "audio" && typeof block.attachment_id === "string";
+}
+
+function recordingBlock(attachment: Attachment, audio = ""): WireContent {
+  const { attachment_id, name, duration_s, mime } = attachment;
+  return { type: "audio", audio, path: `${attachment_id}.wav`, attachment_id, name, duration_s, mime };
 }
 
 function patchMeta(rec: ChatRecord, changes: WireChat["meta"]): void {
@@ -284,16 +300,7 @@ export class MockSessionsApi implements SessionsApi {
     permissionLevel?: PermissionLevel,
   ): string {
     const rec = this.idleRecord(chatId);
-    const audio: WireContent[] = attachments.map((a) => ({
-      type: "audio",
-      audio: "",
-      path: `${a.attachment_id}.wav`,
-      attachment_id: a.attachment_id,
-      name: a.name,
-      duration_s: a.duration_s,
-      mime: a.mime,
-    }));
-    this.appendMessage(rec, "user", userText, audio);
+    this.appendMessage(rec, "user", userText, attachments.map((attachment) => recordingBlock(attachment)));
     rec.summary = { ...rec.summary, inbox_unread: 0 };
     return this.beginRun(rec, userText, normalizeMode(mode), attachments, runId, permissionLevel);
   }
@@ -302,7 +309,7 @@ export class MockSessionsApi implements SessionsApi {
   private beginRun(
     rec: ChatRecord,
     userText: string,
-    mode: string,
+    mode: SessionMode,
     attachments: ReadonlyArray<Record<string, unknown>>,
     runId = this.id("r"),
     permissionLevel: PermissionLevel = "default",
@@ -312,7 +319,7 @@ export class MockSessionsApi implements SessionsApi {
     const messageModes = { ...(meta.message_modes as Record<string, string> | undefined) };
     if (messageIndex !== undefined) messageModes[messageIndex] = mode;
     patchMeta(rec, { mode, message_modes: messageModes });
-    rec.summary = { ...rec.summary, mode: normalizeMode(mode) };
+    rec.summary = { ...rec.summary, mode };
     rec.running = true;
     rec.runId = runId;
     rec.previousEvents = rec.runEvents;
@@ -409,12 +416,8 @@ export class MockSessionsApi implements SessionsApi {
     for (const rec of this.chats.values()) {
       this.failStreams(rec, "server restarted");
       rec.subscribers.clear();
-      rec.queued = [];
-      rec.previousEvents = [];
       this.closeRun(rec);
-      rec.seq = 0;
-      rec.runEvents = [];
-      rec.runId = null;
+      Object.assign(rec, freshRunState());
       if (rec.summary.status !== "idle") rec.summary = { ...rec.summary, status: "idle" };
     }
   }
@@ -473,55 +476,46 @@ export class MockSessionsApi implements SessionsApi {
           mode: normalizedMode,
         },
       },
-      seq: 0,
-      runEvents: [],
-      previousEvents: [],
-      queued: [],
-      attachments: new Map(),
-      running: false,
-      runId: null,
+      ...freshRunState(),
       subscribers: new Set(),
-      pendingDecision: null,
+      attachments: new Map(),
     };
     this.chats.set(id, rec);
     return rec;
   }
 
+  private saveAttachment(rec: ChatRecord, attachment: Attachment, dataUrl = ""): Attachment {
+    rec.attachments.set(attachment.attachment_id, { attachment, dataUrl });
+    return attachment;
+  }
+
   private seedDemo(): void {
     const games = this.addProject("~/CodeAgents/toy-games", "toy-games");
     const papers = this.addProject("~/CodeAgents/papers", "papers");
-    const snake = this.addChat(games.id, "Snake in a single HTML file");
-    this.appendMessage(snake, "user", "Make a tiny snake game in `snake/index.html`.");
-    this.appendMessage(
-      snake,
-      "assistant",
+    const exchange = (project: Project, title: string, mode: SessionMode, prompt: string, reply: string) => {
+      const chat = this.addChat(project.id, title, mode);
+      this.appendMessage(chat, "user", prompt);
+      this.appendMessage(chat, "assistant", reply);
+    };
+    exchange(games, "Snake in a single HTML file", "agent",
+      "Make a tiny snake game in `snake/index.html`.",
       "Done — open `snake/index.html:1` in a browser. Arrow keys steer; the speed ramps up every 5 apples.",
     );
     this.addChat(games.id, "Breakout clone", "plan");
-    const lit = this.addChat(papers.id, "Survey: diffusion for robotics", "ask");
-    this.appendMessage(lit, "user", "Find 5 recent papers on diffusion policies for robot manipulation.");
-    this.appendMessage(lit, "assistant", "Here is a short list with one-line summaries…");
+    exchange(papers, "Survey: diffusion for robotics", "ask",
+      "Find 5 recent papers on diffusion policies for robot manipulation.",
+      "Here is a short list with one-line summaries…",
+    );
     this.addChat(papers.id, "Summarise attention.pdf", "ask");
     // A voice message the speech-to-text misheard, and a run that stalled:
     // «Исправить расшифровку» and the stop banner (try "#stall" / "#limit"
     // in a message for more).
     const voice = this.addChat(games.id, "Погода голосом");
-    const recording = "a_00000000demo";
-    voice.attachments.set(recording, {
-      attachment: { attachment_id: recording, kind: "audio", name: "voice.webm", mime: "audio/webm", bytes: 0, duration_s: 3.2 },
-      dataUrl: "",
-    });
-    this.appendMessage(voice, "user", "", [
-      {
-        type: "audio",
-        audio: "найди погоду в масве на сегодня",
-        path: `${recording}.wav`,
-        attachment_id: recording,
-        name: "voice.webm",
-        duration_s: 3.2,
-        mime: "audio/webm",
-      },
-    ]);
+    const attachment: Attachment = {
+      attachment_id: "a_00000000demo", kind: "audio", name: "voice.webm", mime: "audio/webm", bytes: 0, duration_s: 3.2,
+    };
+    this.saveAttachment(voice, attachment);
+    this.appendMessage(voice, "user", "", [recordingBlock(attachment, "найди погоду в масве на сегодня")]);
     this.appendMessage(voice, "assistant", "Ищу погоду в городе «Масва»…");
     patchMeta(voice, {
       last_run: {
@@ -668,7 +662,7 @@ export class MockSessionsApi implements SessionsApi {
       const audioIds = new Set(files.map((f) => f.attachment_id));
       for (const m of child.chat.messages) {
         for (const part of m.content) {
-          if (part.type === "audio" && typeof part.attachment_id === "string") audioIds.add(part.attachment_id);
+          if (isRecording(part)) audioIds.add(part.attachment_id);
         }
       }
       for (const id of audioIds) {
@@ -730,13 +724,13 @@ export class MockSessionsApi implements SessionsApi {
     const text = transcript.trim();
     if (!text) throw invalidRequest("transcript must be a non-empty string");
     const { pos, message } = this.userMessageAt(rec, messageIndex);
-    const matches = (block: WireContent) => block.type === "audio" &&
-      typeof block.path === "string" && (!attachmentId || block.attachment_id === attachmentId);
-    const i = message.content.findIndex(matches);
-    if (i < 0) throw invalidRequest(`message ${messageIndex} has no voice recording`);
-    if (message.content.some((block, index) => index > i && matches(block))) {
-      throw invalidRequest(`message ${messageIndex} has several recordings: pass attachment_id`);
+    let i = -1;
+    for (const [index, block] of message.content.entries()) {
+      if (block.type !== "audio" || typeof block.path !== "string" || (attachmentId && block.attachment_id !== attachmentId)) continue;
+      if (i >= 0) throw invalidRequest(`message ${messageIndex} has several recordings: pass attachment_id`);
+      i = index;
     }
+    if (i < 0) throw invalidRequest(`message ${messageIndex} has no voice recording`);
     const block = message.content[i]!;
     const meta = { ...((block.meta as Record<string, unknown> | undefined) ?? {}) };
     if (!meta.transcript_edited) meta.transcript_original = block.audio ?? "";
@@ -761,7 +755,7 @@ export class MockSessionsApi implements SessionsApi {
       .map((b) => String(b.text))
       .join("\n\n");
     const recordings = message.content
-      .filter((b) => b.type === "audio" && typeof b.attachment_id === "string")
+      .filter(isRecording)
       .map((b) => ({
         attachment_id: b.attachment_id,
         kind: "audio",
@@ -776,7 +770,7 @@ export class MockSessionsApi implements SessionsApi {
 
   async uploadFile(chatId: string, filename: string, contentBase64: string, subdir = "uploads"): Promise<string> {
     const rec = this.record(chatId);
-    const name = filename.split(/[\\/]/).pop() ?? "";
+    const name = uploadName(filename);
     if (!name || name === "." || name === "..") throw invalidRequest("invalid filename");
     const saved = `.codeagents/${subdir}/${name}`;
     const root = String(rec.chat.meta.workspace ?? "");
@@ -797,19 +791,14 @@ export class MockSessionsApi implements SessionsApi {
     if (bytes < 64) throw invalidRequest("recording is too short");
     // Rough opus bitrate (~48 kbit/s); the real server measures it.
     const duration = Math.max(0.5, Math.round(bytes / 600) / 10);
-    const attachment: Attachment = {
+    return this.saveAttachment(rec, {
       attachment_id: `a_${this.id("a").slice(2).padStart(12, "0")}`,
       kind: "audio",
-      name: body.filename?.split(/[\\/]/).pop() || `recording.webm`,
+      name: uploadName(body.filename) || "recording.webm",
       mime,
       bytes,
       duration_s: duration,
-    };
-    rec.attachments.set(attachment.attachment_id, {
-      attachment,
-      dataUrl: `data:${mime};base64,${base64}`,
-    });
-    return attachment;
+    }, `data:${mime};base64,${base64}`);
   }
 
   attachmentUrl(chatId: string, attachmentId: string): string {

@@ -15,6 +15,7 @@ import uuid
 from collections.abc import Generator
 from typing import Any
 
+from codeagents.core.conversation.wire import replay_arguments as replay_arguments, wire_tool_call
 from codeagents.core.loop.state import RunState, TurnOutput
 from codeagents.core.stream_events import (
     AgentStreamEvent,
@@ -25,21 +26,6 @@ from codeagents.core.stream_events import (
 # Marker in the notice emitted when tool calls are recovered from plain text;
 # persistence uses it to drop that JSON from the saved assistant reply.
 TEXT_TOOL_CALL_NOTICE = "tool call(s) as text"
-
-
-def replay_arguments(raw: Any) -> str:
-    """Tool-call arguments serialized the way a replay of the saved chat
-    renders them (``AssistantMessage.to_openai``), so the next request's
-    history is a byte-for-byte prefix extension of this one."""
-    if isinstance(raw, dict):
-        return json.dumps(raw, ensure_ascii=False)
-    if not isinstance(raw, str):
-        return str(raw)
-    try:
-        value = json.loads(raw)
-    except (ValueError, TypeError):
-        return raw
-    return json.dumps(value, ensure_ascii=False) if isinstance(value, dict) else raw
 
 
 def parse_text_tool_calls(text: str, allowed: set[str]) -> list[dict[str, str]]:
@@ -150,18 +136,7 @@ def _reask_unparsable(
 
 def assistant_message(turn: TurnOutput) -> dict[str, Any]:
     """The assistant entry of a tool turn, as a replay renders it."""
-    tc_openai = []
-    for tc in turn.collected_tool_calls:
-        tc_openai.append(
-            {
-                "id": tc["_id"],
-                "type": "function",
-                "function": {
-                    "name": tc["name"],
-                    "arguments": replay_arguments(tc["arguments"]),
-                },
-            }
-        )
+    tc_openai = [wire_tool_call(tc["_id"], tc["name"], tc["arguments"]) for tc in turn.collected_tool_calls]
 
     assistant_msg: dict[str, Any] = {"role": "assistant"}
     if turn.full_content:

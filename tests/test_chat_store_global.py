@@ -53,6 +53,26 @@ def test_save_stamps_last_codeagents_version(monkeypatch: pytest.MonkeyPatch, tm
     assert raw["meta"]["last_codeagents_version"] == __version__
 
 
+def test_save_preserves_pydantic_json_payload(tmp_path: Path) -> None:
+    from datetime import UTC, datetime
+
+    from codeagents.core.schemas import Chat
+
+    store = ChatStore(root=tmp_path)
+    created = datetime(2025, 1, 1, tzinfo=UTC)
+    chat = Chat.from_prompt(
+        "Кириллица, β, 🚀\nsecond line",
+        meta={"created_at": created, "codeagents_version": "older"},
+    )
+    expected = chat.model_dump(mode="json", exclude_none=True)
+    expected["meta"]["last_codeagents_version"] = __version__
+
+    raw = json.loads(store.save(chat).read_bytes())
+    assert datetime.fromisoformat(raw.pop("updated_at")).tzinfo == UTC
+    assert raw == expected
+    assert chat.meta == {"created_at": created, "codeagents_version": "older"}
+
+
 def test_legacy_workspace_constructor_still_works(tmp_path: Path) -> None:
     store = ChatStore(tmp_path)
     assert store.root == tmp_path.resolve() / ".codeagents" / "chats"

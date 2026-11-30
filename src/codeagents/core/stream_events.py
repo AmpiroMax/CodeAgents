@@ -5,9 +5,12 @@ from __future__ import annotations
 from typing import Annotated, Any, Literal, get_args
 
 from pydantic import (
-    AliasChoices, BaseModel, ConfigDict, Field, FiniteFloat, SerializerFunctionWrapHandler,
-    model_serializer, model_validator,
+    AliasChoices, BaseModel, ConfigDict, Field, FiniteFloat, model_validator,
 )
+
+
+def _is_none(value: Any) -> bool:
+    return value is None
 
 
 class StreamModelInfoEvent(BaseModel):
@@ -77,7 +80,7 @@ class StreamToolResultEvent(BaseModel):
     type: Literal["tool_result"] = "tool_result"
     name: str
     result: str
-    parent_tool_call_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    parent_tool_call_id: str | None = Field(default=None, exclude_if=_is_none)
     tool_call_id: _ToolCallId = ""
 
 
@@ -256,28 +259,18 @@ class StreamContextUsageEvent(BaseModel):
     cached_prompt_tokens: int | None = None
     prefill_seconds: float | None = None
     model_load_seconds: float | None = None
-    activation_samples: int | None = None
-    activation_values: int | None = None
-    router_samples: int | None = None
-    router_expert_ids: int | None = None
+    activation_samples: int | None = Field(default=None, exclude_if=_is_none)
+    activation_values: int | None = Field(default=None, exclude_if=_is_none)
+    router_samples: int | None = Field(default=None, exclude_if=_is_none)
+    router_expert_ids: int | None = Field(default=None, exclude_if=_is_none)
     first_text_seconds: float | None = None
-    first_tool_seconds: float | None = Field(default=None, exclude_if=lambda value: value is None)
-    first_tool_event_only: Literal[True] | None = Field(default=None, exclude_if=lambda value: value is None)
+    first_tool_seconds: float | None = Field(default=None, exclude_if=_is_none)
+    first_tool_event_only: Literal[True] | None = Field(default=None, exclude_if=_is_none)
     request_seconds: float | None = None
     context_fit_seconds: float | None = None
     model_prepare_seconds: float | None = None
     prompt_breakdown: dict[str, int] | None = None
     prompt_change: dict[str, int] | None = None
-
-    @model_serializer(mode="wrap")
-    def _serialize_usage(self, handler: SerializerFunctionWrapHandler):
-        data = handler(self)
-        # Older clients also use model_dump() without exclude_none. Preserve
-        # the pre-profiling event shape, including its other nullable fields.
-        for key in ("activation_samples", "activation_values", "router_samples", "router_expert_ids"):
-            if data.get(key) is None:
-                data.pop(key, None)
-        return data
 
 
 class StreamInferenceProgressEvent(BaseModel):
@@ -291,7 +284,7 @@ class StreamInferenceProgressEvent(BaseModel):
     estimated_output_tokens: int = 0
     prompt_breakdown: dict[str, int] | None = None
     prompt_change: dict[str, int] | None = None
-    tool_schema_names: list[str] | None = Field(default=None, exclude_if=lambda value: value is None)
+    tool_schema_names: list[str] | None = Field(default=None, exclude_if=_is_none)
     first_tool_seconds: float | None = None
     first_tool_event_only: Literal[True] | None = None
     rates: dict[str, float] = Field(default_factory=dict)

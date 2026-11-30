@@ -314,7 +314,8 @@ class AnthropicStreamState:
         for _, block in sorted(self.blocks.items()):
             if block.get("type") == "thinking" and block.get("signature"):
                 out.append(
-                    {"type": "thinking", "thinking": block.get("thinking", ""),
+                    {"type": "thinking",
+                     "thinking": block.get("thinking", "") + "".join(block.get("thinking_fragments", ())),
                      "signature": block["signature"]}
                 )
             elif block.get("type") == "redacted_thinking":
@@ -376,7 +377,7 @@ def parse_anthropic_stream(
                     yield {"type": "delta", "content": text}
             elif dtype == "thinking_delta":
                 text = delta.get("thinking", "")
-                block["thinking"] = block.get("thinking", "") + text
+                block.setdefault("thinking_fragments", []).append(text)
                 if text:
                     yield {"type": "thinking", "content": text}
             elif dtype == "signature_delta":
@@ -387,10 +388,7 @@ def parse_anthropic_stream(
                 if piece:
                     # The block may have started with a non-empty ``input``;
                     # deltas then carry the whole object.
-                    if tool["arguments"] and not tool.get("_streamed"):
-                        tool["arguments"] = ""
-                    tool["_streamed"] = True
-                    tool["arguments"] += piece
+                    tool.setdefault("fragments", []).append(piece)
                     yield tool_call_delta(block["tool_index"], tool["name"], piece)
         elif etype == "message_delta":
             usage = data.get("usage")
@@ -403,8 +401,12 @@ def parse_anthropic_stream(
             err = data.get("error") or {}
             message = err.get("message") if isinstance(err, dict) else str(err)
             yield {"type": "error", "message": f"{err.get('type', 'error') if isinstance(err, dict) else 'error'}: {message}"}
+    for block in state.blocks.values():
+        if parts := block.pop("thinking_fragments", None):
+            block["thinking"] = block.get("thinking", "") + "".join(parts)
     for tool in state.tools.values():
-        tool.pop("_streamed", None)
+        if parts := tool.pop("fragments", None):
+            tool["arguments"] = "".join(parts)
         if not tool["arguments"].strip():
             tool["arguments"] = "{}"
 
