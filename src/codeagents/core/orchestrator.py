@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import platform
-import re
 import shlex
 import shutil
 import subprocess
@@ -12,6 +12,7 @@ from collections import deque
 from collections.abc import Callable, Generator, Iterable
 from concurrent.futures import CancelledError
 from datetime import date
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -130,27 +131,15 @@ from codeagents.core.workspace import Workspace
 from codeagents.rag.workspace_index import build_index, index_summary, search_index
 
 
-# ─── System prompt ───────────────────────────────────────────────────
-# The base prompt and per-mode addendums moved to
-# ``registry/prompts/modes/<mode>.json`` (Stage 3); see
-# :func:`codeagents.core.modes.prompts.resolve_prompt`. Only the
-# situational plan-execution addendum is still defined in code.
-
 from codeagents.core.conversation.policies import WORKING_CHECKLIST_ADDENDUM
+from codeagents.core.conversation.tool_results import (
+    ELIDED_MARK as _ELIDED_MARK, ELIDE_KEEP_LAST_TOOL_RESULTS, TOOL_RESULT_MAX_CHARS,
+    cap_tool_text as _cap_tool_text, elide_old_context as _elide_old_context,
+    stub_head as _stub_head, tool_result_max_chars,
+)
 
-# ─── Context hygiene ─────────────────────────────────────────────────
-# Every tool result is appended to the prompt of every later request, so
-# one unbounded result (a 2k-line file, a raw web page) can eat the whole
-# window of a local model. 12k chars (~3.5k tokens) is ~10% of a 32k
-# window; bigger windows get proportionally more (tool_result_max_chars).
-TOOL_RESULT_MAX_CHARS = 12_000
-_TOOL_RESULT_CHARS_PER_CTX_TOKEN = 0.375
-_TOOL_RESULT_MAX_CHARS_CEILING = 48_000
-ELIDE_KEEP_LAST_TOOL_RESULTS = 4
 ACTIVE_TOOL_BATCHES = 2
 ROLLING_TOOL_BATCHES = 5
-_ELIDE_MIN_CHARS = 600
-_ELIDE_ARG_MIN_CHARS = 400
 
 _SHELL_TOOL_NAMES = frozenset({"bash"})
 
@@ -172,155 +161,6 @@ _LSP_TOOL_NAMES = frozenset(
         "code_context",
     }
 )
-
-
-def tool_result_max_chars(ctx_window: int) -> int:
-    """Per-result cap for a model with ``ctx_window`` tokens (~10% of it)."""
-    scaled = int(max(0, ctx_window) * _TOOL_RESULT_CHARS_PER_CTX_TOKEN)
-    if ctx_window <= 0:
-        return TOOL_RESULT_MAX_CHARS
-    return max(512, min(_TOOL_RESULT_MAX_CHARS_CEILING, scaled))
-
-
-def _cap_tool_text(
-    text: str, limit: int = TOOL_RESULT_MAX_CHARS, *, spill_note: str = "", kind: str = "this tool result",
-) -> str:
-    """Head+tail truncation of a tool result with an actionable marker.
-
-    ``spill_note`` points at a file holding the full text (see
-    :mod:`codeagents.core.conversation.compaction`).
-    """
-    if len(text) <= limit:
-        return text
-    head = int(limit * 0.7)
-    tail = limit - head
-    omitted = len(text) - head - tail
-    how = spill_note or (
-        "Re-run with a narrower scope (offset/limit, a more specific pattern or path) "
-        "to see the rest."
-    )
-    return (
-        f"{text[:head]}\n…[{omitted} chars omitted from {kind}. {how}]…\n"
-        f"{text[-tail:]}"
-    )
-
-
-# Identity fields worth keeping when a stale result is elided: losing a
-# paper's title/authors/id is what makes models invent them later. cite_as
-# is the evidence-ledger key (S3) the model must cite the source by.
-_STUB_KEYS = ("status", "error", "source", "url", "path", "title", "authors", "year",
-              "arxiv_id", "doi", "cite_as", "header", "exit_code")
-# The bulk of a result; its first lines stay in the stub as a preview.
-_STUB_BODY_KEYS = ("text", "content", "markdown", "stdout", "output", "body", "result")
-_ELIDED_MARK = "…[older tool output elided"
-# A pointer a capped result already carries (no need to spill it twice).
-_SPILL_POINTER_RE = re.compile(r"Full text saved: read_file \{[^}]*\} \(use offset/limit[^)]*\)\.")
-
-
-def _stub_head(content: str) -> str:
-    """The part of an elided tool result to keep: identity fields if JSON."""
-    try:
-        value = json.loads(content)
-    except (ValueError, TypeError):
-        return content[:300]
-    if not isinstance(value, dict):
-        return content[:300]
-    kept: dict[str, Any] = {}
-    for key in _STUB_KEYS:
-        v = value.get(key)
-        if isinstance(v, (str, int, float)) and v != "":
-            kept[key] = v[:300] if isinstance(v, str) else v
-    for key in _STUB_BODY_KEYS:
-        v = value.get(key)
-        if isinstance(v, str) and v.strip():
-            kept["preview"] = v[:300]
-            break
-    results = value.get("results")
-    if isinstance(results, list):
-        kept["results"] = [
-            {k: r[k] for k in ("title", "authors", "year", "arxiv_id", "url") if k in r}
-            for r in results[:10]
-            if isinstance(r, dict)
-        ]
-    return json.dumps(kept, ensure_ascii=False)[:1500] if kept else content[:300]
-
-
-def _elide_old_context(
-    messages: list[dict[str, Any]],
-    *,
-    keep_last: int = ELIDE_KEEP_LAST_TOOL_RESULTS,
-    spill: Callable[[dict[str, Any]], str] | None = None,
-    keep_arguments: bool = False,
-    enough: Callable[[str, str], bool] | None = None,
-) -> int:
-    """Shrink stale bulk in place without an LLM call; returns chars saved.
-
-    Old tool results become a short stub, and long string arguments of old
-    tool calls (e.g. the full body passed to write_file) are cut — the
-    model can always re-read a file it needs again. ``spill(message)``
-    saves a result's full text first and returns a pointer for the stub.
-    Results after the last assistant message are never stubbed: the model
-    has not seen them yet (one turn may make more than ``keep_last``
-    parallel calls).
-    """
-    last_assistant = max(
-        (i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=-1
-    )
-    tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
-    stale = [
-        i for i in (tool_idx[:-keep_last] if keep_last else tool_idx) if i < last_assistant
-    ]
-    saved = 0
-    for i in stale:
-        content = messages[i].get("content")
-        if (
-            isinstance(content, str)
-            and len(content) > _ELIDE_MIN_CHARS
-            and _ELIDED_MARK not in content
-        ):
-            already = _SPILL_POINTER_RE.search(content)
-            pointer = already.group(0) if already else (spill(messages[i]) if spill else "")
-            stub = (
-                f"{_stub_head(content)}\n{_ELIDED_MARK} ({len(content)} chars) to "
-                f"free context. {pointer or 'Re-run the tool if you need it again.'}]"
-            )
-            saved += len(content) - len(stub)
-            messages[i] = {**messages[i], "content": stub}
-            if enough is not None and enough(content, stub):
-                break
-    if not stale or keep_arguments:
-        return saved
-    for i, m in enumerate(messages[:stale[-1]]):
-        calls = m.get("tool_calls") if m.get("role") == "assistant" else None
-        if not calls:
-            continue
-        new_calls = []
-        for call in calls:
-            fn = call.get("function", {})
-            raw = fn.get("arguments", "")
-            if not isinstance(raw, str) or len(raw) <= _ELIDE_ARG_MIN_CHARS:
-                new_calls.append(call)
-                continue
-            try:
-                args = json.loads(raw)
-            except (ValueError, TypeError):
-                args = None
-            if isinstance(args, dict):
-                short = {
-                    k: (
-                        v[:200] + f"…[{len(v) - 200} chars elided]"
-                        if isinstance(v, str) and len(v) > _ELIDE_ARG_MIN_CHARS
-                        else v
-                    )
-                    for k, v in args.items()
-                }
-                new_raw = json.dumps(short, ensure_ascii=False)
-            else:
-                new_raw = "{}"
-            saved += len(raw) - len(new_raw)
-            new_calls.append({**call, "function": {**fn, "arguments": new_raw}})
-        messages[i] = {**m, "tool_calls": new_calls}
-    return saved
 
 
 def _tool_message_content(messages: list[dict[str, Any]], tool_call_id: str) -> str | None:
@@ -359,14 +199,16 @@ def _toolchain_summary() -> str:
 
 def _directory_listing(path: Path, limit: int = 40) -> str:
     try:
-        entries = sorted(path.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        with os.scandir(path) as entries:
+            named = [(entry.name, Path(entry.path).is_dir() if entry.is_symlink() else entry.is_dir())
+                     for entry in entries if entry.name != ".DS_Store"]
+        named.sort(key=lambda item: (not item[1], item[0].lower()))
     except OSError:
         return "(unreadable)"
-    names = [f"{p.name}/" if p.is_dir() else p.name for p in entries if p.name != ".DS_Store"]
-    if not names:
+    if not named:
         return "(empty)"
-    shown = ", ".join(names[:limit])
-    return shown + (f", … (+{len(names) - limit} more)" if len(names) > limit else "")
+    shown = ", ".join(name + ("/" if directory else "") for name, directory in named[:limit])
+    return shown + (f", … (+{len(named) - limit} more)" if len(named) > limit else "")
 
 class AgentCore:
     def __init__(
@@ -713,10 +555,7 @@ class AgentCore:
             return False
         return self._over_start_schema_budget(messages, model=model, tool_schemas=tool_schemas)
 
-    def _over_start_schema_budget(
-        self, messages: list[dict[str, Any]], *, model: Any, tool_schemas: list[dict[str, Any]] | None,
-    ) -> bool:
-        """Check whether the schemas fit alongside the input compaction must keep."""
+    def _required_context(self, messages: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
         latest = self._latest_instruction
         if latest is None:
             latest = next((m for m in reversed(messages) if m.get("role") == "user"), None)
@@ -724,6 +563,13 @@ class AgentCore:
             m for m in messages if m is latest
             or (m.get("role") in {"system", "developer"} and not is_summary_block(m))
         ]
+        return latest, required
+
+    def _over_start_schema_budget(
+        self, messages: list[dict[str, Any]], *, model: Any, tool_schemas: list[dict[str, Any]] | None,
+    ) -> bool:
+        """Check whether the schemas fit alongside the input compaction must keep."""
+        _, required = self._required_context(messages)
         tool_tokens, other_tokens = self.token_budget.estimate_raw_parts(
             messages=required, tools=tool_schemas,
         )
@@ -827,12 +673,7 @@ class AgentCore:
         tool_tokens = other_tokens = 0
         schema_raw, _ = self.token_budget.estimate_raw_parts(tools=tool_schemas)
         schema_tokens = self.token_budget.calibrated(model_name, schema_raw)
-        latest = self._latest_instruction
-        if latest is None:
-            latest = next((m for m in reversed(messages) if m.get("role") == "user"), None)
-        required = [m for m in messages if m is latest or (
-            m.get("role") in {"system", "developer"} and not is_summary_block(m)
-        )]
+        latest, required = self._required_context(messages)
         required_tokens = self.token_budget.estimate(model=model_name, messages=required)
         hot_tail = active_tool_tail(messages, batches=ACTIVE_TOOL_BATCHES)
         hot_raw, _ = self.token_budget.estimate_raw_parts(messages=hot_tail)
@@ -1133,9 +974,10 @@ class AgentCore:
         start: int = 0,
     ) -> list[dict[str, Any]]:
         """Shorten replay arguments after execution, keeping their evidence inline."""
+        if start >= len(messages):
+            return messages
         last_assistant = next((m for m in reversed(messages) if m.get("role") == "assistant"), None)
-        answered = {m.get("tool_call_id") for m in messages if m.get("role") == "tool"}
-        directory = spill_dir(self.workspace.root, self.workspace.chat_id)
+        answered = None
         compacted = messages
         for i in range(start, len(messages)):
             message = messages[i]
@@ -1147,15 +989,19 @@ class AgentCore:
             for pos, call in enumerate(calls):
                 fn = call.get("function", {})
                 args = fn.get("arguments")
-                if (call.get("id") not in answered or not isinstance(args, str) or len(args) <= cap
-                        or self.token_budget.estimate(model=model_name, extra_text=args) <= cap):
+                if not isinstance(args, str) or len(args) <= cap:
+                    continue
+                if answered is None:
+                    answered = {m.get("tool_call_id") for m in messages if m.get("role") == "tool"}
+                if call.get("id") not in answered or self.token_budget.estimate(model=model_name, extra_text=args) <= cap:
                     continue
                 original = self._history_source(message)
                 if original is not message:
                     original_args = original["tool_calls"][pos]["function"]["arguments"]
                     if original_args != args:
                         continue
-                evidence = archive_history(directory, [{"role": "assistant", "tool_calls": [call]}], previous=None)
+                evidence = archive_history(spill_dir(self.workspace.root, self.workspace.chat_id),
+                                           [{"role": "assistant", "tool_calls": [call]}], previous=None)
                 if evidence is None:
                     continue
                 try:
@@ -1164,7 +1010,7 @@ class AgentCore:
                     fields = None
                 preview: dict[str, Any] = {}
                 if isinstance(fields, dict):
-                    preview = {key: value for key, value in list(fields.items())[:8]
+                    preview = {key: value for key, value in islice(fields.items(), 8)
                                if len(key) <= 40 and (value is None or isinstance(value, (bool, int, float))
                                                      or isinstance(value, str) and len(value) <= 120)}
                 preview["_codeagents_evidence"] = (

@@ -26,6 +26,7 @@ from itertools import groupby, islice
 from typing import Any
 from urllib.parse import urlsplit
 
+from codeagents.core.conversation.tool_results import cap_tool_text
 from codeagents.tools.filesystem import FileTool, approval_target
 from codeagents.capabilities.subagents import CHILD_TOOL_RESULT_MAX_CHARS, run_task
 from codeagents.core.loop.discovery import DISCOVER
@@ -434,8 +435,6 @@ def _run_child_with_approval(
     state: RunState, parent_id: str, name: str, args: dict[str, Any]
 ) -> Generator[AgentStreamEvent, None, str]:
     """A delegated read still belongs to the parent run's one-call approval policy."""
-    from codeagents.core.orchestrator import _cap_tool_text
-
     agent = state.agent
     spec = agent.tools.get(name)
     error = agent._invalid_tool_arguments(name, args, spec, strict=True) or agent._network_block(name, args, spec)
@@ -450,7 +449,7 @@ def _run_child_with_approval(
         text = json.dumps({"status": "rejected_by_user", "tool": name})
         summary = text
     yield StreamToolResultEvent(name=name, result=summary, tool_call_id=tc["_id"], parent_tool_call_id=parent_id)
-    return _cap_tool_text(text, CHILD_TOOL_RESULT_MAX_CHARS)
+    return cap_tool_text(text, CHILD_TOOL_RESULT_MAX_CHARS)
 
 
 def _research_progress(

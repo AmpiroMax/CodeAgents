@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
+from codeagents.core.conversation.tool_results import cap_tool_text, elide_old_context
 from codeagents.core.stream_events import AgentStreamEvent, StreamNoticeEvent
 
 MAX_ANSWER_CHARS = 2000
@@ -351,8 +352,6 @@ def run_task(
     """
     from codeagents.core.orchestrator import (
         ELIDE_FRACTION,
-        _cap_tool_text,
-        _elide_old_context,
         _parse_text_tool_calls,
     )
 
@@ -391,7 +390,7 @@ def run_task(
         except Exception as exc:
             result = {"error": str(exc)}
         text = json.dumps(result, ensure_ascii=False, default=str)
-        return _cap_tool_text(text, CHILD_TOOL_RESULT_MAX_CHARS)
+        return cap_tool_text(text, CHILD_TOOL_RESULT_MAX_CHARS)
 
     def fit_messages(messages: list[dict[str, Any]]) -> None:
         # No LLM summary here: stubbing stale tool output is enough for a
@@ -400,7 +399,7 @@ def run_task(
             model=model_name, messages=messages, tools=schemas
         )
         if estimate > int(ctx_window * ELIDE_FRACTION):
-            _elide_old_context(messages, keep_last=3)
+            elide_old_context(messages, keep_last=3)
 
     yield _notice(f"[task] {mode.name}: {description} (up to {mode.max_tool_calls} tool calls)")
     loop = run_subagent(
