@@ -187,3 +187,60 @@ def test_diagnostics_no_error_for_missing_file(tmp_path: Path, ext: str) -> None
         assert mgr.diagnostics(ghost) == []
     finally:
         mgr.shutdown_all()
+
+
+def test_chat_without_language_queries_never_starts_idle_thread(tmp_path):
+    from dataclasses import replace
+
+    entry = replace(_make_entry(tmp_path), idle_timeout_seconds=60)
+    mgr = LspManager(tmp_path, [entry], idle_check_interval=600)
+    try:
+        assert mgr._watcher.ident is None
+        assert mgr.for_path(tmp_path / "unknown.txt") is None
+        assert mgr._watcher.ident is None
+        assert mgr.for_query() is not None
+        assert mgr._watcher.is_alive()
+    finally:
+        mgr.shutdown_all()
+    mgr._watcher.join(timeout=1)
+    assert not mgr._watcher.is_alive()
+
+
+def test_failed_initialize_closes_subprocess(tmp_path, monkeypatch):
+    from codeagents.lsp.session import LspSession
+
+    sessions = []
+
+    def reject(session, root):
+        sessions.append(session)
+        raise RuntimeError("unavailable workspace")
+
+    monkeypatch.setattr(LspSession, "initialize", reject)
+    mgr = LspManager(tmp_path, [_make_entry(tmp_path)])
+    try:
+        assert mgr.for_query() is None
+        assert not sessions[0].is_alive()
+    finally:
+        for session in sessions:
+            session.close()
+        mgr.shutdown_all()
+
+
+def test_noisy_language_server_can_initialize_and_restart(tmp_path, monkeypatch):
+    from codeagents.lsp.session import LspSession
+
+    entry = _make_entry(tmp_path)
+    Path(entry.args[0]).write_text("import sys\nsys.stderr.write('x' * 2000000)\n" + _FAKE_SERVER)
+    send = LspSession.request
+    monkeypatch.setattr(LspSession, "request", lambda self, method, params, **_:
+                        send(self, method, params, timeout=2))
+    mgr = LspManager(tmp_path, [entry])
+    try:
+        handle = mgr.for_path(tmp_path / "a.py")
+        assert handle is not None
+        handle.session.close()
+        replacement = mgr.for_query()
+        assert replacement is not None and replacement is not handle
+        assert replacement.session.is_alive()
+    finally:
+        mgr.shutdown_all()

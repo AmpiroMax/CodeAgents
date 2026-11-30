@@ -33,7 +33,7 @@ class _ServerHandle:
         self.entry = entry
         self.session = session
         self.last_used = time.monotonic()
-        self.opened: dict[Path, int] = {}
+        self.opened: set[Path] = set()
         self.version = 1
         self.root = root
 
@@ -52,11 +52,10 @@ class LspManager:
         self._entries = filter_enabled(entries)
         self._lock = threading.RLock()
         self._handles: dict[str, _ServerHandle] = {}
-        self._stopped = False
+        self._stopped = threading.Event()
         self._watcher = threading.Thread(
             target=self._idle_loop, args=(idle_check_interval,), daemon=True
         )
-        self._watcher.start()
 
     # ── public API ───────────────────────────────────────────────────
     @property
@@ -68,34 +67,30 @@ class LspManager:
         lang = _suffix_lang(Path(path).suffix)
         if lang == "plaintext":
             return None
-        with self._lock:
-            if self._stopped:
-                return None
-            for entry in self._entries:
-                if lang not in entry.languages:
-                    continue
-                handle = self._handles.get(entry.name)
-                if handle is None:
-                    handle = self._start(entry)
-                    if handle is None:
-                        continue
-                    self._handles[entry.name] = handle
-                handle.last_used = time.monotonic()
-                return handle
-        return None
+        return self._first_handle(lang)
 
     def for_query(self) -> _ServerHandle | None:
-        """Return any running/startable handle for `workspace/symbol` calls."""
+        """Return any running/startable handle for workspace symbol calls."""
+        return self._first_handle()
+
+    def _first_handle(self, language: str | None = None) -> _ServerHandle | None:
         with self._lock:
-            if self._stopped:
+            if self._stopped.is_set():
                 return None
             for entry in self._entries:
+                if language is not None and language not in entry.languages:
+                    continue
                 handle = self._handles.get(entry.name)
+                if handle is not None and not handle.session.is_alive():
+                    self._handles.pop(entry.name).session.close()
+                    handle = None
                 if handle is None:
                     handle = self._start(entry)
                     if handle is None:
                         continue
                     self._handles[entry.name] = handle
+                    if entry.idle_timeout_seconds > 0 and self._watcher.ident is None:
+                        self._watcher.start()
                 handle.last_used = time.monotonic()
                 return handle
         return None
@@ -103,7 +98,7 @@ class LspManager:
     def diagnostics(self, path: Path, *, timeout: float = 3.0) -> list[Diagnostic]:
         """Open (or refresh) ``path`` and collect publishDiagnostics."""
         path = Path(path)
-        if not path.exists() or not path.is_file():
+        if not path.is_file():
             return []
         handle = self.for_path(path)
         if handle is None:
@@ -116,11 +111,10 @@ class LspManager:
             handle.session.drain_notifications("textDocument/publishDiagnostics")
             if path in handle.opened:
                 handle.version += 1
-                handle.opened[path] = handle.version
                 handle.session.did_change(path, text, handle.version)
             else:
-                handle.opened[path] = 1
                 handle.session.did_open(path, text)
+                handle.opened.add(path)
             handle.last_used = time.monotonic()
         target_uri = path.resolve().as_uri()
         deadline = time.monotonic() + timeout
@@ -147,13 +141,13 @@ class LspManager:
                 text = path.read_text(encoding="utf-8")
             except (OSError, UnicodeDecodeError):
                 return
-            handle.opened[path] = 1
             handle.session.did_open(path, text)
+            handle.opened.add(path)
             handle.last_used = time.monotonic()
 
     def shutdown_all(self) -> None:
         with self._lock:
-            self._stopped = True
+            self._stopped.set()
             handles = list(self._handles.values())
             self._handles.clear()
         for handle in handles:
@@ -168,10 +162,13 @@ class LspManager:
             logger.info("LSP server %s not on PATH (%s); skipping", entry.name, entry.command)
             return None
         root = self._resolve_root(entry)
+        session = None
         try:
             session = LspSession(entry.command, list(entry.args), cwd=root)
             session.initialize(root)
         except Exception as exc:
+            if session is not None:
+                session.close()
             logger.warning("LSP server %s failed to start: %s", entry.name, exc)
             return None
         return _ServerHandle(entry, session, root)
@@ -188,11 +185,8 @@ class LspManager:
         return self._workspace_root
 
     def _idle_loop(self, interval: float) -> None:
-        while True:
-            time.sleep(interval)
+        while not self._stopped.wait(interval):
             with self._lock:
-                if self._stopped:
-                    return
                 now = time.monotonic()
                 expired: list[str] = []
                 for name, handle in self._handles.items():

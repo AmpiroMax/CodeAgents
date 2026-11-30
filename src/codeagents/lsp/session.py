@@ -50,7 +50,7 @@ class LspSession:
             [command, *args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             cwd=cwd,
             bufsize=0,
         )
@@ -153,6 +153,7 @@ class LspSession:
                 self._proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
+                self._proc.wait()
 
     def request(self, method: str, params: Any, *, timeout: float = 10.0) -> Any:
         with self._state_lock:
