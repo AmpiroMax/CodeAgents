@@ -49,7 +49,9 @@ from typing import Any, Callable, Iterable
 from urllib.parse import urlparse
 
 from codeagents.core.permissions import Permission
-from codeagents.tools import ParamSpec, ToolRegistry, ToolSpec, netguard
+from codeagents.tools import netguard
+from codeagents.tools._registry import ToolRegistry
+from codeagents.core.tool_schema import native_tool, optional_param
 from codeagents.core.workspace import Workspace
 
 
@@ -1098,72 +1100,39 @@ def _read(
     return result
 
 
-_READ_PDF_SPEC = ToolSpec(
-    name="read_pdf",
-    kind="native",
-    # A local path never goes online; the network policy only applies
-    # to URLs / arXiv ids (see permissions.network_target).
+_READ_PDF_SPEC = native_tool(
+    "read_pdf",
+    "Read a paper: an arXiv id/link (e.g. 2401.12345; its HTML version is used "
+    "when available), a Europe PMC id (PMC1234567), a PDF URL or a local path. "
+    "Returns {title, authors?, n_pages, pages_read, text, truncated, cite_as}; text "
+    "is Markdown with '--- Page N ---' markers ('--- Part N ---' for HTML) capped "
+    "by max_chars (default 8000). cite_as is the source key for note and [S#] "
+    "citations. Read papers in pieces: find='Abstract'|'Method'|'Results'|"
+    "'Conclusion' jumps to that section (a miss returns the outline); "
+    "page_start/page_end select pages (parts). Downloads are cached, so repeated "
+    "calls are cheap. No OCR for scanned PDFs.\n\n"
+    'Example: read_pdf {"url": "2401.12345", "find": "Conclusion", "max_chars": 4000}\n'
+    'Example: read_pdf {"path": "papers/x.pdf", "page_start": 3, "page_end": 4}',
+    optional_param(
+        "url",
+        "arXiv id (2401.12345) or link, PMC id, or PDF URL. "
+        "Use this or path.",
+    ),
+    optional_param("path", "Local PDF path (workspace-relative or absolute)."),
+    optional_param(
+        "find",
+        "Jump to the first heading (else first occurrence) matching this "
+        "text, e.g. 'Abstract', 'Results', 'Conclusion'.",
+    ),
+    optional_param("page_start", "1-based first page to read (default 1).", type="integer"),
+    optional_param("page_end", "Inclusive last page (default: last page).", type="integer"),
+    optional_param(
+        "max_chars",
+        "Cap on returned text (default 8000; use 3000-6000 with find).",
+        type="integer",
+    ),
+    optional_param("timeout", "HTTP timeout in seconds (default 45).", type="integer"),
     permission=Permission.NETWORK,
-    description=(
-        "Read a paper: an arXiv id/link (e.g. 2401.12345; its HTML version is used "
-        "when available), a Europe PMC id (PMC1234567), a PDF URL or a local path. "
-        "Returns {title, authors?, n_pages, pages_read, text, truncated, cite_as}; text "
-        "is Markdown with '--- Page N ---' markers ('--- Part N ---' for HTML) capped "
-        "by max_chars (default 8000). cite_as is the source key for note and [S#] "
-        "citations. Read papers in pieces: find='Abstract'|'Method'|'Results'|"
-        "'Conclusion' jumps to that section (a miss returns the outline); "
-        "page_start/page_end select pages (parts). Downloads are cached, so repeated "
-        "calls are cheap. No OCR for scanned PDFs.\n\n"
-        'Example: read_pdf {"url": "2401.12345", "find": "Conclusion", "max_chars": 4000}\n'
-        'Example: read_pdf {"path": "papers/x.pdf", "page_start": 3, "page_end": 4}'
-    ),
-    params=(
-        ParamSpec(
-            name="url",
-            description=(
-                "arXiv id (2401.12345) or link, PMC id, or PDF URL. "
-                "Use this or path."
-            ),
-            required=False,
-        ),
-        ParamSpec(
-            name="path",
-            description="Local PDF path (workspace-relative or absolute).",
-            required=False,
-        ),
-        ParamSpec(
-            name="find",
-            description=(
-                "Jump to the first heading (else first occurrence) matching this "
-                "text, e.g. 'Abstract', 'Results', 'Conclusion'."
-            ),
-            required=False,
-        ),
-        ParamSpec(
-            name="page_start",
-            type="integer",
-            description="1-based first page to read (default 1).",
-            required=False,
-        ),
-        ParamSpec(
-            name="page_end",
-            type="integer",
-            description="Inclusive last page (default: last page).",
-            required=False,
-        ),
-        ParamSpec(
-            name="max_chars",
-            type="integer",
-            description="Cap on returned text (default 8000; use 3000-6000 with find).",
-            required=False,
-        ),
-        ParamSpec(
-            name="timeout",
-            type="integer",
-            description="HTTP timeout in seconds (default 45).",
-            required=False,
-        ),
-    ),
 )
 
 

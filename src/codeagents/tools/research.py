@@ -9,8 +9,9 @@ from typing import Any, Callable
 
 from codeagents.core.permissions import Permission
 from codeagents.stores.research import ResearchSection, ResearchStore
-from codeagents.tools._registry import ParamSpec, ToolRegistry, WorkspaceTool
+from codeagents.tools._registry import ToolRegistry, WorkspaceTool
 from codeagents.tools.citations import cited_keys, replace_references
+from codeagents.core.tool_schema import optional_param, required_param
 from codeagents.core.workspace import Workspace
 
 # File names coding agents read as project instructions (casefolded).
@@ -550,15 +551,12 @@ _RESEARCH_TOOLS = (
             "and only call this tool after they reply."
         ),
         params=(
-            ParamSpec(
-                name="query",
-                description=(
-                    "Full research query, ideally including a 1-2 line "
-                    "synthesis of the user's clarifying answers."
-                ),
-                required=False,
+            optional_param(
+                "query",
+                "Full research query, ideally including a 1-2 line "
+                "synthesis of the user's clarifying answers.",
             ),
-            ParamSpec(name="report_id", description="Existing report id (optional)", required=False),
+            optional_param("report_id", "Existing report id (optional)"),
         ),
     ),
     WorkspaceTool(
@@ -569,8 +567,8 @@ _RESEARCH_TOOLS = (
             "Params: subgoal (required), n=3."
         ),
         params=(
-            ParamSpec(name="subgoal", description="Subgoal text", required=True),
-            ParamSpec(name="n", type="integer", description="Number of queries (1-6)", required=False),
+            required_param("subgoal", "Subgoal text"),
+            optional_param("n", "Number of queries (1-6)", type="integer"),
         ),
     ),
     WorkspaceTool(
@@ -582,10 +580,10 @@ _RESEARCH_TOOLS = (
             "Params: text (required), source_url, report_id, section_idx."
         ),
         params=(
-            ParamSpec(name="text", description="Source passage", required=True),
-            ParamSpec(name="source_url", description="URL it came from", required=False),
-            ParamSpec(name="report_id", description="Report id", required=False),
-            ParamSpec(name="section_idx", type="integer", description="Section index", required=False),
+            required_param("text", "Source passage"),
+            optional_param("source_url", "URL it came from"),
+            optional_param("report_id", "Report id"),
+            optional_param("section_idx", "Section index", type="integer"),
         ),
     ),
     WorkspaceTool(
@@ -596,8 +594,8 @@ _RESEARCH_TOOLS = (
             "(read_notes) with [S#] citations. Params: report_id, section_idx."
         ),
         params=(
-            ParamSpec(name="report_id", description="Report id", required=True),
-            ParamSpec(name="section_idx", type="integer", description="Index in outline", required=True),
+            required_param("report_id", "Report id"),
+            required_param("section_idx", "Index in outline", type="integer"),
         ),
     ),
     WorkspaceTool(
@@ -607,7 +605,7 @@ _RESEARCH_TOOLS = (
             "Concatenate drafted sections into report.md and finalise the "
             "report. Params: report_id."
         ),
-        params=(ParamSpec(name="report_id", description="Report id", required=True),),
+        params=(required_param("report_id", "Report id"),),
     ),
     WorkspaceTool(
         "save_report", save_report,
@@ -623,19 +621,10 @@ _RESEARCH_TOOLS = (
             '"content": "# Dexterous manipulation: recent papers\\n..."}'
         ),
         params=(
-            ParamSpec(name="path", description="Workspace-relative path ending in .md", required=True),
-            ParamSpec(name="content", description="Full markdown text of the report", required=False),
-            ParamSpec(
-                name="report_id",
-                description="Save the assembled report with this id instead of content",
-                required=False,
-            ),
-            ParamSpec(
-                name="overwrite",
-                type="boolean",
-                description="Replace an existing file (default false)",
-                required=False,
-            ),
+            required_param("path", "Workspace-relative path ending in .md"),
+            optional_param("content", "Full markdown text of the report"),
+            optional_param("report_id", "Save the assembled report with this id instead of content"),
+            optional_param("overwrite", "Replace an existing file (default false)", type="boolean"),
         ),
     ),
 )

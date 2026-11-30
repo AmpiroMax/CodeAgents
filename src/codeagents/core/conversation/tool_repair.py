@@ -25,12 +25,10 @@ from __future__ import annotations
 
 import json
 import re
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from codeagents.core.model_confirmation import ASK_USER_REASON
-
-if TYPE_CHECKING:
-    from codeagents.tools import ToolSpec
+from codeagents.core.tool_schema import ToolSpec, tool_json_schema, tool_parameters
 
 # Canonical parameter -> names models use for it instead.
 PARAM_ALIASES: dict[str, tuple[str, ...]] = {
@@ -88,33 +86,6 @@ def _json_repair(raw: str) -> dict[str, Any] | None:
     except Exception:
         return None
     return value if isinstance(value, dict) and value else None
-
-
-# ── schema ──────────────────────────────────────────────────────────────
-
-
-def tool_parameters(spec: ToolSpec) -> tuple[dict[str, Any], list[str]]:
-    """``({param: json-schema type}, required)`` of a tool."""
-    if spec.mcp_input_schema:
-        props = spec.mcp_input_schema.get("properties")
-        props = props if isinstance(props, dict) else {}
-        types = {k: (v.get("type") if isinstance(v, dict) else None) for k, v in props.items()}
-        required = spec.mcp_input_schema.get("required")
-        return types, [r for r in required or [] if isinstance(r, str)]
-    return {p.name: p.type for p in spec.params}, [p.name for p in spec.params if p.required]
-
-
-def tool_json_schema(spec: ToolSpec) -> dict[str, Any]:
-    """The tool's parameters as a JSON schema (for constrained decoding)."""
-    if spec.mcp_input_schema:
-        return spec.mcp_input_schema
-    properties = {p.name: p.json_schema() for p in spec.params}
-    return {
-        "type": "object",
-        "properties": properties,
-        "required": [p.name for p in spec.params if p.required],
-        "additionalProperties": False,
-    }
 
 
 def coerce_arguments(spec: ToolSpec, args: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:

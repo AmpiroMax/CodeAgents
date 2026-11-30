@@ -34,10 +34,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from codeagents.core.permissions import Permission
+from codeagents.core.tool_schema import optional_param, required_param
 from codeagents.core.workspace import Workspace
 from codeagents.stores._files import iter_jsonl
 from codeagents.tools.result_budget import fit_excerpts
-from codeagents.tools._registry import ParamSpec, ToolRegistry, WorkspaceTool
+from codeagents.tools._registry import ToolRegistry, WorkspaceTool
 from codeagents.tools.citations import (
     cited_keys,
     extract_numbers,
@@ -672,16 +673,11 @@ _EVIDENCE_TOOLS = (
             'objects", "where": "Results, p.6"}]}'
         ),
         params=(
-            ParamSpec(name="source", description="cite_as key (S3) or the URL/arXiv id read"),
-            ParamSpec(
-                name="facts",
-                type="array",
-                description="[{quote, claim, where}] - several notes at once",
-                required=False,
-            ),
-            ParamSpec(name="quote", description="Exact words from the source (one note)", required=False),
-            ParamSpec(name="claim", description="Your one-line takeaway", required=False),
-            ParamSpec(name="where", description="Section or page, e.g. 'Results, p.6'", required=False),
+            required_param("source", "cite_as key (S3) or the URL/arXiv id read"),
+            optional_param("facts", "[{quote, claim, where}] - several notes at once", type="array"),
+            optional_param("quote", "Exact words from the source (one note)"),
+            optional_param("claim", "Your one-line takeaway"),
+            optional_param("where", "Section or page, e.g. 'Results, p.6'"),
         ),
     ),
     WorkspaceTool(
@@ -695,9 +691,9 @@ _EVIDENCE_TOOLS = (
             'Example: read_notes {"query": "success rate"}'
         ),
         params=(
-            ParamSpec(name="source", description="Only this source (S#)", required=False),
-            ParamSpec(name="query", description="Keywords to filter notes", required=False),
-            ParamSpec(name="limit", type="integer", description="Max notes (default 60)", required=False),
+            optional_param("source", "Only this source (S#)"),
+            optional_param("query", "Keywords to filter notes"),
+            optional_param("limit", "Max notes (default 60)", type="integer"),
         ),
     ),
     WorkspaceTool(
@@ -710,8 +706,8 @@ _EVIDENCE_TOOLS = (
             'Example: bibliography {"path": "reports/topic.md"}'
         ),
         params=(
-            ParamSpec(name="path", description="Report whose [S#] citations to render", required=False),
-            ParamSpec(name="keys", type="array", description="Keys such as ['S1','S3']", required=False),
+            optional_param("path", "Report whose [S#] citations to render"),
+            optional_param("keys", "Keys such as ['S1','S3']", type="array"),
         ),
     ),
     WorkspaceTool(
@@ -727,8 +723,8 @@ _EVIDENCE_TOOLS = (
             'Example: verify_citations {"content": "DexUMI reaches 86% success [S2]."}'
         ),
         params=(
-            ParamSpec(name="path", description="Workspace path of the saved report", required=False),
-            ParamSpec(name="content", description="Answer text to check instead of a file", required=False),
+            optional_param("path", "Workspace path of the saved report"),
+            optional_param("content", "Answer text to check instead of a file"),
         ),
     ),
 )

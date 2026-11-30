@@ -267,6 +267,20 @@ def test_unparsable_arguments_get_one_constrained_reask(
     assert any("re-asked the model" in r["message"] for r in rows if r["type"] == "notice")
 
 
+def test_reask_approval_field_is_local_to_the_request(tmp_path, monkeypatch):
+    from codeagents.core.model_confirmation import ASK_USER_REASON
+
+    agent, _ = _agent(tmp_path, monkeypatch, [])
+    schemas = []
+    monkeypatch.setattr(agent.runtime, "complete_json", lambda **kw: schemas.append(kw["schema"]))
+    for full_access in (False, True):
+        agent.workspace.full_access = full_access
+        call = _call("web_fetch", '{"url":')
+        list(agent._reask_call_arguments(call, model=None, mode="agent"))
+    assert [ASK_USER_REASON in schema["properties"] for schema in schemas] == [True, False]
+    assert ASK_USER_REASON not in agent.tools.get("web_fetch").mcp_input_schema["properties"]
+
+
 def test_no_reask_when_the_reply_was_cut_off(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from codeagents.core.runtime.providers.base import OUTPUT_LIMIT_MESSAGE
 

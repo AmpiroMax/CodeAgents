@@ -2,48 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from codeagents.core.permissions import Permission
+from codeagents.core.tool_schema import ParamSpec, ToolSpec, native_tool
 
 if TYPE_CHECKING:
     from codeagents.core.workspace import Workspace
 
 ToolHandler = Callable[[dict[str, Any]], dict[str, Any]]
-
-
-@dataclass(frozen=True)
-class ParamSpec:
-    """Schema for a single tool parameter."""
-
-    name: str
-    type: str = "string"
-    description: str = ""
-    required: bool = True
-    enum: tuple[str, ...] | None = None
-    items: dict[str, Any] | None = None
-
-    def json_schema(self) -> dict[str, Any]:
-        schema: dict[str, Any] = {"type": self.type}
-        if self.enum:
-            schema["enum"] = list(self.enum)
-        if self.items is not None:
-            schema["items"] = self.items
-        return schema
-
-
-@dataclass(frozen=True)
-class ToolSpec:
-    name: str
-    kind: str
-    permission: Permission
-    description: str
-    enabled: bool = True
-    params: tuple[ParamSpec, ...] = ()
-    # When set (MCP tools), used to build OpenAI tool JSON instead of params.
-    mcp_input_schema: dict[str, Any] | None = None
 
 
 class ToolRegistry:
@@ -55,13 +24,10 @@ class ToolRegistry:
     def register(self, spec: ToolSpec, handler: ToolHandler | None = None) -> None:
         existing = self._tools.get(spec.name)
         if existing is not None and existing is not spec:
-            spec = ToolSpec(
-                name=spec.name,
-                kind=spec.kind,
-                permission=spec.permission,
+            spec = replace(
+                spec,
                 description=existing.description or spec.description,
-                enabled=spec.enabled,
-                params=existing.params if not spec.params and existing.params else spec.params,
+                params=spec.params or existing.params,
                 mcp_input_schema=spec.mcp_input_schema or existing.mcp_input_schema,
             )
         if existing is not spec:
@@ -104,7 +70,7 @@ class WorkspaceTool:
         self, name: str, handler: Callable[[Workspace, dict[str, Any]], dict[str, Any]], *,
         permission: Permission, description: str, params: tuple[ParamSpec, ...] = (),
     ) -> None:
-        self.spec = ToolSpec(name=name, kind="native", permission=permission, description=description, params=params)
+        self.spec = native_tool(name, description, *params, permission=permission)
         self.handler = handler
 
     def bind(self, registry: ToolRegistry, workspace: Workspace) -> None:

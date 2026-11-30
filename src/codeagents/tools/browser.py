@@ -36,9 +36,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from codeagents.core.permissions import Permission
+from codeagents.core.tool_schema import native_tool, optional_param, required_param
 from codeagents.core.workspace import Workspace
-from codeagents.tools._registry import ParamSpec, ToolRegistry, ToolSpec
+from codeagents.tools._registry import ToolRegistry
 
 CHECK_SCRIPT = Path(__file__).with_name("browser_check.mjs")
 SCREENS_DIR = Path(".codeagents") / "screens"
@@ -674,37 +674,26 @@ def browser_check(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     return summary
 
 
-BROWSER_CHECK_SPEC = ToolSpec(
-    name="browser_check",
-    kind="native",
-    permission=Permission.READ_ONLY,
-    description=(
-        "Open a web page or browser game in a headless browser and check that it really works: "
-        "JS errors and console errors (file:line), freezes (infinite loops), a blank page or "
-        "canvas, 'Game Over' at load, and whether the screen changes after a click and keys. "
-        "Saves start/after screenshots. ALWAYS run it after you build or change any web page "
-        "or game, before saying it works: ok=false or any error means the task is NOT done — "
-        "fix it and check again. node --check is not enough. For a dev server, start it with "
-        "bash background=true and pass its http://localhost URL. Params: target (HTML file or "
-        f"http://localhost URL), keys (default '{DEFAULT_KEYS}'; also letters, Escape, "
-        "wait:500), wait_ms=1500 (time to run after load and after the keys).\n\n"
-        'Example: browser_check {"target": "index.html"}\n'
-        'Example: browser_check {"target": "http://localhost:5173/", "keys": "Space ArrowLeft p", '
-        '"wait_ms": 3000}'
-    ),
-    params=(
-        ParamSpec(name="target", description="HTML file in the workspace or http://localhost:PORT/ URL."),
-        ParamSpec(
-            name="keys",
-            description="Space-separated keys to press after load (default: Enter, Space, arrows).",
-            required=False,
-        ),
-        ParamSpec(
-            name="wait_ms",
-            type="integer",
-            description="Milliseconds to let the page run after load and after the keys (default 1500).",
-            required=False,
-        ),
+BROWSER_CHECK_SPEC = native_tool(
+    "browser_check",
+    "Open a web page or browser game in a headless browser and check that it really works: "
+    "JS errors and console errors (file:line), freezes (infinite loops), a blank page or "
+    "canvas, 'Game Over' at load, and whether the screen changes after a click and keys. "
+    "Saves start/after screenshots. ALWAYS run it after you build or change any web page "
+    "or game, before saying it works: ok=false or any error means the task is NOT done — "
+    "fix it and check again. node --check is not enough. For a dev server, start it with "
+    "bash background=true and pass its http://localhost URL. Params: target (HTML file or "
+    f"http://localhost URL), keys (default '{DEFAULT_KEYS}'; also letters, Escape, "
+    "wait:500), wait_ms=1500 (time to run after load and after the keys).\n\n"
+    'Example: browser_check {"target": "index.html"}\n'
+    'Example: browser_check {"target": "http://localhost:5173/", "keys": "Space ArrowLeft p", '
+    '"wait_ms": 3000}',
+    required_param("target", "HTML file in the workspace or http://localhost:PORT/ URL."),
+    optional_param("keys", "Space-separated keys to press after load (default: Enter, Space, arrows)."),
+    optional_param(
+        "wait_ms",
+        "Milliseconds to let the page run after load and after the keys (default 1500).",
+        type="integer",
     ),
 )
 

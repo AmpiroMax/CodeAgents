@@ -8,8 +8,7 @@ function literalBody(body: string, delimiter: string, minPrefix = 1): string {
   return body;
 }
 
-function qwenFields(args: string): Field[] {
-  const fields: Field[] = [];
+function* qwenFields(args: string): IterableIterator<Field> {
   const headers = /<parameter=([^>\s]+)>/g;
   const close = /(?:^|\r?\n)<\/parameter>/g;
   for (let header; (header = headers.exec(args));) {
@@ -17,15 +16,14 @@ function qwenFields(args: string): Field[] {
     close.lastIndex = start;
     const end = close.exec(args);
     const body = args.slice(start, end?.index).replace(/^\r?\n/, "");
-    fields.push({
+    yield {
       name: header[1],
       text: end ? body : literalBody(body, "\n</parameter>", 2),
       isString: true,
-    });
-    if (!end) break;
+    };
+    if (!end) return;
     headers.lastIndex = close.lastIndex;
   }
-  return fields;
 }
 
 const gemmaQuote = '<|"|>';
@@ -44,64 +42,61 @@ function objectField(member: string, gemma: boolean): Field {
   }
   if (!gemma && value.startsWith('"')) {
     // Consume only complete JSON escapes, including when the chunk ends in a backslash.
-    const encoded = /^"((?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[\da-fA-F]{4}))*)/.exec(value)![1];
-    const text: string = JSON.parse('"' + encoded + '"');
+    const encoded = /^"((?:[^"\\\x00-\x1f]+|\\(?:["\\/bfnrt]|u[\da-fA-F]{4}))*)/.exec(value)![1];
+    const text: string = encoded.includes("\\") ? JSON.parse('"' + encoded + '"') : encoded;
     return { name, text: text.replace(/[\uD800-\uDBFF]$/, ""), isString: true };
   }
   return { name, text: value };
 }
 
-function objectFields(args: string): Field[] {
+function* objectFields(args: string): IterableIterator<Field> {
   const gemma = /^\{\s*[\w.-]+\s*:/.test(args);
   // Split members only at the outermost level, skipping entire strings (even open ones).
-  const tokens = gemma ? /<\|"\|>[\s\S]*?(?:<\|"\|>|$)|[{}[\],]/g : /"(?:[^"\\]|\\[\s\S])*"?|[{}[\],]/g;
-  const fields: Field[] = [];
+  const tokens = gemma ? /<\|"\|>[\s\S]*?(?:<\|"\|>|$)|[{}[\],]/g : /"(?:[^"\\]+|\\[\s\S])*"?|[{}[\],]/g;
   let depth = 0;
   let start = 1;
   for (const { 0: token, index } of args.matchAll(tokens)) {
     if (depth === 1 && (token === "," || token === "}")) {
-      fields.push(objectField(args.slice(start, index), gemma));
-      if (token === "}") return fields;
+      yield objectField(args.slice(start, index), gemma);
+      if (token === "}") return;
       start = index + 1;
     }
     if (token === "{" || token === "[") depth++;
     if (token === "}" || token === "]") depth--;
   }
-  fields.push(objectField(args.slice(start), gemma));
-  return fields;
+  yield objectField(args.slice(start), gemma);
 }
 
-function argumentFields(args: string): Field[] {
-  const input = args.trimStart();
-  if (input.startsWith("{")) return objectFields(input);
-  if (input.startsWith("<")) return qwenFields(input);
-  return [];
-}
-
-function sourceField(tool: string, fields: Field[]) {
+/** Primary fields win in wire order; Bash's query is only a fallback. */
+function preview(tool: string, args: string, sourceOnly: boolean) {
   const shell = tool === "bash" || tool === "shell";
-  const source = fields.find(({ name, isString }) => isString && (
-    (shell && (name === "command" || name === "cmd")) ||
-    (tool === "write_file" && name === "content") ||
-    (tool === "edit_file" && name === "new_text")
-  ));
-  return source ?? (tool === "bash" ? fields.find(f => f.name === "query" && f.isString) : undefined);
+  const name = tool === "write_file" ? "content" : tool === "edit_file" ? "new_text" : null;
+  if (sourceOnly && !shell && !name) return null;
+  const input = args.trimStart();
+  const fields = input.startsWith("{") ? objectFields(input) : input.startsWith("<") ? qwenFields(input) : [];
+  const label = shell ? "Команда оболочки" : "Код, который генерирует модель";
+  const lines: string[] = [];
+  let named = false;
+  let query: string | undefined;
+  for (const field of fields) {
+    if (field.isString && (field.name === name || (shell && (field.name === "command" || field.name === "cmd")))) {
+      return { text: field.text, label };
+    }
+    if (tool === "bash" && field.isString && field.name === "query") query ??= field.text;
+    if (!sourceOnly) {
+      named ||= Boolean(field.name);
+      lines.push(field.name ? field.name + ": " + field.text : field.text);
+    }
+  }
+  if (query !== undefined) return { text: query, label };
+  return sourceOnly ? null : { text: named ? lines.join("\n") : args, label: "Аргументы инструмента" };
 }
 
 export function fileToolPreview(tool: string, args: string): string | null {
-  return sourceField(tool, argumentFields(args))?.text ?? null;
+  return preview(tool, args, true)?.text ?? null;
 }
 
 /** A display-only projection of the provider bytes received so far. */
 export function toolArgumentPreview(tool: string, args: string): { text: string; label: string } {
-  const fields = argumentFields(args);
-  const source = sourceField(tool, fields);
-  if (source) {
-    const label = tool === "bash" || tool === "shell" ? "Команда оболочки" : "Код, который генерирует модель";
-    return { text: source.text, label };
-  }
-  const text = fields.some(field => field.name)
-    ? fields.map(field => field.name ? field.name + ": " + field.text : field.text).join("\n")
-    : args;
-  return { text, label: "Аргументы инструмента" };
+  return preview(tool, args, false)!;
 }

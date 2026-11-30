@@ -33,6 +33,14 @@ def _coerce_int(value: Any, default: int) -> int:
         return default
 
 
+def _lookup_limit(args: dict[str, Any]) -> int:
+    return max(1, min(_coerce_int(args.get("limit"), 50), 200))
+
+
+def _lookup_error(exc: Exception) -> dict[str, Any]:
+    return {"error": "lsp_failed", "message": str(exc)}
+
+
 def _resolve_path(workspace: Workspace, raw: Any) -> Path | dict[str, Any]:
     if not isinstance(raw, str) or not raw.strip():
         return {"error": "path_required"}
@@ -121,39 +129,42 @@ def _no_server(path: Path) -> dict[str, Any]:
 def lsp_definition(
     workspace: Workspace, lsp: LspManager, args: dict[str, Any]
 ) -> dict[str, Any]:
-    return _position_lookup(workspace, lsp, args, "definition")
+    return _file_lookup(workspace, lsp, args, "definition")
 
 
 def lsp_references(
     workspace: Workspace, lsp: LspManager, args: dict[str, Any]
 ) -> dict[str, Any]:
-    return _position_lookup(workspace, lsp, args, "references")
+    return _file_lookup(workspace, lsp, args, "references")
 
 
 def lsp_hover(
     workspace: Workspace, lsp: LspManager, args: dict[str, Any]
 ) -> dict[str, Any]:
-    return _position_lookup(workspace, lsp, args, "hover")
+    return _file_lookup(workspace, lsp, args, "hover")
 
 
-def _position_lookup(
+def _file_lookup(
     workspace: Workspace, lsp: LspManager, args: dict[str, Any], method: str,
 ) -> dict[str, Any]:
     path = _resolve_path(workspace, args.get("path"))
     if isinstance(path, dict):
         return path
-    line = _coerce_int(args.get("line"), 0)
-    if line < 1:
-        error = {"error": "line_required"}
-        if method == "definition":
-            error["message"] = "line must be a 1-based integer >= 1"
-        return error
-    column = max(0, _coerce_int(args.get("character"), 1) - 1)
-    limit = max(1, min(_coerce_int(args.get("limit"), 50), 200)) if method == "references" else 10
+    if method != "diagnostics":
+        line = _coerce_int(args.get("line"), 0)
+        if line < 1:
+            error = {"error": "line_required"}
+            if method == "definition":
+                error["message"] = "line must be a 1-based integer >= 1"
+            return error
+        column = max(0, _coerce_int(args.get("character"), 1) - 1)
+        limit = _lookup_limit(args) if method == "references" else 10
     handle = lsp.for_path(path)
     if handle is None:
         return _no_server(path)
     try:
+        if method == "diagnostics":
+            return {"diagnostics": lsp.diagnostics(path)}
         lsp.ensure_open(handle, path)
         if method == "references":
             raw = handle.session.references(
@@ -162,12 +173,11 @@ def _position_lookup(
         else:
             raw = getattr(handle.session, method)(path, line - 1, column)
     except Exception as exc:
-        return {"error": "lsp_failed", "message": str(exc)}
+        return _lookup_error(exc)
     if method == "hover":
         return {"hover": _hover_text(raw)}
-    if method == "definition":
-        return {"locations": _format_locations(workspace, raw, limit, span=5)}
-    return {"references": _format_locations(workspace, raw, limit, span=1)}
+    key, span = ("locations", 5) if method == "definition" else ("references", 1)
+    return {key: _format_locations(workspace, raw, limit, span=span)}
 
 
 def _format_locations(workspace: Workspace, raw: Any, limit: int, *, span: int) -> list[dict[str, Any]]:
@@ -231,7 +241,7 @@ def lsp_workspace_symbol(
     query = args.get("query")
     if not isinstance(query, str):
         return {"error": "query_required"}
-    limit = max(1, min(_coerce_int(args.get("limit"), 50), 200))
+    limit = _lookup_limit(args)
     handle = lsp.for_query()
     if handle is None:
         return {
@@ -241,7 +251,7 @@ def lsp_workspace_symbol(
     try:
         raw = handle.session.workspace_symbol(query)
     except Exception as exc:
-        return {"error": "lsp_failed", "message": str(exc)}
+        return _lookup_error(exc)
     out: list[dict[str, Any]] = []
     if isinstance(raw, list):
         for item in raw[:limit]:
@@ -267,18 +277,7 @@ def lsp_workspace_symbol(
 def lsp_diagnostics(
     workspace: Workspace, lsp: LspManager, args: dict[str, Any]
 ) -> dict[str, Any]:
-    path_or_err = _resolve_path(workspace, args.get("path"))
-    if isinstance(path_or_err, dict):
-        return path_or_err
-    path = path_or_err
-    handle = lsp.for_path(path)
-    if handle is None:
-        return _no_server(path)
-    try:
-        diags = lsp.diagnostics(path)
-    except Exception as exc:
-        return {"error": "lsp_failed", "message": str(exc)}
-    return {"diagnostics": diags}
+    return _file_lookup(workspace, lsp, args, "diagnostics")
 
 
 def register_lsp_lookup_tools(

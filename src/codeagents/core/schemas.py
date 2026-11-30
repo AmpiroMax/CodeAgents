@@ -5,16 +5,13 @@ import json
 import re
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import AliasChoices, BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
 from codeagents.core.conversation.wire import wire_tool_call
 from codeagents.core.modes import PublicMode, normalize_mode
-
-
-if TYPE_CHECKING:
-    from codeagents.tools import ToolSpec
+from codeagents.core.tool_schema import ToolSpec, object_schema
 
 
 class ChatMeta(BaseModel):
@@ -110,12 +107,7 @@ class FunctionSpec(BaseModel):
             "function": {
                 "name": self.name,
                 "description": self.description,
-                "parameters": {
-                    "type": "object",
-                    "properties": properties,
-                    "required": required,
-                    "additionalProperties": False,
-                },
+                "parameters": object_schema(properties, required=required),
             },
         }
 

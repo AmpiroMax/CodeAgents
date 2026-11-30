@@ -35,8 +35,9 @@ from pathlib import Path
 from typing import Any
 
 from codeagents.core.permissions import Permission
+from codeagents.core.tool_schema import native_tool, optional_param, required_param
 from codeagents.core.workspace import Workspace
-from codeagents.tools._registry import ParamSpec, ToolRegistry, ToolSpec
+from codeagents.tools._registry import ToolRegistry
 
 LOG_DIR = Path(".codeagents") / "processes"
 # A chatty dev server must not fill the disk: past this size the log keeps
@@ -666,32 +667,22 @@ def process_tool(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     return proc.describe(tail_lines=5)
 
 
-PROCESS_SPEC = ToolSpec(
-    name="process",
-    kind="native",
+PROCESS_SPEC = native_tool(
+    "process",
+    "Manage background processes started with bash background=true (dev servers, "
+    "watchers). action: list (status, ports, last output line) | logs (tail of the "
+    "output; lines=40) | kill (stop it and its children) | wait_for_port (wait until a "
+    "server accepts connections on port; timeout=30 s; with id it stops waiting if that "
+    "process dies). Processes stop by themselves when the chat ends.\n\n"
+    'Example: process {"action": "wait_for_port", "port": 8000, "id": "p1", "timeout": 30}\n'
+    'Example: process {"action": "logs", "id": "p1", "lines": 40}\n'
+    'Example: process {"action": "kill", "id": "p1"}',
+    required_param("action", "list, logs, kill or wait_for_port.", enum=_ACTIONS),
+    optional_param("id", "Process id from bash background (e.g. p1)."),
+    optional_param("lines", "logs: lines to show (default 40).", type="integer"),
+    optional_param("port", "wait_for_port: TCP port.", type="integer"),
+    optional_param("timeout", "wait_for_port: seconds to wait (default 30).", type="integer"),
     permission=Permission.SHELL_SAFE,
-    description=(
-        "Manage background processes started with bash background=true (dev servers, "
-        "watchers). action: list (status, ports, last output line) | logs (tail of the "
-        "output; lines=40) | kill (stop it and its children) | wait_for_port (wait until a "
-        "server accepts connections on port; timeout=30 s; with id it stops waiting if that "
-        "process dies). Processes stop by themselves when the chat ends.\n\n"
-        'Example: process {"action": "wait_for_port", "port": 8000, "id": "p1", "timeout": 30}\n'
-        'Example: process {"action": "logs", "id": "p1", "lines": 40}\n'
-        'Example: process {"action": "kill", "id": "p1"}'
-    ),
-    params=(
-        ParamSpec(name="action", description="list, logs, kill or wait_for_port.", enum=_ACTIONS),
-        ParamSpec(name="id", description="Process id from bash background (e.g. p1).", required=False),
-        ParamSpec(name="lines", type="integer", description="logs: lines to show (default 40).", required=False),
-        ParamSpec(name="port", type="integer", description="wait_for_port: TCP port.", required=False),
-        ParamSpec(
-            name="timeout",
-            type="integer",
-            description="wait_for_port: seconds to wait (default 30).",
-            required=False,
-        ),
-    ),
 )
 
 

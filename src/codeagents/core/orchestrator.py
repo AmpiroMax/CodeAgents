@@ -1368,29 +1368,15 @@ class AgentCore:
     def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> ToolCallResult:
         started = time.monotonic()
         spec = self.tools.get(tool_name)
-        invalid_args = self._invalid_tool_arguments(tool_name, arguments, spec)
-        if invalid_args is not None:
-            self.audit.record(
-                tool_name=tool_name,
-                permission=spec.permission.value,
-                arguments=arguments,
-                result_summary=_summarize_result(invalid_args),
-                confirmation_required=False,
-            )
-            return ToolCallResult(
-                tool_name=tool_name,
-                result=invalid_args,
-                confirmation_required=False,
-            )
-        confirmation_required, _warning = self._confirmation_requirements(
-            tool_name, arguments, spec
-        )
-        blocked = self._network_block(tool_name, arguments, spec)
-        if blocked is not None:
-            result = blocked
-        elif confirmation_required:
+        result = self._invalid_tool_arguments(tool_name, arguments, spec)
+        confirmation_required = False
+        valid = result is None
+        if valid:
+            confirmation_required, _ = self._confirmation_requirements(tool_name, arguments, spec)
+            result = self._network_block(tool_name, arguments, spec)
+        if result is None and confirmation_required:
             result = {"status": "confirmation_required", "tool": tool_name}
-        else:
+        elif result is None:
             handler = self.tools.handler(tool_name)
             if isinstance(handler, FileTool):
                 result = handler.run(arguments, "approved" if self.workspace.full_access else "routine")
@@ -1404,7 +1390,7 @@ class AgentCore:
             arguments=arguments,
             result_summary=_summarize_result(result),
             confirmation_required=confirmation_required,
-            elapsed_seconds=round(time.monotonic() - started, 4),
+            elapsed_seconds=round(time.monotonic() - started, 4) if valid else None,
         )
         return ToolCallResult(
             tool_name=tool_name,
@@ -1455,7 +1441,8 @@ class AgentCore:
             schema = tool_json_schema(spec)
             supports_reason = mode in {"agent", "plan"} and spec.kind == "native" and not self.workspace.full_access
             if supports_reason:
-                schema["properties"][ASK_USER_REASON] = reason_parameter().schema_
+                properties = {**schema["properties"], ASK_USER_REASON: reason_parameter().schema_}
+                schema = {**schema, "properties": properties}
             text = complete(model=model, messages=reask_messages(spec, raw), schema=schema)
         except Exception:
             return
@@ -1526,11 +1513,9 @@ class AgentCore:
             and self.approvals.is_shell_command_approved(argv, spec.permission)
         ):
             return False, ""
-        if tool_name in _SHELL_TOOL_NAMES:
+        if warning or tool_name in _SHELL_TOOL_NAMES:
             return True, warning
-        if not warning and self.approvals.is_tool_approved(tool_name, spec.permission):
-            return False, ""
-        return True, warning
+        return not self.approvals.is_tool_approved(tool_name, spec.permission), ""
 
     def _shell_forced_confirmation(self, arguments: dict[str, Any]) -> tuple[bool, str] | None:
         """Shell decisions that no policy or remembered approval can change.

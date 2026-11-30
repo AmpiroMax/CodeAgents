@@ -43,9 +43,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-from codeagents.core.permissions import Permission
+from codeagents.core.tool_schema import native_tool, optional_param
 from codeagents.core.workspace import Workspace
-from codeagents.tools._registry import ParamSpec, ToolRegistry, ToolSpec
+from codeagents.tools._registry import ToolRegistry
 
 DEFAULT_MAX_TOKENS = 1024
 MIN_MAX_TOKENS = 256
@@ -128,40 +128,25 @@ class _FileInfo:
     refs: dict[str, int]
 
 
-REPO_MAP_SPEC = ToolSpec(
-    name="repo_map",
-    kind="native",
-    permission=Permission.READ_ONLY,
-    description=(
-        "Ranked map of the repository: source files (Python, TS/JS, Rust, Go) with "
-        "their classes, functions and method signatures, most-referenced code first, "
-        "trimmed to a token budget. Call it first to get oriented in a codebase instead "
-        "of many ls/grep calls, then read_file what it points to. Params: path "
-        "(optional subdirectory, default current dir), max_tokens (optional, default "
-        f"{DEFAULT_MAX_TOKENS}, {MIN_MAX_TOKENS}-{MAX_MAX_TOKENS}), focus (optional: "
-        "comma-separated file paths or identifiers to rank higher).\n\n"
-        "Example: repo_map {}\n"
-        'Example: repo_map {"path": "src", "max_tokens": 2048, '
-        '"focus": "orchestrator.py, AgentCore"}'
+REPO_MAP_SPEC = native_tool(
+    "repo_map",
+    "Ranked map of the repository: source files (Python, TS/JS, Rust, Go) with "
+    "their classes, functions and method signatures, most-referenced code first, "
+    "trimmed to a token budget. Call it first to get oriented in a codebase instead "
+    "of many ls/grep calls, then read_file what it points to. Params: path "
+    "(optional subdirectory, default current dir), max_tokens (optional, default "
+    f"{DEFAULT_MAX_TOKENS}, {MIN_MAX_TOKENS}-{MAX_MAX_TOKENS}), focus (optional: "
+    "comma-separated file paths or identifiers to rank higher).\n\n"
+    "Example: repo_map {}\n"
+    'Example: repo_map {"path": "src", "max_tokens": 2048, '
+    '"focus": "orchestrator.py, AgentCore"}',
+    optional_param("path", "Subdirectory to map (default: current directory)."),
+    optional_param(
+        "max_tokens",
+        f"Token budget for the map (default {DEFAULT_MAX_TOKENS}).",
+        type="integer",
     ),
-    params=(
-        ParamSpec(
-            name="path",
-            description="Subdirectory to map (default: current directory).",
-            required=False,
-        ),
-        ParamSpec(
-            name="max_tokens",
-            type="integer",
-            description=f"Token budget for the map (default {DEFAULT_MAX_TOKENS}).",
-            required=False,
-        ),
-        ParamSpec(
-            name="focus",
-            description="Comma-separated file paths or identifiers to rank higher.",
-            required=False,
-        ),
-    ),
+    optional_param("focus", "Comma-separated file paths or identifiers to rank higher."),
 )
 
 

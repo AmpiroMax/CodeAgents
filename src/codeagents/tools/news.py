@@ -16,9 +16,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from codeagents.core.permissions import Permission
+from codeagents.core.tool_schema import native_tool, optional_param, required_param
 from codeagents.core.workspace import Workspace
-from codeagents.tools._registry import ParamSpec, ToolRegistry, ToolSpec
+from codeagents.tools._registry import ToolRegistry
 
 DIGEST_MAX_CHARS = 9000
 _EMPTY_HINT = (
@@ -27,112 +27,62 @@ _EMPTY_HINT = (
     "Meanwhile use web_search with time_range=day."
 )
 
-NEWS_SEARCH_SPEC = ToolSpec(
-    name="news_search",
-    kind="native",
-    permission=Permission.READ_ONLY,
-    description=(
-        "Search news already collected from the configured feeds (RSS, Google News, Hacker "
-        "News, GDELT; refreshed every 30 min). Keyword + semantic match, any language. Returns "
-        "{results: [{title, url, publisher, published, lang, snippet, story_size}]}; "
-        "story_size = how many articles cover the same story. Params: query (required), since "
-        "(24h, 7d, 2w or YYYY-MM-DD; default 7d), lang (ru/en, optional), limit (default 10, "
-        "max 30). Then web_fetch a url to read the article. Nothing found or need fresher "
-        "news: web_search with time_range.\n\n"
-        'Example: news_search {"query": "Qwen release", "since": "7d"}\n'
-        'Example: news_search {"query": "ключевая ставка ЦБ", "since": "24h", "lang": "ru", '
-        '"limit": 5}'
-    ),
-    params=(
-        ParamSpec(name="query", description="What to look for: topic, names, keywords."),
-        ParamSpec(
-            name="since",
-            description="Only news newer than this: 24h, 7d, 2w or YYYY-MM-DD. Default 7d.",
-            required=False,
-        ),
-        ParamSpec(
-            name="lang",
-            description="Only articles in this language: ru or en.",
-            required=False,
-        ),
-        ParamSpec(
-            name="limit",
-            type="integer",
-            description="Maximum results. Default 10, max 30.",
-            required=False,
-        ),
+NEWS_SEARCH_SPEC = native_tool(
+    "news_search",
+    "Search news already collected from the configured feeds (RSS, Google News, Hacker "
+    "News, GDELT; refreshed every 30 min). Keyword + semantic match, any language. Returns "
+    "{results: [{title, url, publisher, published, lang, snippet, story_size}]}; "
+    "story_size = how many articles cover the same story. Params: query (required), since "
+    "(24h, 7d, 2w or YYYY-MM-DD; default 7d), lang (ru/en, optional), limit (default 10, "
+    "max 30). Then web_fetch a url to read the article. Nothing found or need fresher "
+    "news: web_search with time_range.\n\n"
+    'Example: news_search {"query": "Qwen release", "since": "7d"}\n'
+    'Example: news_search {"query": "ключевая ставка ЦБ", "since": "24h", "lang": "ru", '
+    '"limit": 5}',
+    required_param("query", "What to look for: topic, names, keywords."),
+    optional_param("since", "Only news newer than this: 24h, 7d, 2w or YYYY-MM-DD. Default 7d."),
+    optional_param("lang", "Only articles in this language: ru or en."),
+    optional_param("limit", "Maximum results. Default 10, max 30.", type="integer"),
+)
+
+NEWS_DIGEST_SPEC = native_tool(
+    "news_digest",
+    "Get the news digest: the day's (or week's) top stories ranked by how many outlets "
+    "cover them and by the user's watchlist, with up to 3 bullets and source links per "
+    "story. Returns {markdown, method, stories}. Params: date (YYYY-MM-DD, today or "
+    "yesterday; default today), period (day or week; default day). If no digest was "
+    "generated yet, a quick one (headlines and lead paragraphs) is built on the spot. "
+    "Use it for 'what happened today/this week'; for one topic use news_search.\n\n"
+    'Example: news_digest {"date": "today"}\n'
+    'Example: news_digest {"period": "week", "date": "2026-10-05"}',
+    optional_param("date", "Day of the digest: YYYY-MM-DD, today or yesterday. Default today."),
+    optional_param(
+        "period",
+        "day (default) or week (the 7 days ending on date).",
+        enum=("day", "week"),
     ),
 )
 
-NEWS_DIGEST_SPEC = ToolSpec(
-    name="news_digest",
-    kind="native",
-    permission=Permission.READ_ONLY,
-    description=(
-        "Get the news digest: the day's (or week's) top stories ranked by how many outlets "
-        "cover them and by the user's watchlist, with up to 3 bullets and source links per "
-        "story. Returns {markdown, method, stories}. Params: date (YYYY-MM-DD, today or "
-        "yesterday; default today), period (day or week; default day). If no digest was "
-        "generated yet, a quick one (headlines and lead paragraphs) is built on the spot. "
-        "Use it for 'what happened today/this week'; for one topic use news_search.\n\n"
-        'Example: news_digest {"date": "today"}\n'
-        'Example: news_digest {"period": "week", "date": "2026-10-05"}'
+NEWS_WATCH_SPEC = native_tool(
+    "news_watch",
+    "Manage the user's news watchlist: topics whose new articles trigger a notification "
+    "and get priority in digests. action=list shows topics; action=add creates or updates "
+    "one (name, keywords as a comma-separated string, optional threshold 0-1 for semantic "
+    "matching, default 0.6; notify true/false); action=remove deletes one by name. Add a "
+    "topic only when the user asks to follow or track something.\n\n"
+    'Example: news_watch {"action": "list"}\n'
+    'Example: news_watch {"action": "add", "name": "Robotics", "keywords": "humanoid, '
+    'Figure AI, Unitree, робот", "threshold": 0.6, "notify": true}\n'
+    'Example: news_watch {"action": "remove", "name": "Robotics"}',
+    required_param("action", "list, add or remove.", enum=("list", "add", "remove")),
+    optional_param("name", "Topic name (add / remove)."),
+    optional_param("keywords", "add: comma-separated keywords in any language, e.g. 'Qwen, Ollama'."),
+    optional_param(
+        "threshold",
+        "add: cosine similarity for semantic matches, 0-1 (default 0.6).",
+        type="number",
     ),
-    params=(
-        ParamSpec(
-            name="date",
-            description="Day of the digest: YYYY-MM-DD, today or yesterday. Default today.",
-            required=False,
-        ),
-        ParamSpec(
-            name="period",
-            description="day (default) or week (the 7 days ending on date).",
-            required=False,
-            enum=("day", "week"),
-        ),
-    ),
-)
-
-NEWS_WATCH_SPEC = ToolSpec(
-    name="news_watch",
-    kind="native",
-    permission=Permission.READ_ONLY,
-    description=(
-        "Manage the user's news watchlist: topics whose new articles trigger a notification "
-        "and get priority in digests. action=list shows topics; action=add creates or updates "
-        "one (name, keywords as a comma-separated string, optional threshold 0-1 for semantic "
-        "matching, default 0.6; notify true/false); action=remove deletes one by name. Add a "
-        "topic only when the user asks to follow or track something.\n\n"
-        'Example: news_watch {"action": "list"}\n'
-        'Example: news_watch {"action": "add", "name": "Robotics", "keywords": "humanoid, '
-        'Figure AI, Unitree, робот", "threshold": 0.6, "notify": true}\n'
-        'Example: news_watch {"action": "remove", "name": "Robotics"}'
-    ),
-    params=(
-        ParamSpec(
-            name="action",
-            description="list, add or remove.",
-            enum=("list", "add", "remove"),
-        ),
-        ParamSpec(name="name", description="Topic name (add / remove).", required=False),
-        ParamSpec(
-            name="keywords",
-            description="add: comma-separated keywords in any language, e.g. 'Qwen, Ollama'.",
-            required=False,
-        ),
-        ParamSpec(
-            name="threshold",
-            type="number",
-            description="add: cosine similarity for semantic matches, 0-1 (default 0.6).",
-            required=False,
-        ),
-        ParamSpec(
-            name="notify",
-            type="boolean",
-            description="add: send notifications for new matches (default true).",
-            required=False,
-        ),
-    ),
+    optional_param("notify", "add: send notifications for new matches (default true).", type="boolean"),
 )
 
 NEWS_TOOL_SPECS = (NEWS_SEARCH_SPEC, NEWS_DIGEST_SPEC, NEWS_WATCH_SPEC)

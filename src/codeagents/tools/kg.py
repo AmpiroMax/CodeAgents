@@ -26,7 +26,8 @@ from typing import Any
 
 from codeagents.stores.kg import Entity, KGStore, Relation
 from codeagents.core.permissions import Permission
-from codeagents.tools._registry import ParamSpec, ToolRegistry, WorkspaceTool
+from codeagents.tools._registry import ToolRegistry, WorkspaceTool
+from codeagents.core.tool_schema import optional_param, required_param
 from codeagents.core.workspace import Workspace
 
 
@@ -243,10 +244,10 @@ _KG_TOOLS = (
             "relations=[{src,dst,rel,weight}]."
         ),
         params=(
-            ParamSpec(name="claim", description="The claim text", required=True),
-            ParamSpec(name="source_url", description="Source URL", required=False),
-            ParamSpec(name="entities", type="array", description="Entities", required=False),
-            ParamSpec(name="relations", type="array", description="Relations", required=False),
+            required_param("claim", "The claim text"),
+            optional_param("source_url", "Source URL"),
+            optional_param("entities", "Entities", type="array"),
+            optional_param("relations", "Relations", type="array"),
         ),
     ),
     WorkspaceTool(
@@ -257,8 +258,8 @@ _KG_TOOLS = (
             "cluster of related entities it belongs to. Params: entity (label), depth=1."
         ),
         params=(
-            ParamSpec(name="entity", description="Entity label", required=True),
-            ParamSpec(name="depth", type="integer", description="Hops 1-3", required=False),
+            required_param("entity", "Entity label"),
+            optional_param("depth", "Hops 1-3", type="integer"),
         ),
     ),
     WorkspaceTool(
