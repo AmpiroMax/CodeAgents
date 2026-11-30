@@ -288,46 +288,136 @@ pub struct InboxItem {
     pub text: Option<String>,
 }
 
-/// Wire-format NDJSON events from the Python agent (matches `stream_events.py`
-/// plus the Sessions API v2 run events).
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum StreamEvent {
+    Delta {
+        content: String,
+    },
+    Thinking {
+        content: String,
+    },
+    ToolCall {
+        name: String,
+        arguments: String,
+    },
+    ToolCallStart {
+        index: u32,
+        name: String,
+    },
+    ToolCallDelta {
+        index: u32,
+        name: String,
+        delta: String,
+    },
+    ToolResult {
+        name: String,
+        result: String,
+    },
+    ToolPending {
+        decision_id: String,
+        name: String,
+        arguments: String,
+        remember_supported: bool,
+        /// A broader "remember" the server offers (`python3 -m pytest *`).
+        remember_pattern: Option<String>,
+        warning: String,
+    },
     ModelInfo {
         model: String,
     },
+    Notice {
+        level: String,
+        message: String,
+    },
+    Done {
+        model: String,
+        stop_reason: String,
+    },
+    TerminalOutput {
+        session_id: String,
+        chunk: String,
+    },
+    Error {
+        message: String,
+    },
+    /// Token usage after an LLM turn (purely informational).
+    ContextUsage {
+        prompt_tokens: u64,
+        total_tokens: u64,
+        context_window: u64,
+    },
+    /// Deep-research progress side channel.
+    ResearchProgress {
+        stage: String,
+    },
+    /// v2: first event of every run.
+    RunStart {
+        model: String,
+        inbox: Vec<InboxItem>,
+    },
+    /// v2: last event of a run; the stream closes after it.
+    RunEnd {
+        status: String,
+    },
+    /// v2: nothing running and nothing to replay; the stream closes.
+    Idle,
+    /// An event type this client doesn't know (newer server).
+    Unknown {
+        kind: String,
+    },
+}
+
+/// One NDJSON line: the event plus its v2 `seq` (absent on legacy streams).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeqEvent {
+    pub seq: Option<u64>,
+    pub event: StreamEvent,
+}
+
+/// Wire-format NDJSON events from the Python agent (matches `stream_events.py`
+/// plus the Sessions API v2 run events).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type")]
+pub enum AgentNdjsonEvent {
+    #[serde(rename = "model_info")]
+    ModelInfo { model: String },
+    #[serde(rename = "delta")]
     Delta {
         #[serde(default)]
         content: String,
     },
+    #[serde(rename = "thinking")]
     Thinking {
         #[serde(default)]
         content: String,
     },
+    #[serde(rename = "tool_call_start")]
     ToolCallStart {
-        #[serde(deserialize_with = "tool_index")]
-        index: u32,
+        index: u64,
         #[serde(default)]
         name: String,
     },
+    #[serde(rename = "tool_call_delta")]
     ToolCallDelta {
-        #[serde(deserialize_with = "tool_index")]
-        index: u32,
+        index: u64,
         #[serde(default)]
         name: String,
         #[serde(default)]
         delta: String,
     },
+    #[serde(rename = "tool_call")]
     ToolCall {
         name: String,
         #[serde(default)]
         arguments: String,
     },
+    #[serde(rename = "tool_result")]
     ToolResult {
         name: String,
         #[serde(default)]
         result: String,
     },
+    #[serde(rename = "tool_pending")]
     ToolPending {
         decision_id: String,
         name: String,
@@ -335,32 +425,35 @@ pub enum StreamEvent {
         arguments: String,
         #[serde(default)]
         remember_supported: bool,
-        #[serde(default, deserialize_with = "remember_pattern")]
+        #[serde(default)]
         remember_pattern: Option<String>,
         #[serde(default)]
         warning: String,
     },
+    #[serde(rename = "notice")]
     Notice {
         #[serde(default)]
         level: String,
         #[serde(default)]
         message: String,
     },
+    #[serde(rename = "done")]
     Done {
         #[serde(default)]
         model: String,
         #[serde(default)]
         stop_reason: String,
     },
-    Error {
-        message: String,
-    },
+    #[serde(rename = "error")]
+    Error { message: String },
+    #[serde(rename = "terminal_output")]
     TerminalOutput {
         #[serde(default)]
         session_id: String,
         #[serde(default)]
         chunk: String,
     },
+    #[serde(rename = "context_usage")]
     ContextUsage {
         #[serde(default)]
         prompt_tokens: u64,
@@ -369,44 +462,94 @@ pub enum StreamEvent {
         #[serde(default)]
         context_window: u64,
     },
+    #[serde(rename = "research_progress")]
     ResearchProgress {
         #[serde(default)]
         stage: String,
     },
+    #[serde(rename = "run_start")]
     RunStart {
-        #[serde(default, deserialize_with = "nullable_model")]
-        model: String,
+        #[serde(default)]
+        model: Option<String>,
         #[serde(default)]
         inbox: Vec<InboxItem>,
     },
+    #[serde(rename = "run_end")]
     RunEnd {
         #[serde(default)]
         status: String,
     },
+    #[serde(rename = "idle")]
     Idle,
-    #[serde(skip)]
-    Unknown {
-        kind: String,
-    },
+    #[serde(other)]
+    Unknown,
 }
 
-fn tool_index<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
-    u64::deserialize(d).map(|value| value as u32)
-}
-
-fn remember_pattern<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.filter(|p| !p.trim().is_empty()))
-}
-
-fn nullable_model<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
-    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
-}
-
-/// One NDJSON line: the event plus its v2 `seq` (absent on legacy streams).
-#[derive(Debug, Clone, PartialEq)]
-pub struct SeqEvent {
-    pub seq: Option<u64>,
-    pub event: StreamEvent,
+impl From<AgentNdjsonEvent> for StreamEvent {
+    fn from(ev: AgentNdjsonEvent) -> Self {
+        match ev {
+            AgentNdjsonEvent::ModelInfo { model } => StreamEvent::ModelInfo { model },
+            AgentNdjsonEvent::Delta { content } => StreamEvent::Delta { content },
+            AgentNdjsonEvent::Thinking { content } => StreamEvent::Thinking { content },
+            AgentNdjsonEvent::ToolCallStart { index, name } => StreamEvent::ToolCallStart {
+                index: index as u32,
+                name,
+            },
+            AgentNdjsonEvent::ToolCallDelta { index, name, delta } => StreamEvent::ToolCallDelta {
+                index: index as u32,
+                name,
+                delta,
+            },
+            AgentNdjsonEvent::ToolCall { name, arguments } => {
+                StreamEvent::ToolCall { name, arguments }
+            }
+            AgentNdjsonEvent::ToolResult { name, result } => {
+                StreamEvent::ToolResult { name, result }
+            }
+            AgentNdjsonEvent::ToolPending {
+                decision_id,
+                name,
+                arguments,
+                remember_supported,
+                remember_pattern,
+                warning,
+            } => StreamEvent::ToolPending {
+                decision_id,
+                name,
+                arguments,
+                remember_supported,
+                remember_pattern: remember_pattern.filter(|p| !p.trim().is_empty()),
+                warning,
+            },
+            AgentNdjsonEvent::Notice { level, message } => StreamEvent::Notice { level, message },
+            AgentNdjsonEvent::Done { model, stop_reason } => {
+                StreamEvent::Done { model, stop_reason }
+            }
+            AgentNdjsonEvent::Error { message } => StreamEvent::Error { message },
+            AgentNdjsonEvent::TerminalOutput { session_id, chunk } => {
+                StreamEvent::TerminalOutput { session_id, chunk }
+            }
+            AgentNdjsonEvent::ContextUsage {
+                prompt_tokens,
+                total_tokens,
+                context_window,
+            } => StreamEvent::ContextUsage {
+                prompt_tokens,
+                total_tokens,
+                context_window,
+            },
+            AgentNdjsonEvent::ResearchProgress { stage } => StreamEvent::ResearchProgress { stage },
+            AgentNdjsonEvent::RunStart { model, inbox } => StreamEvent::RunStart {
+                model: model.unwrap_or_default(),
+                inbox,
+            },
+            AgentNdjsonEvent::RunEnd { status } => StreamEvent::RunEnd { status },
+            AgentNdjsonEvent::Idle => StreamEvent::Idle,
+            AgentNdjsonEvent::Unknown => StreamEvent::Unknown {
+                kind: String::new(),
+            },
+        }
+    }
 }
 
 /// Parse one NDJSON line. Blank and non-JSON lines give `None`; unknown event
@@ -424,7 +567,10 @@ pub fn parse_event_line(line: &str) -> Option<SeqEvent> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let event = serde_json::from_value(value).unwrap_or(StreamEvent::Unknown { kind });
+    let event = match serde_json::from_value::<AgentNdjsonEvent>(value) {
+        Ok(AgentNdjsonEvent::Unknown) | Err(_) => StreamEvent::Unknown { kind },
+        Ok(event) => event.into(),
+    };
     Some(SeqEvent { seq, event })
 }
 
