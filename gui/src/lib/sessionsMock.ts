@@ -33,40 +33,27 @@ import {
 
 /** Demo catalog for ``?mock=1``: a local default runtime, a llama-server
  *  with an omni model and a cloud provider. */
-const MOCK_PROVIDERS: Omit<ProviderInfo, "models">[] = [
-  {
-    id: "default",
-    kind: "openai_compat",
-    base_url: "http://localhost:11434/v1",
-    locality: "local",
-    auth_scheme: "bearer",
-    key_source: "env:CODEAGENTS_API_KEY",
-    has_key: false,
-    default: true,
-    embeddings: true,
-  },
-  {
-    id: "llamacpp",
-    kind: "openai_compat",
-    base_url: "http://127.0.0.1:8080/v1",
-    locality: "local",
-    auth_scheme: "bearer",
-    key_source: "none",
-    has_key: false,
-    default: false,
-    embeddings: false,
-  },
-  {
-    id: "openrouter",
-    kind: "openai_compat",
-    base_url: "https://openrouter.ai/api/v1",
-    locality: "cloud",
-    auth_scheme: "bearer",
-    key_source: "env:OPENROUTER_API_KEY",
-    has_key: true,
-    default: false,
-    embeddings: false,
-  },
+type MockProvider = Omit<ProviderInfo, "models">;
+
+function mockProvider(
+  id: string, base_url: string, key_source = "none",
+  options: Partial<Pick<MockProvider, "locality" | "has_key" | "default" | "embeddings">> = {},
+): MockProvider {
+  return {
+    id, kind: "openai_compat", base_url, locality: options.locality ?? "local",
+    auth_scheme: "bearer", key_source, has_key: options.has_key ?? false,
+    default: options.default ?? false, embeddings: options.embeddings ?? false,
+  };
+}
+
+const MOCK_PROVIDERS = [
+  mockProvider("default", "http://localhost:11434/v1", "env:CODEAGENTS_API_KEY", {
+    default: true, embeddings: true,
+  }),
+  mockProvider("llamacpp", "http://127.0.0.1:8080/v1"),
+  mockProvider("openrouter", "https://openrouter.ai/api/v1", "env:OPENROUTER_API_KEY", {
+    locality: "cloud", has_key: true,
+  }),
 ];
 
 const MOCK_MODELS: (ModelInfo & { provider: string })[] = [
@@ -206,6 +193,14 @@ function push<T>(sub: Subscriber<T>, item: T): void {
   sub.wake?.();
 }
 
+function patchMeta(rec: ChatRecord, changes: WireChat["meta"]): void {
+  rec.chat = { ...rec.chat, meta: { ...rec.chat.meta, ...changes } };
+}
+
+function invalidRequest(message: string): ApiError {
+  return new ApiError(400, message, message);
+}
+
 export class MockSessionsApi implements SessionsApi {
   readonly isMock = true;
   private projects = new Map<string, Project>();
@@ -239,6 +234,10 @@ export class MockSessionsApi implements SessionsApi {
     return `${prefix}_${this.counter.toString(36)}`;
   }
 
+  private delay(steps: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, this.opts.stepMs * steps));
+  }
+
   private iso(): string {
     return this.opts.now().toISOString();
   }
@@ -247,6 +246,17 @@ export class MockSessionsApi implements SessionsApi {
     const rec = this.chats.get(chatId);
     if (!rec) throw new ApiError(404, "chat_not_found", "chat_not_found");
     return rec;
+  }
+
+  private idleRecord(chatId: string): ChatRecord {
+    const rec = this.record(chatId);
+    if (rec.running) throw new BusyError();
+    return rec;
+  }
+
+  private announceChat(rec: ChatRecord): void {
+    const { id: chat_id, project_id, title } = rec.summary;
+    this.broadcast({ type: "chat_updated", chat_id, project_id, title });
   }
 
   private broadcast(ev: SessionsEvent): void {
@@ -273,8 +283,7 @@ export class MockSessionsApi implements SessionsApi {
     runId?: string,
     permissionLevel?: PermissionLevel,
   ): string {
-    const rec = this.record(chatId);
-    if (rec.running) throw new BusyError();
+    const rec = this.idleRecord(chatId);
     const audio: WireContent[] = attachments.map((a) => ({
       type: "audio",
       audio: "",
@@ -302,7 +311,7 @@ export class MockSessionsApi implements SessionsApi {
     const meta = rec.chat.meta;
     const messageModes = { ...(meta.message_modes as Record<string, string> | undefined) };
     if (messageIndex !== undefined) messageModes[messageIndex] = mode;
-    rec.chat = { ...rec.chat, meta: { ...meta, mode, message_modes: messageModes } };
+    patchMeta(rec, { mode, message_modes: messageModes });
     rec.summary = { ...rec.summary, mode: normalizeMode(mode) };
     rec.running = true;
     rec.runId = runId;
@@ -352,26 +361,17 @@ export class MockSessionsApi implements SessionsApi {
       if (event.type === "model_info") model ??= event;
       if (done && usage && model) break;
     }
-    rec.chat = {
-      ...rec.chat,
-      meta: {
-        ...rec.chat.meta,
-        last_run: {
-          run_id: rec.runId,
-          status,
-          ended_at: this.iso(),
-          ...(done ? { stop_reason: done.stop_reason || "completed" } : {}),
-          ...(model?.model ? { model: model.model } : {}),
-          ...(usage
-            ? {
-                usage: Object.fromEntries(
-                  Object.entries(usage).filter(([k]) => !["type", "seq", "run_id"].includes(k)),
-                ),
-              }
-            : {}),
-        },
+    const { type, seq, run_id, ...usageFields } = usage ?? {};
+    patchMeta(rec, {
+      last_run: {
+        run_id: rec.runId,
+        status,
+        ended_at: this.iso(),
+        ...(done ? { stop_reason: done.stop_reason || "completed" } : {}),
+        ...(model?.model ? { model: model.model } : {}),
+        ...(usage ? { usage: usageFields } : {}),
       },
-    };
+    });
     this.closeRun(rec);
     this.emit(chatId, { type: "run_end", status });
     this.setStatus(rec, status === "error" ? "error" : "idle");
@@ -426,13 +426,11 @@ export class MockSessionsApi implements SessionsApi {
   }
 
   private appendMessage(rec: ChatRecord, role: string, text: string, extra: WireContent[] = []): void {
-    const index =
-      rec.chat.messages.length === 0
-        ? 0
-        : Math.max(...rec.chat.messages.map((m) => m.index)) + 1;
+    const messages = rec.chat.messages;
+    const index = messages.length ? Math.max(...messages.map((m) => m.index)) + 1 : 0;
     const content: WireContent[] = text || extra.length === 0 ? [{ type: "text", text }, ...extra] : extra;
     const msg: WireMessage = { role, index, content };
-    rec.chat = { ...rec.chat, messages: [...rec.chat.messages, msg] };
+    rec.chat = { ...rec.chat, messages: [...messages, msg] };
     rec.summary = { ...rec.summary, updated_at: this.iso() };
   }
 
@@ -451,7 +449,8 @@ export class MockSessionsApi implements SessionsApi {
 
   private addChat(projectId: string | null, title: string, mode = "agent"): ChatRecord {
     const id = this.id("c");
-    const project = projectId ? this.projects.get(projectId) : undefined;
+    const workspace = (projectId ? this.projects.get(projectId)?.root : undefined) ?? "";
+    const normalizedMode = normalizeMode(mode);
     const rec: ChatRecord = {
       summary: {
         id,
@@ -459,7 +458,7 @@ export class MockSessionsApi implements SessionsApi {
         title,
         updated_at: this.iso(),
         status: "idle",
-        mode: normalizeMode(mode),
+        mode: normalizedMode,
         last_model: null,
         inbox_unread: 0,
       },
@@ -469,9 +468,9 @@ export class MockSessionsApi implements SessionsApi {
         meta: {
           title,
           project_id: projectId,
-          workspace: project?.root ?? "",
-          cwd: project?.root ?? "",
-          mode: normalizeMode(mode),
+          workspace,
+          cwd: workspace,
+          mode: normalizedMode,
         },
       },
       seq: 0,
@@ -524,26 +523,22 @@ export class MockSessionsApi implements SessionsApi {
       },
     ]);
     this.appendMessage(voice, "assistant", "Ищу погоду в городе «Масва»…");
-    voice.chat = {
-      ...voice.chat,
-      meta: {
-        ...voice.chat.meta,
-        last_run: {
-          run_id: "r_demo",
-          status: "error",
-          stop_reason: "stalled",
-          model: "qwen3:32b",
-          ended_at: this.iso(),
-          usage: {
-            prompt_tokens: 21500,
-            completion_tokens: 40,
-            total_tokens: 21540,
-            context_window: 32768,
-            tokens_per_second: 4.2,
-          },
+    patchMeta(voice, {
+      last_run: {
+        run_id: "r_demo",
+        status: "error",
+        stop_reason: "stalled",
+        model: "qwen3:32b",
+        ended_at: this.iso(),
+        usage: {
+          prompt_tokens: 21500,
+          completion_tokens: 40,
+          total_tokens: 21540,
+          context_window: 32768,
+          tokens_per_second: 4.2,
         },
       },
-    };
+    });
   }
 
   // ── SessionsApi ────────────────────────────────────────────────────
@@ -585,18 +580,19 @@ export class MockSessionsApi implements SessionsApi {
     }
   }
 
-  private sorted(list: ChatRecord[]): SessionSummary[] {
-    return list
-      .map((r) => ({ ...r.summary }))
-      .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  async listUnassignedChats(): Promise<SessionSummary[]> {
+    return this.listChats(null);
   }
 
   async listProjectChats(projectId: string): Promise<SessionSummary[]> {
-    return this.sorted([...this.chats.values()].filter((r) => r.summary.project_id === projectId));
+    return this.listChats(projectId);
   }
 
-  async listUnassignedChats(): Promise<SessionSummary[]> {
-    return this.sorted([...this.chats.values()].filter((r) => r.summary.project_id === null));
+  private listChats(projectId: string | null): SessionSummary[] {
+    return [...this.chats.values()]
+      .filter(({ summary }) => summary.project_id === projectId)
+      .map(({ summary }) => ({ ...summary }))
+      .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   }
 
   async createChat(
@@ -631,17 +627,16 @@ export class MockSessionsApi implements SessionsApi {
       throw new ApiError(400, "invalid_reasoning_effort", "Reasoning effort unavailable");
     }
     const record = this.record(chatId);
-    const meta = { ...record.chat.meta };
-    const preferences = { ...(meta.reasoning_effort as Record<string, string> | undefined) };
+    const preferences = { ...(record.chat.meta.reasoning_effort as Record<string, string> | undefined) };
     if (effort === null) delete preferences[key];
     else preferences[key] = effort;
-    record.chat = { ...record.chat, meta: { ...meta, reasoning_effort: preferences } };
+    patchMeta(record, { reasoning_effort: preferences });
   }
 
   async renameChat(chatId: string, title: string): Promise<void> {
     const rec = this.record(chatId);
     rec.summary = { ...rec.summary, title };
-    this.broadcast({ type: "chat_updated", chat_id: chatId, project_id: rec.summary.project_id, title });
+    this.announceChat(rec);
   }
 
   async deleteChat(chatId: string): Promise<void> {
@@ -661,12 +656,12 @@ export class MockSessionsApi implements SessionsApi {
     for (const id of new Set(body.attachments ?? [])) {
       const stored = rec.attachments.get(id);
       if (!stored) {
-        throw new ApiError(400, `unknown attachment: ${id}`, `unknown attachment: ${id}`);
+        throw invalidRequest(`unknown attachment: ${id}`);
       }
       files.push(stored.attachment);
     }
     const title = body.text?.trim() ?? "";
-    if (!title && files.length === 0) throw new ApiError(400, "text is required", "text is required");
+    if (!title && files.length === 0) throw invalidRequest("text is required");
     const runId = this.id("r");
     if (rec.running && (body.when_busy === "after" || body.when_busy === "interrupt")) {
       rec.queued.push({ body: { ...body }, files, runId });
@@ -675,7 +670,7 @@ export class MockSessionsApi implements SessionsApi {
     }
     if (rec.running && body.when_busy === "parallel") {
       const child = this.addChat(rec.summary.project_id, `↳ ${title.slice(0, 60) || "Follow-up"}`, rec.summary.mode);
-      child.chat.meta = { ...child.chat.meta, parent_chat_id: chatId, cwd: rec.chat.meta.cwd };
+      patchMeta(child, { parent_chat_id: chatId, cwd: rec.chat.meta.cwd });
       child.summary.last_model = rec.summary.last_model;
       child.chat.messages = structuredClone(rec.chat.messages);
       const audioIds = new Set(files.map((f) => f.attachment_id));
@@ -691,7 +686,7 @@ export class MockSessionsApi implements SessionsApi {
       const partial = this.partialReply(rec);
       if (partial) this.appendMessage(child, "assistant", partial);
       rec = child;
-      this.broadcast({ type: "chat_updated", chat_id: child.summary.id, project_id: child.summary.project_id, title: child.summary.title });
+      this.announceChat(child);
     }
     this.startMessage(rec, body, { files, runId });
     return { run_id: runId, chat_id: rec.summary.id };
@@ -709,11 +704,10 @@ export class MockSessionsApi implements SessionsApi {
   }
 
   private startMessage(rec: ChatRecord, body: SendMessageBody, source: MessageSource): string {
-    const chatId = rec.summary.id;
     const mode = normalizeMode(body.mode ?? rec.summary.mode);
     rec.summary = { ...rec.summary, last_model: body.model || rec.summary.last_model };
     const runId = "files" in source
-      ? this.startRun(chatId, body.text ?? "", mode, source.files, source.runId, body.permission_level)
+      ? this.startRun(rec.summary.id, body.text ?? "", mode, source.files, source.runId, body.permission_level)
       : this.beginRun(rec, source.text, mode, source.recordings, undefined, body.permission_level);
     if (this.opts.autoRun) {
       const said = "files" in source
@@ -729,7 +723,7 @@ export class MockSessionsApi implements SessionsApi {
     if (pos < 0) throw new ApiError(404, "message_not_found", "message_not_found");
     const message = rec.chat.messages[pos]!;
     if (message.role !== "user") {
-      throw new ApiError(400, `message ${messageIndex} is not a user message`, `message ${messageIndex} is not a user message`);
+      throw invalidRequest(`message ${messageIndex} is not a user message`);
     }
     return { pos, message };
   }
@@ -740,24 +734,18 @@ export class MockSessionsApi implements SessionsApi {
     transcript: string,
     attachmentId?: string | null,
   ): Promise<void> {
-    const rec = this.record(chatId);
-    if (rec.running) throw new BusyError();
+    const rec = this.idleRecord(chatId);
     const text = transcript.trim();
-    if (!text) throw new ApiError(400, "transcript must be a non-empty string", "transcript must be a non-empty string");
+    if (!text) throw invalidRequest("transcript must be a non-empty string");
     const { pos, message } = this.userMessageAt(rec, messageIndex);
-    const slots = message.content
-      .map((block, i) => ({ block, i }))
-      .filter(
-        ({ block }) =>
-          block.type === "audio" &&
-          typeof block.path === "string" &&
-          (!attachmentId || block.attachment_id === attachmentId),
-      );
-    if (slots.length !== 1) {
-      const why = slots.length ? "several recordings: pass attachment_id" : "no voice recording";
-      throw new ApiError(400, `message ${messageIndex} has ${why}`, `message ${messageIndex} has ${why}`);
+    const matches = (block: WireContent) => block.type === "audio" &&
+      typeof block.path === "string" && (!attachmentId || block.attachment_id === attachmentId);
+    const i = message.content.findIndex(matches);
+    if (i < 0) throw invalidRequest(`message ${messageIndex} has no voice recording`);
+    if (message.content.some((block, index) => index > i && matches(block))) {
+      throw invalidRequest(`message ${messageIndex} has several recordings: pass attachment_id`);
     }
-    const { block, i } = slots[0]!;
+    const block = message.content[i]!;
     const meta = { ...((block.meta as Record<string, unknown> | undefined) ?? {}) };
     if (!meta.transcript_edited) meta.transcript_original = block.audio ?? "";
     meta.transcript_edited = true;
@@ -773,8 +761,7 @@ export class MockSessionsApi implements SessionsApi {
     messageIndex: number,
     opts: Parameters<SessionsApi["rerunMessage"]>[2] = {},
   ): Promise<{ run_id: string; chat_id: string }> {
-    const rec = this.record(chatId);
-    if (rec.running) throw new BusyError();
+    const rec = this.idleRecord(chatId);
     const { pos, message } = this.userMessageAt(rec, messageIndex);
     rec.chat = { ...rec.chat, messages: rec.chat.messages.slice(0, pos + 1) };
     const text = message.content
@@ -798,7 +785,7 @@ export class MockSessionsApi implements SessionsApi {
   async uploadFile(chatId: string, filename: string, contentBase64: string, subdir = "uploads"): Promise<string> {
     const rec = this.record(chatId);
     const name = filename.split(/[\\/]/).pop() ?? "";
-    if (!name || name === "." || name === "..") throw new ApiError(400, "invalid filename", "invalid filename");
+    if (!name || name === "." || name === "..") throw invalidRequest("invalid filename");
     const saved = `.codeagents/${subdir}/${name}`;
     const root = String(rec.chat.meta.workspace ?? "");
     this.uploads.push({ chatId, root, saved, contentBase64 });
@@ -812,10 +799,10 @@ export class MockSessionsApi implements SessionsApi {
     const base64 = parsed ? parsed.base64 : body.content_base64.trim();
     const mime = baseMime(body.mime) || parsed?.mime || "audio/webm";
     if (!mime.startsWith("audio/")) {
-      throw new ApiError(400, `not an audio file (${mime})`, `not an audio file (${mime})`);
+      throw invalidRequest(`not an audio file (${mime})`);
     }
     const bytes = Math.floor((base64.replace(/=+$/, "").length * 3) / 4);
-    if (bytes < 64) throw new ApiError(400, "recording is too short", "recording is too short");
+    if (bytes < 64) throw invalidRequest("recording is too short");
     // Rough opus bitrate (~48 kbit/s); the real server measures it.
     const duration = Math.max(0.5, Math.round(bytes / 600) / 10);
     const attachment: Attachment = {
@@ -848,7 +835,7 @@ export class MockSessionsApi implements SessionsApi {
   }
 
   async transcribe(body: TranscribeBody): Promise<TranscribeResult> {
-    await new Promise((r) => setTimeout(r, this.opts.stepMs * 3));
+    await this.delay(3);
     if (!this.opts.listeners) {
       throw new ApiError(503, "no_audio_model", "No configured or installed model can listen to audio.");
     }
@@ -902,7 +889,7 @@ export class MockSessionsApi implements SessionsApi {
   }
 
   async listProviders(health = false): Promise<ProviderInfo[]> {
-    if (health) await new Promise((r) => setTimeout(r, this.opts.stepMs * 4));
+    if (health) await this.delay(4);
     return mockProviders.map((p) => {
       const row = { ...p, models: [...p.models] };
       if (p.id === "llamacpp" && this.opts.managedLlama) {
@@ -997,7 +984,7 @@ export class MockSessionsApi implements SessionsApi {
     const step = async (row: { type: string } & Record<string, unknown>) => {
       if (!live()) return false;
       this.emit(chatId, row);
-      await new Promise((resolve) => setTimeout(resolve, this.opts.stepMs));
+      await this.delay(1);
       return live();
     };
 
@@ -1038,7 +1025,9 @@ export class MockSessionsApi implements SessionsApi {
       if (!(await step({ type: "tool_result", name: "write_file", result }))) return;
     }
 
-    if (text.includes("#stall")) {
+    const stalled = text.includes("#stall");
+    let reply: string | undefined;
+    if (stalled) {
       // A stalled generation retracts partial output and retries once.
       for (const event of [
         { type: "context_usage", prompt_tokens: 21500, completion_tokens: 12, total_tokens: 21512, context_window: 32768, tokens_per_second: 4.2 },
@@ -1052,37 +1041,34 @@ export class MockSessionsApi implements SessionsApi {
         { type: "retract", reason: "stalled", text: "Сейчас посмотрю…", thinking: "", tool_calls: 0 },
         { type: "notice", level: "warn", message: "Model stalled (no tokens for 120 s). Retrying once." },
         { type: "notice", level: "error", message: "The model stalled twice in a row, so the run was stopped." },
-        { type: "done", model: "mock-model", stop_reason: "stalled" },
       ]) {
         if (!(await step(event))) return;
       }
-      this.endRun(chatId, "error");
-      return;
+    } else {
+      reply =
+        `Mock reply for **${mode}** mode.\n\n` +
+        "I looked at `src/App.tsx:12` and `src/lib/api.ts`.\n\n" +
+        "```ts\nconst answer = 42;\n```\n\n" +
+        `You said: ${text}`;
+      for (const chunk of reply.match(/.{1,18}/gs) ?? []) {
+        if (!(await step({ type: "delta", content: chunk }))) return;
+      }
+      if (
+        !(await step({
+          type: "context_usage",
+          prompt_tokens: 1200,
+          completion_tokens: 180,
+          total_tokens: 1380,
+          context_window: 32768,
+          tokens_per_second: 24.6,
+          prompt_tokens_per_second: 410,
+        }))
+      )
+        return;
     }
-
-    const reply =
-      `Mock reply for **${mode}** mode.\n\n` +
-      "I looked at `src/App.tsx:12` and `src/lib/api.ts`.\n\n" +
-      "```ts\nconst answer = 42;\n```\n\n" +
-      `You said: ${text}`;
-    for (const chunk of reply.match(/.{1,18}/gs) ?? []) {
-      if (!(await step({ type: "delta", content: chunk }))) return;
-    }
-    if (
-      !(await step({
-        type: "context_usage",
-        prompt_tokens: 1200,
-        completion_tokens: 180,
-        total_tokens: 1380,
-        context_window: 32768,
-        tokens_per_second: 24.6,
-        prompt_tokens_per_second: 410,
-      }))
-    )
-      return;
-    const stopReason = text.includes("#limit") ? "max_turns" : "completed";
+    const stopReason = stalled ? "stalled" : text.includes("#limit") ? "max_turns" : "completed";
     if (!(await step({ type: "done", model: "mock-model", stop_reason: stopReason }))) return;
-    this.endRun(chatId, "completed", reply);
+    this.endRun(chatId, stalled ? "error" : "completed", reply);
   }
 }
 

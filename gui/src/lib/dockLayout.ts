@@ -1,8 +1,6 @@
 export const DOCK_PANES = ["projects", "plan", "inference", "preview", "observations"] as const;
 export type DockPane = (typeof DOCK_PANES)[number];
 
-export const DOCK_SIDES = ["left", "right"] as const;
-export type DockSide = (typeof DOCK_SIDES)[number];
 export const DOCK_EDGES = ["left", "right", "top", "bottom"] as const;
 export type DockEdge = (typeof DOCK_EDGES)[number];
 export type DockAnchor = DockPane | "chat";

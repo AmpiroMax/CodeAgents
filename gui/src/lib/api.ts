@@ -1,5 +1,5 @@
 import { readNdjsonStream } from "./ndjson";
-import { createJsonClient, deleteResource, jsonRequest } from "./jsonRequest";
+import { createJsonClient, jsonRequest } from "./jsonRequest";
 import type { MacTelemetry } from "./runtimeTelemetry";
 
 const request = createJsonClient();
@@ -44,46 +44,11 @@ export type WireChat = {
   meta: Record<string, unknown>;
 };
 
-export type ChatSummary = {
-  id: string;
-  title: string;
-  message_count: number;
-  workspace?: string;
-};
-
 export type HealthInfo = { ok: boolean; version: string };
 
 export async function fetchHealth(base: string): Promise<HealthInfo> {
-  try {
-    const r = await fetch(`${base}/health`);
-    if (!r.ok) return { ok: false, version: "" };
-    const j = (await r.json()) as { ok?: boolean; version?: string };
-    return { ok: j.ok === true, version: typeof j.version === "string" ? j.version : "" };
-  } catch {
-    return { ok: false, version: "" };
-  }
-}
-
-export async function listChats(base: string): Promise<ChatSummary[]> {
-  const j = await request<{ chats: ChatSummary[] }>(`${base}/chats`);
-  return j.chats ?? [];
-}
-
-export async function loadChat(base: string, id: string): Promise<WireChat> {
-  const j = await request<{ chat: WireChat }>(`${base}/chats/${enc(id)}`);
-  return j.chat;
-}
-
-export async function createChat(
-  base: string,
-  title: string,
-  workspace: string,
-): Promise<WireChat> {
-  const j = await request<{ chat: WireChat }>(`${base}/chats`, jsonRequest("POST", {
-    title,
-    meta: { workspace, client: "codeagents-gui" },
-  }));
-  return j.chat;
+  const health = await optionalJson<Partial<HealthInfo>>(`${base}/health`);
+  return { ok: health?.ok === true, version: typeof health?.version === "string" ? health.version : "" };
 }
 
 /** Body of the legacy ``POST /chat/upload``. With ``chat_id`` the file
@@ -102,17 +67,6 @@ export function uploadRequestBody(
   };
 }
 
-/** Save a file for the agent; returns the path relative to the workspace. */
-export async function uploadBase64(
-  base: string,
-  filename: string,
-  contentBase64: string,
-  chatId?: string,
-): Promise<string> {
-  const j = await request<{ saved: string }>(`${base}/chat/upload`, jsonRequest("POST", uploadRequestBody(filename, contentBase64, chatId)));
-  return j.saved;
-}
-
 export type InferenceModel = {
   key: string;
   display_name: string;
@@ -127,13 +81,6 @@ export async function listInferenceModels(base: string): Promise<InferenceModel[
   const j = await request<{ models: InferenceModel[] }>(`${base}/inference/models`);
   return j.models ?? [];
 }
-
-export type ContextUsage = {
-  prompt_tokens: number;
-  completion_tokens: number;
-  total_tokens: number;
-  context_window: number;
-};
 
 // Phase 2.A.5 — pre-call token estimate served by GET /budget/preview.
 export type BudgetPreview = {
@@ -297,44 +244,6 @@ export async function loadPlanHistory(base: string, id: string, signal?: AbortSi
   return versions;
 }
 
-export async function rejectPlan(base: string, id: string): Promise<Plan> {
-  const j = await request<{ plan: Plan }>(`${base}/plans/${enc(id)}/reject`, {
-    method: "POST",
-  });
-  return j.plan;
-}
-
-export async function deletePlan(base: string, id: string): Promise<void> {
-  return deleteResource(`${base}/plans/${enc(id)}`);
-}
-
-export async function deleteChat(base: string, id: string): Promise<void> {
-  return deleteResource(`${base}/chats/${enc(id)}`);
-}
-
-export async function renameChat(
-  base: string,
-  id: string,
-  title: string,
-): Promise<WireChat> {
-  const j = await request<{ chat: WireChat }>(`${base}/chats/${enc(id)}`, jsonRequest("PATCH", { title }));
-  return j.chat;
-}
-
-export async function requestAutoTitle(
-  base: string,
-  id: string,
-  prompt: string,
-  model?: string,
-): Promise<string> {
-  const body: Record<string, unknown> = { prompt };
-  if (model) {
-    body.model = model;
-  }
-  const j = await request<{ title: string }>(`${base}/chats/${enc(id)}/title`, jsonRequest("POST", body));
-  return j.title;
-}
-
 /** ``POST /chat/confirm`` answered ``410 decision_closed`` (the prompt was
  *  cancelled or expired) or ``404 decision_not_found``: nothing waits for
  *  this answer any more. ``reason``: ``cancelled`` / ``expired`` /
@@ -410,19 +319,6 @@ export function streamRequestBody(
     body.mode = mode;
   }
   return body;
-}
-
-export async function postChatStream(
-  base: string,
-  body: Record<string, unknown>,
-  signal?: AbortSignal,
-): Promise<ReadableStream<Uint8Array> | null> {
-  const r = await fetch(`${base}/chat/stream`, { ...jsonRequest("POST", body), signal });
-  if (!r.ok) {
-    const t = await r.text();
-    throw new Error(t || r.statusText);
-  }
-  return r.body;
 }
 
 export type MetricsSnapshot = {

@@ -29,5 +29,3 @@ export function hydrateModes(modes: ModeDescriptor[] | null | undefined): void {
     }
   }
 }
-
-export type ModeName = keyof typeof FALLBACK;
