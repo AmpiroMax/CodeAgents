@@ -367,23 +367,11 @@ def ask(prompt: str, *, model_key: str | None, audio: list[Path] | None = None) 
 
 
 def audio_caps(models: list[str]) -> None:
-    from codeagents.core.audio import audio_family
+    from codeagents.core.audio import audio_profiles
 
     config = load_app_config()
-    router = ModelRouter(config)
     runtime = RoutedRuntime(config)
-    profiles = [router.for_task(name) for name in models] or list(config.models.values())
-    if not models:
-        known = {profile.name for profile in profiles}
-        try:
-            installed = runtime.list_models()
-        except RuntimeErrorWithHint:
-            installed = []
-        profiles += [
-            router.for_task(name)
-            for name in installed
-            if name not in known and audio_family(name) is not None
-        ]
+    profiles = audio_profiles(config, ModelRouter(config), runtime, models, listing_error=RuntimeErrorWithHint)
     for profile in profiles:
         caps = runtime.audio_caps(profile)
         limit = "whole recordings" if caps.max_clip_s is None else f"clips <= {caps.max_clip_s:g} s"

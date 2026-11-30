@@ -22,7 +22,7 @@ def _start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     chats_root = tmp_path / "chats"
     chats_root.mkdir()
     monkeypatch.setattr(
-        "codeagents.stores.chat.default_chats_dir", lambda: chats_root
+        "codeagents.stores.chat.default_chats_dir", lambda: tmp_path / "other-library"
     )
     agent = AgentCore.from_workspace(tmp_path)
 
@@ -31,7 +31,7 @@ def _start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     H.agent = agent
     H.model_service = LocalModelService()
-    H.chat_store = ChatStore(agent.workspace.root)
+    H.chat_store = ChatStore(root=chats_root)
     H.request_logger = ServiceRequestLogger()
     H.allowed_cors_origins = frozenset()
 

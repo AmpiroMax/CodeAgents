@@ -36,6 +36,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -524,7 +525,10 @@ class RunManager:
         self.projects = projects
         self.agent_pool = agent_pool or default_agent_pool()
         self.bus = bus or EventBus()
-        self.indexer = indexer
+        self.indexer = (
+            partial(index_new_messages_async, chats_root=chat_store.root)
+            if indexer is index_new_messages_async else indexer
+        )
         self.max_events = max(100, int(max_events))
         # Finished runs stay replayable for the most recently active idle
         # chats only; older ones answer ``idle`` (their history is on disk),

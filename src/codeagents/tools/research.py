@@ -67,7 +67,7 @@ def reset_runtime_factory() -> None:
 def _store(workspace: Workspace) -> ResearchStore:
     from codeagents.stores.chat import default_chats_dir
 
-    return ResearchStore(default_chats_dir())
+    return ResearchStore(workspace.chat_store_root or default_chats_dir())
 
 
 def _require_chat_id(workspace: Workspace) -> str:

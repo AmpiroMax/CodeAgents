@@ -19,7 +19,7 @@ from codeagents.platform.fileio import replace_text
 from codeagents.stores._files import iter_jsonl, path_locks, read_json
 
 _GLOBAL_DIR = Path.home() / ".codeagents"
-_GLOBAL_REGISTRY = _GLOBAL_DIR / "chat_registry.jsonl"
+_GLOBAL_REGISTRY = Path(os.environ.get("CODEAGENTS_CHAT_REGISTRY_PATH") or _GLOBAL_DIR / "chat_registry.jsonl").expanduser()
 
 
 # The chat library shared by every client (TUI / GUI / SDK) lives in the
@@ -117,6 +117,7 @@ class ChatStore:
             self.root = default_chats_dir()
             self.workspace = self.root.parent
         self.root.mkdir(parents=True, exist_ok=True)
+        self._summaries: dict[tuple, bytes] = {}
 
     @classmethod
     def global_default(cls) -> "ChatStore":
@@ -219,32 +220,36 @@ class ChatStore:
             return updated
 
     def list(self) -> list[ChatSummary]:
-        summaries: list[ChatSummary] = []
-
-        def _mtime(item: Path) -> float:
+        # Snapshot once per listing so concurrent callers never mutate a shared cache.
+        previous, current = self._summaries, {}
+        remaining = 4 * 1024 * 1024
+        rows = []
+        for path in self._iter_chat_files():
             try:
-                return item.stat().st_mtime
-            except OSError:  # deleted between iterdir() and stat()
-                return 0.0
-
-        for path in sorted(self._iter_chat_files(), key=_mtime, reverse=True):
-            try:
-                raw = read_json(path)
+                with path.open(encoding="utf-8") as stream:
+                    st = os.fstat(stream.fileno())
+                    key = (path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                    encoded = previous.get(key)
+                    if encoded is None:
+                        raw = json.load(stream)
+                        meta = _stored_meta(raw)
+                        row = ChatSummary(
+                            id=raw["id"], title=meta.get("title") or self._title_from_chat(raw),
+                            path=str(path), updated_at=raw.get("updated_at", ""),
+                            message_count=len(raw.get("messages", [])), workspace=str(self.workspace), meta=meta,
+                        )
+                        encoded = json.dumps(row.model_dump(), separators=(",", ":")).encode()
+                    else:
+                        row = ChatSummary(**json.loads(encoded))
             except (json.JSONDecodeError, OSError):
                 continue
-            meta = _stored_meta(raw)
-            summaries.append(
-                ChatSummary(
-                    id=raw["id"],
-                    title=meta.get("title") or self._title_from_chat(raw),
-                    path=str(path),
-                    updated_at=raw.get("updated_at", ""),
-                    message_count=len(raw.get("messages", [])),
-                    workspace=str(self.workspace),
-                    meta=meta,
-                )
-            )
-        return summaries
+            if len(encoded) <= remaining:
+                current[key] = encoded
+                remaining -= len(encoded)
+            rows.append((st.st_mtime, row))
+        self._summaries = current
+        rows.sort(key=lambda pair: pair[0], reverse=True)
+        return [row for _, row in rows]
 
     def _iter_chat_files(self) -> list[Path]:
         """Yield every chat JSON, supporting both legacy flat layout (v3.0:
@@ -314,12 +319,9 @@ class ChatStore:
                 merged.update(meta)
             if title is not None:
                 merged["title"] = title
-            return Chat(
-                id=chat.id,
-                messages=chat.messages,
-                meta=merged,
-                functions=chat.functions,
-            )
+            if "mode" in merged:
+                merged["mode"] = normalize_mode(merged["mode"])
+            return chat.model_copy(update={"meta": merged})
 
         return self.mutate(chat_id, _patch)
 
@@ -401,7 +403,7 @@ def _register_global(
 ) -> None:
     """Append a line to the global chat registry (~/.codeagents/chat_registry.jsonl)."""
     try:
-        _GLOBAL_DIR.mkdir(parents=True, exist_ok=True)
+        _GLOBAL_REGISTRY.parent.mkdir(parents=True, exist_ok=True)
         entry = {
             "event": event,
             "chat_id": chat_id,

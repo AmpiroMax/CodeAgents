@@ -82,3 +82,26 @@ def test_legacy_migration_publishes_complete_bytes_after_cross_device_error(tmp_
     assert target.read_bytes() == body
     assert not legacy.exists()
     assert list(target.parent.iterdir()) == [target]
+
+
+def test_listing_cache_tracks_external_changes_and_returns_independent_rows(tmp_path):
+    import os
+
+    store = ChatStore(root=tmp_path)
+    path = tmp_path / "legacy.json"
+    path.write_text('{"id":"legacy","meta":{"title":"One","nested":[1]},"messages":[]}')
+    row, = store.list()
+    row.meta["nested"].append(2)
+    assert store.list()[0].meta["nested"] == [1]
+
+    original = path.stat()
+    path.write_text(path.read_text().replace("One", "Two"))
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert store.list()[0].title == "Two"
+
+    new_dir = tmp_path / "legacy"
+    new_dir.mkdir()
+    new_path = path.rename(new_dir / "chat.json")
+    assert store.list()[0].path == str(new_path)
+    new_path.unlink()
+    assert store.list() == []

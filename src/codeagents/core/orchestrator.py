@@ -1323,6 +1323,7 @@ class AgentCore:
         inject_auto_recall(
             messages,
             chat_id=self.workspace.chat_id,
+            chats_root=self.workspace.chat_store_root,
             config=self.config,
             providers=getattr(self.runtime, "providers", None),
             audit=self.audit,

@@ -14,6 +14,7 @@ import re
 import threading
 from collections import deque
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 
 from codeagents.core.orchestrator import TEXT_TOOL_CALL_NOTICE
@@ -465,7 +466,7 @@ def persist_client_chat(
     return saved, new_messages
 
 
-def index_new_messages_async(chat: Chat, new_messages: list[Any]) -> None:
+def index_new_messages_async(chat: Chat, new_messages: list[Any], *, chats_root: Path | None = None) -> None:
     """Embed user/assistant text from ``new_messages`` into the chat RAG store.
 
     Fire-and-forget: a worker thread does the actual embed call so the
@@ -481,7 +482,7 @@ def index_new_messages_async(chat: Chat, new_messages: list[Any]) -> None:
             from codeagents.core.config import load_app_config
             from codeagents.core.runtime.providers.registry import warm_embedding_runtime
             from codeagents.rag.chat_embeddings import index_pending_chat_messages
-            from codeagents.stores.chat import default_chats_dir
+            from codeagents.stores.chat import default_chats_dir, validate_chat_id
 
             pending: list[tuple[int, str, str]] = []
             for msg in new_messages:
@@ -498,7 +499,7 @@ def index_new_messages_async(chat: Chat, new_messages: list[Any]) -> None:
                 return
             cfg = load_app_config()
             index_pending_chat_messages(
-                chat_dir=default_chats_dir() / chat.id,
+                chat_dir=(chats_root or default_chats_dir()) / validate_chat_id(chat.id),
                 messages=pending,
                 embedding_client=warm_embedding_runtime(cfg),
                 embedding_model=cfg.runtime.embedding_model,

@@ -446,11 +446,8 @@ def test_sessions_stream(harness: Harness) -> None:
     )
 
 
-def test_legacy_chat_stream_still_works(
-    harness: Harness, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_legacy_chat_stream_still_works(harness: Harness) -> None:
     harness.factory.script = say("legacy reply")
-    monkeypatch.setattr(server_mod, "index_new_messages_async", lambda chat, msgs: None)
 
     chat = harness.store.create(title="legacy")
     # Server-side inbox mail the legacy client doesn't know about.
@@ -1013,3 +1010,46 @@ def test_text_fallback_requires_an_explicit_agent_checklist(harness, isolated_pl
     assert harness.request("POST", f"/chats/{chat.id}/messages", {"text": "What next?", "mode": mode})[0] == 202
     assert harness.runs.wait_idle(chat.id)
     assert isolated_plan_library.list(chat_id=chat.id) == []
+
+
+def test_legacy_stream_pins_agent_until_stream_error(harness, monkeypatch):
+    pool = AgentPool(harness.factory, max_size=1)
+    harness.runs.agent_pool = pool
+    handler = object.__new__(harness.handler)
+    handler._payload = {"chat": {"id": "legacy", "messages": []}}
+    closed = []
+
+    def stream(agent, chat, task):
+        assert agent.workspace.chat_store_root == harness.store.root
+        monkeypatch.setattr(agent, "shutdown", lambda: closed.append(chat.id))
+        pool.get(harness.ws, "another", pin=True)
+        assert closed == []
+        raise ConnectionError("client left")
+
+    handler._stream_ndjson = stream
+    with pytest.raises(ConnectionError, match="client left"):
+        handler._post_chat_stream()
+    assert closed == ["legacy"]
+    pool.release(harness.ws, "another")
+
+
+def test_default_indexer_writes_to_run_managers_chat_library(harness, monkeypatch):
+    indexed = threading.Event()
+    observed = {}
+
+    def capture(**kwargs):
+        observed.update(kwargs)
+        indexed.set()
+
+    monkeypatch.setattr("codeagents.core.runtime.providers.registry.warm_embedding_runtime", lambda cfg: None)
+    monkeypatch.setattr("codeagents.rag.chat_embeddings.index_pending_chat_messages", capture)
+    runs = RunManager(chat_store=harness.store, default_workspace=harness.ws)
+    try:
+        chat = harness.store.create(title="index test")
+        message = UserMessage(index=0, content=[TextContent(text="test")])
+        runs.indexer(chat, [message])
+        assert indexed.wait(5)
+        assert observed["chat_dir"] == harness.store.root / chat.id
+        assert observed["messages"] == [(0, "user", "test")]
+    finally:
+        runs.shutdown()

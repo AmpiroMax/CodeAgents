@@ -156,12 +156,15 @@ def test_recall_attaches_to_user_without_changing_history(
     from codeagents.core.orchestrator import AgentCore
 
     agent = AgentCore.from_workspace(tmp_path)
+    agent.workspace.chat_id = "test-chat"
+    agent.workspace.chat_store_root = tmp_path / "library"
     text = "Inspect the recording."
     parts = [{"type": "text", "text": text}, {"type": "input_audio", "input_audio": {"data": "AQ=="}}]
     original = {"role": "user", "content": parts if multimodal else text}
     messages = [{"role": "system", "content": "Instructions"}, original]
 
     def recall(**kwargs):
+        assert kwargs["chat_dir"] == tmp_path / "library" / "test-chat"
         assert kwargs["last_user_text"] == text
         return AutoRecallResult("Earlier context", 1, 0.9, 15)
 

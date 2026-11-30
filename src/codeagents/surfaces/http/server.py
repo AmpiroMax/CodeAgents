@@ -22,7 +22,7 @@ from codeagents.core.orchestrator import AgentCore
 from codeagents.core.audio import (
     ModelCannotListenError,
     NoAudioModelError,
-    audio_family,
+    audio_profiles,
     decode_base64_payload,
     transcribe_bytes,
 )
@@ -39,12 +39,12 @@ from codeagents.core.sessions import ChatBusyError, set_session_host, unread_inb
 from codeagents.stores.chat import ChatNotFoundError, ChatStore, validate_chat_id
 from codeagents.jobs.manage import JobError
 from codeagents.stores.projects import ProjectNotFoundError, ProjectStore
+from codeagents.stores.research import ResearchStore
 from codeagents.surfaces.http.persistence import (
     BOUNDARY_TYPES,
     FLUSH_INTERVAL,
     IN_FLIGHT_RUN_KEY,
     append_compact,
-    index_new_messages_async,
     persist_client_chat,
 )
 from codeagents.surfaces.http import auth as api_auth
@@ -56,7 +56,8 @@ from codeagents.core.runtime.activation_capture import ActivationCapture, read_a
 from codeagents.core.runtime.reasoning import CHAT_REASONING_KEY
 from codeagents.surfaces.http.news_routes import NewsRoutesMixin
 from codeagents.surfaces.http.preview import PREVIEW_PREFIX, PreviewApiMixin
-from codeagents.surfaces.http.router import Route as _Route, RouteIndex, dispatch
+from codeagents.surfaces.http.router import dispatch
+from codeagents.surfaces.http.routes import BY_METHOD
 from codeagents.surfaces.http.runs import VALID_MODES, AgentPool, MessageNotFoundError, RunManager, StaleRunError
 from codeagents.stores.plan import (
     PlanNotFoundError,
@@ -383,7 +384,7 @@ class AgentRequestHandler(
         try:
             if method in ("POST", "PATCH"):
                 self._payload = self._read_json()
-            routes = self._ROUTE_INDEX[method]
+            routes = BY_METHOD[method]
             if dispatch(self, routes.candidates(self.path), method, self.path):
                 return
             self._respond_error(HTTPStatus.NOT_FOUND, "not_found")
@@ -596,12 +597,12 @@ class AgentRequestHandler(
         )
 
     def _get_metrics_history(self) -> None:
+        self._respond({"samples": self._metrics_sampler().history()})
+
+    def _metrics_sampler(self):
         from codeagents.observability.metrics_sampler import get_global_sampler
 
-        sampler = get_global_sampler(
-            jsonl_path=self.agent.workspace.root / ".codeagents" / "metrics.jsonl"
-        )
-        self._respond({"samples": sampler.history()})
+        return get_global_sampler(jsonl_path=self.agent.workspace.root / ".codeagents" / "metrics.jsonl")
 
     def _get_budget_preview(self) -> None:
         # Phase 2.A.5: report last observed prompt_tokens and a quick
@@ -641,10 +642,7 @@ class AgentRequestHandler(
             self._respond_error(HTTPStatus.NOT_FOUND, "not_found")
             return
         chat_id = validate_chat_id(tail[0])
-        from codeagents.stores.chat import default_chats_dir
-        from codeagents.stores.research import ResearchStore
-
-        rstore = ResearchStore(default_chats_dir())
+        rstore = ResearchStore(self.chat_store.root)
         if len(tail) == 1:
             items = [r.to_dict() for r in rstore.list(chat_id)]
             self._respond({"chat_id": chat_id, "reports": items})
@@ -939,27 +937,17 @@ class AgentRequestHandler(
         payload = self._payload
         data, data_mime = decode_base64_payload(_take_base64(payload))
         fields = {key: self._optional_string(key) for key in ("model", "language", "filename", "mime")}
+        common = {"filename": fields["filename"], "mime": fields["mime"] or data_mime}
         try:
             if fields["model"]:
-                # A named model transcribes itself (it must be able to listen).
+                agent = self.agent
                 result = transcribe_bytes(
-                    data,
-                    runtime=self.agent.runtime,
-                    router=self.agent.router,
-                    config=self.agent.config,
-                    filename=fields["filename"],
-                    mime=fields["mime"] or data_mime,
-                    model=fields["model"],
-                    language=fields["language"] or None,
+                    data, runtime=agent.runtime, router=agent.router, config=agent.config, **common,
+                    model=fields["model"], language=fields["language"] or None,
                 )
                 result["engine"] = "native"
             else:
-                result = self._stt_transcribe(
-                    data,
-                    filename=fields["filename"],
-                    mime=fields["mime"] or data_mime,
-                    language=fields["language"] or "",
-                )
+                result = self._stt_transcribe(data, **common, language=fields["language"] or "")
         except NoAudioModelError as exc:
             self._respond_coded(HTTPStatus.SERVICE_UNAVAILABLE, "no_audio_model", str(exc))
             return
@@ -1005,20 +993,7 @@ class AgentRequestHandler(
         # Ollama ``/api/show`` / llama-server ``/props``; never loads a model.
         agent = self.agent
         wanted = self._query_value("model")
-        if wanted:
-            profiles = [agent.router.for_task(wanted)]
-        else:
-            profiles = list(agent.config.models.values())
-            known = {p.name for p in profiles}
-            try:
-                installed = agent.runtime.list_models()
-            except Exception:
-                installed = []
-            profiles += [
-                agent.router.for_task(name)
-                for name in installed
-                if name not in known and audio_family(name) is not None
-            ]
+        profiles = audio_profiles(agent.config, agent.router, agent.runtime, [wanted] if wanted else [])
         default_provider = agent.config.runtime.default_provider
         rows = []
         for profile in profiles:
@@ -1144,23 +1119,18 @@ class AgentRequestHandler(
         self._respond(result)
 
     def _post_research_cancel(self) -> None:
-        # Phase 2.B.4: POST /research/<chat>/<rid>/cancel.
-        trimmed = self.path[len("/research/"):-len("/cancel")].strip("/").split("/")
-        if len(trimmed) == 2 and all(trimmed):
-            chat_id, report_id = trimmed
-            validate_chat_id(chat_id)
-            from codeagents.stores.chat import default_chats_dir
-            from codeagents.stores.research import ResearchStore
-
-            rstore = ResearchStore(default_chats_dir())
-            try:
-                rep = rstore.set_status(chat_id, report_id, "cancelled")
-            except FileNotFoundError:
-                self.send_error(HTTPStatus.NOT_FOUND, "report not found")
-                return
-            self._respond({"report": rep.to_dict()})
+        parts = self.path[len("/research/"):-len("/cancel")].strip("/").split("/")
+        if len(parts) != 2 or not all(parts):
+            self._respond_error(HTTPStatus.NOT_FOUND, "not_found")
             return
-        self._respond_error(HTTPStatus.NOT_FOUND, "not_found")
+        chat_id, report_id = parts
+        store = ResearchStore(self.chat_store.root)
+        try:
+            report = store.set_status(validate_chat_id(chat_id), report_id, "cancelled")
+        except FileNotFoundError:
+            self.send_error(HTTPStatus.NOT_FOUND, "report not found")
+            return
+        self._respond({"report": report.to_dict()})
 
     def _post_plan_reject(self) -> None:
         plan_id = self.path[len("/plans/"):-len("/reject")].strip("/")
@@ -1272,6 +1242,7 @@ class AgentRequestHandler(
         if "chat" not in payload:
             raise ValueError("Missing 'chat' field")
         chat = Chat.model_validate(payload["chat"])
+        validate_chat_id(chat.id)
         if "mode" in payload:
             chat = chat.model_copy(
                 update={"meta": {**chat.meta, "mode": normalize_mode(payload["mode"])}}
@@ -1291,8 +1262,15 @@ class AgentRequestHandler(
             self._respond_error(HTTPStatus.CONFLICT, "busy")
             return
         with self._runs().lock_chat_run(chat.id):
-            agent = self._runs().agent_pool.get(Path(str(workspace)), chat.id)
-            self._stream_ndjson(agent, chat, str(task))
+            pool = self._runs().agent_pool
+            root = Path(str(workspace)).expanduser().resolve()
+            agent = pool.get(root, chat.id, pin=True)
+            try:
+                if isinstance(getattr(agent, "workspace", None), Workspace):
+                    agent.workspace.chat_store_root = self.chat_store.root
+                self._stream_ndjson(agent, chat, str(task))
+            finally:
+                pool.release(root, chat.id)
         self._log_request("POST", payload, 200, self._req_started)
 
     def _post_chat_upload(self) -> None:
@@ -1564,7 +1542,9 @@ class AgentRequestHandler(
                 # Persistence must never break the live stream.
                 return
             if final and saved is not None:
-                index_new_messages_async(saved, new_messages)
+                indexer = self._runs().indexer
+                if indexer is not None:
+                    indexer(saved, new_messages)
                 self._publish_chat_updated(saved)
 
         def current_capture() -> ActivationCapture:
@@ -1612,17 +1592,9 @@ class AgentRequestHandler(
         _try_persist(final=True)
 
     def _get_metrics_stream(self) -> None:
-        """NDJSON stream for ``GET /metrics/stream`` — one snapshot per second.
+        from codeagents.observability.metrics_sampler import stream_snapshots
 
-        Writes are best-effort: any pipe error breaks the loop cleanly so the
-        connection slot is freed.
-        """
-
-        from codeagents.observability.metrics_sampler import get_global_sampler, stream_snapshots
-
-        sampler = get_global_sampler(
-            jsonl_path=self.agent.workspace.root / ".codeagents" / "metrics.jsonl"
-        )
+        sampler = self._metrics_sampler()
         stop = threading.Event()
         self._begin_ndjson(close=False)
         try:
@@ -1675,130 +1647,6 @@ class AgentRequestHandler(
                 elapsed_ms=(time.perf_counter() - started) * 1000,
             )
         )
-
-
-# ── HTTP route tables ──────────────────────────────────────────────────
-# Single source of truth for "where does <METHOD> <path> dispatch?". The
-# router walks each list in order; the first matching route wins, and
-# ``{param}`` segments are passed to the handler as keyword arguments.
-
-AgentRequestHandler._GET_ROUTES = (  # type: ignore[attr-defined]
-    _Route("GET", "_get_projects", path="/projects"),
-    _Route("GET", "_get_project_chats", pattern="/projects/{project_id}/chats"),
-    _Route("GET", "_get_sessions_stream", path="/sessions/stream"),
-    _Route("GET", "_get_chat_events", pattern="/chats/{chat_id}/events"),
-    _Route("GET", "_get_health", path="/health"),
-    _Route("GET", "_get_version", path="/version"),
-    _Route("GET", "_get_models", path="/models"),
-    _Route("GET", "_get_models_reasoning", path="/models/reasoning"),
-    _Route("GET", "_get_providers", path="/providers"),
-    _Route("GET", "_get_tools", path="/tools"),
-    _Route("GET", "_get_modes", path="/modes"),
-    _Route("GET", "_get_inference_models", path="/inference/models"),
-    _Route("GET", "_get_runtime_models", path="/runtime/models"),
-    _Route("GET", "_get_inference_logs", path="/inference/logs"),
-    _Route("GET", "_get_service_logs", path="/service/logs"),
-    _Route("GET", "_get_metrics_resources", path="/metrics/resources"),
-    _Route("GET", "_get_metrics_history", path="/metrics/history"),
-    _Route("GET", "_get_metrics_stream", path="/metrics/stream"),
-    _Route("GET", "_get_budget_preview", prefix="/budget/preview"),
-    _Route("GET", "_get_research", prefix="/research/"),
-    _Route("GET", "_get_chats_list", path="/chats"),
-    _Route(
-        "GET", "_get_chat_attachment", pattern="/chats/{chat_id}/attachments/{attachment_id}"
-    ),
-    _Route("GET", "_get_chat_one", pattern="/chats/{chat_id}"),
-    _Route("GET", "_get_chat_activation_capture", pattern="/chats/{chat_id}/activation-capture"),
-    _Route("GET", "_get_audio_models", path="/audio/models"),
-    _Route("GET", "_get_plans_list", path="/plans"),
-    _Route("GET", "_get_plan_one", prefix="/plans/"),
-    _Route("GET", "_get_models_local", path="/models/local"),
-    _Route("GET", "_get_chat_edits", pattern="/chats/{chat_id}/edits"),
-    _Route("GET", "_get_chat_workspace_image", pattern="/chats/{chat_id}/workspace-image"),
-    _Route("GET", "_get_chat_preview", pattern="/chats/{chat_id}/preview"),
-    _Route("GET", "_get_preview_file", prefix=PREVIEW_PREFIX),
-    _Route("GET", "_get_news_status", path="/news/status"),
-    _Route("GET", "_get_news_clusters", path="/news/clusters"),
-    _Route("GET", "_get_news_digest", path="/news/digest"),
-    _Route("GET", "_get_news_digests", path="/news/digests"),
-    _Route("GET", "_get_news_watchlists", path="/news/watchlists"),
-    _Route("GET", "_get_jobs", path="/jobs"),
-    _Route("GET", "_get_jobs_scheduler", path="/jobs/scheduler"),
-    _Route("GET", "_get_job_log", pattern="/jobs/{name}/log"),
-    _Route("GET", "_get_processes", path="/processes"),
-    _Route("GET", "_get_process_log", pattern="/processes/{proc_id}/log"),
-)
-
-AgentRequestHandler._POST_ROUTES = (  # type: ignore[attr-defined]
-    _Route("POST", "_post_projects", path="/projects"),
-    _Route("POST", "_post_project_chats", pattern="/projects/{project_id}/chats"),
-    _Route("POST", "_post_chat_messages", pattern="/chats/{chat_id}/messages"),
-    _Route("POST", "_post_chat_message_rerun", pattern="/chats/{chat_id}/messages/{index}/rerun"),
-    _Route("POST", "_post_chat_cancel", pattern="/chats/{chat_id}/cancel"),
-    _Route("POST", "_post_chat_attachments", pattern="/chats/{chat_id}/attachments"),
-    _Route("POST", "_post_audio_transcribe", path="/audio/transcribe"),
-    _Route("POST", "_post_models_pull", path="/models/pull"),
-    _Route("POST", "_post_models_delete", path="/models/delete"),
-    _Route("POST", "_post_models_unload", path="/models/unload"),
-    _Route("POST", "_post_runtime_context", path="/runtime/context"),
-    _Route("POST", "_post_runtime_unload", path="/runtime/unload"),
-    _Route("POST", "_post_chat_edit_accept", pattern="/chats/{chat_id}/edits/{edit_id}/accept"),
-    _Route("POST", "_post_chat_edit_reject", pattern="/chats/{chat_id}/edits/{edit_id}/reject"),
-    _Route("POST", "_post_news_watchlists", path="/news/watchlists"),
-    _Route("POST", "_post_news_fetch", path="/news/fetch"),
-    _Route("POST", "_post_news_digest", path="/news/digest"),
-    _Route("POST", "_post_jobs", path="/jobs"),
-    _Route("POST", "_post_jobs_scheduler", path="/jobs/scheduler"),
-    _Route("POST", "_post_job_run", pattern="/jobs/{name}/run"),
-    _Route("POST", "_post_job_stop", pattern="/jobs/{name}/stop"),
-    _Route("POST", "_post_process_kill", pattern="/processes/{proc_id}/kill"),
-    # Legacy endpoints match the raw target, including its query string.
-    _Route("POST", "_post_chat", path="/chat", allow_query=False),
-    _Route("POST", "_post_chats", path="/chats", allow_query=False),
-    _Route("POST", "_post_chats_save", path="/chats/save", allow_query=False),
-    _Route("POST", "_post_inference_chat", path="/inference/chat", allow_query=False),
-    _Route("POST", "_post_inference_batch", path="/inference/batch", allow_query=False),
-    _Route("POST", "_post_inference_stop", path="/inference/stop", allow_query=False),
-    _Route("POST", "_post_inference_start", path="/inference/start", allow_query=False),
-    _Route("POST", "_post_inference_download", path="/inference/download", allow_query=False),
-    _Route("POST", "_post_inference_register", path="/inference/register", allow_query=False),
-    _Route("POST", "_post_chat_stream", path="/chat/stream", allow_query=False),
-    _Route("POST", "_post_chat_upload", path="/chat/upload", allow_query=False),
-    _Route("POST", "_post_chat_confirm", path="/chat/confirm", allow_query=False),
-    _Route("POST", "_post_tool", path="/tool", allow_query=False),
-    _Route("POST", "_post_index_refresh", path="/index/refresh", allow_query=False),
-    _Route("POST", "_post_index", path="/index", allow_query=False),
-    _Route("POST", "_post_search", path="/search", allow_query=False),
-    _Route("POST", "_post_provider_test", prefix="/providers/", suffix="/test"),
-    _Route("POST", "_post_research_cancel", prefix="/research/", suffix="/cancel"),
-    _Route("POST", "_post_plan_reject", prefix="/plans/", suffix="/reject"),
-    _Route("POST", "_post_chat_title", prefix="/chats/", suffix="/title"),
-)
-
-AgentRequestHandler._PATCH_ROUTES = (  # type: ignore[attr-defined]
-    _Route("PATCH", "_patch_run_permissions", pattern="/chats/{chat_id}/runs/{run_id}/permissions"),
-    _Route("PATCH", "_patch_project", pattern="/projects/{project_id}"),
-    _Route("PATCH", "_patch_chat_reasoning", pattern="/chats/{chat_id}/reasoning"),
-    _Route("PATCH", "_patch_chat_activation_capture", pattern="/chats/{chat_id}/activation-capture"),
-    _Route("PATCH", "_patch_chat_message", pattern="/chats/{chat_id}/messages/{index}"),
-    _Route("PATCH", "_patch_chats_legacy", prefix="/chats/"),
-    _Route("PATCH", "_patch_job", pattern="/jobs/{name}"),
-)
-
-AgentRequestHandler._DELETE_ROUTES = (  # type: ignore[attr-defined]
-    _Route("DELETE", "_delete_project", pattern="/projects/{project_id}"),
-    _Route("DELETE", "_delete_plans_legacy", prefix="/plans/"),
-    _Route("DELETE", "_delete_chats_legacy", prefix="/chats/"),
-    _Route("DELETE", "_delete_news_watchlist", pattern="/news/watchlists/{name}"),
-    _Route("DELETE", "_delete_job", pattern="/jobs/{name}"),
-)
-
-AgentRequestHandler._ROUTE_INDEX = {  # type: ignore[attr-defined]
-    "GET": RouteIndex(AgentRequestHandler._GET_ROUTES),
-    "POST": RouteIndex(AgentRequestHandler._POST_ROUTES),
-    "PATCH": RouteIndex(AgentRequestHandler._PATCH_ROUTES),
-    "DELETE": RouteIndex(AgentRequestHandler._DELETE_ROUTES),
-}
 
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):

@@ -22,9 +22,12 @@ from __future__ import annotations
 import mimetypes
 import os
 import secrets
+import stat
 import threading
 import time
+from contextlib import suppress
 from http import HTTPStatus
+from itertools import islice
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit
@@ -78,9 +81,8 @@ class _Tokens:
         root = Path(root).resolve()
         now = time.time()
         with self._lock:
-            for token, (_, expires) in list(self._by_token.items()):
-                if expires < now:
-                    del self._by_token[token]
+            for token in [key for key, (_, expires) in self._by_token.items() if expires < now]:
+                del self._by_token[token]
             token = self._by_root.get(root)
             if token is None or token not in self._by_token:
                 token = secrets.token_urlsafe(24)
@@ -111,7 +113,7 @@ def safe_relpath(raw: str) -> str:
     rel = unquote(raw or "").replace("\\", "/").strip("/")
     parts = [p for p in rel.split("/") if p not in ("", ".")]
     for part in parts:
-        if part == ".." or part.startswith(".") or "\x00" in part:
+        if part.startswith(".") or "\x00" in part:
             raise PreviewPathError("path not allowed")
     return "/".join(parts)
 
@@ -127,27 +129,22 @@ def resolve_in_root(root: Path, rel: str) -> Path:
     return candidate
 
 
-def _walk(root: Path, limit: int):
-    """Visible files under ``root`` (no hidden/vendor dirs), at most ``limit``."""
-    count = 0
+def _walk(root: Path):
+    """Visible files under ``root`` (no hidden/vendor dirs)."""
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(
             d for d in dirnames if not d.startswith(".") and d not in _SKIP_DIRS
         )
         for name in sorted(filenames):
-            if name.startswith("."):
-                continue
-            yield Path(dirpath) / name
-            count += 1
-            if count >= limit:
-                return
+            if not name.startswith("."):
+                yield Path(dirpath) / name
 
 
 def html_candidates(root: Path, limit: int = _MAX_CANDIDATES) -> list[str]:
     """Workspace ``.html`` files, newest first (relative paths)."""
     base = Path(root).resolve()
     found: list[tuple[float, str]] = []
-    for path in _walk(base, _MAX_STAMP_FILES):
+    for path in islice(_walk(base), _MAX_STAMP_FILES):
         if path.suffix.lower() not in (".html", ".htm"):
             continue
         try:
@@ -178,10 +175,8 @@ def pick_page(root: Path, requested: str | None, cwd: Path | None = None) -> str
             options.append(requested)
             if cwd is not None:
                 joined = Path(os.path.normpath(Path(cwd).resolve() / requested))
-                try:
+                with suppress(ValueError):
                     options.append(joined.relative_to(base).as_posix())
-                except ValueError:
-                    pass
         for rel in options:
             try:
                 target = resolve_in_root(base, rel)
@@ -193,13 +188,11 @@ def pick_page(root: Path, requested: str | None, cwd: Path | None = None) -> str
                 return target.relative_to(base).as_posix()
         raise PreviewPathError(f"{requested} is not a file in the workspace")
     if cwd is not None:
-        try:
+        with suppress(ValueError, OSError):
             index = Path(cwd).resolve() / "index.html"
-            index.relative_to(base)
+            rel = index.relative_to(base).as_posix()
             if index.is_file():
-                return index.relative_to(base).as_posix()
-        except (ValueError, OSError):
-            pass
+                return rel
     if (base / "index.html").is_file():
         return "index.html"
     candidates = html_candidates(base, limit=1)
@@ -211,7 +204,7 @@ def change_stamp(root: Path, page: str) -> float:
     base = Path(root).resolve()
     folder = resolve_in_root(base, page).parent
     newest = 0.0
-    for path in _walk(folder, _MAX_STAMP_FILES):
+    for path in islice(_walk(folder), _MAX_STAMP_FILES):
         try:
             newest = max(newest, path.stat().st_mtime)
         except OSError:
@@ -271,13 +264,15 @@ class PreviewApiMixin:
                 return
             target = target / "index.html"
         try:
-            size = target.stat().st_size
+            info = target.stat()
         except OSError:
-            size = -1
-        if not target.is_file() or size < 0:
+            # On older Python versions, is_file propagates some stat errors.
+            target.is_file()
+            info = None
+        if info is None or not stat.S_ISREG(info.st_mode) or info.st_size < 0:
             self._preview_error(HTTPStatus.NOT_FOUND, "not_found")
             return
-        if size > MAX_FILE_BYTES:
+        if info.st_size > MAX_FILE_BYTES:
             self._preview_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "file_too_large")
             return
         data = target.read_bytes()

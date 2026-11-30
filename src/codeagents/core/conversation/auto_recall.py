@@ -127,6 +127,7 @@ def inject_auto_recall(
     config: AppConfig,
     providers: ProviderRegistry | None,
     audit: AuditLog,
+    chats_root: Path | None = None,
 ) -> None:
     """Prefix the latest user message in the request with recalled history."""
     last_user_idx = next(
@@ -143,9 +144,9 @@ def inject_auto_recall(
     chat_dir: Path | None = None
     if chat_id:
         try:
-            from codeagents.stores.chat import default_chats_dir
+            from codeagents.stores.chat import default_chats_dir, validate_chat_id
 
-            chat_dir = default_chats_dir() / chat_id
+            chat_dir = (chats_root or default_chats_dir()) / validate_chat_id(chat_id)
         except Exception:
             chat_dir = None
 

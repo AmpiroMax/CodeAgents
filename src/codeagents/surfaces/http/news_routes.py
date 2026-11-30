@@ -23,6 +23,13 @@ from http import HTTPStatus
 from typing import Any
 
 
+def _digest_period(values: dict[str, Any]) -> str:
+    period = values.get("period", "day")
+    if period not in {"day", "week"}:
+        raise ValueError("period must be day or week")
+    return period
+
+
 class NewsRoutesMixin:
     """GET/POST/DELETE handlers; expects ``_respond`` / ``_payload`` / ``path``."""
 
@@ -51,9 +58,7 @@ class NewsRoutesMixin:
 
     def _get_news_digest(self) -> None:
         q = self._query()
-        period = q.get("period", "day")
-        if period not in {"day", "week"}:
-            raise ValueError("period must be day or week")
+        period = _digest_period(q)
         service = self._news()
         digest = service.digest(period=period, day=q.get("date") or None)
         out = {"digest": digest, "available": service.digests()[:60]}
@@ -101,9 +106,7 @@ class NewsRoutesMixin:
         from codeagents.news.service import start_background
 
         payload: dict[str, Any] = self._payload  # type: ignore[attr-defined]
-        period = payload.get("period", "day")
-        if period not in {"day", "week"}:
-            raise ValueError("period must be day or week")
+        period = _digest_period(payload)
         day = payload.get("date")
         if day is not None and not isinstance(day, str):
             raise ValueError("date must be a string (YYYY-MM-DD)")

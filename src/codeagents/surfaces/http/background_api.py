@@ -52,10 +52,10 @@ class BackgroundApiMixin:
 
     # ── helpers ────────────────────────────────────────────────────────
 
-    def _lines_param(self, default: int, maximum: int) -> int:
+    def _lines_param(self, maximum: int) -> int:
         raw = self._query_value("lines")  # type: ignore[attr-defined]
         if not raw:
-            return default
+            return 200
         try:
             value = int(raw)
         except ValueError:
@@ -99,7 +99,7 @@ class BackgroundApiMixin:
         self._respond({**result, "job": manage.get_job_row(None, name)})
 
     def _get_job_log(self, name: str) -> None:
-        lines = self._lines_param(200, manage.MAX_LOG_LINES)
+        lines = self._lines_param(manage.MAX_LOG_LINES)
         self._respond(manage.job_log(None, name, lines))
 
     def _get_jobs_scheduler(self) -> None:
@@ -124,7 +124,7 @@ class BackgroundApiMixin:
                 HTTPStatus.INTERNAL_SERVER_ERROR, "scheduler_error", str(exc)
             )
             return
-        self._respond(launchd.agent_status())  # type: ignore[attr-defined]
+        self._get_jobs_scheduler()
 
     # ── agent background processes ─────────────────────────────────────
 
@@ -176,7 +176,7 @@ class BackgroundApiMixin:
         proc = self._find_process(proc_id)
         if proc is None:
             return
-        lines = self._lines_param(200, MAX_PROCESS_LOG_LINES)
+        lines = self._lines_param(MAX_PROCESS_LOG_LINES)
         self._respond(  # type: ignore[attr-defined]
             {
                 "id": proc.id,

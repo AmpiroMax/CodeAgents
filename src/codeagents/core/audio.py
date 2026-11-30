@@ -801,6 +801,21 @@ TRANSCRIBE_SYSTEM_PROMPT = (
 )
 
 
+def audio_profiles(config: Any, router: Any, runtime: Any, requested: list[str], *,
+                   listing_error: type[Exception] = Exception) -> list[Any]:
+    """Resolve explicit names or list configured profiles and additional installed audio families."""
+    if requested:
+        return [router.for_task(name) for name in requested]
+    profiles = list(config.models.values())
+    known = {p.name for p in profiles}
+    try:
+        installed = runtime.list_models()
+    except listing_error:
+        installed = []
+    profiles.extend(router.for_task(name) for name in installed if name not in known and audio_family(name))
+    return profiles
+
+
 def pick_audio_model(
     *,
     config: Any,

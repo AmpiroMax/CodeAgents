@@ -33,6 +33,11 @@ def pytest_configure(config: pytest.Config) -> None:
     config.add_cleanup(directory.cleanup)
     env = pytest.MonkeyPatch()
     env.setenv("CODEAGENTS_RUNTIME_LOG_PATH", str(Path(directory.name) / "runtime_requests.jsonl"))
+    root = Path(directory.name)
+    env.setenv("CODEAGENTS_CHATS_DIR", str(root / "chats"))
+    registry = root / "chat_registry.jsonl"
+    env.setenv("CODEAGENTS_CHAT_REGISTRY_PATH", str(registry))
+    env.setattr("codeagents.stores.chat._GLOBAL_REGISTRY", registry)
     config.add_cleanup(env.undo)
 
 
