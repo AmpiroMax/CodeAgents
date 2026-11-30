@@ -2,34 +2,25 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Button, StatusIcon } from "../design-system/primitives";
 import { cloudTooltip, providerHost, type ProviderInfo } from "../lib/models";
 import type { SessionsApi } from "../lib/sessionsApi";
+import { DialogFooter, errorText } from "./DialogActions";
 import { Modal } from "./Modal";
 
 function keyStatus(p: ProviderInfo): { text: string; warn: boolean } {
   if (p.auth_scheme === "none") return { text: "no key needed", warn: false };
   const source = p.key_source && p.key_source !== "none" ? ` (${p.key_source})` : "";
-  if (p.has_key) return { text: `key set${source}`, warn: false };
   // Local runtimes usually don't need one; a cloud API does.
-  return { text: `no key${source}`, warn: p.locality === "cloud" };
+  return { text: `${p.has_key ? "key set" : "no key"}${source}`, warn: !p.has_key && p.locality === "cloud" };
 }
 
 function HealthCell({ provider, checking }: { provider: ProviderInfo; checking: boolean }) {
-  if (provider.healthy === undefined) {
-    return (
-      <span className="provider-health muted">
-        <StatusIcon status={checking ? "running" : "muted"} /> {checking ? "checking…" : "not checked"}
-      </span>
-    );
-  }
-  if (provider.healthy) {
-    return (
-      <span className="provider-health ok">
-        <StatusIcon status="done" /> reachable
-      </span>
-    );
-  }
+  const [tone, status, text] = provider.healthy === undefined
+    ? ["muted", checking ? "running" : "muted", checking ? "checking…" : "not checked"] as const
+    : provider.healthy
+      ? ["ok", "done", "reachable"] as const
+      : ["bad", "error", "unreachable"] as const;
   return (
-    <span className="provider-health bad" title={provider.error}>
-      <StatusIcon status="error" /> unreachable
+    <span className={`provider-health ${tone}`} title={tone === "bad" ? provider.error : undefined}>
+      <StatusIcon status={status} /> {text}
     </span>
   );
 }
@@ -85,7 +76,7 @@ export function ProvidersDialog({ api, onClose }: { api: SessionsApi; onClose: (
         if (n === attempt.current) setRows(r);
       })
       .catch((e: unknown) => {
-        if (n === attempt.current) setError(e instanceof Error ? e.message : String(e));
+        if (n === attempt.current) setError(errorText(e));
       })
       .finally(() => {
         if (n === attempt.current) setChecking(false);
@@ -109,7 +100,7 @@ export function ProvidersDialog({ api, onClose }: { api: SessionsApi; onClose: (
       if (action.kind === "stop") await api.stopLocalModel(action.model);
       else await api.startLocalModel(action.model);
     } catch (e) {
-      failure = e instanceof Error ? e.message : String(e);
+      failure = errorText(e);
     }
     if (n !== attempt.current) return;
     // Another window may have changed the active profile even on a failed POST.
@@ -162,14 +153,11 @@ export function ProvidersDialog({ api, onClose }: { api: SessionsApi; onClose: (
           })}
         </ul>
       ) : null}
-      <div className="modal-actions">
+      <DialogFooter onClose={onClose}>
         <Button disabled={checking || pending !== null} onClick={load}>
           {checking ? "Checking…" : "Check again"}
         </Button>
-        <Button data-autofocus onClick={onClose} variant="primary">
-          Close
-        </Button>
-      </div>
+      </DialogFooter>
     </Modal>
   );
 }

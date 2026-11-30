@@ -15,7 +15,8 @@
  *   with Send disabled.
  */
 import type { WireChat } from "./api";
-import { reconnectDelay, type ChatRunState } from "./runState";
+import type { ChatRunState } from "./runState";
+import { abortableSleep, reconnectDelay } from "./streamRetry";
 import type { RunStore } from "./runStore";
 import { isChatNotFound, type RunEvent, type SessionsApi } from "./sessionsApi";
 
@@ -41,24 +42,6 @@ export type FollowOptions = {
 };
 
 export const DEFAULT_MAX_EMPTY_STREAMS = 3;
-
-export function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal.aborted) {
-      resolve();
-      return;
-    }
-    const handle = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(handle);
-      resolve();
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
 
 export async function followChat(opts: FollowOptions): Promise<FollowResult> {
   const { api, store, chatId, signal } = opts;

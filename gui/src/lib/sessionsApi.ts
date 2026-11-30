@@ -128,8 +128,8 @@ export interface SessionsApi {
   createProject(root: string | null, name?: string, purpose?: "standalone-chat"): Promise<Project>;
   renameProject(id: string, name: string): Promise<Project>;
   deleteProject(id: string): Promise<void>;
-  listProjectChats(projectId: string): Promise<SessionSummary[]>;
-  listUnassignedChats(): Promise<SessionSummary[]>;
+  /** Omit the project for every chat, or pass null for unassigned chats. */
+  listChats(projectId?: string | null): Promise<SessionSummary[]>;
   createChat(
     projectId: string,
     opts?: CreateChatOptions,
@@ -372,11 +372,10 @@ export function createHttpSessionsApi(base: string): SessionsApi {
     async deleteProject(id) {
       return deleteResource(projectPath(id), sessionError);
     },
-    async listProjectChats(projectId) {
-      return summaries(await request<unknown>(`${projectPath(projectId)}/chats`));
-    },
-    async listUnassignedChats() {
-      return summaries(await request<unknown>(`${b}/chats?project_id=none`));
+    async listChats(projectId) {
+      if (projectId != null) return summaries(await request(`${projectPath(projectId)}/chats`));
+      const filter = projectId === null ? "&project_id=none" : "";
+      return summaries(await request(`${b}/chats?view=summary${filter}`));
     },
     async createChat(projectId, opts = {}) {
       const body = withCanonicalMode(opts);

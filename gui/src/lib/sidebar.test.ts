@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { loadAll } from "../hooks/useProjects";
 import type { Project, SessionSummary } from "./sessionsApi";
 import {
   NO_PROJECT,
@@ -46,6 +47,29 @@ function sample(): ProjectsData {
     },
   };
 }
+
+describe("loading the sidebar", () => {
+  it("loads all groups with two calls and keeps the server order", async () => {
+    const { projects, chats } = sample();
+    const listProjects = vi.fn(async () => projects);
+    const listChats = vi.fn(async () => [
+      ...chats.p1, ...chats[NO_PROJECT], chat("deleted", "missing", ""),
+    ]);
+    expect(await loadAll({ listProjects, listChats })).toEqual({ projects, chats });
+    expect(listProjects.mock.calls).toEqual([[]]);
+    expect(listChats.mock.calls).toEqual([[]]);
+  });
+
+  it("keeps available groups if the aggregate and one project request fail", async () => {
+    const { projects, chats } = sample();
+    const listChats = vi.fn(async (id?: string | null) => {
+      if (id === undefined || id === "p2") throw new Error("unavailable");
+      return chats[id ?? NO_PROJECT];
+    });
+    expect(await loadAll({ listProjects: async () => projects, listChats })).toEqual({ projects, chats });
+    expect(listChats).toHaveBeenCalledTimes(4);
+  });
+});
 
 describe("buildSidebarGroups", () => {
   it("groups chats under their projects, newest first", () => {

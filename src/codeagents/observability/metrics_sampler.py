@@ -97,11 +97,8 @@ class MetricsSampler:
         q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=64)
         with self._lock:
             self._subs.append(q)
-            for snap in self._buffer:
-                try:
-                    q.put_nowait(snap)
-                except queue.Full:
-                    break
+            for snap in list(self._buffer)[-q.maxsize:]:
+                q.put_nowait(snap)
         return q
 
     def unsubscribe(self, q: queue.Queue[dict[str, Any]]) -> None:

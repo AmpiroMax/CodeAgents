@@ -34,19 +34,20 @@ export type UseProjects = {
   patchChat: (chatId: string, patch: Partial<SessionSummary>) => void;
 };
 
-async function loadAll(api: SessionsApi): Promise<ProjectsData> {
-  const projects = await api.listProjects();
-  const [lists, orphans] = await Promise.all([
-    Promise.all(
-      projects.map((p) => api.listProjectChats(p.id).catch(() => [] as SessionSummary[])),
-    ),
-    api.listUnassignedChats().catch(() => [] as SessionSummary[]),
-  ]);
-  const chats: Record<string, SessionSummary[]> = {};
-  projects.forEach((p, i) => {
-    chats[p.id] = lists[i] ?? [];
-  });
-  chats[NO_PROJECT] = orphans;
+export async function loadAll(api: Pick<SessionsApi, "listProjects" | "listChats">): Promise<ProjectsData> {
+  const [projects, summaries] = await Promise.all([api.listProjects(), api.listChats().catch(() => null)]);
+  const chats: Record<string, SessionSummary[]> = Object.fromEntries(projects.map(p => [p.id, []]));
+  chats[NO_PROJECT] = [];
+  if (!summaries) {
+    await Promise.all(Object.keys(chats).map(async key => {
+      chats[key] = await api.listChats(key === NO_PROJECT ? null : key).catch(() => []);
+    }));
+    return { projects, chats };
+  }
+  for (const summary of summaries) {
+    const key = summary.project_id ?? NO_PROJECT;
+    if (Object.hasOwn(chats, key)) chats[key].push(summary);
+  }
   return { projects, chats };
 }
 
@@ -84,10 +85,7 @@ export function useProjects(api: SessionsApi): UseProjects {
         return dataRef.current.chats[groupKey] ?? null;
       }
       try {
-        const list =
-          groupKey === NO_PROJECT
-            ? await api.listUnassignedChats()
-            : await api.listProjectChats(groupKey);
+        const list = await api.listChats(groupKey === NO_PROJECT ? null : groupKey);
         const cur = dataRef.current;
         commit({ ...cur, chats: { ...cur.chats, [groupKey]: list } });
         return list;

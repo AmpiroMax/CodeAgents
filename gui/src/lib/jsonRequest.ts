@@ -26,3 +26,13 @@ export async function deleteResource(
   const response = await fetch(url, { method: "DELETE" });
   if (!response.ok && response.status !== 404) throw await errorOf(response);
 }
+
+export async function optionalJson<T>(url: string, init?: RequestInit): Promise<T | null> {
+  try {
+    const response = await fetch(url, init);
+    if (response.ok) return await response.json() as T;
+  } catch {
+    // Optional data is unavailable on network or decoding errors.
+  }
+  return null;
+}

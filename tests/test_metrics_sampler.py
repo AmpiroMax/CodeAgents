@@ -103,3 +103,14 @@ def test_inventory_is_reused_between_cpu_samples(tmp_path, monkeypatch):
     sampler._next_model_sample = 0.0
     sampler._sample()
     assert len(calls) == 2
+
+
+def test_subscriber_replays_recent_samples_in_order(tmp_path):
+    sampler = ms.MetricsSampler(jsonl_path=tmp_path / "metrics.jsonl")
+    for i in range(100):
+        sampler._publish({"t": i})
+    sub = sampler.subscribe()
+    assert [sub.get_nowait()["t"] for _ in range(sub.maxsize)] == list(range(100 - sub.maxsize, 100))
+    sampler._publish({"t": 100})
+    assert sub.get_nowait()["t"] == 100
+    sampler.unsubscribe(sub)

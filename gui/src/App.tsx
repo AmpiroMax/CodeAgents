@@ -1,9 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { BackgroundTasks, MetricsPanel, ModelsDialog, NewsFeed, ProvidersDialog, ObservationWidget } from "./components/DeferredPanels";
 import { AppProviders } from "./components/AppProviders";
 import { ChatHeader } from "./components/ChatHeader";
 import { ChatTimeline } from "./components/ChatTimeline";
 import { BackgroundIndicator } from "./components/BackgroundIndicator";
-import { BackgroundTasks } from "./components/BackgroundTasks";
+// Panel styles share selectors with the shell. Keep their cascade independent of open order.
+import "./components/OverlayPanel.css";
+import "./components/NewsFeed.css";
+import "./components/ArchitectureMap.css";
+import "./components/ObservationWidget.css";
 import { CommandPalette } from "./components/CommandPalette";
 import { Composer } from "./components/Composer";
 import { DockLayout } from "./components/DockLayout";
@@ -11,9 +16,6 @@ import { ConfirmDialog, PromptDialog } from "./components/ConfirmDialog";
 import { ContextMenu, type MenuRequest } from "./components/ContextMenu";
 import { ExitConfirm } from "./components/ExitConfirm";
 import { LowDiskNotice } from "./components/LowDiskNotice";
-import { MetricsPanel } from "./components/MetricsPanel";
-import { ModelsDialog } from "./components/ModelsDialog";
-import { NewsFeed } from "./components/NewsFeed";
 import { ModeStyles } from "./components/ModeStyles";
 import { EmptyState } from "./components/EmptyState";
 import { buildPaletteCommands } from "./components/paletteMenus";
@@ -22,10 +24,8 @@ import { PlanBanner } from "./components/PlanBanner";
 import { PlanViewer } from "./components/PlanViewer";
 import { PreviewPanel } from "./components/PreviewPanel";
 import { ProjectDialog } from "./components/ProjectDialog";
-import { ProvidersDialog } from "./components/ProvidersDialog";
 import { ResearchViewer } from "./components/ResearchViewer";
 import { SIDEBAR_DEFAULT, Sidebar, clampSidebarWidth } from "./components/Sidebar";
-import { ObservationWidget } from "./components/ObservationWidget";
 import { InferencePanel } from "./components/InferencePanel";
 import { StopBanner } from "./components/StopBanner";
 import type { VoiceControls } from "./components/VoiceInput";
@@ -499,7 +499,6 @@ function AppInner({ params, api, base, mock }: AppProps) {
     };
   }, [activeChatId, base, mock, paletteOpen]);
 
-  const budget = useBudgetPreview(base, mock, input, running);
 
   // Accept / reject on diff cards; the newest page the agent wrote → preview.
   const editReview = useEditReview(base, activeChatId, timelineItems, {
@@ -1053,8 +1052,7 @@ function AppInner({ params, api, base, mock }: AppProps) {
 
   // ── command palette ────────────────────────────────────────────────
   const paletteCommands = useMemo(
-    () =>
-      buildPaletteCommands({
+    () => paletteOpen ? buildPaletteCommands({
         groups,
         activeChatId,
         activeTitle: title,
@@ -1097,8 +1095,9 @@ function AppInner({ params, api, base, mock }: AppProps) {
             if (activeChatId) deleteChatDialog(activeChatId, title, chatProjectId);
           },
         },
-      }),
+      }) : null,
     [
+      paletteOpen,
       activeChatId,
       allPlans,
       base,
@@ -1139,6 +1138,8 @@ function AppInner({ params, api, base, mock }: AppProps) {
   );
 
   const resolvedModel = run?.progress?.model || insights.outcome?.model || undefined;
+  const inferenceModel = resolvedModel || pickedModel?.runtimeName || model;
+  const budget = useBudgetPreview(base, inferenceOpen && !mock, draftKey, inferenceModel, running);
   const panes = {
     projects: showSidebar ? (
       <Sidebar
@@ -1172,7 +1173,7 @@ function AppInner({ params, api, base, mock }: AppProps) {
         mock={mock}
         selectedModel={isAutoModel(model) ? (resolvedModel || model) : model}
         budget={budget}
-        model={resolvedModel || pickedModel?.runtimeName || model}
+        model={inferenceModel}
         pending={!!pendingTool}
         run={run}
         running={running}
@@ -1378,11 +1379,7 @@ function AppInner({ params, api, base, mock }: AppProps) {
           pending={pendingTool}
         />
       ) : null}
-      <CommandPalette
-        commands={paletteCommands}
-        onClose={() => setPaletteOpen(false)}
-        open={paletteOpen}
-      />
+      {paletteCommands && <CommandPalette commands={paletteCommands} onClose={() => setPaletteOpen(false)} />}
       {metricsOpen ? <MetricsPanel base={base} onClose={() => setMetricsOpen(false)} /> : null}
       {newsOpen ? (
         <NewsFeed

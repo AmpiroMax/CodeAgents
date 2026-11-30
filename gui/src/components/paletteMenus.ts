@@ -8,24 +8,9 @@ import type { PaletteCommand } from "./CommandPalette";
 
 const availableToolModes = (data: ToolsByMode) => SESSION_MODES.filter((mode) => Object.hasOwn(data.modes ?? {}, mode));
 
-/** Build the nested palette tree for "Available tools".
- *
- *   Available tools
- *     → <mode>             (one row per mode, hint: tool count)
- *         → <tool name>    (just the name, with a ``›`` chevron)
- *             → description (label left, value right; wraps)
- *             → permission  (label left, value right)
- *             → kind        (label left, value right)
- *             → arguments   (sub-page when the tool has parameters)
- *                 → <arg>   (label = name, hint = "type · required",
- *                             drills into the arg description)
- *
- * Nothing here is truncated — descriptions are shown verbatim so the
- * user sees exactly what the agent sees. */
+/** Drill down from a mode to its tools, parameters and full descriptions. */
 export function buildToolsMenu(data: ToolsByMode | null): PaletteCommand[] {
   if (!data) {
-    // Should be rare: the parent fetches eagerly on mount + on health-ok.
-    // We only land here if the backend is unreachable.
     return [{ id: "tools-loading", label: "tools unavailable — backend offline" }];
   }
   const modes = availableToolModes(data);
@@ -41,54 +26,28 @@ export function buildToolsMenu(data: ToolsByMode | null): PaletteCommand[] {
           : tools.map((tool) => ({
               id: `tool-${mode}-${tool.name}`,
               label: tool.name,
-              // No ``hint`` — the full row goes to the tool name; the
-              // automatic ``›`` chevron signals "open for details".
               children: () => buildToolDetailRows(tool),
             })),
     } as PaletteCommand;
   });
 }
 
-function buildToolDetailRows(tool: ToolInfo): PaletteCommand[] {
-  const rows: PaletteCommand[] = [];
-  rows.push({
-    id: `desc-${tool.name}`,
-    label: "description",
-    hint: tool.description || "(no description)",
-    wrapHint: true,
-  });
-  rows.push({
-    id: `perm-${tool.name}`,
-    label: "permission",
-    hint: tool.permission,
-  });
-  rows.push({
-    id: `kind-${tool.name}`,
-    label: "kind",
-    hint: tool.kind,
-  });
-  if (tool.parameters.length === 0) {
-    rows.push({
-      id: `noargs-${tool.name}`,
-      label: "arguments",
-      hint: "(none)",
-    });
-  } else {
-    rows.push({
-      id: `args-${tool.name}`,
-      label: "arguments",
-      hint: `${tool.parameters.length}`,
-      children: () => buildToolArgumentRows(tool),
-    });
-  }
-  return rows;
+function descriptionRow(id: string, description: string | undefined): PaletteCommand {
+  return { id, label: "description", hint: description || "(no description)", wrapHint: true };
 }
 
-/** Sub-page rows for a tool's parameters.
- *
- * Each parameter is one drill-in row: ``name`` on the left, type info
- * on the right. Drilling in shows the full argument description plus
- * type / required / enum metadata as label/value pairs. */
+function buildToolDetailRows(tool: ToolInfo): PaletteCommand[] {
+  const { name, parameters } = tool;
+  return [
+    descriptionRow(`desc-${name}`, tool.description),
+    { id: `perm-${name}`, label: "permission", hint: tool.permission },
+    { id: `kind-${name}`, label: "kind", hint: tool.kind },
+    parameters.length
+      ? { id: `args-${name}`, label: "arguments", hint: String(parameters.length), children: () => buildToolArgumentRows(tool) }
+      : { id: `noargs-${name}`, label: "arguments", hint: "(none)" },
+  ];
+}
+
 function buildToolArgumentRows(tool: ToolInfo): PaletteCommand[] {
   return tool.parameters.map((p) => {
     const flags: string[] = [p.type];
@@ -107,31 +66,14 @@ function buildArgumentDetailRows(
   tool: ToolInfo,
   p: ToolInfo["parameters"][number],
 ): PaletteCommand[] {
-  const rows: PaletteCommand[] = [
-    {
-      id: `argdesc-${tool.name}-${p.name}`,
-      label: "description",
-      hint: p.description || "(no description)",
-      wrapHint: true,
-    },
-    {
-      id: `argtype-${tool.name}-${p.name}`,
-      label: "type",
-      hint: p.type,
-    },
-    {
-      id: `argreq-${tool.name}-${p.name}`,
-      label: "required",
-      hint: p.required ? "yes" : "no",
-    },
+  const suffix = `${tool.name}-${p.name}`;
+  const rows = [
+    descriptionRow(`argdesc-${suffix}`, p.description),
+    { id: `argtype-${suffix}`, label: "type", hint: p.type },
+    { id: `argreq-${suffix}`, label: "required", hint: p.required ? "yes" : "no" },
   ];
-  if (p.enum && p.enum.length > 0) {
-    rows.push({
-      id: `argenum-${tool.name}-${p.name}`,
-      label: "enum",
-      hint: p.enum.join(" | "),
-      wrapHint: true,
-    });
+  if (p.enum?.length) {
+    rows.push({ id: `argenum-${suffix}`, label: "enum", hint: p.enum.join(" | "), wrapHint: true });
   }
   return rows;
 }
@@ -213,7 +155,8 @@ export type PaletteContext = {
 /** Root commands of the ⌘K / ⌘P palette. */
 export function buildPaletteCommands(ctx: PaletteContext): PaletteCommand[] {
   const { actions: a, mode, model } = ctx;
-  const allChats: PaletteCommand[] = ctx.groups.flatMap((g) =>
+  const chatCount = ctx.groups.reduce((count, group) => count + group.chats.length, 0);
+  const chatCommands = () => ctx.groups.flatMap((g) =>
     g.chats.map((c) => ({
       id: `open-${c.id}`,
       label: c.title || "Untitled chat",
@@ -232,8 +175,8 @@ export function buildPaletteCommands(ctx: PaletteContext): PaletteCommand[] {
     {
       id: "open-chat",
       label: "Open chat",
-      hint: `${allChats.length}`,
-      children: () => (allChats.length ? allChats : [{ id: "no-chats", label: "(no chats yet)" }]),
+      hint: String(chatCount),
+      children: () => (chatCount ? chatCommands() : [{ id: "no-chats", label: "(no chats yet)" }]),
     },
     {
       id: "switch-mode",

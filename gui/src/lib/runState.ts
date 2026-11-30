@@ -358,7 +358,4 @@ function hasAudio(message: WireMessage, ids: Array<string | null>): boolean {
 }
 
 /** Exponential reconnect backoff: 250ms, 500ms, 1s, 2s, 4s, 5s, 5s… */
-export function reconnectDelay(attempt: number): number {
-  const n = Math.max(0, Math.floor(attempt));
-  return Math.min(5000, 250 * 2 ** Math.min(n, 10));
-}
+export { reconnectDelay } from "./streamRetry";

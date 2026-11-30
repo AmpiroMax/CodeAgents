@@ -1,6 +1,7 @@
-import { useState, type FormEvent } from "react";
+import { useState, type ChangeEvent, type FormEvent } from "react";
 import { Button } from "../design-system/primitives";
 import { basename } from "../lib/sessionsApi";
+import { useDialogAction } from "./DialogActions";
 import { Modal } from "./Modal";
 
 /**
@@ -19,9 +20,12 @@ export function ProjectDialog({
 }) {
   const [root, setRoot] = useState("");
   const [name, setName] = useState("");
-  const [busy, setBusy] = useState(false);
   const [browsing, setBrowsing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { busy, error, setError, run } = useDialogAction({ keepBusyOnSuccess: true });
+  const field = (value: string, setValue: (value: string) => void) => ({
+    autoComplete: "off", spellCheck: false, value,
+    onChange: (event: ChangeEvent<HTMLInputElement>) => setValue(event.target.value),
+  });
   const trimmedRoot = root.trim();
 
   const canSubmit = !!(name.trim() || trimmedRoot) && !busy && !browsing;
@@ -43,15 +47,7 @@ export function ProjectDialog({
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (!canSubmit) return;
-    setBusy(true);
-    setError(null);
-    try {
-      await onCreate(trimmedRoot || null, name.trim() || undefined);
-      onClose();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-      setBusy(false);
-    }
+    await run(() => onCreate(trimmedRoot || null, name.trim() || undefined), onClose);
   };
 
   return (
@@ -61,24 +57,18 @@ export function ProjectDialog({
           <span className="field-label">Project name</span>
           <input
             autoFocus
-            autoComplete="off"
+            {...field(name, setName)}
             className="field-input"
-            onChange={(e) => setName(e.target.value)}
             placeholder={basename(trimmedRoot) || "My project"}
-            spellCheck={false}
-            value={name}
           />
         </label>
         <label className="field">
           <span className="field-label">Custom folder (optional)</span>
           <div className="field-row">
             <input
-              autoComplete="off"
+              {...field(root, setRoot)}
               className="field-input mono"
-              onChange={(e) => setRoot(e.target.value)}
               placeholder="Choose a different location…"
-              spellCheck={false}
-              value={root}
             />
             {pickFolder ? (
               <Button

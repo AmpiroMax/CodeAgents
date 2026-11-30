@@ -51,50 +51,21 @@ export function nextPaletteIndex(
 type Frame = { title?: string; commands: PaletteCommand[] };
 
 export function CommandPalette({
-  open,
   commands,
   onClose,
 }: {
-  open: boolean;
   commands: PaletteCommand[];
   onClose: () => void;
 }) {
-  const [stack, setStack] = useState<Frame[]>([{ commands }]);
+  const [stack, setStack] = useState<Frame[]>([]);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLUListElement | null>(null);
 
-  // When the parent's command list changes (e.g. new chat created), refresh
-  // the root frame in-place so the palette never shows stale data.
-  useEffect(() => {
-    setStack((current) => {
-      if (current.length === 0) {
-        return [{ commands }];
-      }
-      const next = current.slice();
-      next[0] = { commands };
-      return next;
-    });
-  }, [commands]);
-
-  const currentFrame = stack.at(-1) ?? { commands };
-
-  const filtered = useMemo(
-    () => filterPaletteCommands(currentFrame.commands, query),
-    [currentFrame, query],
-  );
-
-  useEffect(() => {
-    if (!open) {
-      setStack([{ commands }]);
-      setQuery("");
-      setActive(0);
-      return;
-    }
-    const id = window.setTimeout(() => inputRef.current?.focus(), 10);
-    return () => window.clearTimeout(id);
-  }, [commands, open]);
+  const frame = stack.at(-1);
+  const options = frame?.commands ?? commands;
+  const filtered = useMemo(() => filterPaletteCommands(options, query), [options, query]);
 
   // Reset highlight + query when navigating between frames.
   useEffect(() => {
@@ -131,10 +102,6 @@ export function CommandPalette({
     }
   }, [active, filtered.length]);
 
-  if (!open) {
-    return null;
-  }
-
   const choose = (index: number) => {
     const cmd = filtered[index];
     if (!cmd) {
@@ -150,23 +117,15 @@ export function CommandPalette({
   };
 
   const popFrame = () => {
-    if (stack.length > 1) {
+    if (stack.length) {
       setStack((current) => current.slice(0, -1));
       return true;
     }
     return false;
   };
 
-  const triggerSecondary = (index: number) => {
-    const cmd = filtered[index];
-    if (!cmd?.onSecondary) {
-      return;
-    }
-    cmd.onSecondary();
-  };
-
-  const placeholder = currentFrame.title
-    ? `${currentFrame.title} — search`
+  const placeholder = frame?.title
+    ? `${frame?.title} — search`
     : "Type a command";
 
   return (
@@ -177,7 +136,7 @@ export function CommandPalette({
         onClick={(event) => event.stopPropagation()}
         role="dialog"
       >
-        {currentFrame.title ? (
+        {frame?.title ? (
           <div className="palette-breadcrumb">
             <button
               className="palette-back"
@@ -186,7 +145,7 @@ export function CommandPalette({
             >
               ← back
             </button>
-            <span>{currentFrame.title}</span>
+            <span>{frame?.title}</span>
           </div>
         ) : null}
         <input
@@ -210,21 +169,13 @@ export function CommandPalette({
               event.key.toLowerCase() === "d"
             ) {
               event.preventDefault();
-              triggerSecondary(active);
+              filtered[active]?.onSecondary?.();
               return;
             }
-            if (event.key === "ArrowDown") {
+            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
               event.preventDefault();
-              setActive((current) =>
-                nextPaletteIndex(current, filtered.length, "down"),
-              );
-              return;
-            }
-            if (event.key === "ArrowUp") {
-              event.preventDefault();
-              setActive((current) =>
-                nextPaletteIndex(current, filtered.length, "up"),
-              );
+              const direction = event.key === "ArrowDown" ? "down" : "up";
+              setActive(current => nextPaletteIndex(current, filtered.length, direction));
               return;
             }
             if (event.key === "Enter") {

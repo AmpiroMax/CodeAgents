@@ -437,7 +437,10 @@ async function locateHang(stage) {
 }
 
 async function snapshot(savePath) {
-  if (!(await alive())) return null;
+  if (!(await alive())) {
+    await locateHang(phase);
+    return null;
+  }
   const info = (await send("Runtime.evaluate", { expression: INFO, returnByValue: true }, { timeout: 5000 })).result?.value ?? null;
   const shot = await send("Page.captureScreenshot", { format: "png" }, { timeout: 10000 });
   const png = Buffer.from(shot.data || "", "base64");
@@ -447,7 +450,8 @@ async function snapshot(savePath) {
   }
   const img = decodePng(png);
   if (info && img) {
-    info.pixels = { page: pixelStats(img, null), canvas: canvasRect(info) ? pixelStats(img, canvasRect(info)) : null };
+    const rect = canvasRect(info);
+    info.pixels = { page: pixelStats(img, null), canvas: rect ? pixelStats(img, rect) : null };
   }
   return { info, img };
 }
@@ -541,12 +545,12 @@ async function main() {
   }
   await sleep(cfg.wait_ms ?? 1500);
   const start = await snapshot(cfg.shots?.start);
-  if (!start) { await locateHang("load"); return; }
+  if (!start) return;
   result.start = start.info;
   result.loaded = !result.crashed && (result.load_event || ["interactive", "complete"].includes(start.info?.ready));
   await sleep(500);
   const idle = await snapshot(null);
-  if (!idle) { await locateHang("load"); return; }
+  if (!idle) return;
   result.change.idle = round(changedShare(start.img, idle.img, null));
 
   // Input: click the main canvas (or the page centre), then the keys.
@@ -567,7 +571,7 @@ async function main() {
   }
   await sleep(cfg.wait_ms ?? 1500);
   const after = await snapshot(cfg.shots?.after);
-  if (!after) { await locateHang("input"); return; }
+  if (!after) return;
   result.after = after.info;
   result.change.input = round(changedShare(idle.img, after.img, null));
 }

@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  fetchMetricsHistory,
+  fetchMetricsHistory, mergeMetrics,
   subscribeMetrics,
   type MetricsSnapshot,
-} from "../lib/api";
+} from "../lib/resourceMetrics";
 
 const MAX_POINTS = 600;
 
@@ -98,15 +98,10 @@ export function MetricsPanel({
   useEffect(() => {
     let mounted = true;
     void fetchMetricsHistory(base).then((h) => {
-      if (mounted) setPoints(h.slice(-MAX_POINTS));
+      if (mounted) setPoints(live => mergeMetrics(h, live, MAX_POINTS));
     });
     const unsub = subscribeMetrics(base, (snap) => {
-      if (!mounted) return;
-      setPoints((prev) => {
-        const next = prev.length >= MAX_POINTS ? prev.slice(1) : prev.slice();
-        next.push(snap);
-        return next;
-      });
+      if (mounted) setPoints(prev => mergeMetrics(prev, [snap], MAX_POINTS));
     });
     return () => {
       mounted = false;

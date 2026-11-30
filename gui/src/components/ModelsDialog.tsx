@@ -16,12 +16,9 @@ import {
   type ModelsInventory,
   type PullState,
 } from "../lib/localModels";
+import { DialogFooter, errorText, useDialogAction } from "./DialogActions";
 import { Modal } from "./Modal";
 import "./devux.css";
-
-function errorText(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
 
 function DiskLine({ inv }: { inv: ModelsInventory }) {
   const { disk, memory_limit: limit } = inv;
@@ -42,16 +39,15 @@ function ModelRow({
   model,
   limitBytes,
   busy,
-  onDelete,
-  onUnload,
+  onAction,
 }: {
   model: LocalModel;
   limitBytes: number;
   busy: boolean;
-  onDelete: (m: LocalModel) => Promise<void>;
-  onUnload: (m: LocalModel) => Promise<void>;
+  onAction: (act: "delete" | "unload", model: LocalModel) => Promise<void>;
 }) {
   const [confirming, setConfirming] = useState(false);
+  const tooltip = fitTooltip(model, limitBytes);
   const facts = [model.parameter_size, model.quantization, model.family].filter(Boolean).join(" · ");
   return (
     <li className="model-row" data-fit={model.fit}>
@@ -63,14 +59,14 @@ function ModelRow({
           </span>
         ) : null}
         <span className="composer-spacer" />
-        <span className={`fit-badge fit-${model.fit}`} title={fitTooltip(model, limitBytes)}>
+        <span className={`fit-badge fit-${model.fit}`} title={tooltip}>
           {FIT_TEXT[model.fit]}
         </span>
       </div>
       <div className="model-meta">
         {facts ? <span>{facts}</span> : null}
         <span>disk {formatBytes(model.size_bytes)}</span>
-        <span title={fitTooltip(model, limitBytes)}>
+        <span title={tooltip}>
           ≈ {formatBytes(model.memory.total_bytes)} at {formatContext(model.num_ctx)} ctx
           {model.memory.kv_source === "estimate" ? " (rough)" : ""}
         </span>
@@ -86,7 +82,7 @@ function ModelRow({
           </Button>
           <Button
             disabled={busy}
-            onClick={() => void onDelete(model).finally(() => setConfirming(false))}
+            onClick={() => void onAction("delete", model).finally(() => setConfirming(false))}
             variant="danger"
           >
             Delete
@@ -95,7 +91,7 @@ function ModelRow({
       ) : (
         <div className="model-actions">
           {model.loaded ? (
-            <Button disabled={busy} onClick={() => void onUnload(model)} variant="ghost">
+            <Button disabled={busy} onClick={() => void onAction("unload", model)} variant="ghost">
               Unload
             </Button>
           ) : null}
@@ -151,9 +147,8 @@ export function ModelsDialog({
   const [error, setError] = useState<string | null>(null);
   const [ctx, setCtx] = useState<number>(0);
   const [tag, setTag] = useState("");
+  const name = tag.trim();
   const [pull, setPull] = useState<PullState | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const attempt = useRef(0);
 
@@ -169,6 +164,8 @@ export function ModelsDialog({
       });
   }, [base, ctx]);
 
+  const { busy, error: actionError, setError: setActionError, run } = useDialogAction({ onSettled: load });
+
   useEffect(() => {
     load();
   }, [load]);
@@ -183,7 +180,6 @@ export function ModelsDialog({
 
   const startPull = async (event: FormEvent) => {
     event.preventDefault();
-    const name = tag.trim();
     if (!name || pull?.phase === "running") return;
     setActionError(null);
     const controller = new AbortController();
@@ -209,19 +205,8 @@ export function ModelsDialog({
     }
   };
 
-  const runAction = async (fn: () => Promise<unknown>) => {
-    setBusy(true);
-    setActionError(null);
-    try {
-      await fn();
-      onChanged?.();
-    } catch (e) {
-      setActionError(errorText(e));
-    } finally {
-      setBusy(false);
-      load();
-    }
-  };
+  const changeModel = (act: "delete" | "unload", model: LocalModel) =>
+    run(() => (act === "delete" ? deleteModel : unloadModel)(base, model.name), onChanged);
 
   const limitBytes = inv?.memory_limit.bytes ?? 0;
   const pulling = pull?.phase === "running";
@@ -250,7 +235,7 @@ export function ModelsDialog({
           spellCheck={false}
           value={tag}
         />
-        <Button disabled={pulling || !tag.trim()} type="submit" variant="primary">
+        <Button disabled={pulling || !name} type="submit" variant="primary">
           Download
         </Button>
       </form>
@@ -288,17 +273,12 @@ export function ModelsDialog({
               key={m.name}
               limitBytes={limitBytes}
               model={m}
-              onDelete={(model) => runAction(() => deleteModel(base, model.name))}
-              onUnload={(model) => runAction(() => unloadModel(base, model.name))}
+              onAction={changeModel}
             />
           ))}
         </ul>
       ) : null}
-      <div className="modal-actions">
-        <Button data-autofocus onClick={onClose} variant="primary">
-          Close
-        </Button>
-      </div>
+      <DialogFooter onClose={onClose} />
     </Modal>
   );
 }

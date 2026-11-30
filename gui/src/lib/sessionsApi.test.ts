@@ -153,8 +153,8 @@ describe("HTTP client", () => {
       .mockResolvedValueOnce(new Response(JSON.stringify({ error: "root does not exist" }), { status: 400 }));
     vi.stubGlobal("fetch", fetchMock);
     const api = createHttpSessionsApi("");
-    expect((await api.listUnassignedChats()).map((c) => c.id)).toEqual(["x"]);
-    expect(fetchMock.mock.calls[0]![0]).toBe("/chats?project_id=none");
+    expect((await api.listChats(null)).map((c) => c.id)).toEqual(["x"]);
+    expect(fetchMock.mock.calls[0]![0]).toBe("/chats?view=summary&project_id=none");
     await expect(api.createProject("/nope")).rejects.toThrow("root does not exist");
   });
 });

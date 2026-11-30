@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { abortableSleep } from "../lib/chatSubscription";
-import { reconnectDelay } from "../lib/runState";
+import { followStream } from "../lib/streamRetry";
 import type { SessionsApi, SessionsEvent } from "../lib/sessionsApi";
 
 /**
@@ -22,33 +21,15 @@ export function useSessionsStatus(
 
   useEffect(() => {
     const controller = new AbortController();
-    const { signal } = controller;
-    void (async () => {
-      let failures = 0;
-      let everConnected = false;
-      while (!signal.aborted) {
-        try {
-          let first = true;
-          for await (const ev of api.sessionsStream(signal)) {
-            if (first) {
-              first = false;
-              failures = 0;
-              setConnected(true);
-              if (everConnected) handlersRef.current.onReconnect?.();
-              everConnected = true;
-            }
-            if (ev.type !== "ping") handlersRef.current.onEvent(ev);
-          }
-        } catch {
-          // dropped or refused — fall through to backoff
-        }
-        if (signal.aborted) return;
-        setConnected(false);
-        failures += 1;
-        // Keep retrying slowly forever: the backend may still be booting.
-        await abortableSleep(Math.max(1000, reconnectDelay(failures)), signal);
+    let everConnected = false;
+    void followStream(signal => api.sessionsStream(signal), controller.signal, (event, first) => {
+      if (first) {
+        setConnected(true);
+        if (everConnected) handlersRef.current.onReconnect?.();
+        everConnected = true;
       }
-    })();
+      if (event.type !== "ping") handlersRef.current.onEvent(event);
+    }, () => setConnected(false), 1000);
     return () => controller.abort();
   }, [api]);
 

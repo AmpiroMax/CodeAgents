@@ -580,17 +580,9 @@ export class MockSessionsApi implements SessionsApi {
     }
   }
 
-  async listUnassignedChats(): Promise<SessionSummary[]> {
-    return this.listChats(null);
-  }
-
-  async listProjectChats(projectId: string): Promise<SessionSummary[]> {
-    return this.listChats(projectId);
-  }
-
-  private listChats(projectId: string | null): SessionSummary[] {
+  async listChats(projectId?: string | null): Promise<SessionSummary[]> {
     return [...this.chats.values()]
-      .filter(({ summary }) => summary.project_id === projectId)
+      .filter(({ summary }) => projectId === undefined || summary.project_id === projectId)
       .map(({ summary }) => ({ ...summary }))
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
   }

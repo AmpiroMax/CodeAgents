@@ -1,5 +1,5 @@
 import { OverlayPanel } from "./OverlayPanel";
-import { useCallback, useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type InputHTMLAttributes, type ReactNode } from "react";
 import { Button, Tabs } from "../design-system/primitives";
 import {
   SCHEDULE_KINDS,
@@ -181,37 +181,11 @@ export function schedulePreview(form: JobForm): string {
   }
 }
 
-/** The new / edit job form (controlled; errors come from the parent). */
-function JobTextField({
-  label, value, error, onChange, help, wide, inputClass = "", ...input
-}: {
-  label: string;
-  value: string;
-  error?: string;
-  onChange: (value: string) => void;
-  help?: string;
-  wide?: boolean;
-  inputClass?: string;
-  disabled?: boolean;
-  placeholder: string;
-  spellCheck?: boolean;
-}) {
-  return (
-    <label className={wide ? "field bg-span" : "field"}>
-      <span className="field-label">{label}</span>
-      <input
-        {...input}
-        aria-invalid={!!error}
-        className={inputClass ? `field-input ${inputClass}` : "field-input"}
-        onChange={(e) => onChange(e.target.value)}
-        value={value}
-      />
-      {help && <span className="field-help">{help}</span>}
-      <FieldError message={error} />
-    </label>
-  );
-}
+type TextFieldKey = "name" | "description" | "command" | "timeout";
+type InputKey = TextFieldKey | "intervalValue" | "time" | "cron";
+type JobInputProps = Omit<InputHTMLAttributes<HTMLInputElement>, "value" | "onChange">;
 
+/** The new / edit job form (controlled; errors come from the parent). */
 export function JobFormView({
   form,
   errors,
@@ -229,10 +203,25 @@ export function JobFormView({
   onSubmit: () => void;
   onCancel: () => void;
 }) {
+  const input = (key: InputKey, props: JobInputProps) => (
+    <input {...props} onChange={(e) => onChange({ [key]: e.target.value })} value={form[key]} />
+  );
   const textField = (
-    key: "name" | "description" | "command" | "timeout",
-    props: Omit<ComponentProps<typeof JobTextField>, "value" | "error" | "onChange">,
-  ) => <JobTextField {...props} value={form[key]} error={errors[key]} onChange={(value) => onChange({ [key]: value })} />;
+    key: TextFieldKey,
+    label: string,
+    { help, wide, className, ...props }: JobInputProps & { help?: string; wide?: boolean },
+  ) => (
+    <label className={wide ? "field bg-span" : "field"}>
+      <span className="field-label">{label}</span>
+      {input(key, {
+        ...props,
+        "aria-invalid": !!errors[key],
+        className: className ? `field-input ${className}` : "field-input",
+      })}
+      {help && <span className="field-help">{help}</span>}
+      <FieldError message={errors[key]} />
+    </label>
+  );
   const preview = schedulePreview(form);
   const toggleDay = (day: number) =>
     onChange({
@@ -249,15 +238,14 @@ export function JobFormView({
     >
       <div className="bg-form-title">{editing ? `Изменить «${form.name}»` : "Новая задача"}</div>
       <div className="bg-form-grid">
-        {textField("name", {
-          label: "Имя", disabled: editing, placeholder: "backup-notes", spellCheck: false, inputClass: "mono",
+        {textField("name", "Имя", {
+          disabled: editing, placeholder: "backup-notes", spellCheck: false, className: "mono",
         })}
-        {textField("description", { label: "Описание", placeholder: "Что делает задача" })}
-        {textField("command", {
-          label: "Команда",
+        {textField("description", "Описание", { placeholder: "Что делает задача" })}
+        {textField("command", "Команда", {
           placeholder: "codeagents news fetch",
           spellCheck: false,
-          inputClass: "mono",
+          className: "mono",
           help: "Выполняется через /bin/sh в папке CodeAgents; «codeagents» в начале — из его окружения.",
           wide: true,
         })}
@@ -279,14 +267,9 @@ export function JobFormView({
             {form.kind === "interval" ? (
               <>
                 <span className="news-hint">каждые</span>
-                <input
-                  aria-label="Интервал"
-                  className="field-input bg-narrow"
-                  min="1"
-                  onChange={(e) => onChange({ intervalValue: e.target.value })}
-                  type="number"
-                  value={form.intervalValue}
-                />
+                {input("intervalValue", {
+                  "aria-label": "Интервал", className: "field-input bg-narrow", min: "1", type: "number",
+                })}
                 <select
                   aria-label="Единица интервала"
                   className="news-select"
@@ -316,25 +299,13 @@ export function JobFormView({
             {form.kind === "daily" || form.kind === "weekly" ? (
               <>
                 <span className="news-hint">в</span>
-                <input
-                  aria-label="Время"
-                  className="field-input bg-narrow"
-                  onChange={(e) => onChange({ time: e.target.value })}
-                  type="time"
-                  value={form.time}
-                />
+                {input("time", { "aria-label": "Время", className: "field-input bg-narrow", type: "time" })}
               </>
             ) : null}
-            {form.kind === "cron" ? (
-              <input
-                aria-label="Выражение cron"
-                className="field-input mono"
-                onChange={(e) => onChange({ cron: e.target.value })}
-                placeholder="30 7 * * *"
-                spellCheck={false}
-                value={form.cron}
-              />
-            ) : null}
+            {form.kind === "cron" ? input("cron", {
+              "aria-label": "Выражение cron", className: "field-input mono",
+              placeholder: "30 7 * * *", spellCheck: false,
+            }) : null}
           </div>
           {preview ? <span className="field-help">→ {preview}</span> : null}
           {form.kind === "cron" ? (
@@ -342,11 +313,10 @@ export function JobFormView({
           ) : null}
           <FieldError message={errors.schedule} />
         </div>
-        {textField("timeout", {
-          label: "Тайм-аут",
+        {textField("timeout", "Тайм-аут", {
           placeholder: "1h",
           spellCheck: false,
-          inputClass: "mono bg-narrow",
+          className: "mono bg-narrow",
           help: "например 20m или 2h; 0 — без ограничения",
         })}
         <label className="bg-check">
@@ -385,20 +355,15 @@ function JobFormPanel({
   const Row = job ? "li" : "div";
   const [form, setForm] = useState<JobForm>(() => (job ? formFromJob(job) : emptyForm()));
   const [errors, setErrors] = useState<FormErrors>({});
-  const [busy, setBusy] = useState(false);
-  const submit = () => {
-    setBusy(true);
-    void submitJobForm(base, form, job?.name ?? null)
-      .then((result) => {
-        if (result.ok) {
-          onClose();
-          onSaved();
-        } else {
-          setErrors(result.errors);
-        }
-      })
-      .finally(() => setBusy(false));
-  };
+  const { busy, run } = usePendingAction();
+  const submit = () => run(() => submitJobForm(base, form, job?.name ?? null).then((result) => {
+    if (result.ok) {
+      onClose();
+      onSaved();
+    } else {
+      setErrors(result.errors);
+    }
+  }));
   return (
     <Row className="bg-row editing">
       <JobFormView
@@ -566,34 +531,36 @@ export function JobRowView({
   );
 }
 
-function useBackgroundAction(onChanged?: () => void) {
+function usePendingAction(onSettled?: () => void) {
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const run = (action: () => Promise<unknown>) => {
     setBusy(true);
-    setError(null);
-    void action()
-      .catch((e: unknown) => setError(actionErrorText(e)))
-      .finally(() => {
-        setBusy(false);
-        onChanged?.();
-      });
+    void action().finally(() => {
+      setBusy(false);
+      onSettled?.();
+    });
   };
-  return { busy, error, run };
+  return { busy, run };
 }
 
-function useTaskControls(onChanged: () => void) {
+function useBackgroundAction(onChanged?: () => void) {
+  const { busy, run } = usePendingAction(onChanged);
+  const [error, setError] = useState<string | null>(null);
+  return { busy, error, run: (action: () => Promise<unknown>) => run(() => {
+    setError(null);
+    return action().catch((e: unknown) => setError(actionErrorText(e)));
+  }) };
+}
+
+function useTaskControls(onChanged: () => void, live: boolean, load: () => Promise<LogTail>) {
+  const { busy, error, run } = useBackgroundAction(onChanged);
   const [logOpen, setLogOpen] = useState(false);
-  return {
-    ...useBackgroundAction(onChanged),
-    logOpen,
-    openLog: () => setLogOpen(true),
-    onToggleLog: () => setLogOpen((value) => !value),
-  };
+  const row: TaskRowState = { busy, error, logOpen, onToggleLog: () => setLogOpen((value) => !value) };
+  return { row, run, openLog: () => setLogOpen(true), log: logOpen ? <LogView live={live} load={load} /> : null };
 }
 
 function JobItem({ base, job, now, onChanged }: { base: string; job: Job; now: number; onChanged: () => void }) {
-  const { busy, error, run, logOpen, openLog, onToggleLog } = useTaskControls(onChanged);
+  const { row, run, openLog, log } = useTaskControls(onChanged, job.running, () => fetchJobLog(base, job.name));
   const [confirming, setConfirming] = useState(false);
   const [editing, setEditing] = useState(false);
 
@@ -606,18 +573,15 @@ function JobItem({ base, job, now, onChanged }: { base: string; job: Job; now: n
   }));
   return (
     <JobRowView
-      busy={busy}
+      {...row}
       confirmingDelete={confirming}
-      error={error}
       job={job}
-      logOpen={logOpen}
       now={now}
       onAction={act}
       onConfirmDelete={setConfirming}
       onEdit={() => setEditing(true)}
-      onToggleLog={onToggleLog}
     >
-      {logOpen ? <LogView live={job.running} load={() => fetchJobLog(base, job.name)} /> : null}
+      {log}
     </JobRowView>
   );
 }
@@ -748,18 +712,15 @@ export function ProcessRowView({
 }
 
 function ProcessItem({ base, proc, now, onChanged }: { base: string; proc: AgentProcess; now: number; onChanged: () => void }) {
-  const { busy, error, run, logOpen, onToggleLog } = useTaskControls(onChanged);
+  const { row, run, log } = useTaskControls(onChanged, proc.running, () => fetchProcessLog(base, proc.id));
   return (
     <ProcessRowView
-      busy={busy}
-      error={error}
-      logOpen={logOpen}
+      {...row}
       now={now}
       onKill={() => run(() => killProcess(base, proc.id))}
-      onToggleLog={onToggleLog}
       proc={proc}
     >
-      {logOpen ? <LogView live={proc.running} load={() => fetchProcessLog(base, proc.id)} /> : null}
+      {log}
     </ProcessRowView>
   );
 }

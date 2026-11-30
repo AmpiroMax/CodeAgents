@@ -49,6 +49,7 @@ DEFAULT_TIMEOUT_S = 45.0
 PORT_WAIT_S = 10.0
 MAX_KEYS = 40
 MAX_SCREENSHOTS = 40
+_TARGET_REQUIRED = "target is required: an HTML file (e.g. index.html) or http://localhost:PORT/"
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
 # A page whose very first frame already says the game is lost (gpt-oss
@@ -218,7 +219,7 @@ def resolve_target(target: str, *, base: Path | None = None) -> tuple[str, Path 
     """Return ``(url, local file or None)``; only local pages are allowed."""
     raw = (target or "").strip()
     if not raw:
-        raise ValueError("target is required: an HTML file (e.g. index.html) or http://localhost:PORT/")
+        raise ValueError(_TARGET_REQUIRED)
     parsed = urlparse(raw)
     if parsed.scheme in ("http", "https"):
         host = (parsed.hostname or "").lower()
@@ -634,7 +635,7 @@ def _local_target(workspace: Workspace, target: str) -> tuple[str, str]:
 def browser_check(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     target = args.get("target") or args.get("url") or args.get("path")
     if not isinstance(target, str) or not target.strip():
-        return {"error": "target is required: an HTML file (e.g. index.html) or http://localhost:PORT/"}
+        return {"error": _TARGET_REQUIRED}
     wait_ms = args.get("wait_ms")
     try:
         wait = DEFAULT_WAIT_MS if wait_ms in (None, "") else int(wait_ms)
@@ -642,10 +643,7 @@ def browser_check(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         return {"error": "wait_ms must be an integer (milliseconds)"}
     try:
         target, note = _local_target(workspace, target)
-    except ValueError as exc:
-        return {"error": str(exc)}
-    screens = workspace.root / SCREENS_DIR
-    try:
+        screens = workspace.root / SCREENS_DIR
         result = check_page(
             target,
             keys=args.get("keys") or None,

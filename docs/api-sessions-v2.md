@@ -73,6 +73,7 @@ project link lives in `chat.meta.project_id` and `chat.meta.workspace`
 | GET | `/projects/{id}/chats` | — | `{chats: ChatSummary[]}` newest first |
 | POST | `/projects/{id}/chats` | `{title?: string, mode?: string, model?: string, reasoning_effort?: string}` | `ChatSummary` (empty chat) |
 
+The sidebar fetches all projects’ `ChatSummary` rows in file-modification order with `GET /chats?view=summary`. The response is `{"chats": [...]}`.
 Chats without a project are listed by `GET /chats?project_id=none` (existing
 `GET /chats` keeps working and gains `project_id` + `status` per item).
 

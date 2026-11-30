@@ -661,7 +661,9 @@ class AgentRequestHandler(
         # ``?project_id=<id>`` filters to one project, ``?project_id=none``
         # to chats without one. Items keep the legacy fields (path,
         # message_count, meta, …) and gain the v2 ``ChatSummary`` ones.
-        wanted = self._query_value("project_id") or None
+        query = self._query()
+        wanted = query.get("project_id") or None
+        summary_only = query.get("view") == "summary"
         chats: list[dict[str, Any]] = []
         for item in self.chat_store.list():
             project_id = (item.meta or {}).get("project_id") or None
@@ -669,8 +671,9 @@ class AgentRequestHandler(
                 continue
             if wanted not in (None, "none") and project_id != wanted:
                 continue
-            row = item.model_dump(mode="json", exclude_none=True)
-            row.update(self._chat_summary(item))
+            row = self._chat_summary(item)
+            if not summary_only:
+                row = {**item.model_dump(mode="json", exclude_none=True), **row}
             chats.append(row)
         self._respond({"chats": chats})
 

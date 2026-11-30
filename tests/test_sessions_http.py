@@ -331,6 +331,9 @@ def test_project_chats_and_filters(harness: Harness) -> None:
         assert SUMMARY_KEYS <= set(row)
         assert {"path", "message_count", "meta"} <= set(row)  # legacy fields kept
 
+    _, compact = harness.request("GET", "/chats?view=summary")
+    assert compact["chats"] == [{key: row[key] for key in SUMMARY_KEYS} for row in everything["chats"]]
+
     assert harness.request("POST", f"/projects/{project['id']}/chats", {"mode": "yolo"})[0] == 400
 
     # Deleting the project keeps its chats, now project-less.

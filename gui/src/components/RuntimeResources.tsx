@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { subscribeMetrics, type MetricsSnapshot } from "../lib/api";
+import { subscribeMetrics, type MetricsSnapshot } from "../lib/resourceMetrics";
 import {
   pollRuntimeModels, MAX_CONTEXT_TOKENS, MIN_CONTEXT_TOKENS, parseContextTokens,
   setRuntimeContext, unloadRuntimeModel,

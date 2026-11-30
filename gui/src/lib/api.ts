@@ -1,19 +1,7 @@
-import { readNdjsonStream } from "./ndjson";
-import { createJsonClient, jsonRequest } from "./jsonRequest";
-import type { MacTelemetry } from "./runtimeTelemetry";
+import { createJsonClient, jsonRequest, optionalJson } from "./jsonRequest";
 
 const request = createJsonClient();
 const enc = encodeURIComponent;
-
-async function optionalJson<T>(url: string): Promise<T | null> {
-  try {
-    const response = await fetch(url);
-    if (response.ok) return await response.json() as T;
-  } catch {
-    // Optional data is unavailable on network or decoding errors.
-  }
-  return null;
-}
 
 const DEFAULT_API = "http://127.0.0.1:8765";
 
@@ -157,8 +145,8 @@ export async function cancelResearchReport(
   return r.ok;
 }
 
-export async function fetchBudgetPreview(base: string): Promise<BudgetPreview | null> {
-  return optionalJson<BudgetPreview>(`${base}/budget/preview`);
+export async function fetchBudgetPreview(base: string, signal?: AbortSignal): Promise<BudgetPreview | null> {
+  return optionalJson<BudgetPreview>(`${base}/budget/preview`, { signal });
 }
 
 export type ToolParam = {
@@ -319,90 +307,6 @@ export function streamRequestBody(
     body.mode = mode;
   }
   return body;
-}
-
-export type MetricsSnapshot = {
-  t: number;
-  cpu_percent: number;
-  rss_mb: number;
-  ram_total_mb: number;
-  ram_used_percent: number;
-  mac?: MacTelemetry;
-  gpu: {
-    ok: boolean;
-    gpus: Array<{
-      name: string;
-      memory_used_mb: number;
-      memory_total_mb: number;
-      utilization_percent: number;
-    }>;
-  };
-  ollama_ps: {
-    ok: boolean;
-    models: Array<{ name?: string; model?: string; size?: number }>;
-  };
-};
-
-export async function fetchMetricsHistory(
-  base: string,
-): Promise<MetricsSnapshot[]> {
-  const j = await optionalJson<{ samples?: MetricsSnapshot[] }>(`${base}/metrics/history`);
-  return j?.samples ?? [];
-}
-
-function parseMetricsSnapshot(line: string): MetricsSnapshot | undefined {
-  try {
-    return JSON.parse(line) as MetricsSnapshot;
-  } catch {
-    return undefined;
-  }
-}
-
-/** Subscribe to ``GET /metrics/stream`` (NDJSON, one snapshot per line).
- *  Returns an ``unsubscribe`` callback. The connection auto-reconnects
- *  on transient failures with a small backoff. */
-export function subscribeMetrics(
-  base: string,
-  onSnapshot: (snap: MetricsSnapshot) => void,
-): () => void {
-  const controller = new AbortController();
-  let stopped = false;
-
-  async function loop(): Promise<void> {
-    let backoff = 500;
-    while (!stopped) {
-      try {
-        const r = await fetch(`${base}/metrics/stream`, {
-          signal: controller.signal,
-        });
-        if (!r.ok || !r.body) {
-          throw new Error(`HTTP ${r.status}`);
-        }
-        backoff = 500;
-        for await (const snapshot of readNdjsonStream(r.body, {
-          parse: parseMetricsSnapshot,
-          completeLinesOnly: true,
-        })) {
-          if (stopped) return;
-          try {
-            onSnapshot(snapshot);
-          } catch {
-            // A consumer failure must not interrupt the subscription.
-          }
-        }
-      } catch {
-        if (stopped) return;
-        await new Promise((r) => setTimeout(r, backoff));
-        backoff = Math.min(backoff * 2, 5000);
-      }
-    }
-  }
-
-  void loop();
-  return () => {
-    stopped = true;
-    controller.abort();
-  };
 }
 
 export async function refreshIndex(base: string): Promise<{ refreshed: boolean }> {

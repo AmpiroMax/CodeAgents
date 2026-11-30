@@ -98,26 +98,19 @@ export function useBackendInfo(base: string, mock: boolean): BackendInfo {
   };
 }
 
-/** Token estimate for the inference panel, debounced while typing. */
+/** The API reports the last observed request. Draft text is local to the composer. */
 export function useBudgetPreview(
-  base: string,
-  mock: boolean,
-  input: string,
-  running: boolean,
+  base: string, visible: boolean, chatKey: string, model: string, running: boolean,
 ): BudgetPreview | null {
   const [budget, setBudget] = useState<BudgetPreview | null>(null);
   useEffect(() => {
-    if (mock) return;
-    let cancelled = false;
-    const handle = window.setTimeout(() => {
-      void fetchBudgetPreview(base).then((b) => {
-        if (!cancelled) setBudget(b);
-      });
-    }, 600);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(handle);
-    };
-  }, [base, input, mock, running]);
+    setBudget(null);
+    if (!visible) return;
+    const controller = new AbortController();
+    void fetchBudgetPreview(base, controller.signal).then(value => {
+      if (!controller.signal.aborted && value?.model === model) setBudget(value);
+    });
+    return () => controller.abort();
+  }, [base, visible, chatKey, model, running]);
   return budget;
 }
