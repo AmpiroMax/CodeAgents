@@ -280,7 +280,8 @@ class WorkspaceIndexer:
                 )
                 if record != old:
                     self._upsert_file(conn, record)
-                    self._replace_file_details(conn, record, text)
+                    if old is None or (record.sha256, record.language) != (old.sha256, old.language):
+                        self._replace_file_details(conn, record, text)
                 records.append(record)
         finally:
             os.close(root_fd)
@@ -328,31 +329,17 @@ class WorkspaceIndexer:
         conn.execute("delete from symbols where path = ?", (record.path,))
         conn.execute("delete from chunks where path = ?", (record.path,))
         path = self.root / record.path
-        for symbol in extract_symbols(path, text=text, root=self.root):
-            conn.execute(
-                """
-                insert into symbols(path, name, kind, line, end_line, parent)
-                values (?, ?, ?, ?, ?, ?)
-                """,
-                (symbol.path, symbol.name, symbol.kind, symbol.line, symbol.end_line, symbol.parent),
-            )
-        for chunk in build_chunks(path, text=text, root=self.root):
-            conn.execute(
-                """
-                insert into chunks(id, path, kind, start_line, end_line, content_hash, text, preview)
-                values (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    chunk.id,
-                    chunk.path,
-                    chunk.kind,
-                    chunk.start_line,
-                    chunk.end_line,
-                    chunk.content_hash,
-                    chunk.text,
-                    chunk.preview,
-                ),
-            )
+        tree = _python_tree(path, text)
+        conn.executemany(
+            "insert into symbols(path, name, kind, line, end_line, parent) "
+            "values (:path, :name, :kind, :line, :end_line, :parent)",
+            (vars(symbol) for symbol in _symbols(tree, record.path)),
+        )
+        conn.executemany(
+            "insert into chunks(id, path, kind, start_line, end_line, content_hash, text, preview) "
+            "values (:id, :path, :kind, :start_line, :end_line, :content_hash, :text, :preview)",
+            (vars(chunk) for chunk in _file_chunks(path, record.path, text, tree)),
+        )
 
     def _embed_missing(
         self,
@@ -621,45 +608,67 @@ def index_summary(root: Path) -> dict[str, object]:
     return WorkspaceIndexer(root).summary()
 
 
+def _python_tree(path: Path, text: str) -> ast.Module | None:
+    if path.suffix.lower() == ".py":
+        try:
+            return ast.parse(text)
+        except SyntaxError:
+            pass
+    return None
+
+
 def extract_symbols(path: Path, *, text: str, root: Path | None = None) -> list[SymbolRecord]:
     if path.suffix.lower() != ".py":
         return []
-    rel_path = str(path.relative_to(root)) if root else path.name
+    rel = str(path.relative_to(root)) if root else path.name
+    return _symbols(_python_tree(path, text), rel)
+
+
+def _symbols(tree: ast.Module | None, rel_path: str) -> list[SymbolRecord]:
+    if tree is None:
+        return []
     records: list[SymbolRecord] = []
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
-        return records
 
     def visit_body(body: list[ast.stmt], parent: str = "") -> None:
         for node in body:
             if isinstance(node, ast.ClassDef):
-                records.append(_symbol_from_node(rel_path, node.name, "class", node, parent))
-                visit_body(node.body, parent=node.name)
+                kind, child_parent = "class", node.name
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 kind = "async_function" if isinstance(node, ast.AsyncFunctionDef) else "function"
-                records.append(_symbol_from_node(rel_path, node.name, kind, node, parent))
-                visit_body(node.body, parent=node.name if not parent else f"{parent}.{node.name}")
+                child_parent = f"{parent}.{node.name}" if parent else node.name
+            else:
+                continue
+            records.append(SymbolRecord(rel_path, node.name, kind, node.lineno,
+                                        node.end_lineno or node.lineno, parent))
+            visit_body(node.body, parent=child_parent)
 
     visit_body(tree.body)
     return records
 
 
 def build_chunks(path: Path, *, text: str, root: Path) -> list[ChunkRecord]:
-    """Slice ``text`` into ~20-line embedder-friendly chunks.
+    return _file_chunks(path, str(path.relative_to(root)), text, _python_tree(path, text))
 
-    For Python we walk the AST and split each function/class body into
-    sliding 20-line windows (overlap 4) so semantic boundaries are
-    preserved while chunks stay roughly uniform in size. Other file types
-    use plain line windows with the same shape.
-    """
 
-    rel = str(path.relative_to(root))
-    suffix = path.suffix.lower()
-    if suffix == ".py":
-        return _python_chunks(rel, text)
-    kind = "markdown" if suffix in {".md", ".markdown"} else _language_for(path)
-    return _line_chunks(rel, kind, text, max_lines=CHUNK_LINES, overlap=CHUNK_OVERLAP)
+def _file_chunks(path: Path, rel: str, text: str, tree: ast.Module | None) -> list[ChunkRecord]:
+    lines = text.splitlines()
+    if tree is not None:
+        nodes = sorted(
+            (n for n in ast.walk(tree) if isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))),
+            key=lambda node: node.lineno,
+        )
+        chunks: dict[str, ChunkRecord] = {}
+        for node in nodes:
+            kind = "class" if isinstance(node, ast.ClassDef) else "function"
+            for chunk in _windows(rel, kind, lines[node.lineno - 1:node.end_lineno], node.lineno,
+                                  CHUNK_LINES, CHUNK_OVERLAP):
+                chunks.setdefault(chunk.id, chunk)
+        if nodes or not text.strip():
+            return list(chunks.values())
+        kind = "module"
+    else:
+        kind = "markdown" if path.suffix.lower() in {".md", ".markdown"} else _language_for(path)
+    return list(_windows(rel, kind, lines, 1, CHUNK_LINES, CHUNK_OVERLAP))
 
 
 def cosine_similarity(a: list[float], b: list[float]) -> float:
@@ -869,96 +878,23 @@ def _matches_ignore(pattern: str, rel: str) -> bool:
     return any(fnmatch.fnmatch(part, pattern) for part in rel.split("/"))
 
 
-def _symbol_from_node(
-    rel_path: str,
-    name: str,
-    kind: str,
-    node: ast.AST,
-    parent: str,
-) -> SymbolRecord:
-    line = getattr(node, "lineno", 1)
-    end_line = getattr(node, "end_lineno", line)
-    return SymbolRecord(
-        path=rel_path,
-        name=name,
-        kind=kind,
-        line=line,
-        end_line=end_line,
-        parent=parent,
-    )
-
-
-def _python_chunks(rel: str, text: str) -> list[ChunkRecord]:
-    """Split a Python file along AST boundaries, then slice each node into 20-line windows."""
-
-    lines = text.splitlines()
-    chunks: list[ChunkRecord] = []
-    try:
-        tree = ast.parse(text)
-    except SyntaxError:
-        return _line_chunks(rel, "python", text, max_lines=CHUNK_LINES, overlap=CHUNK_OVERLAP)
-    nodes = [
-        node for node in ast.walk(tree)
-        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
-    ]
-    for node in sorted(nodes, key=lambda item: getattr(item, "lineno", 0)):
-        start = getattr(node, "lineno", 1)
-        end = getattr(node, "end_lineno", start)
-        kind = "class" if isinstance(node, ast.ClassDef) else "function"
-        node_lines = lines[start - 1:end]
-        # Slide a window over the node body so even a 200-line function is
-        # broken into ~10 evenly-sized embeddings.
-        step = max(1, CHUNK_LINES - CHUNK_OVERLAP)
-        if len(node_lines) <= CHUNK_LINES:
-            chunk_text = "\n".join(node_lines)
-            chunks.append(_make_chunk(rel, kind, start, end, chunk_text))
-            continue
-        for offset in range(0, len(node_lines), step):
-            window = node_lines[offset : offset + CHUNK_LINES]
-            if not window:
-                break
-            wstart = start + offset
-            wend = wstart + len(window) - 1
-            chunks.append(_make_chunk(rel, kind, wstart, wend, "\n".join(window)))
-            if offset + CHUNK_LINES >= len(node_lines):
-                break
-    if not chunks and text.strip():
-        # Fall through to plain line windows for top-level scripts.
-        return _line_chunks(rel, "module", text, max_lines=CHUNK_LINES, overlap=CHUNK_OVERLAP)
-
-    seen_ids: set[str] = set()
-    final_chunks: list[ChunkRecord] = []
-    for chunk in chunks:
-        if chunk.id not in seen_ids:
-            seen_ids.add(chunk.id)
-            final_chunks.append(chunk)
-    return final_chunks
-
-
 def _line_chunks(
-    rel: str,
-    kind: str,
-    text: str,
-    *,
-    max_lines: int,
-    overlap: int = 0,
+    rel: str, kind: str, text: str, *, max_lines: int, overlap: int = 0,
 ) -> list[ChunkRecord]:
-    """Slide a window of ``max_lines`` (with ``overlap`` lines of repeat) across ``text``."""
+    return list(_windows(rel, kind, text.splitlines(), 1, max_lines, overlap))
 
-    lines = text.splitlines()
-    if not lines:
-        return []
-    step = max(1, max_lines - overlap)
-    chunks: list[ChunkRecord] = []
-    for start in range(0, len(lines), step):
-        selected = lines[start : start + max_lines]
+
+def _windows(
+    rel: str, kind: str, lines: list[str], first_line: int, max_lines: int, overlap: int,
+) -> Iterator[ChunkRecord]:
+    for offset in range(0, len(lines), max(1, max_lines - overlap)):
+        selected = lines[offset:offset + max_lines]
         if not selected:
             break
-        chunk_text = "\n".join(selected)
-        chunks.append(_make_chunk(rel, kind, start + 1, start + len(selected), chunk_text))
-        if start + max_lines >= len(lines):
+        start = first_line + offset
+        yield _make_chunk(rel, kind, start, start + len(selected) - 1, "\n".join(selected))
+        if offset + max_lines >= len(lines):
             break
-    return chunks
 
 
 def _make_chunk(rel: str, kind: str, start_line: int, end_line: int, text: str) -> ChunkRecord:

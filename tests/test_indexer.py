@@ -328,3 +328,21 @@ def test_other_embedding_error_rolls_back_refresh(tmp_path):
     with pytest.raises(RuntimeModelBusy, match="unexpected"):
         indexer.build(embeddings=True, embedding_client=BrokenEmbedder())
     assert indexer.summary()["files"] == 0
+
+
+def test_touching_indexed_file_keeps_cached_vectors(tmp_path):
+    source = tmp_path / "game.py"
+    source.write_text("def draw(): return 1\n")
+    indexer = WorkspaceIndexer(tmp_path)
+    first = indexer.build(embeddings=True, embedding_client=FakeEmbeddingClient(), embedding_model="fake")
+    old = source.stat()
+    os.utime(source, ns=(old.st_atime_ns, old.st_mtime_ns + 2_000_000_000))
+
+    updated = indexer.build()
+    assert updated.files[0].mtime_ns != first.files[0].mtime_ns
+    assert updated.files[0].sha256 == first.files[0].sha256
+    assert indexer.summary()["embedded_chunks"] == 1
+
+    source.write_text("def draw(): return 2\n")
+    indexer.build()
+    assert indexer.summary()["embedded_chunks"] == 0
