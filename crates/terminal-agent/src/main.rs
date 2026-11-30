@@ -95,16 +95,8 @@ fn main() -> Result<()> {
             app.open_chat_by_id(&chat_id)?;
             app.run()
         }
-        Commands::Ask { prompt, task } => {
-            let response = client.chat(&prompt, &task, &cwd)?;
-            println!("{}", response.answer);
-            Ok(())
-        }
-        Commands::Code { prompt } => {
-            let response = client.chat(&prompt, "code", &cwd)?;
-            println!("{}", response.answer);
-            Ok(())
-        }
+        Commands::Ask { prompt, task } => ask(&client, &prompt, &task, &cwd),
+        Commands::Code { prompt } => ask(&client, &prompt, "code", &cwd),
         Commands::Health => {
             let response = client.health()?;
             println!("ok={}", response.ok);
@@ -189,6 +181,11 @@ fn main() -> Result<()> {
             }))
         }
     }
+}
+
+fn ask(client: &ApiClient, prompt: &str, task: &str, workspace: &str) -> Result<()> {
+    println!("{}", client.chat(prompt, task, workspace)?.answer);
+    Ok(())
 }
 
 fn sanitize_model(name: &str) -> String {

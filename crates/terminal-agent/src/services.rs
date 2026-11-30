@@ -135,7 +135,7 @@ struct RegistryModel {
     notes: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 struct ChatResponse {
     answer: String,
 }
@@ -182,34 +182,29 @@ fn main() -> Result<()> {
 
 fn default_workspace_path() -> PathBuf {
     let launcher = dirs_home().join(".codeagents").join("launcher.toml");
-    if let Ok(raw) = fs::read_to_string(&launcher) {
-        for line in raw.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if let Some(eq) = line.find('=') {
-                let key = line[..eq].trim();
-                if key != "workspace" {
-                    continue;
-                }
-                let mut val = line[eq + 1..].trim();
-                if val.len() >= 2 {
-                    let b = val.as_bytes();
-                    if (b[0] == b'"' && b[b.len() - 1] == b'"')
-                        || (b[0] == b'\'' && b[b.len() - 1] == b'\'')
-                    {
-                        val = &val[1..val.len() - 1];
-                    }
-                }
-                let p = PathBuf::from(val);
-                if p.is_absolute() {
-                    return p;
-                }
-            }
-        }
-    }
-    dirs_home().join("Documents")
+    fs::read_to_string(launcher)
+        .ok()
+        .and_then(|raw| launcher_workspace(&raw))
+        .unwrap_or_else(|| dirs_home().join("Documents"))
+}
+
+fn launcher_workspace(raw: &str) -> Option<PathBuf> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split_once('='))
+        .filter(|(key, _)| key.trim() == "workspace")
+        .map(|(_, value)| {
+            let value = value.trim();
+            let path = value
+                .strip_prefix('"')
+                .and_then(|p| p.strip_suffix('"'))
+                .or_else(|| value.strip_prefix('\'').and_then(|p| p.strip_suffix('\'')))
+                .unwrap_or(value);
+            Path::new(path)
+        })
+        .find(|path| path.is_absolute())
+        .map(Path::to_path_buf)
 }
 
 fn resolve_gui_dir(root: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
@@ -298,6 +293,10 @@ impl Services {
             backend: backend_spec(&root, &log_dir, port, workspace, gui_dir),
             log_dir,
         })
+    }
+
+    fn specs(&self) -> [&ServiceSpec; 2] {
+        [&self.ollama, &self.backend]
     }
 }
 
@@ -519,14 +518,14 @@ enum Ownership {
     Mismatch,
 }
 
-fn cmdline_matches(cmdline: &str, markers: &[String]) -> bool {
-    !markers.is_empty() && markers.iter().all(|m| cmdline.contains(m.as_str()))
+fn cmdline_matches(cmdline: &str, markers: &[impl AsRef<str>]) -> bool {
+    !markers.is_empty() && markers.iter().all(|m| cmdline.contains(m.as_ref()))
 }
 
 fn check_ownership(
     record: &PidRecord,
     observed: Option<&ProcInfo>,
-    markers: &[String],
+    markers: &[impl AsRef<str>],
 ) -> Ownership {
     let Some(info) = observed else {
         return Ownership::Gone;
@@ -543,16 +542,18 @@ fn check_ownership(
     Ownership::Owned
 }
 
-/// The pid from `pid_file` if that process is still the one ca-services
-/// started. Stale pid files are removed.
+fn owns_process(record: &PidRecord, markers: &[impl AsRef<str>]) -> bool {
+    check_ownership(record, proc_info(record.pid).as_ref(), markers) == Ownership::Owned
+}
+
+/// Return the managed PID and remove a stale record.
 fn owned_pid(pid_file: &Path, markers: &[String]) -> Option<u32> {
     let record = read_pid_record(pid_file)?;
-    match check_ownership(&record, proc_info(record.pid).as_ref(), markers) {
-        Ownership::Owned => Some(record.pid),
-        Ownership::Gone | Ownership::Mismatch => {
-            remove_pid_file_if(pid_file, record.pid);
-            None
-        }
+    if owns_process(&record, markers) {
+        Some(record.pid)
+    } else {
+        remove_pid_file_if(pid_file, record.pid);
+        None
     }
 }
 
@@ -825,39 +826,53 @@ const DEFAULT_STOP: StopTiming = StopTiming {
 /// Stop the process ca-services started for `spec`: SIGTERM, wait up to
 /// `grace`, then SIGKILL; finally wait (until `timeout`) for the port to
 /// free up so a following start can bind it.
-fn stop_service(spec: &ServiceSpec, timing: StopTiming) -> Result<StopOutcome> {
+fn stop_service(spec: &ServiceSpec, timing: StopTiming) -> StopOutcome {
     let started = Instant::now();
     let deadline = started + timing.timeout;
     let pid = match owned_pid(&spec.pid_file, &spec.markers).or_else(|| adoptable_pid(spec)) {
         Some(pid) => pid,
         None if is_port_busy(spec.port) => {
-            return Ok(StopOutcome::External {
+            return StopOutcome::External {
                 holders: describe_port_holders(spec.port),
-            });
+            };
         }
-        None => return Ok(StopOutcome::NotRunning),
+        None => return StopOutcome::NotRunning,
     };
-    signal_tree(pid, libc::SIGTERM);
-    let mut forced = false;
-    if !wait_until((started + timing.grace).min(deadline), || {
-        !process_running(pid)
-    }) {
-        signal_tree(pid, libc::SIGKILL);
-        forced = true;
-        wait_until(
-            deadline.max(Instant::now() + Duration::from_secs(1)),
-            || !process_running(pid),
-        );
-    }
+    let forced = terminate(
+        pid,
+        signal_tree,
+        (started + timing.grace).min(deadline),
+        deadline,
+    );
     if !process_running(pid) {
         remove_pid_file_if(&spec.pid_file, pid);
     }
     let port_free = wait_until(deadline, || !is_port_busy(spec.port));
-    Ok(StopOutcome::Stopped {
+    StopOutcome::Stopped {
         pid,
         forced,
         port_free,
-    })
+    }
+}
+
+/// Returns whether SIGTERM needed escalation. The caller owns PID validation and cleanup.
+fn terminate(
+    pid: u32,
+    signal: fn(u32, i32) -> bool,
+    term_deadline: Instant,
+    deadline: Instant,
+) -> bool {
+    signal(pid, libc::SIGTERM);
+    let exited = || !process_running(pid);
+    if wait_until(term_deadline, exited) {
+        return false;
+    }
+    signal(pid, libc::SIGKILL);
+    wait_until(
+        deadline.max(Instant::now() + Duration::from_secs(1)),
+        exited,
+    );
+    true
 }
 
 fn describe_start(spec: &ServiceSpec, outcome: &StartOutcome) -> String {
@@ -920,39 +935,21 @@ fn describe_stop(spec: &ServiceSpec, outcome: &StopOutcome, timing: StopTiming) 
     }
 }
 
-fn start_services(services: &Services, restarting: bool) -> Result<()> {
-    fs::create_dir_all(&services.log_dir)?;
-    let mut problems = Vec::new();
-    for spec in [&services.ollama, &services.backend] {
-        match start_service(spec) {
-            Ok(outcome) => {
-                println!("{}", describe_start(spec, &outcome));
-                match &outcome {
-                    StartOutcome::Spawned(_) => {
-                        for note in &spec.notes {
-                            println!("{note}");
-                        }
-                    }
-                    StartOutcome::Conflict { .. } => {
-                        problems.push(format!("{}: port {} is busy", spec.name, spec.port));
-                    }
-                    StartOutcome::External { .. }
-                        if restarting && spec.kind == ServiceKind::Backend =>
-                    {
-                        problems.push(format!(
-                            "{}: not restarted — stop the backend on :{} yourself, then run restart again",
-                            spec.name, spec.port
-                        ));
-                    }
-                    _ => {}
-                }
-            }
+fn report_services<'a, T>(
+    results: impl IntoIterator<Item = (&'a ServiceSpec, Result<T>)>,
+    failure: &str,
+    mut report: impl FnMut(&ServiceSpec, T) -> Option<String>,
+) -> Result<()> {
+    let problems: Vec<_> = results
+        .into_iter()
+        .filter_map(|(spec, result)| match result {
+            Ok(outcome) => report(spec, outcome),
             Err(err) => {
-                println!("{}: failed to start: {err:#}", spec.name);
-                problems.push(format!("{}: {err:#}", spec.name));
+                println!("{}: {failure}: {err:#}", spec.name);
+                Some(format!("{}: {err:#}", spec.name))
             }
-        }
-    }
+        })
+        .collect();
     if problems.is_empty() {
         Ok(())
     } else {
@@ -960,64 +957,69 @@ fn start_services(services: &Services, restarting: bool) -> Result<()> {
     }
 }
 
-fn stop_services(services: &Services) -> Result<()> {
-    stop_daemon(&services.log_dir)?;
-    let specs = [&services.backend, &services.ollama];
-    // Stop both at once so the overall wait is one timeout, not two.
-    let outcomes: Vec<Result<StopOutcome>> = thread::scope(|scope| {
-        let handles: Vec<_> = specs
-            .iter()
-            .map(|spec| scope.spawn(move || stop_service(spec, DEFAULT_STOP)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|_| Err(anyhow!("stop thread panicked")))
-            })
-            .collect()
-    });
-    let mut errors = Vec::new();
-    for (spec, outcome) in specs.iter().zip(outcomes) {
+fn start_services(services: &Services, restarting: bool) -> Result<()> {
+    fs::create_dir_all(&services.log_dir)?;
+    let results = services
+        .specs()
+        .into_iter()
+        .map(|spec| (spec, start_service(spec)));
+    report_services(results, "failed to start", |spec, outcome| {
+        println!("{}", describe_start(spec, &outcome));
         match outcome {
-            Ok(outcome) => println!("{}", describe_stop(spec, &outcome, DEFAULT_STOP)),
-            Err(err) => {
-                println!("{}: stop failed: {err:#}", spec.name);
-                errors.push(format!("{}: {err:#}", spec.name));
+            StartOutcome::Spawned(_) => {
+                for note in &spec.notes {
+                    println!("{note}");
+                }
+                None
             }
+            StartOutcome::Conflict { .. } => {
+                Some(format!("{}: port {} is busy", spec.name, spec.port))
+            }
+            StartOutcome::External { .. } if restarting && spec.kind == ServiceKind::Backend => {
+                Some(format!(
+                    "{}: not restarted — stop the backend on :{} yourself, then run restart again",
+                    spec.name, spec.port
+                ))
+            }
+            _ => None,
         }
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(anyhow!(errors.join("; ")))
-    }
+    })
 }
 
-fn stop_daemon(log_dir: &Path) -> Result<()> {
+fn stop_services(services: &Services) -> Result<()> {
+    stop_daemon(&services.log_dir);
+    let [ollama, backend] = services.specs();
+    // Stop both at once so the overall wait is one timeout.
+    let outcomes = thread::scope(|scope| {
+        [backend, ollama]
+            .map(|spec| (spec, scope.spawn(move || stop_service(spec, DEFAULT_STOP))))
+            .map(|(spec, handle)| {
+                (
+                    spec,
+                    handle.join().map_err(|_| anyhow!("stop thread panicked")),
+                )
+            })
+    });
+    report_services(outcomes, "stop failed", |spec, outcome| {
+        println!("{}", describe_stop(spec, &outcome, DEFAULT_STOP));
+        None
+    })
+}
+
+fn stop_daemon(log_dir: &Path) {
     let pid_file = log_dir.join(DAEMON_PID_FILE);
     let Some(record) = read_pid_record(&pid_file) else {
-        return Ok(());
+        return;
     };
     if record.pid == std::process::id() {
-        return Ok(());
+        return;
     }
-    let markers = strings(DAEMON_MARKERS);
-    if check_ownership(&record, proc_info(record.pid).as_ref(), &markers) == Ownership::Owned {
-        send_signal(record.pid, libc::SIGTERM);
-        if !wait_until(Instant::now() + DAEMON_STOP_TIMEOUT, || {
-            !process_running(record.pid)
-        }) {
-            send_signal(record.pid, libc::SIGKILL);
-            wait_until(Instant::now() + Duration::from_secs(1), || {
-                !process_running(record.pid)
-            });
-        }
+    if owns_process(&record, DAEMON_MARKERS) {
+        let deadline = Instant::now() + DAEMON_STOP_TIMEOUT;
+        terminate(record.pid, send_signal, deadline, deadline);
         println!("stopped ca-services daemon (pid {})", record.pid);
     }
     remove_pid_file_if(&pid_file, record.pid);
-    Ok(())
 }
 
 // ─── Daemon ─────────────────────────────────────────────────────────
@@ -1045,8 +1047,7 @@ fn next_failure_count(previous: u32, uptime: Duration) -> u32 {
 /// Keeps one service alive: reaps its child, respawns with backoff.
 struct Supervisor {
     spec: ServiceSpec,
-    child: Option<Child>,
-    started_at: Option<Instant>,
+    child: Option<(Child, Instant)>,
     failures: u32,
     next_attempt: Instant,
     last_note: String,
@@ -1057,7 +1058,6 @@ impl Supervisor {
         Self {
             spec,
             child: None,
-            started_at: None,
             failures: 0,
             next_attempt: now,
             last_note: String::new(),
@@ -1065,21 +1065,15 @@ impl Supervisor {
     }
 
     fn tick(&mut self, now: Instant, log: &mut dyn FnMut(&str)) {
-        if let Some(child) = self.child.as_mut() {
+        if let Some((child, started_at)) = self.child.as_mut() {
             match child.try_wait() {
                 Ok(None) => return,
                 Ok(Some(status)) => {
                     let pid = child.id();
-                    let uptime = self
-                        .started_at
-                        .map(|at| now.saturating_duration_since(at))
-                        .unwrap_or_default();
+                    let uptime = now.saturating_duration_since(*started_at);
                     self.child = None;
-                    self.started_at = None;
                     remove_pid_file_if(&self.spec.pid_file, pid);
-                    self.failures = next_failure_count(self.failures, uptime);
-                    let delay = backoff_delay(self.failures);
-                    self.next_attempt = now + delay;
+                    let delay = self.retry_after_failure(now, uptime);
                     log(&format!(
                         "{}: pid {pid} exited ({status}) after {}s; restarting in {}s",
                         self.spec.name,
@@ -1102,17 +1096,12 @@ impl Supervisor {
                 let message = describe_start(&self.spec, &outcome);
                 self.note(log, message);
                 match outcome {
-                    StartOutcome::Spawned(child) => {
-                        self.started_at = Some(now);
-                        self.child = Some(child);
-                    }
+                    StartOutcome::Spawned(child) => self.child = Some((child, now)),
                     _ => self.next_attempt = now + EXTERNAL_RECHECK,
                 }
             }
             Err(err) => {
-                self.failures = self.failures.saturating_add(1);
-                let delay = backoff_delay(self.failures);
-                self.next_attempt = now + delay;
+                let delay = self.retry_after_failure(now, Duration::ZERO);
                 log(&format!(
                     "{}: start failed: {err:#}; retrying in {}s",
                     self.spec.name,
@@ -1120,6 +1109,13 @@ impl Supervisor {
                 ));
             }
         }
+    }
+
+    fn retry_after_failure(&mut self, now: Instant, uptime: Duration) -> Duration {
+        self.failures = next_failure_count(self.failures, uptime);
+        let delay = backoff_delay(self.failures);
+        self.next_attempt = now + delay;
+        delay
     }
 
     /// Log only when the message changes, so a port held by someone else
@@ -1136,15 +1132,12 @@ fn run_daemon(services: &Services) -> Result<()> {
     fs::create_dir_all(&services.log_dir)?;
     let pid_file = services.log_dir.join(DAEMON_PID_FILE);
     let me = std::process::id();
-    if let Some(record) = read_pid_record(&pid_file) {
-        let markers = strings(DAEMON_MARKERS);
-        if record.pid != me
-            && check_ownership(&record, proc_info(record.pid).as_ref(), &markers)
-                == Ownership::Owned
-        {
-            println!("ca-services daemon already running with pid {}", record.pid);
-            return Ok(());
-        }
+    if let Some(record) = read_pid_record(&pid_file)
+        && record.pid != me
+        && owns_process(&record, DAEMON_MARKERS)
+    {
+        println!("ca-services daemon already running with pid {}", record.pid);
+        return Ok(());
     }
     write_pid_record(&pid_file, &record_for(me, || "ca-services daemon".into()))?;
     let daemon_log = services.log_dir.join("daemon.log");
@@ -1154,10 +1147,9 @@ fn run_daemon(services: &Services) -> Result<()> {
         let _ = append_log_line(&daemon_log, message);
     };
     let now = Instant::now();
-    let mut supervisors = vec![
-        Supervisor::new(services.ollama.clone(), now),
-        Supervisor::new(services.backend.clone(), now),
-    ];
+    let mut supervisors = services
+        .specs()
+        .map(|spec| Supervisor::new(spec.clone(), now));
     loop {
         let now = Instant::now();
         for supervisor in &mut supervisors {
@@ -1282,18 +1274,21 @@ fn print_logs(limit: usize) -> Result<()> {
 // ─── Status and other commands ──────────────────────────────────────
 
 fn print_status(port: u16, ollama_port: u16, services: Option<&Services>) -> Result<()> {
+    let services_by_port = [
+        ("ollama", ollama_port, services.map(|s| &s.ollama)),
+        ("codeagents-api", port, services.map(|s| &s.backend)),
+    ];
     println!("services:");
-    print_port_status("ollama", ollama_port, services.map(|s| &s.ollama));
-    print_port_status("codeagents-api", port, services.map(|s| &s.backend));
+    let listeners = services_by_port.map(|(name, port, spec)| {
+        let owned = spec.and_then(|spec| owned_pid(&spec.pid_file, &spec.markers));
+        let pids = pids_for_port(port);
+        print_port_status(name, port, &pids, owned, spec.is_some());
+        (name, pids)
+    });
     if let Some(services) = services {
         let pid_file = services.log_dir.join(DAEMON_PID_FILE);
-        let daemon = read_pid_record(&pid_file).filter(|record| {
-            check_ownership(
-                record,
-                proc_info(record.pid).as_ref(),
-                &strings(DAEMON_MARKERS),
-            ) == Ownership::Owned
-        });
+        let daemon =
+            read_pid_record(&pid_file).filter(|record| owns_process(record, DAEMON_MARKERS));
         match daemon {
             Some(record) => println!("- daemon: running (pid {})", record.pid),
             None => println!("- daemon: not running"),
@@ -1301,15 +1296,14 @@ fn print_status(port: u16, ollama_port: u16, services: Option<&Services>) -> Res
     }
     println!();
     println!("unified memory by service process RSS:");
-    print_memory_for_service("ollama", ollama_port)?;
-    print_memory_for_service("codeagents-api", port)?;
+    for (name, pids) in listeners {
+        print_memory_for_service(name, &pids)?;
+    }
     print_vm_stat()?;
     Ok(())
 }
 
-fn print_port_status(name: &str, port: u16, spec: Option<&ServiceSpec>) {
-    let owned = spec.and_then(|spec| owned_pid(&spec.pid_file, &spec.markers));
-    let pids = pids_for_port(port);
+fn print_port_status(name: &str, port: u16, pids: &[u32], owned: Option<u32>, tracked: bool) {
     let pid_list = pids
         .iter()
         .map(u32::to_string)
@@ -1321,7 +1315,7 @@ fn print_port_status(name: &str, port: u16, spec: Option<&ServiceSpec>) {
         (false, Some(pid)) => println!(
             "- {name}: running on :{port}, pid(s): {pid_list} (started by ca-services, pid {pid})"
         ),
-        (false, None) if spec.is_some() => println!(
+        (false, None) if tracked => println!(
             "- {name}: running on :{port}, pid(s): {pid_list} (not started by ca-services)"
         ),
         (false, None) => println!("- {name}: running on :{port}, pid(s): {pid_list}"),
@@ -1470,8 +1464,7 @@ fn print_global_chats() -> Result<()> {
     Ok(())
 }
 
-fn print_memory_for_service(name: &str, port: u16) -> Result<()> {
-    let pids = pids_for_port(port);
+fn print_memory_for_service(name: &str, pids: &[u32]) -> Result<()> {
     if pids.is_empty() {
         println!("- {name}: not running");
         return Ok(());
@@ -1594,6 +1587,7 @@ mod tests {
     use super::*;
     use std::io::Cursor;
     use std::net::TcpListener;
+    use std::os::unix::process::ExitStatusExt;
 
     // ── helpers ──────────────────────────────────────────────────────
 
@@ -1610,16 +1604,8 @@ mod tests {
         dir
     }
 
-    /// A free ephemeral port; never one of the real service ports.
-    fn free_port() -> u16 {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        assert!(port != OLLAMA_DEFAULT_PORT && port != CODEAGENTS_PORT);
-        port
-    }
+    // Process-only fixtures never listen on TCP. Port zero cannot name a listener.
+    const NO_LISTENER_PORT: u16 = 0;
 
     fn dummy_spec(
         dir: &Path,
@@ -1644,15 +1630,42 @@ mod tests {
         }
     }
 
-    fn http_server_spec(dir: &Path, port: u16) -> ServiceSpec {
-        let port_s = port.to_string();
+    fn group_member(leader: &Child) -> Child {
+        Command::new("sleep")
+            .arg("15")
+            .process_group(leader.id().try_into().unwrap())
+            .spawn()
+            .unwrap()
+    }
+
+    fn http_server_spec(dir: &Path) -> ServiceSpec {
         dummy_spec(
             dir,
-            port,
+            NO_LISTENER_PORT,
             "python3",
-            &["-m", "http.server", &port_s, "--bind", "127.0.0.1"],
-            &["http.server", &port_s],
+            &[
+                "-c",
+                concat!(
+                    "import http.server\n",
+                    "server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), ",
+                    "http.server.SimpleHTTPRequestHandler)\n",
+                    "print(server.server_port, flush=True)\n",
+                    "server.serve_forever()",
+                ),
+            ],
+            &["http.server", "serve_forever"],
         )
+    }
+
+    fn await_server_port(spec: &ServiceSpec) -> u16 {
+        let mut port = None;
+        wait_for("dummy server to bind", Duration::from_secs(15), || {
+            port = fs::read_to_string(&spec.log_file)
+                .ok()
+                .and_then(|log| log.lines().next()?.parse::<u16>().ok());
+            port.is_some()
+        });
+        port.unwrap()
     }
 
     fn wait_for(what: &str, timeout: Duration, cond: impl FnMut() -> bool) {
@@ -1828,7 +1841,7 @@ mod tests {
             &backend
         ));
         assert!(!cmdline_matches("python -m http.server 8765", &backend));
-        assert!(!cmdline_matches("anything", &[]));
+        assert!(!cmdline_matches("anything", &[] as &[&str]));
 
         let cmd = "/repo/.venv/bin/python -m codeagents.cli serve --host 127.0.0.1 --port 8765 --workspace /w";
         assert!(is_adoptable_cmdline(cmd, BACKEND_SPAWN_SIGNATURE, 8765));
@@ -1869,6 +1882,22 @@ mod tests {
             } else {
                 assert_eq!(supplied.map(|(_, value)| value.as_str()), Some("1"), "{key}");
             }
+        }
+    }
+
+    #[test]
+    fn launcher_uses_first_absolute_workspace_with_legacy_quoting() {
+        let cases = [
+            (
+                "  # workspace = /ignored\nworkspace = relative\nworkspace = '/a b/=c'\nworkspace = /later",
+                Some("/a b/=c"),
+            ),
+            ("workspace = \"/a b\"", Some("/a b")),
+            ("workspace=/bare", Some("/bare")),
+            ("workspace=relative\nother=/ignored", None),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(launcher_workspace(raw), expected.map(PathBuf::from));
         }
     }
 
@@ -1916,7 +1945,7 @@ mod tests {
     #[test]
     fn spawn_rotates_an_oversized_log() {
         let dir = temp_dir("spawnrotate");
-        let mut spec = dummy_spec(&dir, free_port(), "sh", &["-c", "echo fresh"], &["sh"]);
+        let mut spec = dummy_spec(&dir, NO_LISTENER_PORT, "sh", &["-c", "echo fresh"], &["sh"]);
         spec.log_file = dir.join("svc.log");
         let big = vec![b'x'; (LOG_ROTATE_BYTES + 1) as usize];
         fs::write(&spec.log_file, &big).unwrap();
@@ -1991,18 +2020,14 @@ mod tests {
         fs::remove_dir_all(dir).ok();
     }
 
-    // ── real (dummy) processes, random ports only ────────────────────
+    // ── real (dummy) processes, kernel-assigned listeners only ────────────────────
 
     #[test]
     fn start_stop_restart_owned_http_server() {
         let dir = temp_dir("restart");
-        let port = free_port();
-        let spec = http_server_spec(&dir, port);
-
+        let mut spec = http_server_spec(&dir);
         let mut first = spawned(start_service(&spec).unwrap());
-        wait_for("dummy server to listen", Duration::from_secs(15), || {
-            is_port_busy(port)
-        });
+        spec.port = await_server_port(&spec);
         assert_eq!(owned_pid(&spec.pid_file, &spec.markers), Some(first.id()));
         // A second start sees our own process, not a stranger.
         match start_service(&spec).unwrap() {
@@ -2013,9 +2038,9 @@ mod tests {
             _ => panic!("expected Managed"),
         }
 
-        // restart = stop (waits for the port) + start: the second start must
-        // spawn a fresh process instead of seeing a busy port and skipping.
-        let stopped = stop_service(&spec, QUICK_STOP).unwrap();
+        // Stop must release the original listener before the next launch.
+        let mut helper = group_member(&first);
+        let stopped = stop_service(&spec, QUICK_STOP);
         assert_eq!(
             stopped,
             StopOutcome::Stopped {
@@ -2026,37 +2051,33 @@ mod tests {
         );
         assert!(!spec.pid_file.exists());
         first.wait().unwrap();
+        assert_eq!(helper.wait().unwrap().signal(), Some(libc::SIGTERM));
+        // The next instance binds its own port atomically too.
+        fs::remove_file(&spec.log_file).unwrap();
+        spec.port = NO_LISTENER_PORT;
         let mut second = spawned(start_service(&spec).unwrap());
         assert_ne!(second.id(), first.id());
-        wait_for(
-            "restarted server to listen",
-            Duration::from_secs(15),
-            || is_port_busy(port),
-        );
+        spec.port = await_server_port(&spec);
         assert_eq!(owned_pid(&spec.pid_file, &spec.markers), Some(second.id()));
 
         assert!(matches!(
-            stop_service(&spec, QUICK_STOP).unwrap(),
+            stop_service(&spec, QUICK_STOP),
             StopOutcome::Stopped {
                 port_free: true,
                 ..
             }
         ));
         second.wait().unwrap();
-        assert_eq!(
-            stop_service(&spec, QUICK_STOP).unwrap(),
-            StopOutcome::NotRunning
-        );
+        assert_eq!(stop_service(&spec, QUICK_STOP), StopOutcome::NotRunning);
         fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn stop_escalates_to_sigkill_for_owned_process_ignoring_sigterm() {
         let dir = temp_dir("sigkill");
-        let port = free_port();
         let spec = dummy_spec(
             &dir,
-            port,
+            NO_LISTENER_PORT,
             "python3",
             &[
                 "-c",
@@ -2073,7 +2094,7 @@ mod tests {
             grace: Duration::from_millis(500),
             timeout: Duration::from_secs(5),
         };
-        match stop_service(&spec, timing).unwrap() {
+        match stop_service(&spec, timing) {
             StopOutcome::Stopped { pid, forced, .. } => {
                 assert_eq!(pid, child.id());
                 assert!(forced, "should have needed SIGKILL");
@@ -2081,20 +2102,19 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         let status = child.wait().unwrap();
-        assert!(!status.success());
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
         fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn never_signals_processes_it_does_not_own() {
         let dir = temp_dir("foreign");
-        let port = free_port();
         let mut stranger = Command::new("sleep").arg("60").spawn().unwrap();
         let pid = stranger.id();
         let real_start = proc_info(pid).unwrap().started;
 
         // 1. Pid file names the stranger, but it isn't `ollama serve`.
-        let mut spec = dummy_spec(&dir, port, "ollama", &["serve"], OLLAMA_MARKERS);
+        let mut spec = dummy_spec(&dir, NO_LISTENER_PORT, "ollama", &["serve"], OLLAMA_MARKERS);
         write_pid_record(
             &spec.pid_file,
             &PidRecord {
@@ -2106,10 +2126,7 @@ mod tests {
         .unwrap();
         assert_eq!(owned_pid(&spec.pid_file, &spec.markers), None);
         assert!(!spec.pid_file.exists(), "stale pid file is cleared");
-        assert_eq!(
-            stop_service(&spec, QUICK_STOP).unwrap(),
-            StopOutcome::NotRunning
-        );
+        assert_eq!(stop_service(&spec, QUICK_STOP), StopOutcome::NotRunning);
 
         // 2. Command line matches but the start time doesn't (pid reuse).
         spec.markers = strings(&["sleep"]);
@@ -2122,10 +2139,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(
-            stop_service(&spec, QUICK_STOP).unwrap(),
-            StopOutcome::NotRunning
-        );
+        assert_eq!(stop_service(&spec, QUICK_STOP), StopOutcome::NotRunning);
 
         assert!(process_running(pid), "stranger must survive");
         assert_eq!(stranger.try_wait().unwrap(), None);
@@ -2148,13 +2162,65 @@ mod tests {
     }
 
     #[test]
+    fn daemon_stop_requires_ownership_and_removes_its_record() {
+        let dir = temp_dir("daemon-stop");
+        let pid_file = dir.join(DAEMON_PID_FILE);
+        let mut child = Command::new("python3")
+            .args(["-c", "import time; time.sleep(60)", "ca-services", "daemon"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut record = None;
+        wait_for("dummy daemon command line", Duration::from_secs(5), || {
+            record = proc_info(child.id())
+                .filter(|info| cmdline_matches(&info.command, DAEMON_MARKERS))
+                .map(|info| PidRecord {
+                    pid: child.id(),
+                    started: info.started,
+                    command: info.command,
+                });
+            record.is_some()
+        });
+        let record = record.unwrap();
+        let stale = PidRecord {
+            started: "stale".into(),
+            ..record.clone()
+        };
+        write_pid_record(&pid_file, &stale).unwrap();
+        stop_daemon(&dir);
+        assert!(!pid_file.exists());
+        assert!(child.try_wait().unwrap().is_none());
+
+        let mut helper = group_member(&child);
+        write_pid_record(&pid_file, &record).unwrap();
+        stop_daemon(&dir);
+        assert!(!pid_file.exists());
+        let exited = wait_until(Instant::now() + Duration::from_secs(1), || {
+            child.try_wait().unwrap().is_some()
+        });
+        if !exited {
+            child.kill().unwrap();
+        }
+        let status = child.wait().unwrap();
+        let helper_alive = helper.try_wait().unwrap().is_none();
+        if helper_alive {
+            helper.kill().unwrap();
+        }
+        helper.wait().unwrap();
+        assert!(exited, "daemon did not exit after stop");
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+        assert!(helper_alive, "stop also terminated the daemon's process group");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn busy_port_held_by_someone_else_is_reported_not_killed() {
         let dir = temp_dir("busy");
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let spec = http_server_spec(&dir, port);
+        let spec = dummy_spec(&dir, port, "false", &[], &["false"]);
 
-        match stop_service(&spec, QUICK_STOP).unwrap() {
+        match stop_service(&spec, QUICK_STOP) {
             StopOutcome::External { holders } => assert!(holders.contains("pid")),
             other => panic!("unexpected {other:?}"),
         }
@@ -2175,15 +2241,14 @@ mod tests {
     #[test]
     fn supervisor_reaps_and_backs_off() {
         let dir = temp_dir("supervisor");
-        let port = free_port();
-        let spec = dummy_spec(&dir, port, "sh", &["-c", "exit 3"], &["sh"]);
+        let spec = dummy_spec(&dir, NO_LISTENER_PORT, "sh", &["-c", "exit 3"], &["sh"]);
         let t0 = Instant::now();
         let mut supervisor = Supervisor::new(spec, t0);
         let mut lines: Vec<String> = Vec::new();
         let mut log = |message: &str| lines.push(message.to_string());
 
         supervisor.tick(t0, &mut log);
-        let pid = supervisor.child.as_ref().expect("spawned").id();
+        let pid = supervisor.child.as_ref().expect("spawned").0.id();
         wait_for("child to exit", Duration::from_secs(10), || {
             proc_info(pid).is_none_or(|info| info.is_zombie())
         });
@@ -2201,7 +2266,7 @@ mod tests {
 
         // After it, the service is started again.
         supervisor.tick(t1 + Duration::from_secs(3), &mut log);
-        let mut child = supervisor.child.take().expect("respawned");
+        let (mut child, _) = supervisor.child.take().expect("respawned");
         child.wait().unwrap();
 
         assert!(
