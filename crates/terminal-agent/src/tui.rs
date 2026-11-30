@@ -559,80 +559,32 @@ impl TuiApp {
             Span::raw(cwd_short),
         ]);
 
-        let line2 = match self.mode {
-            Mode::Normal => Line::from(vec![
-                Span::styled("     ", Style::default()),
-                Span::styled(
-                    "i",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" insert  ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    "s",
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" stop  ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    "t/T",
-                    Style::default()
-                        .fg(Color::Magenta)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" thinking  ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    "j/k",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" scroll  ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    "?",
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" overview  ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    "q",
-                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" quit", Style::default().fg(Color::DarkGray)),
-            ]),
-            Mode::Insert => Line::from(vec![
-                Span::styled("     ", Style::default()),
-                Span::styled(
-                    "Esc",
-                    Style::default()
-                        .fg(Color::Blue)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" normal  ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    "Enter",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" send  ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    "Alt+Enter",
-                    Style::default()
-                        .fg(Color::DarkGray)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" newline  ", Style::default().fg(Color::DarkGray)),
-                Span::styled(
-                    "Tab",
-                    Style::default()
-                        .fg(Color::DarkGray)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(" model", Style::default().fg(Color::DarkGray)),
-            ]),
+        let hints: &[(&str, Color, &str)] = match self.mode {
+            Mode::Normal => &[
+                ("i", Color::Green, " insert  "),
+                ("s", Color::Red, " stop  "),
+                ("t/T", Color::Magenta, " thinking  "),
+                ("j/k", Color::Cyan, " scroll  "),
+                ("?", Color::Yellow, " overview  "),
+                ("q", Color::Red, " quit"),
+            ],
+            Mode::Insert => &[
+                ("Esc", Color::Blue, " normal  "),
+                ("Enter", Color::Green, " send  "),
+                ("Alt+Enter", Color::DarkGray, " newline  "),
+                ("Tab", Color::DarkGray, " model"),
+            ],
         };
+        let mut spans = Vec::with_capacity(1 + 2 * hints.len());
+        spans.push(Span::raw("     "));
+        for &(key, color, label) in hints {
+            spans.push(Span::styled(
+                key,
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ));
+            spans.push(Span::styled(label, Style::default().fg(Color::DarkGray)));
+        }
+        let line2 = Line::from(spans);
 
         let header = Paragraph::new(vec![line1, line2]);
         frame.render_widget(header, area);
@@ -664,34 +616,23 @@ impl TuiApp {
     }
 
     fn draw_input(&self, frame: &mut ratatui::Frame, area: Rect, input: WrappedInput) {
-        let border_color = if self.pending_tool.is_some() || self.pending_confirm.is_some() {
-            Color::Magenta
-        } else if self.pending_response.is_some() {
-            Color::Yellow
-        } else {
-            match self.mode {
-                Mode::Insert => Color::Green,
-                Mode::Normal => Color::Blue,
-            }
-        };
-
-        let title = if self.pending_tool.is_some() {
-            " approve? Enter=yes Esc=no ".to_string()
+        let (border_color, title) = if self.pending_tool.is_some() {
+            (Color::Magenta, " approve? Enter=yes Esc=no ".into())
         } else if let Some(pending) = &self.pending_confirm {
-            format!(
-                " approve {}? {} ",
-                pending.name,
-                approval_controls(pending.remember_supported, pending.pattern.as_deref())
+            let controls =
+                approval_controls(pending.remember_supported, pending.pattern.as_deref());
+            (
+                Color::Magenta,
+                format!(" approve {}? {controls} ", pending.name),
             )
-        } else if self.pending_response.is_some() {
-            match self.mode {
-                Mode::Normal => " streaming… s=stop q=quit ".to_string(),
-                Mode::Insert => " streaming… Esc→normal, Ctrl+S=stop ".to_string(),
-            }
         } else {
-            match self.mode {
-                Mode::Normal => " NORMAL — press i to type ".to_string(),
-                Mode::Insert => String::new(),
+            match (self.mode, self.pending_response.is_some()) {
+                (Mode::Normal, true) => (Color::Yellow, " streaming… s=stop q=quit ".into()),
+                (Mode::Insert, true) => {
+                    (Color::Yellow, " streaming… Esc→normal, Ctrl+S=stop ".into())
+                }
+                (Mode::Normal, false) => (Color::Blue, " NORMAL — press i to type ".into()),
+                (Mode::Insert, false) => (Color::Green, String::new()),
             }
         };
 
@@ -797,8 +738,17 @@ impl TuiApp {
     }
 
     fn build_visual_lines(&self, text_width: usize) -> Vec<Line<'static>> {
-        let mut out: Vec<Line<'static>> = Vec::new();
+        fn emit(
+            out: &mut Vec<Line<'static>>,
+            prefix: &mut impl FnMut(usize) -> Vec<Span<'static>>,
+            content: impl ExactSizeIterator<Item = Span<'static>>,
+        ) {
+            let mut spans = prefix(content.len());
+            spans.extend(content);
+            out.push(Line::from(spans));
+        }
 
+        let mut out = Vec::new();
         let streaming_idx = self
             .pending_response
             .as_ref()
@@ -863,12 +813,9 @@ impl TuiApp {
                 let logical = logical_lines[logical_idx];
                 if use_md && logical.trim_start().starts_with("```") {
                     in_code_block = !in_code_block;
-                    let mut spans = prefix(1);
-                    spans.push(Span::styled(
-                        logical.to_string(),
-                        Style::default().fg(Color::DarkGray),
-                    ));
-                    out.push(Line::from(spans));
+                    let fence =
+                        Span::styled(logical.to_string(), Style::default().fg(Color::DarkGray));
+                    emit(&mut out, &mut prefix, std::iter::once(fence));
                     logical_idx += 1;
                     continue;
                 }
@@ -878,9 +825,7 @@ impl TuiApp {
                         render_markdown_table(&logical_lines, logical_idx, text_width)
                     {
                         for content_spans in table_lines {
-                            let mut spans = prefix(content_spans.len());
-                            spans.extend(content_spans);
-                            out.push(Line::from(spans));
+                            emit(&mut out, &mut prefix, content_spans.into_iter());
                         }
                         logical_idx += consumed;
                         continue;
@@ -897,9 +842,7 @@ impl TuiApp {
                         vec![Span::styled(seg, role.text_style())]
                     };
 
-                    let mut spans = prefix(content_spans.len());
-                    spans.extend(content_spans);
-                    out.push(Line::from(spans));
+                    emit(&mut out, &mut prefix, content_spans.into_iter());
                 }
                 logical_idx += 1;
             }
@@ -1260,6 +1203,7 @@ impl TuiApp {
     fn handle_command(&mut self, command: &str) -> Result<bool> {
         let mut parts = command.splitn(3, ' ');
         let cmd = parts.next().unwrap_or_default();
+        let argument = parts.next();
         match cmd {
             "/quit" | "/exit" | "/q" => return Ok(true),
             "/help" | "/h" | "/?" => {
@@ -1342,11 +1286,13 @@ impl TuiApp {
                     self.push_system(&text);
                 }
             }
+            "/open" if argument.is_none() => {
+                self.push_system("Usage: /open <chat_id>");
+            }
+            "/new" | "/open" if self.pending_response.is_some() => {
+                self.push_error("Wait for the current response to finish (or stop it).");
+            }
             "/new" => {
-                if self.pending_response.is_some() {
-                    self.push_error("Wait for the current response to finish (or stop it).");
-                    return Ok(false);
-                }
                 let title = match command[cmd.len()..].trim() {
                     "" => "New chat",
                     title => title,
@@ -1359,18 +1305,8 @@ impl TuiApp {
                 self.transcript.clear();
                 self.push_system(&format!("Created chat \"{}\"", self.chat_title));
             }
-            "/open" => {
-                let Some(chat_id) = parts.next() else {
-                    self.push_system("Usage: /open <chat_id>");
-                    return Ok(false);
-                };
-                if self.pending_response.is_some() {
-                    self.push_error("Wait for the current response to finish (or stop it).");
-                    return Ok(false);
-                }
-                self.open_chat(chat_id.trim())?;
-            }
-            "/model" => match parts.next().map(str::trim) {
+            "/open" => self.open_chat(argument.unwrap_or_default().trim())?,
+            "/model" => match argument.map(str::trim) {
                 Some(query) => match self.find_model_index(query) {
                     Some(index) => self.select_model(index),
                     None => self.push_error(&format!(
@@ -1385,7 +1321,7 @@ impl TuiApp {
                 )),
             },
             "/index" => {
-                let path = parts.next().unwrap_or(".");
+                let path = argument.unwrap_or(".");
                 let result = self.api.index(path)?;
                 self.push_tool(&format!(
                     "index {path}:\n{}",
@@ -1393,7 +1329,7 @@ impl TuiApp {
                 ));
             }
             "/tool" => {
-                let name = parts.next().unwrap_or_default().trim().to_string();
+                let name = argument.unwrap_or_default().trim().to_string();
                 let raw_args = parts.next().unwrap_or("{}");
                 if name.is_empty() {
                     self.push_system("Usage: /tool <name> <json>");
@@ -2773,40 +2709,29 @@ fn format_tool_result(name: &str, result_json: &str) -> String {
 /// Render a tool call with friendly preview (especially for write/edit/shell tools).
 fn format_tool_call(name: &str, arguments_json: &str) -> String {
     let parsed: Value = serde_json::from_str(arguments_json).unwrap_or(Value::Null);
-    let path = parsed.get("path").and_then(Value::as_str);
-    let content = parsed.get("content").and_then(Value::as_str);
-    let new_text = parsed.get("new_text").and_then(Value::as_str);
-    let old_text = parsed.get("old_text").and_then(Value::as_str);
-    let command = parsed.get("command").and_then(Value::as_str);
-    let query = parsed.get("query").and_then(Value::as_str);
-    let pattern = parsed.get("pattern").and_then(Value::as_str);
-
     let mut header = format!("→ {name}");
-    if let Some(p) = path {
-        header.push_str(&format!("  {p}"));
-    }
-    if let Some(cmd) = command {
-        header.push_str(&format!("  {cmd}"));
-    }
-    if let Some(q) = query {
-        header.push_str(&format!("  \"{q}\""));
-    }
-    if let Some(p) = pattern {
-        header.push_str(&format!("  {p}"));
+    for (field, quote) in [
+        ("path", ""),
+        ("command", ""),
+        ("query", "\""),
+        ("pattern", ""),
+    ] {
+        if let Some(value) = parsed.get(field).and_then(Value::as_str) {
+            header.push_str("  ");
+            header.push_str(quote);
+            header.push_str(value);
+            header.push_str(quote);
+        }
     }
 
     let mut body = String::new();
-    if let Some(c) = content {
-        body.push_str(&render_text_block(c, "content"));
-    }
-    if let Some(o) = old_text {
-        body.push_str(&render_text_block(o, "old_text"));
-    }
-    if let Some(n) = new_text {
-        if !body.is_empty() {
-            body.push('\n');
+    for label in ["content", "old_text", "new_text"] {
+        if let Some(text) = parsed.get(label).and_then(Value::as_str) {
+            if label == "new_text" && !body.is_empty() {
+                body.push('\n');
+            }
+            body.push_str(&render_text_block(text, label));
         }
-        body.push_str(&render_text_block(n, "new_text"));
     }
 
     if body.is_empty() {
@@ -2831,8 +2756,7 @@ fn render_text_block(text: &str, label: &str) -> String {
         out.push('s');
     }
     out.push_str("):\n");
-    let shown: Vec<&&str> = lines.iter().take(MAX_LINES).collect();
-    for line in shown.iter() {
+    for line in lines.into_iter().take(MAX_LINES) {
         let l = truncate_str(line, MAX_CHARS_PER_LINE);
         out.push_str("    │ ");
         out.push_str(&l);
