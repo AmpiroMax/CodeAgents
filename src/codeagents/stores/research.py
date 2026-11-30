@@ -30,6 +30,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
+from codeagents.platform.fileio import replace_text
+
 
 REPORT_VERSION = 1
 
@@ -239,9 +241,8 @@ class ResearchStore:
         d = self._report_dir(report.chat_id, report.id)
         d.mkdir(parents=True, exist_ok=True)
         path = d / "report.json"
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(report.to_dict(), indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(path)
+        body = json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
+        replace_text(path, body)
 
 
 def _iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:

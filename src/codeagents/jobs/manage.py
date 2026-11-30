@@ -20,8 +20,9 @@ import shlex
 import signal
 import time
 import tomllib
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from codeagents.jobs.runner import (
     Job,
@@ -45,6 +46,7 @@ from codeagents.jobs.runner import (
 )
 from codeagents.jobs.schedule import CronSpec, parse_duration
 from codeagents.platform.filelock import LockBusyError, is_locked, lock_owner, wait_lock
+from codeagents.platform.fileio import replace_text
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 # ``/jobs/scheduler`` is the launchd agent, not a job.
@@ -156,9 +158,15 @@ def save_items(paths: JobsPaths, items: list[dict[str, Any]]) -> None:
     parse_jobs(tomllib.loads(text))  # never write a file the scheduler cannot read
     path = paths.jobs_file
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    replace_text(path, text)
+
+
+@contextmanager
+def _edit_items(paths: JobsPaths) -> Iterator[list[dict[str, Any]]]:
+    with wait_lock(paths.jobs_lock):
+        items = load_items(paths)
+        yield items
+        save_items(paths, items)
 
 
 def _index(items: list[dict[str, Any]], name: str) -> int:
@@ -379,13 +387,11 @@ def list_jobs(paths: JobsPaths | None = None) -> list[dict[str, Any]]:
 def add_job(paths: JobsPaths | None, spec: dict[str, Any]) -> dict[str, Any]:
     paths = _paths(paths)
     item = build_item(spec)
-    with wait_lock(paths.jobs_lock):
-        items = load_items(paths)
+    with _edit_items(paths) as items:
         if any(str(i.get("name", "")).lower() == item["name"].lower() for i in items):
             raise JobConflictError(f"a job named {item['name']!r} already exists",
                                    field="name", code="job_exists")
         items.append(item)
-        save_items(paths, items)
     # A fresh job has no history, even if one with this name existed before.
     drop_state(paths, item["name"])
     _skip_past_slots(paths, item)
@@ -402,12 +408,10 @@ def _skip_past_slots(paths: JobsPaths, item: dict[str, Any]) -> None:
 
 def update_job(paths: JobsPaths | None, name: str, changes: dict[str, Any]) -> dict[str, Any]:
     paths = _paths(paths)
-    with wait_lock(paths.jobs_lock):
-        items = load_items(paths)
+    with _edit_items(paths) as items:
         index = _index(items, name)
         old = items[index]
         items[index] = new = build_item(changes, old)
-        save_items(paths, items)
     rescheduled = (old.get("cron"), old.get("every")) != (new.get("cron"), new.get("every"))
     switched_on = not old.get("enabled", True) and new.get("enabled", True)
     if rescheduled or switched_on:
@@ -426,13 +430,11 @@ def is_running(paths: JobsPaths, name: str) -> bool:
 def remove_job(paths: JobsPaths | None, name: str) -> None:
     """Remove ``name`` with its state and logs; refused while it runs."""
     paths = _paths(paths)
-    with wait_lock(paths.jobs_lock):
-        items = load_items(paths)
+    with _edit_items(paths) as items:
         index = _index(items, name)
         if is_running(paths, name):
             raise JobConflictError(f"{name} is running; stop it first", code="job_running")
         del items[index]
-        save_items(paths, items)
     drop_state(paths, name)
     log = paths.log_file(name)
     for path in (log, log.with_suffix(".log.1"), paths.job_lock(name)):

@@ -41,11 +41,8 @@ class NewsService:
 
     @contextmanager
     def store(self) -> Iterator[NewsStore]:
-        store = NewsStore(self.paths.db)
-        try:
+        with NewsStore(self.paths.db) as store:
             yield store
-        finally:
-            store.close()
 
     def has_data(self) -> bool:
         return self.paths.db.exists()

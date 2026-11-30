@@ -60,6 +60,7 @@ from codeagents.platform.filelock import (
     try_lock,
     wait_lock,
 )
+from codeagents.platform.fileio import ensure_seeded, replace_text
 
 DEFAULT_TIMEOUT = 3600.0
 LOG_MAX_BYTES = 1_000_000
@@ -144,21 +145,7 @@ def ensure_jobs_file(paths: JobsPaths) -> Path | None:
     """The file to read: the user's ``jobs_file``, created from ``seed`` (the
     shipped default, with its ``enabled`` flags) if it does not exist yet.
     None when neither exists."""
-    path = paths.jobs_file
-    if path.exists():
-        return path
-    seed = paths.seed
-    if seed is None or not seed.exists() or seed.resolve() == path.resolve():
-        return None
-    try:
-        text = seed.read_text(encoding="utf-8")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
-    except OSError:
-        return seed  # read-only data dir: use the default as is
-    return path
+    return ensure_seeded(paths.jobs_file, paths.seed)
 
 
 _JOB_KEYS = {"name", "command", "every", "cron", "enabled", "description", "timeout",
@@ -279,9 +266,9 @@ def load_state(paths: JobsPaths) -> dict[str, dict[str, Any]]:
 
 
 def _write_state(paths: JobsPaths, state: dict[str, Any]) -> None:
-    tmp = paths.state_file.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps({"jobs": state}, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, paths.state_file)
+    path = paths.state_file
+    body = json.dumps({"jobs": state}, ensure_ascii=False, indent=2)
+    replace_text(path, body)
 
 
 def update_state(paths: JobsPaths, name: str, **fields: Any) -> dict[str, Any]:

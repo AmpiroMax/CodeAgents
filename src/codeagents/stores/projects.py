@@ -30,6 +30,7 @@ from typing import Any
 
 from codeagents.core.text import transliterate
 from codeagents.stores.chat import default_chats_dir
+from codeagents.platform.fileio import replace_text
 
 _FILE_VERSION = 1
 _NAME_MAX = 120
@@ -265,12 +266,7 @@ class ProjectStore:
             ensure_ascii=False,
             indent=2,
         )
-        tmp = self.path.with_name(f".{self.path.name}.{secrets.token_hex(4)}.tmp")
-        try:
-            tmp.write_text(body, encoding="utf-8")
-            os.replace(tmp, self.path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        replace_text(self.path, body)
 
 
 def _new_id(taken: set[str]) -> str:

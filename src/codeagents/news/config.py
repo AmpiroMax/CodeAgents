@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from codeagents.core.config import PROJECT_ROOT
+from codeagents.platform.fileio import ensure_seeded, replace_text
 
 SOURCE_KINDS = ("rss", "google_news", "hn", "gdelt", "rsshub")
 
@@ -208,19 +209,7 @@ def _resolve(path: Path | None, seed: Path | None) -> tuple[Path, Path | None]:
 def ensure_watchlists(path: Path, seed: Path | None) -> Path | None:
     """The file to read: the user's ``path``, created from ``seed`` (the
     shipped default) if it does not exist yet. None when neither exists."""
-    if path.exists():
-        return path
-    if seed is None or not seed.exists() or seed.resolve() == path.resolve():
-        return None
-    try:
-        text = seed.read_text(encoding="utf-8")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
-    except OSError:
-        return seed  # read-only data dir: use the default as is
-    return path
+    return ensure_seeded(path, seed)
 
 
 def load_watchlists(path: Path | None = None, *, seed: Path | None = None) -> list[WatchTopic]:
@@ -260,9 +249,7 @@ def dump_watchlists(topics: list[WatchTopic]) -> str:
 def save_watchlists(topics: list[WatchTopic], path: Path | None = None) -> None:
     path = path or default_paths().watchlists
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(dump_watchlists(topics), encoding="utf-8")
-    os.replace(tmp, path)
+    replace_text(path, dump_watchlists(topics))
 
 
 def parse_keywords(value: Any) -> tuple[str, ...]:

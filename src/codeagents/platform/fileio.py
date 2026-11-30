@@ -1,0 +1,58 @@
+"""Atomic publication of UTF-8 files on the destination filesystem."""
+
+from __future__ import annotations
+
+import os
+import secrets
+from pathlib import Path
+
+
+def _publish_text(path: Path, text: str, *, seed_only: bool = False) -> None:
+    # Reuse one directory entry for sequential writes. Exclusive creation
+    # keeps an in-progress or leftover file owned by another writer.
+    name = ".codeagents-write.tmp"
+    while True:
+        if name != path.name:
+            temporary = path.with_name(name)
+            try:
+                # Preserve the normal 0666 masked by umask.
+                handle = temporary.open("x", encoding="utf-8")
+            except FileExistsError:
+                pass
+            else:
+                break
+        name = f".codeagents-{secrets.token_hex(12)}.tmp"
+    try:
+        with handle:
+            handle.write(text)
+        if seed_only:
+            os.link(temporary, path)
+        else:
+            os.replace(temporary, path)
+            temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def replace_text(path: Path, text: str) -> None:
+    """Publish a complete replacement. Callers own any read-modify-write lock."""
+    _publish_text(path, text)
+
+
+def ensure_seeded(path: Path, seed: Path | None) -> Path | None:
+    """Resolve the user file, publishing the seed only if its name is free."""
+    if path.exists():
+        return path
+    if seed is None or not seed.exists() or seed.resolve() == path.resolve():
+        return None
+    try:
+        text = seed.read_text(encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            _publish_text(path, text, seed_only=True)
+        except FileExistsError:
+            return path
+    except OSError:
+        return path if path.exists() else seed
+    return path

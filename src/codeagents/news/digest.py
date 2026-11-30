@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import html
 import json
-import os
 import re
 import sys
 import time
@@ -38,6 +37,7 @@ from codeagents.news.config import (
 )
 from codeagents.news.store import Article, NewsStore
 from codeagents.news.views import StoryView, day_start, iso, parse_day, story_views
+from codeagents.platform.fileio import replace_text
 
 LLM = Callable[[str, str, int], str]  # (system, prompt, max_tokens) -> text
 
@@ -538,9 +538,7 @@ def save_digest(digest: Digest, directory: Path) -> dict[str, str]:
         ("json", json.dumps(digest.to_dict(), ensure_ascii=False, indent=1)),
     ):
         target = directory / f"{digest.key}.{ext}"
-        tmp = target.with_suffix(f".{ext}.tmp")
-        tmp.write_text(content, encoding="utf-8")
-        os.replace(tmp, target)
+        replace_text(target, content)
         paths[ext] = str(target)
     return paths
 

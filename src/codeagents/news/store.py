@@ -25,7 +25,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator, TypeVar
 
 import numpy as np
 
@@ -105,6 +105,36 @@ _COLS = (
     "id, url, orig_url, link, guid, source, publisher, title, summary, text, lang, "
     "published, fetched, ts, dup_of, cluster_id, embed_model, extra"
 )
+
+
+_Value = TypeVar("_Value")
+
+
+def _in_batches(values: list[_Value]) -> Iterator[tuple[list[_Value], str]]:
+    for offset in range(0, len(values), 500):
+        batch = values[offset : offset + 500]
+        yield batch, ",".join("?" * len(batch))
+
+
+def _article_window(
+    params: list[Any],
+    since: float | None,
+    until: float | None,
+    lang: str | None,
+    *,
+    prefix: str = "",
+) -> str:
+    sql = ""
+    if since is not None:
+        sql += f" AND {prefix}ts >= ?"
+        params.append(since)
+    if until is not None:
+        sql += f" AND {prefix}ts < ?"
+        params.append(until)
+    if lang:
+        sql += f" AND {prefix}lang = ?"
+        params.append(lang)
+    return sql
 
 
 def vec_to_blob(vec: np.ndarray) -> bytes:
@@ -248,30 +278,18 @@ class NewsStore:
     # ── articles ──────────────────────────────────────────────────────
 
     def known_urls(self, urls: Iterable[str]) -> set[str]:
-        urls = [u for u in urls if u]
-        found: set[str] = set()
-        for i in range(0, len(urls), 500):
-            chunk = urls[i : i + 500]
-            marks = ",".join("?" * len(chunk))
-            found.update(
-                r["url"] for r in self._q(f"SELECT url FROM articles WHERE url IN ({marks})", chunk)
-            )
-            found.update(
-                r["orig_url"]
-                for r in self._q(
-                    f"SELECT orig_url FROM articles WHERE orig_url IN ({marks})", chunk
-                )
-            )
-        return found
+        return self._known_values(urls, ("url", "orig_url"))
 
     def known_guids(self, guids: Iterable[str]) -> set[str]:
-        guids = [g for g in guids if g]
+        return self._known_values(guids, ("guid",))
+
+    def _known_values(self, values: Iterable[str], columns: tuple[str, ...]) -> set[str]:
+        candidates = [value for value in values if value]
         found: set[str] = set()
-        for i in range(0, len(guids), 500):
-            chunk = guids[i : i + 500]
-            marks = ",".join("?" * len(chunk))
-            rows = self._q(f"SELECT guid FROM articles WHERE guid IN ({marks})", chunk)
-            found.update(r["guid"] for r in rows)
+        for chunk, marks in _in_batches(candidates):
+            for column in columns:
+                rows = self._q(f"SELECT {column} FROM articles WHERE {column} IN ({marks})", chunk)
+                found.update(row[column] for row in rows)
         return found
 
     def add_article(
@@ -324,9 +342,7 @@ class NewsStore:
     def articles(self, ids: Iterable[int]) -> list[Article]:
         ids = list(ids)
         out: list[Article] = []
-        for i in range(0, len(ids), 500):
-            chunk = ids[i : i + 500]
-            marks = ",".join("?" * len(chunk))
+        for chunk, marks in _in_batches(ids):
             out.extend(
                 Article.from_row(r)
                 for r in self._q(f"SELECT {_COLS} FROM articles WHERE id IN ({marks})", chunk)
@@ -346,15 +362,7 @@ class NewsStore:
     ) -> list[Article]:
         sql = f"SELECT {_COLS} FROM articles WHERE 1=1"
         params: list[Any] = []
-        if since is not None:
-            sql += " AND ts >= ?"
-            params.append(since)
-        if until is not None:
-            sql += " AND ts < ?"
-            params.append(until)
-        if lang:
-            sql += " AND lang = ?"
-            params.append(lang)
+        sql += _article_window(params, since, until, lang)
         if not include_dups:
             sql += " AND dup_of IS NULL"
         sql += " ORDER BY ts DESC"
@@ -389,15 +397,7 @@ class NewsStore:
     ) -> tuple[list[int], np.ndarray]:
         sql = "SELECT id, embedding FROM articles WHERE embed_model = ? AND embedding IS NOT NULL"
         params: list[Any] = [model]
-        if since is not None:
-            sql += " AND ts >= ?"
-            params.append(since)
-        if until is not None:
-            sql += " AND ts < ?"
-            params.append(until)
-        if lang:
-            sql += " AND lang = ?"
-            params.append(lang)
+        sql += _article_window(params, since, until, lang)
         if not include_dups:
             sql += " AND dup_of IS NULL"
         rows = self._q(sql, params)
@@ -423,9 +423,7 @@ class NewsStore:
 
     def set_cluster(self, article_ids: Iterable[int], cluster_id: int | None) -> None:
         ids = list(article_ids)
-        for i in range(0, len(ids), 500):
-            chunk = ids[i : i + 500]
-            marks = ",".join("?" * len(chunk))
+        for chunk, marks in _in_batches(ids):
             self._x(
                 f"UPDATE articles SET cluster_id = ? WHERE id IN ({marks})", [cluster_id, *chunk]
             )
@@ -433,9 +431,7 @@ class NewsStore:
     def dups_of(self, article_ids: Iterable[int]) -> list[tuple[int, int]]:
         ids = list(article_ids)
         out: list[tuple[int, int]] = []
-        for i in range(0, len(ids), 500):
-            chunk = ids[i : i + 500]
-            marks = ",".join("?" * len(chunk))
+        for chunk, marks in _in_batches(ids):
             out.extend(
                 (r["id"], r["dup_of"])
                 for r in self._q(
@@ -462,15 +458,7 @@ class NewsStore:
             "WHERE articles_fts MATCH ? AND a.dup_of IS NULL"
         )
         params: list[Any] = [match]
-        if since is not None:
-            sql += " AND a.ts >= ?"
-            params.append(since)
-        if until is not None:
-            sql += " AND a.ts < ?"
-            params.append(until)
-        if lang:
-            sql += " AND a.lang = ?"
-            params.append(lang)
+        sql += _article_window(params, since, until, lang, prefix="a.")
         sql += " ORDER BY rank LIMIT ?"
         params.append(int(limit))
         try:
@@ -489,12 +477,7 @@ class NewsStore:
         for term in terms:
             sql += " AND (lower(title) LIKE ? OR lower(coalesce(summary, '')) LIKE ?)"
             params += [f"%{term.lower()}%"] * 2
-        if since is not None:
-            sql += " AND ts >= ?"
-            params.append(since)
-        if lang:
-            sql += " AND lang = ?"
-            params.append(lang)
+        sql += _article_window(params, since, None, lang)
         sql += " ORDER BY ts DESC LIMIT ?"
         params.append(int(limit))
         return [r["id"] for r in self._q(sql, params)]
@@ -506,9 +489,7 @@ class NewsStore:
             ).fetchall()]
             if not ids:
                 return 0
-            for i in range(0, len(ids), 500):
-                chunk = ids[i : i + 500]
-                marks = ",".join("?" * len(chunk))
+            for chunk, marks in _in_batches(ids):
                 self._conn.execute(f"DELETE FROM articles WHERE id IN ({marks})", chunk)
                 if self.has_fts:
                     self._conn.execute(f"DELETE FROM articles_fts WHERE rowid IN ({marks})", chunk)
@@ -576,9 +557,7 @@ class NewsStore:
 
     def delete_clusters(self, ids: Iterable[int]) -> None:
         ids = list(ids)
-        for i in range(0, len(ids), 500):
-            chunk = ids[i : i + 500]
-            marks = ",".join("?" * len(chunk))
+        for chunk, marks in _in_batches(ids):
             self._x(f"DELETE FROM clusters WHERE id IN ({marks})", chunk)
 
     def cluster(self, cluster_id: int) -> Cluster | None:
@@ -608,9 +587,7 @@ class NewsStore:
     def cluster_members(self, cluster_ids: Iterable[int]) -> dict[int, list[int]]:
         ids = list(cluster_ids)
         out: dict[int, list[int]] = {cid: [] for cid in ids}
-        for i in range(0, len(ids), 500):
-            chunk = ids[i : i + 500]
-            marks = ",".join("?" * len(chunk))
+        for chunk, marks in _in_batches(ids):
             for r in self._q(
                 f"SELECT id, cluster_id FROM articles WHERE cluster_id IN ({marks}) ORDER BY ts",
                 chunk,
@@ -671,9 +648,7 @@ class NewsStore:
     def cluster_titles(self, ids: Iterable[int]) -> dict[int, str]:
         ids = list(ids)
         out: dict[int, str] = {}
-        for i in range(0, len(ids), 500):
-            chunk = ids[i : i + 500]
-            marks = ",".join("?" * len(chunk))
+        for chunk, marks in _in_batches(ids):
             for r in self._q(f"SELECT id, title FROM clusters WHERE id IN ({marks})", chunk):
                 out[r["id"]] = r["title"] or ""
         return out
@@ -681,9 +656,7 @@ class NewsStore:
     def cluster_centroids(self, ids: Iterable[int]) -> dict[int, tuple[np.ndarray, str]]:
         ids = list(ids)
         out: dict[int, tuple[np.ndarray, str]] = {}
-        for i in range(0, len(ids), 500):
-            chunk = ids[i : i + 500]
-            marks = ",".join("?" * len(chunk))
+        for chunk, marks in _in_batches(ids):
             for r in self._q(
                 f"SELECT id, centroid, embed_model FROM clusters WHERE id IN ({marks}) "
                 "AND centroid IS NOT NULL",

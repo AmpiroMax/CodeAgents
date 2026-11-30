@@ -4,7 +4,6 @@ import json
 import os
 import re
 import threading
-import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,6 +14,7 @@ from pydantic import BaseModel, Field
 from codeagents import __version__ as CODEAGENTS_VERSION
 from codeagents.core.modes import normalize_mode
 from codeagents.core.schemas import AssistantMessage, Chat, TextContent
+from codeagents.platform.fileio import replace_text
 
 _GLOBAL_DIR = Path.home() / ".codeagents"
 _GLOBAL_REGISTRY = _GLOBAL_DIR / "chat_registry.jsonl"
@@ -182,12 +182,7 @@ class ChatStore:
             # Write-then-rename: chats are re-saved every ~1.5 s during a run
             # while other threads list/load them, so a reader must never see
             # a half-written file.
-            tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
-            try:
-                tmp.write_text(body, encoding="utf-8")
-                os.replace(tmp, path)
-            finally:
-                tmp.unlink(missing_ok=True)
+            replace_text(path, body)
         meta = chat.meta or {}
         _register_global(
             chat_id=chat.id,
