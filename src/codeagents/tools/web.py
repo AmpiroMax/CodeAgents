@@ -43,6 +43,7 @@ from bs4 import BeautifulSoup
 from codeagents.core.secrets import resolve_secret_ref
 from codeagents.core.workspace import Workspace
 from codeagents.tools import netguard
+from codeagents.tools._arguments import require_str
 
 
 logger = logging.getLogger(__name__)
@@ -52,15 +53,8 @@ _LOCAL_CONFIG_CACHE: dict[str, Any] | None = None
 _GIGACHAT_TOKEN_CACHE: dict[str, Any] = {}
 
 
-def _require_str(args: dict[str, Any], key: str) -> str:
-    value = args.get(key)
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"Missing required string argument: {key}")
-    return value
-
-
 def _require_url(args: dict[str, Any], key: str) -> str:
-    url = _require_str(args, key).strip()
+    url = require_str(args, key).strip()
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ValueError(f"{key} must be an http(s) URL")
@@ -1947,7 +1941,7 @@ def web_search(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("additional_queries must contain up to 7 non-empty strings")
     if not extra:
         return _run_search(workspace, args)
-    queries = list(dict.fromkeys(q.strip() for q in [_require_str(args, "query"), *extra]))
+    queries = list(dict.fromkeys(q.strip() for q in [require_str(args, "query"), *extra]))
     limit = args.get("limit", 3)
 
     def run(query: str) -> dict[str, Any]:
@@ -1962,7 +1956,7 @@ def web_search(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _run_search(workspace: Workspace | None, args: dict[str, Any]) -> dict[str, Any]:
-    query = _require_str(args, "query")
+    query = require_str(args, "query")
     limit = max(1, min(int(args.get("limit", 5)), 20))
     provider = str(args.get("provider", "auto")).lower()
     time_range = _normalize_time_range(args.get("time_range"))
@@ -2000,6 +1994,18 @@ def _run_search(workspace: Workspace | None, args: dict[str, Any]) -> dict[str, 
     errors: list[str] = []
     providers = _auto_search_providers(time_range) if provider == "auto" else [provider]
 
+    backends = {
+        "searxng": _searxng_search,
+        "tavily": _tavily_search,
+        "brave": _brave_search,
+        "gigachat": _gigachat_search,
+        "rambler": _rambler_proxy_search,
+        "rambler_proxy": _rambler_proxy_search,
+        "yandex": _yandex_search,
+        "yandex_search": _yandex_search,
+        "ollama": _ollama_search,
+        "ollama_search": _ollama_search,
+    }
     for index, candidate in enumerate(providers):
         if provider == "auto":
             with _SEARCH_HEALTH_LOCK:
@@ -2008,13 +2014,7 @@ def _run_search(workspace: Workspace | None, args: dict[str, Any]) -> dict[str, 
                 errors.append(f"{candidate}: temporarily unavailable")
                 continue
         try:
-            if candidate == "searxng":
-                result = _call_with_retries(
-                    lambda: _searxng_search(args, query=query, limit=limit),
-                    attempts=retry_attempts,
-                    delay_seconds=retry_delay_seconds,
-                )
-            elif candidate == "duckduckgo":
+            if candidate == "duckduckgo":
                 result = _duckduckgo_search(query, limit=limit, timeout=int(args.get("timeout", 30)))
             elif candidate == "jina":
                 result = _call_with_retries(
@@ -2027,44 +2027,15 @@ def _run_search(workspace: Workspace | None, args: dict[str, Any]) -> dict[str, 
                     attempts=retry_attempts,
                     delay_seconds=retry_delay_seconds,
                 )
-            elif candidate == "tavily":
-                result = _call_with_retries(
-                    lambda: _tavily_search(args, query=query, limit=limit),
-                    attempts=retry_attempts,
-                    delay_seconds=retry_delay_seconds,
-                )
-            elif candidate == "brave":
-                result = _call_with_retries(
-                    lambda: _brave_search(args, query=query, limit=limit),
-                    attempts=retry_attempts,
-                    delay_seconds=retry_delay_seconds,
-                )
-            elif candidate == "gigachat":
-                result = _call_with_retries(
-                    lambda: _gigachat_search(args, query=query, limit=limit),
-                    attempts=retry_attempts,
-                    delay_seconds=retry_delay_seconds,
-                )
-            elif candidate in {"rambler", "rambler_proxy"}:
-                result = _call_with_retries(
-                    lambda: _rambler_proxy_search(args, query=query, limit=limit),
-                    attempts=retry_attempts,
-                    delay_seconds=retry_delay_seconds,
-                )
-            elif candidate in {"yandex", "yandex_search"}:
-                result = _call_with_retries(
-                    lambda: _yandex_search(args, query=query, limit=limit),
-                    attempts=retry_attempts,
-                    delay_seconds=retry_delay_seconds,
-                )
-            elif candidate in {"ollama", "ollama_search"}:
-                result = _call_with_retries(
-                    lambda: _ollama_search(args, query=query, limit=limit),
-                    attempts=retry_attempts,
-                    delay_seconds=retry_delay_seconds,
-                )
             else:
-                raise ValueError(f"Unknown web_search provider: {candidate}")
+                backend = backends.get(candidate)
+                if backend is None:
+                    raise ValueError(f"Unknown web_search provider: {candidate}")
+                result = _call_with_retries(
+                    lambda: backend(args, query=query, limit=limit),
+                    attempts=retry_attempts,
+                    delay_seconds=retry_delay_seconds,
+                )
             result = _slim_search_result(result, limit=limit)
             if provider == "auto" and index + 1 < len(providers) and not (
                 result["results"] or result.get("answer")

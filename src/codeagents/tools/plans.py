@@ -14,6 +14,7 @@ from typing import Any
 
 from codeagents.core.workspace import Workspace
 from codeagents.stores.plan import Plan, PlanKind, PlanLimitError, PlanStore, PlanSummary, default_plans_dir
+from codeagents.tools._arguments import require_str
 
 _plan_kind: ContextVar[PlanKind | None] = ContextVar("plan_tool_kind", default=None)
 PLAN_MUTATIONS = frozenset({"create_plan", "patch_plan", "mark_step"})
@@ -26,13 +27,6 @@ def plan_tool_scope(kind: PlanKind) -> Iterator[None]:
         yield
     finally:
         _plan_kind.reset(token)
-
-
-def _require_str(args: dict[str, Any], key: str) -> str:
-    value = args.get(key)
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"Missing required string argument: {key}")
-    return value
 
 
 def plan_store_for(workspace: Workspace) -> PlanStore:
@@ -70,7 +64,7 @@ def saved_plan_result(plan: Plan, notice: str) -> dict[str, Any]:
 
 
 def create_plan_tool(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    title = _require_str(args, "title").strip()
+    title = require_str(args, "title").strip()
     summary = str(args.get("summary") or "").strip()
     raw_steps = args.get("steps")
     if not isinstance(raw_steps, list) or not raw_steps:
@@ -110,7 +104,7 @@ def create_plan_tool(workspace: Workspace, args: dict[str, Any]) -> dict[str, An
 def patch_plan_tool(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     from codeagents.stores.plan import PlanNotFoundError
 
-    plan_id = _require_str(args, "plan_id").strip()
+    plan_id = require_str(args, "plan_id").strip()
     title = args.get("title")
     summary = args.get("summary")
     raw_steps = args.get("steps")
@@ -154,7 +148,7 @@ def patch_plan_tool(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any
 def mark_step_tool(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     from codeagents.stores.plan import PlanNotFoundError
 
-    plan_id = _require_str(args, "plan_id").strip()
+    plan_id = require_str(args, "plan_id").strip()
     try:
         step_n = int(args["step_n"])
     except (KeyError, TypeError, ValueError):

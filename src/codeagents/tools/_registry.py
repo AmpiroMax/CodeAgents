@@ -60,7 +60,7 @@ class ToolRegistry:
 
     def register(self, spec: ToolSpec, handler: ToolHandler | None = None) -> None:
         existing = self._tools.get(spec.name)
-        if existing:
+        if existing is not None and existing is not spec:
             spec = ToolSpec(
                 name=spec.name,
                 kind=spec.kind,

@@ -23,15 +23,9 @@ from typing import Any, Callable, Literal
 from codeagents.core import pending_edits
 from codeagents.core.conversation.compaction import spill_dir, spill_exact
 from codeagents.core.workspace import Workspace, WorkspaceError
+from codeagents.tools._arguments import require_str
 from codeagents.tools.shell import _python_search, _run
 from codeagents.tools.trash import move_to_trash
-
-
-def _require_str(args: dict[str, Any], key: str) -> str:
-    value = args.get(key)
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"Missing required string argument: {key}")
-    return value
 
 
 def _not_found(workspace: Workspace, relative: str, what: str = "Path") -> dict[str, Any]:
@@ -60,7 +54,7 @@ def _selection_id(
 
 
 def read_file(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    relative = _require_str(args, "path")
+    relative = require_str(args, "path")
     for_edit = args.get("for_edit") is True
     path = workspace.resolve_writable(relative) if for_edit else workspace.resolve_for_read(relative)
     note = ""
@@ -140,7 +134,7 @@ def ls(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def grep(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    query = _require_str(args, "query")
+    query = require_str(args, "query")
     relative = str(args.get("path", "."))
     ignore_case = bool(args.get("ignore_case", False))
     max_count = int(args.get("max_count", 100))
@@ -162,7 +156,7 @@ def grep(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def rm(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    relative = _require_str(args, "path")
+    relative = require_str(args, "path")
     recursive = bool(args.get("recursive", False))
     force = bool(args.get("force", False))
     try:
@@ -222,7 +216,7 @@ _SETTINGS_NAME = re.compile(
 def approval_target(workspace: Workspace, args: dict[str, Any]) -> tuple:
     """Bind a one-time file decision to the workspace, target and observed version."""
     try:
-        path = workspace.resolve_writable(_require_str(args, "path"))
+        path = workspace.resolve_writable(require_str(args, "path"))
         try:
             st = path.stat()
         except FileNotFoundError:
@@ -354,7 +348,7 @@ def _load_write_draft(workspace: Workspace, relative: str, path: Path, draft_id:
 def write_file(
     workspace: Workspace, args: dict[str, Any], *, review: FileReview = "approved"
 ) -> dict[str, Any]:
-    relative = _require_str(args, "path")
+    relative = require_str(args, "path")
     content = args.get("content")
     if "draft_id" not in args and isinstance(content, str):
         if targets := _ambiguous_write_targets(workspace, relative):
@@ -422,7 +416,7 @@ def edit_file(
     workspace: Workspace, args: dict[str, Any], *, review: FileReview = "approved"
 ) -> dict[str, Any]:
     """Check and apply one edit atomically, with a unified diff for review."""
-    relative = _require_str(args, "path")
+    relative = require_str(args, "path")
     path = workspace.resolve_writable(relative)
     if review != "approved":
         reason = _path_warning(workspace, relative, path)
@@ -515,7 +509,7 @@ def _edit_locked(
                 for edit in edits
             )
         elif "old_text" in args:
-            old_text = _require_str(args, "old_text")
+            old_text = require_str(args, "old_text")
             new_text = args.get("new_text", "")
             if not isinstance(new_text, str):
                 raise ValueError("new_text must be a string")
@@ -762,7 +756,7 @@ def _ls_entry(path: Path, root: Path, *, long: bool) -> str:
 
 
 def glob_files(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    pattern = _require_str(args, "pattern")
+    pattern = require_str(args, "pattern")
     max_results = int(args.get("max_results", 100))
     skip = {".git", ".codeagents", "__pycache__", "node_modules", ".venv", "target"}
     matches: list[str] = []

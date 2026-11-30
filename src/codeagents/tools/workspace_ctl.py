@@ -11,17 +11,11 @@ from pathlib import Path
 from typing import Any
 
 from codeagents.core.workspace import Workspace, WorkspaceError
-
-
-def _require_str(args: dict[str, Any], key: str) -> str:
-    value = args.get(key)
-    if not isinstance(value, str) or not value:
-        raise ValueError(f"Missing required string argument: {key}")
-    return value
+from codeagents.tools._arguments import require_str
 
 
 def cd(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    raw = _require_str(args, "path")
+    raw = require_str(args, "path")
     target = Path(raw).expanduser()
     try:
         workspace.change_cwd(target)
@@ -48,7 +42,7 @@ def directory_status(workspace: Workspace) -> dict[str, Any]:
 
 
 def change_workspace(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
-    raw = _require_str(args, "path")
+    raw = require_str(args, "path")
     target = Path(raw).expanduser()
     try:
         new_root = workspace.change_root(target)

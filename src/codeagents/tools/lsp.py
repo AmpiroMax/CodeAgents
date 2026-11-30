@@ -11,6 +11,8 @@ of raising, so the agent can fall back to ``read_file`` / ``search_code``.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -142,23 +144,30 @@ def lsp_definition(
         raw = handle.session.definition(path, line_z, char_z)
     except Exception as exc:
         return {"error": "lsp_failed", "message": str(exc)}
-    locs = _normalize_locations(raw)
+    return {"locations": _format_locations(workspace, raw, 10, partial(_snippet, span=5))}
+
+
+def _format_locations(
+    workspace: Workspace, raw: Any, limit: int, snippet: Callable[[Path, int], str]
+) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    for loc in locs[:10]:
+    for loc in _normalize_locations(raw)[:limit]:
         rel = _uri_to_relative(workspace, loc["uri"])
-        try:
-            target_path = workspace.resolve_inside(rel) if not Path(rel).is_absolute() else Path(rel)
-        except Exception:
-            target_path = Path(rel)
+        target_path = Path(rel)
+        if not target_path.is_absolute():
+            try:
+                target_path = workspace.resolve_inside(rel)
+            except Exception:
+                pass
         out.append(
             {
                 "file": rel,
                 "line": loc["line"] + 1,
                 "character": loc["character"] + 1,
-                "snippet": _snippet(target_path, loc["line"], span=5),
+                "snippet": snippet(target_path, loc["line"]),
             }
         )
-    return {"locations": out}
+    return out
 
 
 def lsp_references(
@@ -185,23 +194,7 @@ def lsp_references(
         )
     except Exception as exc:
         return {"error": "lsp_failed", "message": str(exc)}
-    locs = _normalize_locations(raw)[:limit]
-    out: list[dict[str, Any]] = []
-    for loc in locs:
-        rel = _uri_to_relative(workspace, loc["uri"])
-        try:
-            target_path = workspace.resolve_inside(rel) if not Path(rel).is_absolute() else Path(rel)
-        except Exception:
-            target_path = Path(rel)
-        out.append(
-            {
-                "file": rel,
-                "line": loc["line"] + 1,
-                "character": loc["character"] + 1,
-                "snippet": _one_line(target_path, loc["line"]),
-            }
-        )
-    return {"references": out}
+    return {"references": _format_locations(workspace, raw, limit, _one_line)}
 
 
 def _hover_text(raw: Any) -> str:
@@ -329,17 +322,17 @@ def register_lsp_lookup_tools(
     from codeagents.core.permissions import Permission
     from codeagents.tools._registry import ToolSpec
 
-    pairs = [
-        ("lsp_definition", lambda a: lsp_definition(workspace, lsp, a)),
-        ("lsp_references", lambda a: lsp_references(workspace, lsp, a)),
-        ("lsp_hover", lambda a: lsp_hover(workspace, lsp, a)),
-        ("lsp_workspace_symbol", lambda a: lsp_workspace_symbol(workspace, lsp, a)),
-        ("lsp_diagnostics", lambda a: lsp_diagnostics(workspace, lsp, a)),
-    ]
-    for name, handler in pairs:
+    handlers = {
+        "lsp_definition": lsp_definition,
+        "lsp_references": lsp_references,
+        "lsp_hover": lsp_hover,
+        "lsp_workspace_symbol": lsp_workspace_symbol,
+        "lsp_diagnostics": lsp_diagnostics,
+    }
+    for name, handler in handlers.items():
         registry.register(
             ToolSpec(name=name, kind="native", permission=Permission.READ_ONLY, description=""),
-            handler=handler,
+            handler=partial(handler, workspace, lsp),
         )
 
 
