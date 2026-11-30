@@ -133,6 +133,19 @@ struct ModelProfile {
     note: String,
 }
 
+impl ModelProfile {
+    fn description(&self, marker: &str) -> String {
+        let mut text = format!("{marker}{}", self.display);
+        if !self.runtime.is_empty() && !self.display.contains(&self.runtime) {
+            text.push_str(&format!("  [{}]", self.runtime));
+        }
+        if !self.note.is_empty() {
+            text.push_str(&format!("  — {}", self.note));
+        }
+        text
+    }
+}
+
 fn default_profiles() -> Vec<ModelProfile> {
     vec![
         ModelProfile {
@@ -272,6 +285,14 @@ struct PendingResponse {
     total_chars: usize,
 }
 
+struct PendingConfirmation {
+    decision_id: String,
+    name: String,
+    remember_supported: bool,
+    warning: String,
+    pattern: Option<String>,
+}
+
 struct LiveToolCall {
     line: usize,
     name: String,
@@ -310,9 +331,7 @@ pub struct TuiApp {
     chat_id: Option<String>,
     chat_title: String,
     pending_tool: Option<(String, Value)>,
-    /// Stream-driven approval: (decision_id, name, arguments_raw, remember_supported,
-    /// warning, remember_pattern)
-    pending_confirm: Option<(String, String, String, bool, String, Option<String>)>,
+    pending_confirm: Option<PendingConfirmation>,
     pending_response: Option<PendingResponse>,
     scroll_offset: u16,
     total_visual: usize,
@@ -410,10 +429,27 @@ impl TuiApp {
             return;
         }
         let len = self.models.len() as isize;
-        let next = (self.model_idx as isize + delta).rem_euclid(len) as usize;
-        self.model_idx = next;
+        self.select_model((self.model_idx as isize + delta).rem_euclid(len) as usize);
+    }
+
+    fn select_model(&mut self, index: usize) {
+        self.model_idx = index;
         self.status = format!("model: {}", self.current_display());
         self.push_system(&format!("Switched to {}", self.current_display()));
+    }
+
+    fn model_names(&self) -> String {
+        self.models
+            .iter()
+            .map(|model| {
+                if model.runtime.is_empty() {
+                    model.task.clone()
+                } else {
+                    format!("{} / {}", model.task, model.runtime)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     fn current_task(&self) -> &str {
@@ -641,10 +677,11 @@ impl TuiApp {
 
         let title = if self.pending_tool.is_some() {
             " approve? Enter=yes Esc=no ".to_string()
-        } else if let Some((_, name, _, remember_supported, _, pattern)) = &self.pending_confirm {
+        } else if let Some(pending) = &self.pending_confirm {
             format!(
-                " approve {name}? {} ",
-                approval_controls(*remember_supported, pattern.as_deref())
+                " approve {}? {} ",
+                pending.name,
+                approval_controls(pending.remember_supported, pending.pattern.as_deref())
             )
         } else if self.pending_response.is_some() {
             match self.mode {
@@ -955,185 +992,93 @@ impl TuiApp {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Result<bool> {
-        // Ctrl+C / Ctrl+D: stop generation if streaming, otherwise quit
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))
         {
-            if self.pending_response.is_some() {
-                self.stop_generation();
-                return Ok(false);
-            }
-            return Ok(true);
+            return Ok(self.stop_or_quit());
         }
 
-        // Overview panel intercepts all keys when open
+        // Modal prompts intercept shortcuts before either editing mode.
         if self.show_overview {
-            match key.code {
-                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::F(1) => {
-                    self.show_overview = false;
-                }
-                _ => {}
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('?' | 'q') | KeyCode::F(1)
+            ) {
+                self.show_overview = false;
             }
             return Ok(false);
         }
-
-        // Tool approval intercepts (CLI /tool flow)
         if self.pending_tool.is_some() {
             return self.handle_approval_key(key);
         }
-        // Stream-driven confirmation (model wants to run a dangerous tool)
         if self.pending_confirm.is_some() {
             return self.handle_confirm_key(key);
         }
 
-        // PageUp/Down work in both modes
         match key.code {
-            KeyCode::PageUp => {
-                self.scroll_up(10);
-                return Ok(false);
-            }
-            KeyCode::PageDown => {
-                self.scroll_down(10);
-                return Ok(false);
-            }
-            _ => {}
+            KeyCode::PageUp => self.scroll_up(10),
+            KeyCode::PageDown => self.scroll_down(10),
+            KeyCode::F(1) => self.show_overview = true,
+            KeyCode::Tab => self.cycle_model(1),
+            KeyCode::BackTab => self.cycle_model(-1),
+            _ => match self.mode {
+                Mode::Normal => return Ok(self.handle_key_normal(key)),
+                Mode::Insert => return self.handle_key_insert(key),
+            },
         }
-
-        match self.mode {
-            Mode::Normal => self.handle_key_normal(key),
-            Mode::Insert => self.handle_key_insert(key),
-        }
+        Ok(false)
     }
 
-    /// Normal mode: single-key commands, no text input
-    fn handle_key_normal(&mut self, key: KeyEvent) -> Result<bool> {
+    fn stop_or_quit(&mut self) -> bool {
+        if self.pending_response.is_none() {
+            return true;
+        }
+        self.stop_generation();
+        false
+    }
+
+    /// Normal mode: single-key commands, no text input.
+    fn handle_key_normal(&mut self, key: KeyEvent) -> bool {
         match key.code {
-            // Back to insert mode
-            KeyCode::Char('i') | KeyCode::Char('a')
-                if !key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
+            KeyCode::Char('i' | 'a') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.mode = Mode::Insert;
                 if key.code == KeyCode::Char('a') {
                     self.cursor = self.input.chars().count();
                 }
-                Ok(false)
             }
-            // Also Enter goes to insert mode (intuitive)
-            KeyCode::Enter => {
-                self.mode = Mode::Insert;
-                Ok(false)
-            }
-
-            // Quit
-            KeyCode::Char('q') => {
-                if self.pending_response.is_some() {
-                    self.stop_generation();
-                    Ok(false)
-                } else {
-                    Ok(true)
-                }
-            }
-
-            // Stop generation
-            KeyCode::Char('s') => {
-                if self.pending_response.is_some() {
-                    self.stop_generation();
-                }
-                Ok(false)
-            }
-
-            // Thinking toggle
-            KeyCode::Char('t') => {
-                self.toggle_last_thinking();
-                Ok(false)
-            }
-            KeyCode::Char('T') => {
-                self.toggle_all_thinking();
-                Ok(false)
-            }
-
-            // Scrolling (vim-style)
-            KeyCode::Char('j') => {
-                self.scroll_down(3);
-                Ok(false)
-            }
-            KeyCode::Char('k') => {
-                self.scroll_up(3);
-                Ok(false)
-            }
-            KeyCode::Char('d') => {
-                self.scroll_down(15);
-                Ok(false)
-            }
-            KeyCode::Char('u') => {
-                self.scroll_up(15);
-                Ok(false)
-            }
-            KeyCode::Char('G') => {
-                self.scroll_offset = u16::MAX;
-                Ok(false)
-            }
-            KeyCode::Char('g') => {
-                self.scroll_offset = 0;
-                Ok(false)
-            }
-
-            // Overview
-            KeyCode::Char('?') | KeyCode::F(1) => {
-                self.show_overview = !self.show_overview;
-                Ok(false)
-            }
-
-            // Model switching
-            KeyCode::Tab => {
-                self.cycle_model(1);
-                Ok(false)
-            }
-            KeyCode::BackTab => {
-                self.cycle_model(-1);
-                Ok(false)
-            }
-
-            // '/' enters insert mode with '/' pre-filled for commands
+            KeyCode::Enter => self.mode = Mode::Insert,
+            KeyCode::Char('q') => return self.stop_or_quit(),
+            KeyCode::Char('s') => self.stop_generation(),
+            KeyCode::Char('t') => self.toggle_last_thinking(),
+            KeyCode::Char('T') => self.toggle_all_thinking(),
+            KeyCode::Char('j') => self.scroll_down(3),
+            KeyCode::Char('k') => self.scroll_up(3),
+            KeyCode::Char('d') => self.scroll_down(15),
+            KeyCode::Char('u') => self.scroll_up(15),
+            KeyCode::Char('G') => self.scroll_offset = u16::MAX,
+            KeyCode::Char('g') => self.scroll_offset = 0,
+            KeyCode::Char('?') => self.show_overview = true,
             KeyCode::Char('/') => {
                 self.mode = Mode::Insert;
                 self.input.clear();
                 self.input.push('/');
                 self.cursor = 1;
-                Ok(false)
             }
-
-            KeyCode::Esc => Ok(false), // already in Normal
-            _ => Ok(false),
+            _ => {}
         }
+        false
     }
 
-    /// Insert mode: text editing, Esc switches to Normal
+    /// Insert mode: text editing, Esc switches to Normal.
     fn handle_key_insert(&mut self, key: KeyEvent) -> Result<bool> {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
         match key.code {
-            KeyCode::Esc => {
-                self.mode = Mode::Normal;
-                Ok(false)
-            }
-            KeyCode::F(1) => {
-                self.show_overview = !self.show_overview;
-                Ok(false)
-            }
-            KeyCode::Tab => {
-                self.cycle_model(1);
-                Ok(false)
-            }
-            KeyCode::BackTab => {
-                self.cycle_model(-1);
-                Ok(false)
+            KeyCode::Esc => self.mode = Mode::Normal,
+            KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.input_insert('\n');
             }
             KeyCode::Enter => {
-                if key.modifiers.contains(KeyModifiers::SHIFT)
-                    || key.modifiers.contains(KeyModifiers::ALT)
-                {
-                    self.input_insert('\n');
-                    return Ok(false);
-                }
                 let text = self.input.trim().to_string();
                 self.input.clear();
                 self.cursor = 0;
@@ -1142,86 +1087,39 @@ impl TuiApp {
                 }
                 self.scroll_offset = u16::MAX;
                 if text.starts_with('/') {
-                    self.handle_command(&text)
-                } else {
-                    self.send_prompt(&text)?;
-                    Ok(false)
+                    return self.handle_command(&text);
                 }
+                self.send_prompt(&text)?;
             }
-            KeyCode::Backspace => {
-                if key.modifiers.contains(KeyModifiers::ALT) {
-                    self.delete_word_back();
-                } else if self.cursor > 0 {
-                    let byte_pos = char_to_byte(&self.input, self.cursor - 1);
-                    let byte_end = char_to_byte(&self.input, self.cursor);
-                    self.input.replace_range(byte_pos..byte_end, "");
-                    self.cursor -= 1;
-                }
-                Ok(false)
+            KeyCode::Backspace if alt => self.delete_word_back(),
+            KeyCode::Backspace if self.cursor > 0 => {
+                self.cursor -= 1;
+                self.delete_input_char();
             }
-            KeyCode::Delete => {
-                let len = self.input.chars().count();
-                if self.cursor < len {
-                    let byte_pos = char_to_byte(&self.input, self.cursor);
-                    let byte_end = char_to_byte(&self.input, self.cursor + 1);
-                    self.input.replace_range(byte_pos..byte_end, "");
-                }
-                Ok(false)
-            }
-            KeyCode::Left => {
-                if self.cursor > 0 {
-                    self.cursor -= 1;
-                }
-                Ok(false)
-            }
-            KeyCode::Right => {
-                let len = self.input.chars().count();
-                if self.cursor < len {
-                    self.cursor += 1;
-                }
-                Ok(false)
-            }
-            KeyCode::Home => {
-                self.cursor = 0;
-                Ok(false)
-            }
-            KeyCode::End => {
-                self.cursor = self.input.chars().count();
-                Ok(false)
-            }
-            KeyCode::Char('j') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.input_insert('\n');
-                Ok(false)
-            }
-            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.cursor = 0;
-                Ok(false)
-            }
-            KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.cursor = self.input.chars().count();
-                Ok(false)
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Delete => self.delete_input_char(),
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right if self.cursor < self.input.chars().count() => self.cursor += 1,
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.input.chars().count(),
+            KeyCode::Char('j') if control => self.input_insert('\n'),
+            KeyCode::Char('a') if control => self.cursor = 0,
+            KeyCode::Char('e') if control => self.cursor = self.input.chars().count(),
+            KeyCode::Char('u') if control => {
                 let byte_pos = char_to_byte(&self.input, self.cursor);
                 self.input.drain(..byte_pos);
                 self.cursor = 0;
-                Ok(false)
             }
-            KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if self.pending_response.is_some() {
-                    self.stop_generation();
-                }
-                Ok(false)
-            }
-            KeyCode::Char(ch) => {
-                // Drop Alt+<char> (macOS sends special symbols like ≈, ∂, etc.).
-                if key.modifiers.contains(KeyModifiers::ALT) {
-                    return Ok(false);
-                }
-                self.input_insert(ch);
-                Ok(false)
-            }
-            _ => Ok(false),
+            KeyCode::Char('s') if control => self.stop_generation(),
+            // Drop Alt+<char> (macOS sends special symbols like ≈, ∂, etc.).
+            KeyCode::Char(ch) if !alt => self.input_insert(ch),
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    fn delete_input_char(&mut self) {
+        if let Some((start, ch)) = self.input.char_indices().nth(self.cursor) {
+            self.input.replace_range(start..start + ch.len_utf8(), "");
         }
     }
 
@@ -1320,63 +1218,40 @@ impl TuiApp {
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => (false, false, false),
             _ => return Ok(false),
         };
-        if let Some((decision_id, name, arguments, remember_supported, warning, pattern)) =
-            self.pending_confirm.take()
-        {
-            let remember = remember && remember_supported;
-            let chosen = pattern.as_deref().filter(|_| remember && use_pattern);
-            if use_pattern && chosen.is_none() {
-                // No pattern on offer: keep waiting for a valid key.
-                self.pending_confirm = Some((
-                    decision_id,
-                    name,
-                    arguments,
-                    remember_supported,
-                    warning,
-                    pattern,
-                ));
-                return Ok(false);
-            }
-            if let Err(err) = self
-                .api
-                .confirm_tool(&decision_id, approved, remember, chosen)
-            {
-                // Keep the prompt so the user can simply press the key again.
-                self.pending_confirm = Some((
-                    decision_id,
-                    name,
-                    arguments,
-                    remember_supported,
-                    warning,
-                    pattern,
-                ));
-                return Err(
-                    err.context("failed to send the approval — press the key again to retry")
-                );
-            }
-            let label = if approved {
-                match chosen {
-                    Some(p) => format!("approved for `{p}` in this workspace"),
-                    None if remember => "approved (this exact command) in this workspace".into(),
-                    None => "approved once".into(),
-                }
-            } else {
-                "rejected".into()
-            };
-            if !warning.is_empty() {
-                self.push_system(&format!("WARNING for {name}: {warning}"));
-            }
-            self.push_system(&format!("Tool {name} {label}."));
-            self.status = if approved {
-                if remember {
-                    format!("running {name} (remembered)…")
-                } else {
-                    format!("running {name}…")
-                }
-            } else {
-                "ready".into()
-            };
+        let Some(pending) = &self.pending_confirm else {
+            return Ok(false);
+        };
+        let remember = remember && pending.remember_supported;
+        let chosen = pending
+            .pattern
+            .as_deref()
+            .filter(|_| remember && use_pattern);
+        if use_pattern && chosen.is_none() {
+            return Ok(false);
         }
+        // Leave the pending prompt in place until the server accepts the answer.
+        self.api
+            .confirm_tool(&pending.decision_id, approved, remember, chosen)
+            .context("failed to send the approval — press the key again to retry")?;
+        let label = if approved {
+            match chosen {
+                Some(pattern) => format!("approved for `{pattern}` in this workspace"),
+                None if remember => "approved (this exact command) in this workspace".into(),
+                None => "approved once".into(),
+            }
+        } else {
+            "rejected".into()
+        };
+        let PendingConfirmation { name, warning, .. } = self.pending_confirm.take().unwrap();
+        if !warning.is_empty() {
+            self.push_system(&format!("WARNING for {name}: {warning}"));
+        }
+        self.push_system(&format!("Tool {name} {label}."));
+        self.status = match (approved, remember) {
+            (true, true) => format!("running {name} (remembered)…"),
+            (true, false) => format!("running {name}…"),
+            (false, _) => "ready".into(),
+        };
         Ok(false)
     }
 
@@ -1386,7 +1261,7 @@ impl TuiApp {
         let mut parts = command.splitn(3, ' ');
         let cmd = parts.next().unwrap_or_default();
         match cmd {
-            "/quit" | "/exit" | "/q" => Ok(true),
+            "/quit" | "/exit" | "/q" => return Ok(true),
             "/help" | "/h" | "/?" => {
                 self.push_system(concat!(
                     "Commands:\n",
@@ -1425,7 +1300,6 @@ impl TuiApp {
                     "  Tab            Cycle models\n",
                     "  Ctrl+C         Quit (stop gen if streaming)",
                 ));
-                Ok(false)
             }
             "/health" => {
                 let health = self.api.health()?;
@@ -1433,30 +1307,21 @@ impl TuiApp {
                     "API health: {}",
                     if health.ok { "OK" } else { "FAIL" }
                 ));
-                Ok(false)
             }
             "/models" => {
                 let mut text = String::from("Available models:\n");
                 for (i, m) in self.models.iter().enumerate() {
-                    let marker = if i == self.model_idx { " ●" } else { " ○" };
-                    text.push_str(&format!("{marker} {}", m.display));
-                    if !m.runtime.is_empty() && !m.display.contains(&m.runtime) {
-                        text.push_str(&format!("  [{}]", m.runtime));
-                    }
-                    if !m.note.is_empty() {
-                        text.push_str(&format!("  — {}", m.note));
-                    }
+                    let marker = if i == self.model_idx { " ● " } else { " ○ " };
+                    text.push_str(&m.description(marker));
                     text.push('\n');
                 }
                 text.push_str("\nTab/Shift+Tab to cycle, or /model <name> to switch.\n");
                 text.push_str("Any installed Ollama model can be used by its exact name.");
                 self.push_system(&text);
-                Ok(false)
             }
             "/tools" => {
                 let tools = self.api.tools()?;
                 self.push_system(&serde_json::to_string_pretty(&tools.tools)?);
-                Ok(false)
             }
             "/chats" => {
                 let chats = self.api.chats()?;
@@ -1476,19 +1341,13 @@ impl TuiApp {
                     text.push_str("\nUse /open <id> to continue a chat.");
                     self.push_system(&text);
                 }
-                Ok(false)
             }
             "/new" => {
                 if self.pending_response.is_some() {
                     self.push_error("Wait for the current response to finish (or stop it).");
                     return Ok(false);
                 }
-                let rest = [parts.next(), parts.next()]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let title = match rest.trim() {
+                let title = match command[cmd.len()..].trim() {
                     "" => "New chat",
                     title => title,
                 };
@@ -1499,7 +1358,6 @@ impl TuiApp {
                 self.context_usage = None;
                 self.transcript.clear();
                 self.push_system(&format!("Created chat \"{}\"", self.chat_title));
-                Ok(false)
             }
             "/open" => {
                 let Some(chat_id) = parts.next() else {
@@ -1511,52 +1369,21 @@ impl TuiApp {
                     return Ok(false);
                 }
                 self.open_chat(chat_id.trim())?;
-                Ok(false)
             }
-            "/model" => {
-                if let Some(query) = parts.next() {
-                    let query = query.trim();
-                    if let Some(idx) = self.find_model_index(query) {
-                        self.model_idx = idx;
-                        self.status = format!("model: {}", self.current_display());
-                        self.push_system(&format!("Switched to {}", self.current_display()));
-                    } else {
-                        let available: Vec<String> = self
-                            .models
-                            .iter()
-                            .map(|m| {
-                                if m.runtime.is_empty() {
-                                    m.task.clone()
-                                } else {
-                                    format!("{} / {}", m.task, m.runtime)
-                                }
-                            })
-                            .collect();
-                        self.push_error(&format!(
-                            "Unknown model \"{query}\". Available: {}",
-                            available.join(", ")
-                        ));
-                    }
-                } else {
-                    let mut text = String::from("Current: ");
-                    text.push_str(self.current_display());
-                    text.push_str("\nAvailable models: ");
-                    let models: Vec<String> = self
-                        .models
-                        .iter()
-                        .map(|m| {
-                            if m.runtime.is_empty() {
-                                m.task.clone()
-                            } else {
-                                format!("{} / {}", m.task, m.runtime)
-                            }
-                        })
-                        .collect();
-                    text.push_str(&models.join(", "));
-                    self.push_system(&text);
-                }
-                Ok(false)
-            }
+            "/model" => match parts.next().map(str::trim) {
+                Some(query) => match self.find_model_index(query) {
+                    Some(index) => self.select_model(index),
+                    None => self.push_error(&format!(
+                        "Unknown model \"{query}\". Available: {}",
+                        self.model_names()
+                    )),
+                },
+                None => self.push_system(&format!(
+                    "Current: {}\nAvailable models: {}",
+                    self.current_display(),
+                    self.model_names()
+                )),
+            },
             "/index" => {
                 let path = parts.next().unwrap_or(".");
                 let result = self.api.index(path)?;
@@ -1564,7 +1391,6 @@ impl TuiApp {
                     "index {path}:\n{}",
                     serde_json::to_string_pretty(&result)?
                 ));
-                Ok(false)
             }
             "/tool" => {
                 let name = parts.next().unwrap_or_default().trim().to_string();
@@ -1578,13 +1404,12 @@ impl TuiApp {
                 self.pending_tool = Some((name.clone(), arguments));
                 self.status = format!("approve {name}?");
                 self.push_tool(&format!("pending: {name}({raw_args})"));
-                Ok(false)
             }
             _ => {
                 self.push_error(&format!("Unknown command: {cmd}. Try /help"));
-                Ok(false)
             }
         }
+        Ok(false)
     }
 
     // ─── Chat ───────────────────────────────────────────────────────
@@ -1749,6 +1574,13 @@ impl TuiApp {
         len
     }
 
+    fn append_delta(&mut self, role: Role, content: &str) {
+        let index = self.open_block(role);
+        if let Some(line) = self.transcript.get_mut(index) {
+            line.text.push_str(content);
+        }
+    }
+
     fn push_live(&mut self, role: Role, text: String) {
         self.transcript.push(ChatLine {
             role,
@@ -1826,18 +1658,8 @@ impl TuiApp {
         }
 
         match event {
-            StreamEvent::Delta { content } => {
-                let idx = self.open_block(Role::Assistant);
-                if let Some(line) = self.transcript.get_mut(idx) {
-                    line.text.push_str(&content);
-                }
-            }
-            StreamEvent::Thinking { content } => {
-                let idx = self.open_block(Role::Thinking);
-                if let Some(line) = self.transcript.get_mut(idx) {
-                    line.text.push_str(&content);
-                }
-            }
+            StreamEvent::Delta { content } => self.append_delta(Role::Assistant, &content),
+            StreamEvent::Thinking { content } => self.append_delta(Role::Thinking, &content),
             StreamEvent::ToolCallStart { index, name } => {
                 // Tool call ends the current text/thinking block — do NOT
                 // reclassify previous assistant text as reasoning. The model
@@ -1902,14 +1724,13 @@ impl TuiApp {
                 }
                 self.push_live(Role::Tool, text);
                 self.status = format!("waiting approval: {name}");
-                self.pending_confirm = Some((
+                self.pending_confirm = Some(PendingConfirmation {
                     decision_id,
                     name,
-                    arguments,
                     remember_supported,
                     warning,
-                    remember_pattern,
-                ));
+                    pattern: remember_pattern,
+                });
             }
             StreamEvent::Notice { level, message } => {
                 let prefix = match level.as_str() {
@@ -2115,14 +1936,10 @@ impl TuiApp {
             } else {
                 Style::default()
             };
-            let mut text = format!("{marker}{}", m.display);
-            if !m.runtime.is_empty() && !m.display.contains(&m.runtime) {
-                text.push_str(&format!("  [{}]", m.runtime));
-            }
-            if !m.note.is_empty() {
-                text.push_str(&format!("  — {}", m.note));
-            }
-            lines.push(Line::from(Span::styled(text, style)));
+            lines.push(Line::from(Span::styled(
+                m.description(marker),
+                style,
+            )));
         }
 
         lines.push(Line::from(""));
@@ -2261,7 +2078,7 @@ impl TuiApp {
 // ─── Sending a prompt (worker thread) ───────────────────────────────
 
 fn run_send_job(job: SendJob, tx: Sender<WorkerMsg>) {
-    let result = send_job(&job, &tx);
+    let result = send_job(job, &tx);
     let _ = tx.send(WorkerMsg::Finished {
         error: result.err().map(|err| format!("{err:#}")),
     });
@@ -2271,7 +2088,7 @@ fn run_send_job(job: SendJob, tx: Sender<WorkerMsg>) {
 /// message to the stored chat) and follow `GET /chats/{id}/events`. Falls
 /// back to the legacy `POST /chat/stream` only when the server has no v2
 /// endpoints (404).
-fn send_job(job: &SendJob, tx: &Sender<WorkerMsg>) -> Result<()> {
+fn send_job(job: SendJob, tx: &Sender<WorkerMsg>) -> Result<()> {
     let mut v2 = job.api_v2;
     let chat_id = match &job.chat_id {
         Some(id) => Some(id.clone()),
@@ -2370,7 +2187,7 @@ fn follow_run(
 }
 
 /// Old servers: `POST /chat/stream` with the client-side history.
-fn legacy_stream(job: &SendJob, chat_id: Option<String>, tx: &Sender<WorkerMsg>) -> Result<()> {
+fn legacy_stream(job: SendJob, chat_id: Option<String>, tx: &Sender<WorkerMsg>) -> Result<()> {
     // Keep what the server stored in meta (project, mode, model, …) instead
     // of replacing it with ours.
     let stored = chat_id
@@ -2380,7 +2197,7 @@ fn legacy_stream(job: &SendJob, chat_id: Option<String>, tx: &Sender<WorkerMsg>)
     let meta = legacy_meta(stored, &job.title, &job.cwd);
     let stream = job.api.chat_stream(
         chat_id,
-        job.legacy_history.clone(),
+        job.legacy_history,
         meta,
         &job.model,
         &job.cwd,

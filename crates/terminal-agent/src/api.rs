@@ -567,9 +567,10 @@ impl ApiClient {
             task,
             workspace,
         };
-        let url = format!("{}/chat/stream", self.base_url);
-        let response = send(&url, self.stream_client.post(&url).json(&payload))?;
-        Ok(NdjsonStream::new(check_status(response)?))
+        self.request("/chat/stream", |url| {
+            self.stream_client.post(url).json(&payload)
+        })
+        .map(NdjsonStream::new)
     }
 
     // ── Sessions API v2 ─────────────────────────────────────────────
@@ -634,22 +635,21 @@ impl ApiClient {
     /// `GET /chats/{id}/events?after=<seq>` — replay + live NDJSON until
     /// `run_end` (or a single `idle`).
     pub fn chat_events(&self, chat_id: &str, after: u64) -> Result<NdjsonStream> {
-        let url = format!("{}{}", self.base_url, events_path(chat_id, after));
-        let response = send(&url, self.stream_client.get(&url))?;
-        Ok(NdjsonStream::new(check_status(response)?))
+        self.request(&events_path(chat_id, after), |url| {
+            self.stream_client.get(url)
+        })
+        .map(NdjsonStream::new)
     }
 
     /// `POST /chats/{id}/cancel` — true if an active run was asked to stop.
     pub fn cancel_chat(&self, chat_id: &str) -> Result<bool> {
-        let url = format!("{}/chats/{chat_id}/cancel", self.base_url);
-        let response = send(
-            &url,
-            self.client
-                .post(&url)
-                .json(&json!({}))
-                .timeout(Duration::from_secs(5)),
-        )?;
-        let value: Value = decode_response(response)?;
+        let value: Value =
+            decode_response(self.request(&format!("/chats/{chat_id}/cancel"), |url| {
+                self.client
+                    .post(url)
+                    .json(&json!({}))
+                    .timeout(Duration::from_secs(5))
+            })?)?;
         Ok(value
             .get("cancelled")
             .and_then(Value::as_bool)
@@ -668,9 +668,7 @@ impl ApiClient {
     where
         T: for<'de> Deserialize<'de>,
     {
-        let url = format!("{}{}", self.base_url, path);
-        let response = send(&url, self.client.get(&url))?;
-        decode_response(response)
+        decode_response(self.request(path, |url| self.client.get(url))?)
     }
 
     fn post<T, B>(&self, path: &str, body: &B) -> Result<T>
@@ -678,37 +676,30 @@ impl ApiClient {
         T: for<'de> Deserialize<'de>,
         B: Serialize + ?Sized,
     {
+        decode_response(self.request(path, |url| self.client.post(url).json(body))?)
+    }
+
+    fn request(&self, path: &str, build: impl FnOnce(&str) -> RequestBuilder) -> Result<Response> {
         let url = format!("{}{}", self.base_url, path);
-        let response = send(&url, self.client.post(&url).json(body))?;
-        decode_response(response)
+        let response = auth::authorize(build(&url))
+            .send()
+            .with_context(|| format!("cannot reach {url} — {BACKEND_HINT}"))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        Err(HttpError {
+            status: status.as_u16(),
+            body: response.text().unwrap_or_default(),
+        }
+        .into())
     }
-}
-
-fn send(url: &str, request: RequestBuilder) -> Result<Response> {
-    auth::authorize(request)
-        .send()
-        .with_context(|| format!("cannot reach {url} — {BACKEND_HINT}"))
-}
-
-/// Pass 2xx responses through; turn others into an [`HttpError`].
-fn check_status(response: reqwest::blocking::Response) -> Result<reqwest::blocking::Response> {
-    let status = response.status();
-    if status.is_success() {
-        return Ok(response);
-    }
-    let body = response.text().unwrap_or_default();
-    Err(HttpError {
-        status: status.as_u16(),
-        body,
-    }
-    .into())
 }
 
 fn decode_response<T>(response: reqwest::blocking::Response) -> Result<T>
 where
     T: for<'de> Deserialize<'de>,
 {
-    let response = check_status(response)?;
     let body = response.text().context("failed to read response body")?;
     serde_json::from_str(&body).context("failed to decode response")
 }
