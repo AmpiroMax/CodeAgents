@@ -6,13 +6,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-from codeagents.core.orchestrator import AgentCore
-from codeagents.observability.audit import AuditLog
 from codeagents.bench.nightly import add_nightly_arguments, run_from_args as run_nightly_from_args
 from codeagents.core.config import PROJECT_ROOT, load_app_config
 from codeagents.jobs.cli import register_jobs_cli
 from codeagents.news.cli import register_news_cli
-from codeagents.rag.workspace_index import build_index, index_summary, search_index
 from codeagents.observability.inference_log import InferenceLogger
 from codeagents.core.runtime.service import LocalModelService, RegisteredModel
 from codeagents.core.runtime.openai_client import RuntimeErrorWithHint
@@ -23,8 +20,6 @@ from codeagents.core.runtime.providers import (
 )
 from codeagents.core.runtime.router import ModelRouter
 from codeagents.core.schemas import BatchInferenceRequest, Chat, InferenceRequest
-from codeagents.surfaces.http.server import serve
-from codeagents.tools import NATIVE_TOOL_SPECS, ToolRegistry, register_native_specs
 
 
 def main() -> None:
@@ -198,6 +193,8 @@ def main() -> None:
     elif args.command == "code":
         ask_code(args.prompt, workspace=Path(args.workspace), fast=args.fast)
     elif args.command == "serve":
+        from codeagents.surfaces.http.server import serve
+
         serve(
             host=args.host,
             port=args.port,
@@ -232,31 +229,16 @@ def main() -> None:
                 if response.is_error:
                     parser.exit(1, f"Model start failed ({response.status_code}): {response.text}\n")
                 result = response.json()
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        _print_json(result)
     elif args.command == "model-download":
         output_dir = Path(args.output_dir) if args.output_dir else None
-        print(
-            json.dumps(
-                LocalModelService().download(args.model, output_dir=output_dir),
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        _print_json(LocalModelService().download(args.model, output_dir=output_dir))
     elif args.command == "model-register":
-        model = RegisteredModel(
-            key=args.key,
-            display_name=args.display_name or args.key,
-            backend=args.backend,
-            runtime_model=args.runtime_model,
-            profile=args.profile,
-            weights_path=args.weights_path,
-            source=args.source,
-            notes=args.notes,
-        )
-        registered = LocalModelService().register_model(model)
-        print(json.dumps(registered.__dict__, ensure_ascii=False, indent=2))
+        fields = vars(args) | {"display_name": args.display_name or args.key}
+        model = RegisteredModel.from_raw(args.key, fields)
+        _print_json(LocalModelService().register_model(model).__dict__)
     elif args.command == "inference-logs":
-        print(json.dumps(InferenceLogger().tail(args.limit), ensure_ascii=False, indent=2))
+        _print_json(InferenceLogger().tail(args.limit))
     elif args.command in {"bench", "benchmark"}:
         raise SystemExit(run_nightly_from_args(args))
     elif args.command == "secrets" and args.secrets_command == "migrate":
@@ -328,6 +310,8 @@ def check_runtime() -> None:
 
 
 def list_tools() -> None:
+    from codeagents.tools import NATIVE_TOOL_SPECS, ToolRegistry, register_native_specs
+
     registry = ToolRegistry()
     register_native_specs(registry, NATIVE_TOOL_SPECS)
     for tool in registry.list(include_disabled=True):
@@ -423,6 +407,8 @@ def audio_caps(models: list[str]) -> None:
 
 
 def ask_code(prompt: str, *, workspace: Path, fast: bool) -> None:
+    from codeagents.core.orchestrator import AgentCore
+
     agent = AgentCore.from_workspace(workspace)
     task = "fast" if fast else "code"
     try:
@@ -437,12 +423,17 @@ def call_tool(name: str, arguments_json: str, *, workspace: Path) -> None:
     arguments = json.loads(arguments_json)
     if not isinstance(arguments, dict):
         raise ValueError("Tool arguments must be a JSON object.")
+    from codeagents.core.orchestrator import AgentCore
+
     agent = AgentCore.from_workspace(workspace)
     result = agent.call_tool(name, arguments)
-    print(json.dumps(result.result, ensure_ascii=False, indent=2))
+    _print_json(result.result)
 
 
 def index_workspace(path: Path, *, print_json: bool, embeddings: bool = False) -> None:
+    from codeagents.observability.audit import AuditLog
+    from codeagents.rag.workspace_index import build_index, index_summary
+
     config = load_app_config()
     runtime = embedding_runtime(config) if embeddings else None
     try:
@@ -485,6 +476,8 @@ def search_workspace(
     limit: int,
     print_json: bool,
 ) -> None:
+    from codeagents.rag.workspace_index import search_index
+
     config = load_app_config()
     runtime = embedding_runtime(config) if semantic else None
     try:
@@ -503,7 +496,7 @@ def search_workspace(
         results = search_index(workspace, query, semantic=False, limit=limit)
     payload = [result.__dict__ for result in results]
     if print_json:
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        _print_json(payload)
         return
     for result in results:
         location = f"{result.path}:{result.start_line}-{result.end_line}"
@@ -528,12 +521,16 @@ def infer_batch(request_ref: str) -> None:
 def model_registry(*, print_json: bool) -> None:
     models = LocalModelService().list_models()
     if print_json:
-        print(json.dumps([model.__dict__ for model in models], ensure_ascii=False, indent=2))
+        _print_json([model.__dict__ for model in models])
         return
     for model in models:
         print(f"{model.key}: {model.runtime_model} [{model.backend}] profile={model.profile}")
         if model.notes:
             print(f"  {model.notes}")
+
+
+def _print_json(value: object) -> None:
+    print(json.dumps(value, ensure_ascii=False, indent=2))
 
 
 def _load_json_arg(value: str) -> dict:
