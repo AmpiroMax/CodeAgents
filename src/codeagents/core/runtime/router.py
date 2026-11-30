@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from codeagents.core.modes import normalize_mode
-from codeagents.core.config import AppConfig, ModelProfile, split_provider_prefix
+from codeagents.core.config import AppConfig, ModelProfile
 from codeagents.core.runtime.autoroute import (
     CLASSIFIER_PROMPT,
     classify_text,
@@ -91,56 +91,8 @@ class ModelRouter:
             return self.config.model("reasoning")
         if task in self.config.models:
             return self.config.model(task)
-        base = self.config.model(self.config.runtime.default_model)
-        # "<provider>/<model>" (e.g. "openrouter/meta/muse-spark-1.3"): split on
-        # the first slash only when the prefix is a configured provider id.
-        provider, name = split_provider_prefix(task, self.config.provider_ids())
-        if provider is not None:
-            default_id = self.config.runtime.default_provider
-            for profile in self.config.models.values():
-                if profile.name == name and (profile.provider or default_id) == provider:
-                    return profile
-            return ModelProfile(
-                key=task,
-                name=name,
-                role=base.role,
-                context_tokens=base.context_tokens,
-                temperature=base.temperature,
-                notes=f"Direct model via provider '{provider}': {name}",
-                provider=provider,
-                caps=self._declared_caps(name),
-            )
-        # A profile's runtime name pinned to a non-default provider (the GUI
-        # may send the name instead of the profile key).
-        for profile in self.config.models.values():
-            if profile.name == task and profile.provider:
-                return profile
-        # The runtime name of a default-provider profile: its settings
-        # (thinking level, fallbacks) come along. First profile in config
-        # order wins when several share a model (code before reasoning).
-        default_id = self.config.runtime.default_provider
-        for profile in self.config.models.values():
-            if profile.name == task and (profile.provider or default_id) == default_id:
-                return profile
-        # Direct Ollama model name (e.g. "qwen2.5:14b", "llama3:8b").
-        # Build an ad-hoc profile so any installed model can be used.
-        return ModelProfile(
-            key=task,
-            name=task,
-            role=base.role,
-            context_tokens=base.context_tokens,
-            temperature=base.temperature,
-            notes=f"Direct Ollama model: {task}",
-            caps=self._declared_caps(task),
-        )
-
-    def _declared_caps(self, name: str) -> tuple[str, ...]:
-        """``caps`` of a configured profile with this runtime name (the GUI
-        may send the name instead of the profile key)."""
-        for profile in self.config.models.values():
-            if profile.name == name and profile.caps:
-                return profile.caps
-        return ()
+        provider, name = self.config.split_model(task)
+        return profile_for_model_name(self.config, name, provider)
 
     def _first_key(self, *keys: str) -> str:
         for key in keys:
@@ -381,6 +333,33 @@ class ModelRouter:
         with self._installed_lock:
             self._installed[cache_key] = (now + ttl, names)
         return names
+
+
+def profile_for_model_name(config: AppConfig, name: str, provider: str | None) -> ModelProfile:
+    """Resolve an already split runtime name, outside the task aliases."""
+    base = config.model()
+    default_id = config.runtime.default_provider
+    first_unpinned = None
+    caps: tuple[str, ...] = ()
+    for profile in config.models.values():
+        if profile.name != name:
+            continue
+        if provider is not None:
+            if (profile.provider or default_id) == provider:
+                return profile
+        elif profile.provider:
+            # A pinned profile wins over an earlier unpinned one.
+            return profile
+        elif first_unpinned is None:
+            first_unpinned = profile
+        if not caps:
+            caps = profile.caps
+    if first_unpinned is not None:
+        return first_unpinned
+
+    key = f"{provider}/{name}" if provider is not None else name
+    notes = f"Direct model via provider '{provider}': {name}" if provider else f"Direct Ollama model: {name}"
+    return base.for_runtime_model(key=key, name=name, notes=notes, provider=provider, caps=caps)
 
 
 def model_installed(name: str, installed: set[str]) -> bool:

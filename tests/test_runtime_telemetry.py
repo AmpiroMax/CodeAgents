@@ -87,8 +87,11 @@ provider = "compat"
         def open(self, request, *, timeout):
             path = urlsplit(request.full_url).path
             if path == "/api/ps":
-                payload = {"models": [{"name": "demo-10b-a2b:latest", "size": 100_000,
-                                       "context_length": 2048}] if self.loaded else []}
+                payload = {"models": [
+                    {"name": "demo-10b-a2b:latest", "size": 100_000, "context_length": 2048},
+                    {"model": "DEMO-10B-A2B", "context_length": 65536},
+                    {},
+                ] if self.loaded else []}
             elif path == "/api/tags":
                 payload = {"models": [{"name": "demo-10b-a2b:latest", "size": 50_000}]}
             elif path == "/api/show":
@@ -233,7 +236,12 @@ provider = "compat"
                 assert request("/runtime/context", context)[0] == 409
                 assert request("/runtime/context", {**safe, "safe_max_tokens": None})[0] == 409
                 assert request("/runtime/context", {**safe, "context_window": 2048})[0] == 409
-                assert request("/runtime/models?model=code")[1]["selected"]["context"]["busy"]
+                with model_request(RequestModel(config_provider, "ollama", "demo-10b-a2b:latest")):
+                    status, inventory = request("/runtime/models?model=code")
+                    assert status == 200 and len(inventory["models"]) == 1
+                    assert inventory["models"][0]["active_requests"] == 2
+                    assert inventory["selected"]["active_requests"] == 2
+                    assert inventory["selected"]["context"]["busy"]
                 assert prefs_path.read_bytes() == unchanged
                 assert upstream.unloads == 0
 

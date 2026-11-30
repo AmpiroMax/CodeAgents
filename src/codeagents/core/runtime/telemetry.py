@@ -6,6 +6,7 @@ import json
 import re
 import threading
 import time
+from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -69,6 +70,13 @@ def _find_model(
     rows: list[dict[str, Any]], backend: str, identity: str,
 ) -> dict[str, Any] | None:
     return next((row for row in rows if model_identity(backend, _name(row)) == identity), None)
+
+
+def _observed_models(rows: list[dict[str, Any]], backend: str) -> dict[str, dict[str, Any]]:
+    result: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        result.setdefault(model_identity(backend, _name(row)), row)
+    return result
 
 
 def _backend(provider: BaseProvider) -> str:
@@ -153,7 +161,7 @@ class RuntimeTelemetry:
         self.router = ModelRouter(config)
         self._probe_lock = threading.Lock()
         self._probes: dict[str, tuple[float, list[dict[str, Any]] | None]] = {}
-        self._tags: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._tags: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
 
     def _profile(self, model: str) -> ModelProfile | None:
         if not model or model.lower() in AUTO_ALIASES:
@@ -168,9 +176,10 @@ class RuntimeTelemetry:
     def _poll(self, provider: BaseProvider) -> list[dict[str, Any]] | None:
         if provider.config.locality != "local":
             return None
-        if _backend(provider) == "ollama":
+        backend = _backend(provider)
+        if backend == "ollama":
             return _ollama_rows(provider, "ps")
-        if _backend(provider) == "llama.cpp":
+        if backend == "llama.cpp":
             data = _rows(_map(_get(provider, f"{provider._base}/models")).get("data"))
             if not data:
                 return data
@@ -197,12 +206,11 @@ class RuntimeTelemetry:
     def _ollama_tag(self, provider: BaseProvider, model: str) -> dict[str, Any]:
         with self._probe_lock:
             now = time.monotonic()
-            until, rows = self._tags.get(provider.id, (0, []))
+            until, tags = self._tags.get(provider.id, (0, {}))
             if now >= until:
-                rows = _ollama_rows(provider, "tags") or []
-                self._tags[provider.id] = (now + _TAG_SECONDS, rows)
-        identity = model_identity("ollama", model)
-        return _find_model(rows, "ollama", identity) or {}
+                tags = _observed_models(_ollama_rows(provider, "tags") or [], "ollama")
+                self._tags[provider.id] = (now + _TAG_SECONDS, tags)
+        return tags.get(model_identity("ollama", model), {})
 
     def _row(
         self, target: RequestModel, provider: BaseProvider, *, profile: ModelProfile | None,
@@ -325,55 +333,81 @@ class RuntimeTelemetry:
 
     def inventory(self, model: str = "") -> dict[str, Any]:
         selected = self._profile(model)
-        providers = [self.providers.get(key) for key in self.providers.ids()]
-        polls = self._poll_all([p for p in providers if p.config.locality == "local" and _backend(p) in {"ollama", "llama.cpp"}])
+        providers = {key: self.providers.get(key) for key in self.providers.ids()}
+        polls = self._poll_all([
+            provider for provider in providers.values()
+            if provider.config.locality == "local" and _backend(provider) in {"ollama", "llama.cpp"}
+        ])
         inflight = active_requests()
         owned = self.llama.active_models(wait=False)
-        listed: dict[tuple[tuple[str, str, str], str], dict[str, Any]] = {}
-        selected_row = None
 
-        def row(target: RequestModel, provider: BaseProvider, profile: ModelProfile | None) -> dict[str, Any]:
+        requests_by_endpoint: dict[tuple[str, str, str], Counter[str]] = defaultdict(Counter)
+        for target, count in inflight.items():
+            requests_by_endpoint[target.endpoint][target.identity] += count
+
+        listed: dict[tuple[tuple[str, str, str], str], dict[str, Any]] = {}
+
+        def row(
+            target: RequestModel, provider: BaseProvider, profile: ModelProfile | None,
+            endpoint: tuple[str, str, str], identity: str,
+        ) -> dict[str, Any]:
             records = polls.get(provider.id)
-            observation = _find_model(records or [], target.backend, target.identity)
+            observation = _find_model(records, target.backend, identity) if records else None
             owner = owned.get((provider.id, provider.config.base_url))
             managed = bool(profile and owner == profile.key)
-            loaded = observation is not None if records is not None else None
-            if managed and records is None:
-                loaded = True
-            same_endpoint = {r: count for r, count in inflight.items() if r.endpoint == target.endpoint}
+            loaded = observation is not None if records is not None else (True if managed else None)
+            requests = requests_by_endpoint.get(endpoint)
             return self._row(
                 target, provider, profile=profile, observed=observation, loaded=loaded, managed=managed,
-                requests=sum(count for r, count in same_endpoint.items() if r.identity == target.identity),
-                endpoint_busy=bool(same_endpoint),
+                requests=requests.get(identity, 0) if requests else 0, endpoint_busy=bool(requests),
             )
 
-        def add(target: RequestModel, provider: BaseProvider, profile: ModelProfile | None = None) -> None:
-            identity = target.endpoint, target.identity
-            if identity not in listed:
-                listed[identity] = row(target, provider, profile)
+        def add(target: RequestModel, provider: BaseProvider, profile: ModelProfile | None) -> None:
+            key = target.endpoint, target.identity
+            if key not in listed:
+                listed[key] = row(target, provider, profile, *key)
 
-        for provider in providers:
+        for provider in providers.values():
             backend = _backend(provider)
             owner = owned.get((provider.id, provider.config.base_url))
             owned_profile = self.llama_profile(owner) if owner else None
+            profiles: dict[str, ModelProfile] = {}
+            remaining_profiles = iter(self.config.models.values())
             for observation in polls.get(provider.id) or []:
                 name = _name(observation)
                 if not name:
                     continue
                 target = RequestModel(provider.config, backend, name)
-                profile = owned_profile or next((p for p in self.config.models.values()
-                    if self.config.provider_for(p).id == provider.id and model_identity(backend, p.name) == target.identity), None)
+                identity = target.identity
+                profile = owned_profile or profiles.get(identity)
+                if profile is None:
+                    # Advance only as far as the first match. Later rows reuse
+                    # the profiles already seen, in configuration order.
+                    for candidate in remaining_profiles:
+                        if self.config.provider_for(candidate).id != provider.id:
+                            continue
+                        key = model_identity(backend, candidate.name)
+                        profiles.setdefault(key, candidate)
+                        if key == identity:
+                            profile = candidate
+                            break
                 add(target, provider, profile)
             if owned_profile:
                 add(RequestModel(provider.config, backend, owned_profile.name, owner), provider, owned_profile)
         for target in inflight:
-            provider = self.providers.get(target.config.id) if target.config.id in self.providers.ids() else None
+            provider = providers.get(target.config.id)
             if provider is not None:
                 add(target, provider, self.config.models.get(target.key or ""))
+
+        selected_row = None
         if selected:
             provider = self.providers.for_model(selected)
-            selected_row = row(RequestModel(provider.config, _backend(provider), selected.name, selected.key), provider, selected)
-        return {"models": [item for item in listed.values() if item["loaded"] or item["active_requests"]], "selected": selected_row}
+            target = RequestModel(provider.config, _backend(provider), selected.name, selected.key)
+            selected_row = row(target, provider, selected, target.endpoint, target.identity)
+        return {
+            "models": [item for item in listed.values() if item["loaded"] or item["active_requests"]],
+            "selected": selected_row,
+        }
 
     def set_context(self, model: str, updates: Mapping[str, int | None]) -> dict[str, Any]:
         profile = self._profile(model)

@@ -1,8 +1,7 @@
 from __future__ import annotations
 
 import subprocess
-import tomllib
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -14,13 +13,14 @@ from codeagents.core.config import (
     ModelProfile,
     RuntimeConfig,
     load_app_config,
-    split_provider_prefix,
+    load_toml,
 )
 from codeagents.core.runtime.llama_server import ManagedLlamaServer, ModelPortConflict, local_gguf
 from codeagents.core.runtime.model_usage import RequestModel, model_request
 from codeagents.core.runtime.openai_client import OpenAICompatibleRuntime
 from codeagents.core.runtime.providers import RoutedRuntime, RuntimeErrorWithHint, build_provider
 from codeagents.core.runtime.providers.openai_compat import can_start_local, detect_server
+from codeagents.core.runtime.router import profile_for_model_name
 from codeagents.core.runtime.telemetry import RuntimeTelemetry
 from codeagents.core.schemas import (
     BatchInferenceRequest,
@@ -77,18 +77,13 @@ class ModelRegistry:
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write("\n")
             handle.write(f"[models.{_toml_string(model.key, bare=True)}]\n")
-            handle.write(f"display_name = {_toml_string(model.display_name)}\n")
-            handle.write(f"backend = {_toml_string(model.backend)}\n")
-            handle.write(f"runtime_model = {_toml_string(model.runtime_model)}\n")
-            handle.write(f"profile = {_toml_string(model.profile)}\n")
-            handle.write(f"weights_path = {_toml_string(model.weights_path)}\n")
-            handle.write(f"source = {_toml_string(model.source)}\n")
-            handle.write(f"notes = {_toml_string(model.notes)}\n")
+            for field in fields(RegisteredModel):
+                if field.name != "key":
+                    handle.write(f"{field.name} = {_toml_string(getattr(model, field.name))}\n")
         self.models = self._load()
 
     def _load(self) -> dict[str, RegisteredModel]:
-        with self.path.open("rb") as handle:
-            raw = tomllib.load(handle)
+        raw = load_toml(self.path)
         return {
             key: RegisteredModel.from_raw(key, value)
             for key, value in raw.get("models", {}).items()
@@ -244,10 +239,9 @@ class LocalModelService:
             return app_config.model(None)
         if requested in app_config.models:
             return app_config.model(requested)
-        if split_provider_prefix(requested, app_config.provider_ids())[0] is not None:
-            from codeagents.core.runtime.router import ModelRouter
-
-            return ModelRouter(app_config).for_task(requested)
+        provider, name = app_config.split_model(requested)
+        if provider is not None:
+            return profile_for_model_name(app_config, name, provider)
         registered = self.registry.get(requested)
         if registered.backend == "llama_cpp":
             profile = self.llama_profile(requested)
@@ -260,12 +254,9 @@ class LocalModelService:
         if (registered.backend == "ollama" and registered.profile == base.key
                 and registered.runtime_model == base.name):
             draft = base.draft_num_predict
-        return ModelProfile(
+        return base.for_runtime_model(
             key=registered.key,
             name=registered.runtime_model,
-            role=base.role,
-            context_tokens=base.context_tokens,
-            temperature=base.temperature,
             notes=registered.notes,
             provider=base.provider if draft is not None else None,
             draft_num_predict=draft,

@@ -4,6 +4,7 @@ import ipaddress
 import os
 import re
 import tomllib
+from collections.abc import Container
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -160,6 +161,17 @@ class ModelProfile:
     # Explicit native Ollama runner option. Omission keeps the model's default.
     draft_num_predict: int | None = None
 
+    def for_runtime_model(
+        self, *, key: str, name: str, notes: str, provider: str | None = None,
+        caps: tuple[str, ...] = (), draft_num_predict: int | None = None,
+    ) -> ModelProfile:
+        """Use this profile's generation defaults for a separate runtime model."""
+        return ModelProfile(
+            key=key, name=name, role=self.role, context_tokens=self.context_tokens,
+            temperature=self.temperature, notes=notes, provider=provider, caps=caps,
+            draft_num_predict=draft_num_predict,
+        )
+
 
 # Shared names for legacy defaults and approximate level mapping.
 REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
@@ -228,6 +240,9 @@ class AppConfig:
     def provider_ids(self) -> list[str]:
         return [DEFAULT_PROVIDER_ID, *sorted(self.providers)]
 
+    def split_model(self, name: str) -> tuple[str | None, str]:
+        return split_provider_prefix(name, self.providers, implicit_default=True)
+
     def provider_for(self, model: ModelProfile) -> ProviderConfig:
         return self.provider(model.provider)
 
@@ -268,22 +283,23 @@ def load_app_config(path: Path | None = None) -> AppConfig:
     )
 
     models: dict[str, ModelProfile] = {}
+    default_provider = None
     for key, value in raw.get("models", {}).items():
         provider = value.get("provider")
         if provider is not None:
             provider = _known_provider(str(provider), known, f"[models.{key}].provider")
+        provider_id = provider or runtime.default_provider
+        if provider_id == DEFAULT_PROVIDER_ID:
+            if default_provider is None:
+                default_provider = ProviderConfig.from_runtime(runtime)
+            provider_config = default_provider
+        else:
+            provider_config = providers[provider_id]
         context_tokens = value.get("context_tokens")
         if context_tokens is None:
-            context_tokens = _default_context_tokens(
-                str(value["name"]), provider or runtime.default_provider, providers, runtime
-            )
+            context_tokens = _default_context_tokens(str(value["name"]), provider_config)
         reasoning_values = parse_reasoning_values(
             value.get("reasoning_values"), f"[models.{key}].reasoning_values"
-        )
-        provider_config = (
-            ProviderConfig.from_runtime(runtime)
-            if (provider or runtime.default_provider) == DEFAULT_PROVIDER_ID
-            else providers[provider or runtime.default_provider]
         )
         options = value.get("options", {})
         if not isinstance(options, dict):
@@ -405,22 +421,14 @@ def _parse_stt(raw: Any, config_path: Path) -> SttConfig:
     )
 
 
-def _default_context_tokens(
-    name: str,
-    provider_id: str,
-    providers: dict[str, ProviderConfig],
-    runtime: RuntimeConfig,
-) -> int:
+def _default_context_tokens(name: str, provider: ProviderConfig) -> int:
     """Window of a profile without ``context_tokens``.
 
     A local model's window is ``num_ctx`` in ``registry/model_params`` (what
     the runtime is sent), so the profile repeats it instead of carrying a
     second, drifting number. Cloud profiles must state theirs.
     """
-    provider = providers.get(provider_id)
-    base_url = provider.base_url if provider is not None else runtime.base_url
-    locality = provider.locality if provider is not None else _guess_locality(base_url)
-    if locality != "local":
+    if provider.locality != "local":
         return 8192
     from codeagents.core.budget.params import context_window_for
 
@@ -528,13 +536,15 @@ def _guess_locality(base_url: str) -> str:
     return "local" if (address.is_loopback or address.is_private) else "cloud"
 
 
-def split_provider_prefix(name: str, provider_ids: list[str] | set[str]) -> tuple[str | None, str]:
+def split_provider_prefix(
+    name: str, provider_ids: Container[str], *, implicit_default: bool = False
+) -> tuple[str | None, str]:
     """Split ``"<provider>/<model>"`` on the first slash when the prefix is a
     configured provider id; otherwise return ``(None, name)`` unchanged
     (Hugging Face style ``org/model`` names stay intact)."""
     if "/" not in name:
         return None, name
     prefix, rest = name.split("/", 1)
-    if prefix in provider_ids and rest:
+    if rest and (prefix in provider_ids or (implicit_default and prefix == DEFAULT_PROVIDER_ID)):
         return prefix, rest
     return None, name

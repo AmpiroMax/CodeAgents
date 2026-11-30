@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from codeagents.core.config import AppConfig, ProviderConfig, load_app_config
+from codeagents.core.config import AppConfig, ProviderConfig, load_app_config, load_toml
 from codeagents.core.runtime.model_usage import RequestModel, model_unload
 
 GIB = 1024**3
@@ -275,14 +275,11 @@ def fit_label(total_bytes: int, limit_bytes: int) -> str:
 def configured_num_ctx(model_name: str) -> tuple[int, str]:
     """``num_ctx`` the app sends for ``model_name`` (never creates the file)."""
     try:
-        import tomllib
-
         from codeagents.core.budget.params import _default_num_ctx_for, params_path
 
         path = params_path(model_name)
         if path.exists():
-            with path.open("rb") as fh:
-                raw = tomllib.load(fh)
+            raw = load_toml(path)
             gen = raw.get("generation", raw)
             value = gen.get("num_ctx") if isinstance(gen, dict) else None
             if isinstance(value, int) and value > 0:
