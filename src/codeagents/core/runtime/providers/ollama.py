@@ -32,7 +32,7 @@ from collections.abc import Generator
 from typing import Any
 
 from codeagents.core.budget.context_overrides import ContextPreferences, context_preferences
-from codeagents.core.budget.params import context_window_for, load_params
+from codeagents.core.budget.params import ModelParams, context_window_for, load_params
 from codeagents.core.config import ModelProfile, ProviderConfig, REASONING_EFFORTS
 from codeagents.core.runtime.model_usage import track_model_call
 from codeagents.core.runtime.reasoning import (
@@ -132,26 +132,18 @@ class OllamaNativeProvider(BaseProvider):
         return context_window_for(model.name)
 
     def _options(
-        self, params: Any, *, temperature: float | None, max_tokens: int | None
+        self, params: ModelParams, *, temperature: float | None, max_tokens: int | None
     ) -> dict[str, Any]:
         options: dict[str, Any] = {
             "temperature": params.temperature if temperature is None else temperature,
             "top_p": params.top_p,
-            "top_k": params.top_k,
-            "min_p": params.min_p,
-            "repeat_penalty": params.repeat_penalty,
-            "repeat_last_n": params.repeat_last_n,
+            **params.local_sampling(),
         }
         num_ctx = int(getattr(params, "num_ctx", 0) or 0)
         if num_ctx > 0:
             options["num_ctx"] = num_ctx
         options["num_predict"] = max_tokens if max_tokens is not None else params.output_cap()
-        if params.presence_penalty:
-            options["presence_penalty"] = params.presence_penalty
-        if params.frequency_penalty:
-            options["frequency_penalty"] = params.frequency_penalty
-        if params.seed:
-            options["seed"] = params.seed
+        options.update(params.optional_sampling())
         if params.stop:
             options["stop"] = list(params.stop)
         extra = self.quirks.get("options")

@@ -99,6 +99,16 @@ def test_new_params_files_get_a_memory_safe_window(params_dir: Path) -> None:
     assert "num_ctx = 32768" in path.read_text(encoding="utf-8")
 
 
+def test_preset_creation_preserves_a_concurrent_writer(params_dir, monkeypatch):
+    def seed_elsewhere(name):
+        _write_params(params_dir, name, 12345)
+        return DEFAULT_LOCAL_NUM_CTX
+
+    monkeypatch.setattr(params_mod, "_default_num_ctx_for", seed_elsewhere)
+    params_mod.ensure_params_file("custom")
+    assert configured_num_ctx("custom") == 12345
+
+
 def test_auto_bumped_windows_are_lowered_but_hand_set_ones_kept(params_dir: Path) -> None:
     bumped = params_dir / "granite4-30b.toml"
     bumped.write_text(

@@ -40,6 +40,14 @@ def replace_text(path: Path, text: str) -> None:
     _publish_text(path, text)
 
 
+def create_text(path: Path, text: str) -> None:
+    """Publish the initial contents atomically. An existing destination wins."""
+    try:
+        _publish_text(path, text, seed_only=True)
+    except FileExistsError:
+        pass
+
+
 def ensure_seeded(path: Path, seed: Path | None) -> Path | None:
     """Resolve the user file, publishing the seed only if its name is free."""
     if path.exists():
@@ -49,10 +57,7 @@ def ensure_seeded(path: Path, seed: Path | None) -> Path | None:
     try:
         text = seed.read_text(encoding="utf-8")
         path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            _publish_text(path, text, seed_only=True)
-        except FileExistsError:
-            return path
+        create_text(path, text)
     except OSError:
         return path if path.exists() else seed
     return path

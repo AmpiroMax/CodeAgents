@@ -13,10 +13,12 @@ import os
 import re
 import tomllib
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from codeagents.core.config import PROJECT_ROOT
+from codeagents.platform.fileio import create_text
 
 PARAMS_DIR = Path(
     os.environ.get("CODEAGENTS_MODEL_PARAMS_DIR") or PROJECT_ROOT / "registry" / "model_params"
@@ -69,28 +71,21 @@ class ModelParams:
             "temperature": self.temperature,
             "top_p": self.top_p,
         }
-        if self.presence_penalty:
-            payload["presence_penalty"] = self.presence_penalty
-        if self.frequency_penalty:
-            payload["frequency_penalty"] = self.frequency_penalty
-        if self.seed:
-            payload["seed"] = self.seed
-        if self.stop:
-            payload["stop"] = self.stop
+        payload.update(self.optional_sampling())
         cap = self.output_cap()
         if cap > 0:
             payload["max_tokens"] = cap
 
-        options: dict[str, Any] = {
-            "top_k": self.top_k,
-            "min_p": self.min_p,
-            "repeat_penalty": self.repeat_penalty,
-            "repeat_last_n": self.repeat_last_n,
-            "num_ctx": self.num_ctx,
-        }
-        options["num_predict"] = cap
-        payload["options"] = options
+        payload["options"] = {**self.local_sampling(), "num_ctx": self.num_ctx, "num_predict": cap}
         return payload
+
+    def local_sampling(self) -> dict[str, Any]:
+        return {"top_k": self.top_k, "min_p": self.min_p,
+                "repeat_penalty": self.repeat_penalty, "repeat_last_n": self.repeat_last_n}
+
+    def optional_sampling(self) -> dict[str, Any]:
+        return {name: value for name in ("presence_penalty", "frequency_penalty", "seed", "stop")
+                if (value := getattr(self, name))}
 
     def output_cap(self) -> int:
         """Positive per-model limit or the local runtimes' until-EOS sentinel."""
@@ -221,20 +216,19 @@ def _default_num_ctx_for(model_name: str, fallback: int = DEFAULT_LOCAL_NUM_CTX)
     return min(native, DEFAULT_LOCAL_NUM_CTX)
 
 
+@lru_cache(maxsize=64)
+def _parse_generation(data: bytes) -> dict[str, Any] | None:
+    """Private read-only view of a preset shared by repeated budget queries."""
+    raw = tomllib.loads(data.decode("utf-8"))
+    generation = raw.get("generation", raw)
+    return generation if isinstance(generation, dict) else None
+
+
 def _read_generation(model_name: str) -> dict[str, Any] | None:
-    """``[generation]`` of the model's params file; never creates the file."""
-    if not model_name:
-        return None
     try:
-        path = params_path(model_name)
-        if not path.exists():
-            return None
-        with path.open("rb") as fh:
-            raw = tomllib.load(fh)
-    except Exception:
+        return _parse_generation(params_path(model_name).read_bytes()) if model_name else None
+    except (OSError, ValueError, RecursionError):
         return None
-    gen = raw.get("generation", raw) if isinstance(raw, dict) else None
-    return gen if isinstance(gen, dict) else None
 
 
 def configured_num_ctx(model_name: str) -> int | None:
@@ -276,10 +270,7 @@ def ensure_params_file(model_name: str, *, temperature: float = 0.2, num_ctx: in
     if not path.exists():
         if num_ctx is None:
             num_ctx = _default_num_ctx_for(model_name)
-        path.write_text(
-            _DEFAULT_TEMPLATE.format(model=model_name, temperature=temperature, num_ctx=num_ctx),
-            encoding="utf-8",
-        )
+        create_text(path, _DEFAULT_TEMPLATE.format(model=model_name, temperature=temperature, num_ctx=num_ctx))
     return path
 
 
@@ -302,15 +293,7 @@ def list_param_files() -> list[Path]:
 
 
 def ensure_for_models(model_names: list[str]) -> list[Path]:
-    """Pre-create param files for every supplied model name.
-
-    Also performs a one-shot migration: when an existing TOML still
-    carries the legacy ``num_ctx = 8192`` (the old default for ALL
-    families) but the model is actually known to support more, the
-    file is rewritten with the family-aware default. User-customised
-    values are never touched — only the exact legacy default gets
-    upgraded, and a comment is appended explaining the bump.
-    """
+    """Create missing presets and migrate only contexts marked as old automatic upgrades."""
     paths: list[Path] = []
     for name in model_names:
         path = ensure_params_file(name)
