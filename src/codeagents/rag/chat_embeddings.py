@@ -11,10 +11,8 @@ Schema is intentionally minimal — we don't need cross-chat search yet:
     chunks(id, role, message_index, start_line, end_line, text, preview)
     embeddings(chunk_id, model, vector_json)
 
-When ``sqlite-vec`` is loaded, embeddings are mirrored into ``vec_msgs``
-for fast k-NN. The Phase 1 plan keeps this strictly recall-only: no
-auto-substitution into the live context, the agent must explicitly call
-``recall_chat`` when it wants old turns back.
+Chat recall ranks stored vectors by cosine similarity and falls back to text
+search when embeddings are unavailable.
 
 Changing ``[runtime].embedding_model`` (or re-pulling a model with other
 dimensions) makes the stored vectors useless: ``meta`` remembers the model
@@ -24,14 +22,13 @@ re-embeds the chat's chunks (a bounded batch per call) instead of failing.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
-from codeagents.rag.workspace_index import _line_chunks, _maybe_load_vec, cosine_similarity
+from codeagents.rag.workspace_index import _line_chunks, cosine_similarity
 
 
 CHUNK_LINES_CHAT = 20
@@ -88,7 +85,6 @@ class ChatEmbeddingStore:
                     _embed_missing(conn, embedding_client, embedding_model)
                 except Exception:
                     pass
-                conn.commit()
                 return 0
             chunks = _line_chunks(
                 rel=f"msg-{message_index}",
@@ -99,28 +95,14 @@ class ChatEmbeddingStore:
             )
             if not chunks:
                 return 0
-            ids: list[str] = []
-            for chunk in chunks:
-                cid = _chunk_id(message_index, chunk.start_line, chunk.text)
-                ids.append(cid)
-                conn.execute(
-                    """
-                    insert or replace into chunks
-                    (id, role, message_index, start_line, end_line, text, preview)
-                    values (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        cid,
-                        role,
-                        message_index,
-                        chunk.start_line,
-                        chunk.end_line,
-                        chunk.text,
-                        chunk.preview,
-                    ),
-                )
+            ids = [f"m{message_index}-{c.start_line}-{c.content_hash[:16]}" for c in chunks]
+            conn.executemany(
+                "insert or replace into chunks "
+                "(id, role, message_index, start_line, end_line, text, preview) values (?, ?, ?, ?, ?, ?, ?)",
+                ((cid, role, message_index, c.start_line, c.end_line, c.text, c.preview)
+                 for cid, c in zip(ids, chunks, strict=True)),
+            )
             if embedding_client is None:
-                conn.commit()
                 return len(chunks)
             try:
                 vectors = embedding_client.embed(
@@ -128,12 +110,10 @@ class ChatEmbeddingStore:
                 )
             except Exception:
                 # Embedder offline — keep the chunks; recall stays lexical.
-                conn.commit()
                 return len(chunks)
             if vectors:
                 _check_model(conn, embedding_model, len(vectors[0]))
             _store_vectors(conn, embedding_model, zip(ids, vectors, strict=False))
-            conn.commit()
             return len(chunks)
 
     def forget_from(self, message_index: int) -> int:
@@ -155,7 +135,6 @@ class ChatEmbeddingStore:
             removed = conn.execute(
                 "delete from chunks where message_index >= ?", (message_index,)
             ).rowcount
-            conn.commit()
             return int(removed or 0)
 
     def recall(
@@ -170,7 +149,6 @@ class ChatEmbeddingStore:
         if not query or not self.db_path.exists():
             return []
         with sqlite3.connect(self.db_path) as conn:
-            conn.row_factory = sqlite3.Row
             _init_chat_db(conn)
             if embedding_client is None:
                 return self._lexical_recall(conn, query, k=k)
@@ -185,28 +163,17 @@ class ChatEmbeddingStore:
                 return self._lexical_recall(conn, query, k=k)
             rows = conn.execute(
                 """
-                select c.id, c.role, c.message_index, c.start_line, c.end_line,
-                       c.text, c.preview, e.vector_json
+                select e.vector_json, c.role, c.message_index, c.start_line, c.end_line, c.preview, c.text
                 from embeddings e
                 join chunks c on c.id = e.chunk_id
                 where e.model = ?
                 """,
                 (embedding_model or "",),
-            ).fetchall()
-            scored: list[RecallHit] = []
-            for row in rows:
-                vec = json.loads(row["vector_json"])
-                scored.append(
-                    RecallHit(
-                        score=cosine_similarity(qvec, vec),
-                        role=row["role"],
-                        message_index=row["message_index"],
-                        start_line=row["start_line"],
-                        end_line=row["end_line"],
-                        preview=row["preview"],
-                        text=row["text"],
-                    )
-                )
+            )
+            scored = [
+                RecallHit(cosine_similarity(qvec, json.loads(vector)), *fields)
+                for vector, *fields in rows
+            ]
             scored.sort(key=lambda h: h.score, reverse=True)
             return scored[:k]
 
@@ -216,30 +183,19 @@ class ChatEmbeddingStore:
         pattern = f"%{query}%"
         rows = conn.execute(
             """
-            select role, message_index, start_line, end_line, text, preview
+            select role, message_index, start_line, end_line, preview, text
             from chunks
             where text like ?
             order by message_index desc
             limit ?
             """,
             (pattern, k),
-        ).fetchall()
-        return [
-            RecallHit(
-                score=0.5,
-                role=row["role"],
-                message_index=row["message_index"],
-                start_line=row["start_line"],
-                end_line=row["end_line"],
-                preview=row["preview"],
-                text=row["text"],
-            )
-            for row in rows
-        ]
+        )
+        return [RecallHit(0.5, *row) for row in rows]
+
 
 
 def _init_chat_db(conn: sqlite3.Connection) -> None:
-    _maybe_load_vec(conn)
     conn.execute(
         """
         create table if not exists chunks (
@@ -331,11 +287,6 @@ def _store_vectors(conn: sqlite3.Connection, model: str | None, pairs: Iterable[
             for cid, vector in pairs
         ],
     )
-
-
-def _chunk_id(message_index: int, start_line: int, text: str) -> str:
-    h = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
-    return f"m{message_index}-{start_line}-{h}"
 
 
 def index_pending_chat_messages(

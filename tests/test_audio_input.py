@@ -971,6 +971,12 @@ def test_attachment_download_with_ranges(audio_harness: AudioHarness) -> None:
     status, headers, body = h.raw("GET", url, headers={"Range": "bytes=0-1"})
     assert status == 206 and body == recording[:2]
     assert headers["content-range"] == f"bytes 0-1/{len(recording)}"
+    status, headers, body = h.raw("GET", url, headers={"Range": "bytes=-3"})
+    assert (status, body) == (206, recording[-3:])
+    assert headers["content-range"] == f"bytes {len(recording)-3}-{len(recording)-1}/{len(recording)}"
+    status, headers, body = h.raw("GET", url, headers={"Range": f"bytes={len(recording)}-"})
+    assert (status, body) == (200, recording)
+    assert "content-range" not in headers
     status, headers, body = h.raw("GET", url + "?format=wav")
     assert status == 200 and wav_header(body)[:3] == (1, 16_000, 2)
     assert h.raw("GET", f"/chats/{chat.id}/attachments/a_ffffffffffff")[0] == 404

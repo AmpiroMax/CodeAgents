@@ -37,6 +37,7 @@ from codeagents.core.chat_attachments import (
 )
 from codeagents.core.sessions import ChatBusyError, set_session_host, unread_inbox_count
 from codeagents.stores.chat import ChatNotFoundError, ChatStore, validate_chat_id
+from codeagents.jobs.manage import JobError
 from codeagents.stores.projects import ProjectNotFoundError, ProjectStore
 from codeagents.surfaces.http.persistence import (
     BOUNDARY_TYPES,
@@ -56,7 +57,7 @@ from codeagents.core.runtime.reasoning import CHAT_REASONING_KEY
 from codeagents.surfaces.http.news_routes import NewsRoutesMixin
 from codeagents.surfaces.http.preview import PREVIEW_PREFIX, PreviewApiMixin
 from codeagents.surfaces.http.router import Route as _Route, RouteIndex, dispatch
-from codeagents.surfaces.http.runs import VALID_MODES, AgentPool, RunManager, StaleRunError
+from codeagents.surfaces.http.runs import VALID_MODES, AgentPool, MessageNotFoundError, RunManager, StaleRunError
 from codeagents.stores.plan import (
     PlanNotFoundError,
     PlanStore,
@@ -386,6 +387,14 @@ class AgentRequestHandler(
             if dispatch(self, routes.candidates(self.path), method, self.path):
                 return
             self._respond_error(HTTPStatus.NOT_FOUND, "not_found")
+        except JobError as exc:
+            self._respond(exc.payload(), HTTPStatus(exc.status), error=exc.code)
+        except PlanNotFoundError:
+            self._respond_error(HTTPStatus.NOT_FOUND, "plan_not_found")
+        except MessageNotFoundError:
+            self._respond_error(HTTPStatus.NOT_FOUND, "message_not_found")
+        except StaleRunError:
+            self._respond_error(HTTPStatus.CONFLICT, "stale_run")
         except ProjectNotFoundError as exc:
             self._respond_error(HTTPStatus.NOT_FOUND, str(exc))
         except FileNotFoundError as exc:
@@ -400,8 +409,6 @@ class AgentRequestHandler(
             else:
                 raise
         except ChatBusyError:
-            if method != "POST":
-                raise
             self._respond_error(HTTPStatus.CONFLICT, "busy")
         except RuntimeModelBusy as exc:
             if method != "POST":
@@ -462,12 +469,9 @@ class AgentRequestHandler(
     def _get_providers(self) -> None:
         # Inference Gateway: configured providers (never their keys).
         # ``?health=1`` also probes each one (lists models, short timeout).
-        from urllib.parse import parse_qs, urlparse
-
         from codeagents.core.runtime.providers import describe_providers
 
-        query = parse_qs(urlparse(self.path).query)
-        health = (query.get("health") or ["0"])[0].lower() in {"1", "true", "yes"}
+        health = self._query_value("health").lower() in {"1", "true", "yes"}
         providers = describe_providers(load_app_config(), health=health)
         active = self.model_service.llama_server.active_models()
         for provider in providers:
@@ -658,7 +662,7 @@ class AgentRequestHandler(
         # ``?project_id=<id>`` filters to one project, ``?project_id=none``
         # to chats without one. Items keep the legacy fields (path,
         # message_count, meta, …) and gain the v2 ``ChatSummary`` ones.
-        wanted = (parse_qs(urlsplit(self.path).query).get("project_id") or [None])[0]
+        wanted = self._query_value("project_id") or None
         chats: list[dict[str, Any]] = []
         for item in self.chat_store.list():
             project_id = (item.meta or {}).get("project_id") or None
@@ -828,11 +832,7 @@ class AgentRequestHandler(
 
     def _patch_run_permissions(self, chat_id: str, run_id: str) -> None:
         level = self._payload.get("permission_level")
-        try:
-            self._runs().set_run_permissions(chat_id, run_id, level)
-        except StaleRunError:
-            self._respond_error(HTTPStatus.CONFLICT, "stale_run")
-            return
+        self._runs().set_run_permissions(chat_id, run_id, level)
         self._respond({"permission_level": level})
 
     def _post_chat_messages(self, chat_id: str) -> None:
@@ -845,20 +845,16 @@ class AgentRequestHandler(
         if not (text or "").strip() and not attachments:
             raise ValueError("Missing required string field: text")
         mode, model = payload.get("mode"), self._optional_string("model")
-        try:
-            started = self._runs().start_run(
-                chat_id,
-                text=text or None,
-                mode=mode,
-                model=model or None,
-                attachments=attachments or None,
-                when_busy=payload.get("when_busy", "reject"),
-                expected_run_id=payload.get("expected_run_id"),
-                permission_level=payload.get("permission_level", "default"),
-            )
-        except StaleRunError:
-            self._respond_error(HTTPStatus.CONFLICT, "stale_run")
-            return
+        started = self._runs().start_run(
+            chat_id,
+            text=text or None,
+            mode=mode,
+            model=model or None,
+            attachments=attachments or None,
+            when_busy=payload.get("when_busy", "reject"),
+            expected_run_id=payload.get("expected_run_id"),
+            permission_level=payload.get("permission_level", "default"),
+        )
         self._respond(started, status=HTTPStatus.ACCEPTED)
 
     # ── audio: attachments, transcription, capabilities ───────────────
@@ -890,12 +886,20 @@ class AgentRequestHandler(
         except AttachmentNotFoundError:
             self._respond_error(HTTPStatus.NOT_FOUND, "attachment_not_found")
             return
-        data = path.read_bytes()
-        ctype = "audio/wav" if wav else str(meta.get("mime") or "application/octet-stream")
-        status, body, content_range = _byte_range(data, self.headers.get("Range"))
         headers = [("Accept-Ranges", "bytes")]
-        if content_range:
-            headers.append(("Content-Range", content_range))
+        with path.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            span = _byte_range(size, self.headers.get("Range"))
+            if span is None:
+                body = stream.read()
+                status = HTTPStatus.OK
+            else:
+                start, end = span
+                stream.seek(start)
+                body = stream.read(end - start + 1)
+                status = HTTPStatus.PARTIAL_CONTENT
+                headers.append(("Content-Range", f"bytes {start}-{end}/{size}"))
+        ctype = "audio/wav" if wav else str(meta.get("mime") or "application/octet-stream")
         headers.extend((
             ("Cache-Control", "private, max-age=3600"),
             ("X-Content-Type-Options", "nosniff"),
@@ -1105,11 +1109,9 @@ class AgentRequestHandler(
             return True
 
     def _get_plans_list(self) -> None:
-        from urllib.parse import parse_qs, urlsplit
-
-        q = parse_qs(urlsplit(self.path).query)
-        status_filter = (q.get("status") or ["all"])[0].lower()
-        chat_filter = (q.get("chat_id") or [""])[0]
+        query = self._query()
+        status_filter = query.get("status", "all").lower()
+        chat_filter = query.get("chat_id")
         plans = self.plan_store.list()
         if status_filter == "active":
             from codeagents.stores.plan import ACTIVE_STATUSES
@@ -1123,29 +1125,12 @@ class AgentRequestHandler(
     def _get_plan_one(self) -> None:
         tail = self.path.removeprefix("/plans/").strip("/")
         if tail.endswith("/history"):
-            plan_id = tail.removesuffix("/history")
-            try:
-                versions = self.plan_store.history(plan_id)
-            except PlanNotFoundError:
-                self._respond_error(HTTPStatus.NOT_FOUND, "plan_not_found")
-                return
-            self._respond({"versions": versions})
-            return
-        if tail.endswith("/markdown"):
-            plan_id = tail[: -len("/markdown")].strip("/")
-            try:
-                plan = self.plan_store.load(plan_id)
-            except PlanNotFoundError:
-                self._respond_error(HTTPStatus.NOT_FOUND, "plan_not_found")
-                return
+            self._respond({"versions": self.plan_store.history(tail.removesuffix("/history"))})
+        elif tail.endswith("/markdown"):
+            plan = self.plan_store.load(tail.removesuffix("/markdown").strip("/"))
             self._respond({"id": plan.id, "markdown": plan.to_markdown()})
-            return
-        try:
-            plan = self.plan_store.load(tail)
-        except PlanNotFoundError:
-            self._respond_error(HTTPStatus.NOT_FOUND, "plan_not_found")
-            return
-        self._respond({"plan": plan.to_dict()})
+        else:
+            self._respond({"plan": self.plan_store.load(tail).to_dict()})
 
     def _post_provider_test(self) -> None:
         from codeagents.core.runtime.providers import probe_provider
@@ -1181,11 +1166,7 @@ class AgentRequestHandler(
         plan_id = self.path[len("/plans/"):-len("/reject")].strip("/")
         if not plan_id:
             raise ValueError("Missing plan id in path")
-        try:
-            plan = self.plan_store.reject(plan_id)
-        except PlanNotFoundError:
-            self._respond_error(HTTPStatus.NOT_FOUND, "plan_not_found")
-            return
+        plan = self.plan_store.reject(plan_id)
         self._respond({"plan": plan.to_dict()})
 
     def _post_chat_title(self) -> None:
@@ -1431,7 +1412,7 @@ class AgentRequestHandler(
                 raise
             embedding_error = str(exc)
             index = build_index(path)
-        response = json.loads(index.to_json())
+        response = index.to_dict()
         response["summary"] = index_summary(Path(index.root))
         if embedding_error:
             response["embedding_error"] = embedding_error
@@ -1481,10 +1462,8 @@ class AgentRequestHandler(
         plan_id = self.path.removeprefix("/plans/").strip("/")
         if not plan_id:
             raise ValueError("Missing plan id in path")
-        removed = self.plan_store.delete(plan_id)
-        if not removed:
-            self._respond_error(HTTPStatus.NOT_FOUND, "plan_not_found")
-            return
+        if not self.plan_store.delete(plan_id):
+            raise PlanNotFoundError(plan_id)
         self._respond({"deleted": plan_id})
 
     def _delete_chats_legacy(self) -> None:
@@ -1562,9 +1541,11 @@ class AgentRequestHandler(
         # Keep stdout useful for API responses and explicit logs.
         return
 
+    def _query(self) -> dict[str, str]:
+        return {key: values[0] for key, values in parse_qs(urlsplit(self.path).query).items()}
+
     def _query_value(self, name: str, default: str = "") -> str:
-        values = parse_qs(urlsplit(self.path).query).get(name)
-        return values[0] if values else default
+        return self._query().get(name, default)
 
     def _optional_string(self, name: str) -> str | None:
         value = self._payload.get(name)
@@ -1997,11 +1978,10 @@ def _take_base64(payload: dict[str, Any]) -> Any:
     return raw
 
 
-def _byte_range(data: bytes, header: str | None) -> tuple[HTTPStatus, bytes, str | None]:
+def _byte_range(size: int, header: str | None) -> tuple[int, int] | None:
     """Honour a single ``Range: bytes=a-b`` request (media players need it)."""
-    size = len(data)
     if not header or not header.startswith("bytes=") or "," in header or not size:
-        return HTTPStatus.OK, data, None
+        return None
     start_raw, _, end_raw = header[len("bytes="):].strip().partition("-")
     try:
         if start_raw:
@@ -2011,11 +1991,11 @@ def _byte_range(data: bytes, header: str | None) -> tuple[HTTPStatus, bytes, str
             start = max(0, size - int(end_raw))
             end = size - 1
     except ValueError:
-        return HTTPStatus.OK, data, None
+        return None
     end = min(end, size - 1)
     if start > end or start >= size:
-        return HTTPStatus.OK, data, None
-    return HTTPStatus.PARTIAL_CONTENT, data[start : end + 1], f"bytes {start}-{end}/{size}"
+        return None
+    return start, end
 
 
 def _require_str(payload: dict[str, Any], key: str) -> str:

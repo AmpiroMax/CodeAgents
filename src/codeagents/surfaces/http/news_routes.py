@@ -21,15 +21,10 @@ from __future__ import annotations
 
 from http import HTTPStatus
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
 
 
 class NewsRoutesMixin:
     """GET/POST/DELETE handlers; expects ``_respond`` / ``_payload`` / ``path``."""
-
-    def _query(self) -> dict[str, str]:
-        raw = parse_qs(urlsplit(self.path).query)  # type: ignore[attr-defined]
-        return {k: v[0] for k, v in raw.items() if v}
 
     @staticmethod
     def _news():

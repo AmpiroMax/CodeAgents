@@ -37,9 +37,9 @@ from __future__ import annotations
 import threading
 import time
 from http import HTTPStatus
-from typing import Any, Callable
+from typing import Any
 
-from codeagents.jobs.manage import JobError
+from codeagents.jobs import launchd, manage
 
 MAX_PROCESS_LOG_LINES = 2000
 _TITLE_TTL = 30.0
@@ -62,18 +62,7 @@ class BackgroundApiMixin:
             raise ValueError("lines must be an integer") from None
         return max(1, min(value, maximum))
 
-    def _jobs_call(self, fn: Callable[[], dict[str, Any]], status: HTTPStatus = HTTPStatus.OK) -> None:
-        try:
-            body = fn()
-        except JobError as exc:
-            self._respond(exc.payload(), HTTPStatus(exc.status), error=exc.code)  # type: ignore[attr-defined]
-            return
-        self._respond(body, status)  # type: ignore[attr-defined]
-
-    # ── jobs ───────────────────────────────────────────────────────────
-
     def _get_jobs(self) -> None:
-        from codeagents.jobs import launchd
         from codeagents.jobs.runner import default_paths, describe_jobs
 
         paths = default_paths()
@@ -88,60 +77,35 @@ class BackgroundApiMixin:
         )
 
     def _post_jobs(self) -> None:
-        from codeagents.jobs import manage
-
         payload: dict[str, Any] = self._payload  # type: ignore[attr-defined]
-        self._jobs_call(lambda: {"job": manage.add_job(None, payload)}, HTTPStatus.CREATED)
+        self._respond({"job": manage.add_job(None, payload)}, HTTPStatus.CREATED)
 
     def _patch_job(self, name: str) -> None:
-        from codeagents.jobs import manage
-
         payload: dict[str, Any] = self._payload  # type: ignore[attr-defined]
         if not payload:
             raise ValueError("nothing to change")
-        self._jobs_call(lambda: {"job": manage.update_job(None, name, payload)})
+        self._respond({"job": manage.update_job(None, name, payload)})
 
     def _delete_job(self, name: str) -> None:
-        from codeagents.jobs import manage
-
-        def remove() -> dict[str, Any]:
-            manage.remove_job(None, name)
-            return {"deleted": name}
-
-        self._jobs_call(remove)
+        manage.remove_job(None, name)
+        self._respond({"deleted": name})
 
     def _post_job_run(self, name: str) -> None:
-        from codeagents.jobs import manage
-
-        def run() -> dict[str, Any]:
-            started = manage.start_job(None, name)
-            return {**started, "job": manage.get_job_row(None, name)}
-
-        self._jobs_call(run)
+        result = manage.start_job(None, name)
+        self._respond({**result, "job": manage.get_job_row(None, name)})
 
     def _post_job_stop(self, name: str) -> None:
-        from codeagents.jobs import manage
-
-        def stop() -> dict[str, Any]:
-            out = manage.stop_job(None, name)
-            return {**out, "job": manage.get_job_row(None, name)}
-
-        self._jobs_call(stop)
+        result = manage.stop_job(None, name)
+        self._respond({**result, "job": manage.get_job_row(None, name)})
 
     def _get_job_log(self, name: str) -> None:
-        from codeagents.jobs import manage
-
         lines = self._lines_param(200, manage.MAX_LOG_LINES)
-        self._jobs_call(lambda: manage.job_log(None, name, lines))
+        self._respond(manage.job_log(None, name, lines))
 
     def _get_jobs_scheduler(self) -> None:
-        from codeagents.jobs import launchd
-
         self._respond(launchd.agent_status())  # type: ignore[attr-defined]
 
     def _post_jobs_scheduler(self) -> None:
-        from codeagents.jobs import launchd
-
         payload: dict[str, Any] = self._payload  # type: ignore[attr-defined]
         installed = payload.get("installed")
         if not isinstance(installed, bool):

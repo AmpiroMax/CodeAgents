@@ -8,9 +8,9 @@ import os
 import sqlite3
 import stat
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator, Protocol
+from typing import Any, Iterator, Protocol
 
 
 DEFAULT_EXCLUDES = {
@@ -62,8 +62,10 @@ def _maybe_load_vec(conn: sqlite3.Connection) -> bool:
         return False
     try:
         conn.enable_load_extension(True)
-        sqlite_vec.load(conn)  # type: ignore[union-attr]
-        conn.enable_load_extension(False)
+        try:
+            sqlite_vec.load(conn)  # type: ignore[union-attr]
+        finally:
+            conn.enable_load_extension(False)
         return True
     except (sqlite3.OperationalError, AttributeError):
         return False
@@ -83,8 +85,11 @@ class WorkspaceIndex:
     root: str
     files: list[FileRecord]
 
+    def to_dict(self) -> dict[str, Any]:
+        return {"root": self.root, "files": [vars(record).copy() for record in self.files]}
+
     def to_json(self) -> str:
-        return json.dumps(asdict(self), ensure_ascii=False, indent=2)
+        return json.dumps(self.to_dict(), ensure_ascii=False, indent=2)
 
 
 @dataclass(frozen=True)
@@ -682,13 +687,11 @@ def cosine_similarity(a: list[float], b: list[float]) -> float:
     return dot / (norm_a * norm_b)
 
 
-def _init_db(conn: sqlite3.Connection) -> bool:
-    """Initialise schema. Returns True when sqlite-vec is loaded into ``conn``."""
-
-    has_vec = _maybe_load_vec(conn)
-    conn.execute("pragma foreign_keys = on")
-    conn.execute(
+def _init_db(conn: sqlite3.Connection) -> None:
+    """Prepare the schema on a new connection, before any index transaction."""
+    conn.executescript(
         """
+        pragma foreign_keys = on;
         create table if not exists files (
           path text primary key,
           language text not null,
@@ -696,11 +699,7 @@ def _init_db(conn: sqlite3.Connection) -> bool:
           mtime_ns integer not null,
           sha256 text not null,
           indexed_at real not null
-        )
-        """
-    )
-    conn.execute(
-        """
+        );
         create table if not exists symbols (
           id integer primary key autoincrement,
           path text not null references files(path) on delete cascade,
@@ -709,13 +708,9 @@ def _init_db(conn: sqlite3.Connection) -> bool:
           line integer not null,
           end_line integer not null,
           parent text not null default ''
-        )
-        """
-    )
-    conn.execute("create index if not exists idx_symbols_name on symbols(name)")
-    conn.execute("create index if not exists idx_symbols_path on symbols(path)")
-    conn.execute(
-        """
+        );
+        create index if not exists idx_symbols_name on symbols(name);
+        create index if not exists idx_symbols_path on symbols(path);
         create table if not exists chunks (
           id text primary key,
           path text not null references files(path) on delete cascade,
@@ -725,30 +720,19 @@ def _init_db(conn: sqlite3.Connection) -> bool:
           content_hash text not null,
           text text not null,
           preview text not null
-        )
-        """
-    )
-    conn.execute("create index if not exists idx_chunks_path on chunks(path)")
-    conn.execute(
-        """
+        );
+        create index if not exists idx_chunks_path on chunks(path);
         create table if not exists embeddings (
           chunk_id text not null references chunks(id) on delete cascade,
           model text not null,
           dimensions integer not null,
           vector_json text not null,
           primary key(chunk_id, model)
-        )
+        );
+        create table if not exists file_fingerprints (path text primary key, stamp text not null);
+        create table if not exists index_meta (key text primary key, value text not null);
         """
     )
-    # Legacy rows have no fingerprint and are verified on the next refresh.
-    # Keep fingerprints for binary files too, so they need only one probe per version.
-    conn.execute(
-        "create table if not exists file_fingerprints (path text primary key, stamp text not null)"
-    )
-    conn.execute("create table if not exists index_meta (key text primary key, value text not null)")
-    # ``vec_chunks`` (the k-NN mirror) is created by _ensure_vec_table once
-    # the embedding dimensions are known.
-    return has_vec
 
 
 def _missing_chunks(conn: sqlite3.Connection, model_key: str) -> list[tuple[str, str]]:
@@ -781,11 +765,7 @@ def _ensure_vec_table(conn: sqlite3.Connection, model_key: str, dims: int) -> bo
     ``float[768]`` for embeddinggemma) is dropped and refilled from
     ``embeddings``. False when sqlite-vec is unavailable.
     """
-    try:
-        loaded = bool(conn.execute("select vec_version()").fetchone())
-    except sqlite3.OperationalError:
-        return False
-    if not loaded or dims <= 0:
+    if dims <= 0 or not _maybe_load_vec(conn):
         return False
     meta = dict(conn.execute("select key, value from index_meta").fetchall())
     exists = bool(
@@ -798,14 +778,14 @@ def _ensure_vec_table(conn: sqlite3.Connection, model_key: str, dims: int) -> bo
         conn.execute(
             f"create virtual table vec_chunks using vec0(chunk_id text primary key, embedding float[{int(dims)}])"
         )
-        for chunk_id, vector_json in conn.execute(
+        rows = conn.execute(
             "select chunk_id, vector_json from embeddings where model = ? and dimensions = ?",
             (model_key, dims),
-        ).fetchall():
-            conn.execute(
-                "insert or replace into vec_chunks(chunk_id, embedding) values (?, ?)",
-                (chunk_id, _pack(json.loads(vector_json))),
-            )
+        )
+        conn.executemany(
+            "insert or replace into vec_chunks(chunk_id, embedding) values (?, ?)",
+            ((chunk_id, _pack(json.loads(vector_json))) for chunk_id, vector_json in rows),
+        )
     except sqlite3.OperationalError:
         # Some sqlite-vec builds reject the schema (older API) — just
         # disable the accelerator path.

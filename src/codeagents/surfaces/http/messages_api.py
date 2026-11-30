@@ -18,9 +18,6 @@ from __future__ import annotations
 
 from http import HTTPStatus
 
-from codeagents.core.sessions import ChatBusyError
-from codeagents.surfaces.http.runs import MessageNotFoundError
-
 
 def _message_index(raw: str) -> int:
     try:
@@ -39,19 +36,12 @@ class MessagesApiMixin:
         if not isinstance(transcript, str) or not transcript.strip():
             raise ValueError("transcript must be a non-empty string")
         attachment_id = self._optional_string("attachment_id")  # type: ignore[attr-defined]
-        try:
-            message = self._runs().set_transcript(  # type: ignore[attr-defined]
-                chat_id,
-                _message_index(index),
-                transcript,
-                attachment_id=attachment_id or None,
-            )
-        except ChatBusyError:
-            self._respond_error(HTTPStatus.CONFLICT, "busy")  # type: ignore[attr-defined]
-            return
-        except MessageNotFoundError:
-            self._respond_error(HTTPStatus.NOT_FOUND, "message_not_found")  # type: ignore[attr-defined]
-            return
+        message = self._runs().set_transcript(  # type: ignore[attr-defined]
+            chat_id,
+            _message_index(index),
+            transcript,
+            attachment_id=attachment_id or None,
+        )
         self._respond({"message": message.model_dump(mode="json", exclude_none=True)})  # type: ignore[attr-defined]
 
     def _post_chat_message_rerun(self, chat_id: str, index: str) -> None:
@@ -60,17 +50,10 @@ class MessagesApiMixin:
         model = self._optional_string("model")  # type: ignore[attr-defined]
         if "permission_level" in payload and payload["permission_level"] is None:
             raise ValueError("unknown permission_level option")
-        try:
-            started = self._runs().start_run(  # type: ignore[attr-defined]
-                chat_id, mode=mode, model=model or None, rerun_index=_message_index(index),
-                permission_level=payload.get("permission_level"),
-            )
-        except ChatBusyError:
-            self._respond_error(HTTPStatus.CONFLICT, "busy")  # type: ignore[attr-defined]
-            return
-        except MessageNotFoundError:
-            self._respond_error(HTTPStatus.NOT_FOUND, "message_not_found")  # type: ignore[attr-defined]
-            return
+        started = self._runs().start_run(  # type: ignore[attr-defined]
+            chat_id, mode=mode, model=model or None, rerun_index=_message_index(index),
+            permission_level=payload.get("permission_level"),
+        )
         self._respond(started, status=HTTPStatus.ACCEPTED)  # type: ignore[attr-defined]
 
 

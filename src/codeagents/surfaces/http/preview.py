@@ -27,7 +27,7 @@ import time
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 PREVIEW_PREFIX = "/preview/"
 TOKEN_TTL_SECONDS = 12 * 3600
@@ -227,8 +227,8 @@ class PreviewApiMixin:
 
     def _get_chat_preview(self, chat_id: str) -> None:
         root = self._runs().workspace_for_chat(chat_id)  # type: ignore[attr-defined]
-        query = parse_qs(urlsplit(self.path).query)  # type: ignore[attr-defined]
-        requested = (query.get("path") or [""])[0].strip()
+        query = self._query()  # type: ignore[attr-defined]
+        requested = query.get("path", "").strip()
         chat = self.chat_store.load(chat_id)  # type: ignore[attr-defined]
         raw_cwd = (chat.meta or {}).get("cwd")
         cwd = Path(raw_cwd) if isinstance(raw_cwd, str) and raw_cwd else None
@@ -242,7 +242,7 @@ class PreviewApiMixin:
             token = TOKENS.issue(root)
             body["url"] = f"{PREVIEW_PREFIX}{token}/{quote(page)}"
             body["stamp"] = change_stamp(root, page)
-        if (query.get("list") or ["0"])[0] in ("1", "true"):
+        if query.get("list") in ("1", "true"):
             body["candidates"] = html_candidates(root)
         self._respond(body)  # type: ignore[attr-defined]
 
