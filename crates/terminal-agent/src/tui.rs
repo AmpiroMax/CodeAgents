@@ -451,7 +451,12 @@ impl TuiApp {
 
     fn draw(&mut self, frame: &mut ratatui::Frame) {
         let area = frame.area();
-        let input_height = self.input_height(area.width);
+        let input = wrap_input(
+            &self.input,
+            self.cursor,
+            usize::from(area.width.saturating_sub(2).max(1)),
+        );
+        let input_height = input.lines.len().clamp(1, 10) as u16 + 2;
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -464,7 +469,7 @@ impl TuiApp {
 
         self.draw_header(frame, chunks[0]);
         self.draw_chat(frame, chunks[1]);
-        self.draw_input(frame, chunks[2]);
+        self.draw_input(frame, chunks[2], input);
         self.draw_footer(frame, chunks[3]);
 
         if self.show_overview {
@@ -602,20 +607,7 @@ impl TuiApp {
         frame.render_widget(chat, area);
     }
 
-    fn input_inner_width(&self, total_width: u16) -> u16 {
-        total_width.saturating_sub(2).max(1)
-    }
-
-    fn input_height(&self, total_width: u16) -> u16 {
-        const MIN_LINES: u16 = 1;
-        const MAX_LINES: u16 = 10;
-        let inner = self.input_inner_width(total_width) as usize;
-        let lines = wrap_input_lines(&self.input, inner);
-        let needed = lines.len().max(MIN_LINES as usize) as u16;
-        needed.min(MAX_LINES) + 2 // +2 for borders
-    }
-
-    fn draw_input(&self, frame: &mut ratatui::Frame, area: Rect) {
+    fn draw_input(&self, frame: &mut ratatui::Frame, area: Rect, input: WrappedInput) {
         let border_color = if self.pending_tool.is_some() || self.pending_confirm.is_some() {
             Color::Magenta
         } else if self.pending_response.is_some() {
@@ -646,25 +638,15 @@ impl TuiApp {
             }
         };
 
-        let inner_w = self.input_inner_width(area.width) as usize;
         let inner_h = area.height.saturating_sub(2) as usize;
-
-        let display_text: String = if self.mode == Mode::Normal && self.input.is_empty() {
-            String::new()
-        } else {
-            self.input.clone()
-        };
-
-        let lines = wrap_input_lines(&display_text, inner_w);
-        let (cursor_row, cursor_col) = cursor_visual_pos(&self.input, self.cursor, inner_w);
-
+        let (cursor_row, cursor_col) = input.cursor;
         let scroll: u16 = if cursor_row >= inner_h && inner_h > 0 {
             (cursor_row - inner_h + 1) as u16
         } else {
             0
         };
 
-        let body: String = lines.join("\n");
+        let body = input.lines.join("\n");
 
         let input = Paragraph::new(body)
             .block(
@@ -2516,59 +2498,35 @@ fn char_to_byte(s: &str, char_idx: usize) -> usize {
 }
 
 fn word_wrap(text: &str, width: usize) -> Vec<String> {
-    if text.is_empty() {
-        return vec![String::new()];
-    }
     if width == 0 {
         return vec![text.to_string()];
     }
-    let mut lines: Vec<String> = Vec::new();
+    let mut lines = Vec::new();
     let mut cur = String::new();
-    let mut cur_w: usize = 0;
-
+    let mut cur_w = 0;
     for word in text.split_whitespace() {
-        let ww = word.chars().count();
-        if ww > width && cur.is_empty() {
-            let mut chunk = String::new();
-            let mut cw: usize = 0;
-            for ch in word.chars() {
-                if cw >= width {
-                    lines.push(std::mem::take(&mut chunk));
-                    cw = 0;
-                }
-                chunk.push(ch);
-                cw += 1;
-            }
-            cur = chunk;
-            cur_w = cw;
-            continue;
-        }
-        if cur.is_empty() {
-            cur = word.to_string();
-            cur_w = ww;
-        } else if cur_w + 1 + ww > width {
-            lines.push(std::mem::take(&mut cur));
-            if ww > width {
-                let mut chunk = String::new();
-                let mut cw: usize = 0;
-                for ch in word.chars() {
-                    if cw >= width {
-                        lines.push(std::mem::take(&mut chunk));
-                        cw = 0;
-                    }
-                    chunk.push(ch);
-                    cw += 1;
-                }
-                cur = chunk;
-                cur_w = cw;
+        let count = word.chars().count();
+        if !cur.is_empty() {
+            if cur_w + 1 + count <= width {
+                cur.push(' ');
+                cur_w += 1;
             } else {
-                cur = word.to_string();
-                cur_w = ww;
+                lines.push(std::mem::take(&mut cur));
+                cur_w = 0;
             }
-        } else {
-            cur.push(' ');
+        }
+        if count <= width {
             cur.push_str(word);
-            cur_w += 1 + ww;
+            cur_w += count;
+        } else {
+            for ch in word.chars() {
+                if cur_w == width {
+                    lines.push(std::mem::take(&mut cur));
+                    cur_w = 0;
+                }
+                cur.push(ch);
+                cur_w += 1;
+            }
         }
     }
     lines.push(cur);
@@ -3128,116 +3086,97 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     format!("{truncated}…")
 }
 
-/// Wrap input text into visible lines: respects explicit \n and word-wraps long lines.
-fn wrap_input_lines(text: &str, width: usize) -> Vec<String> {
+struct WrappedInput {
+    lines: Vec<String>,
+    cursor: (usize, usize),
+}
+
+/// Wrap each logical line once for sizing, painting and cursor placement.
+fn wrap_input(text: &str, cursor: usize, width: usize) -> WrappedInput {
     if width == 0 {
-        return vec![text.to_string()];
+        return WrappedInput {
+            lines: vec![text.to_string()],
+            cursor: (0, 0),
+        };
     }
-    let mut out: Vec<String> = Vec::new();
-    for raw_line in text.split('\n') {
-        if raw_line.is_empty() {
-            out.push(String::new());
-            continue;
-        }
-        let mut current = String::new();
-        let mut current_chars = 0usize;
-        for word in split_keep_spaces(raw_line) {
-            let wlen = word.chars().count();
-            if wlen >= width {
-                if !current.is_empty() {
-                    out.push(std::mem::take(&mut current));
-                    current_chars = 0;
-                }
-                let mut chunk = String::new();
-                let mut count = 0usize;
-                for c in word.chars() {
-                    chunk.push(c);
-                    count += 1;
-                    if count == width {
-                        out.push(std::mem::take(&mut chunk));
-                        count = 0;
+    let mut lines = Vec::new();
+    let mut position = None;
+    let mut consumed = 0;
+    for raw in text.split('\n') {
+        let first = lines.len();
+        wrap_input_line(raw, width, &mut lines);
+        if position.is_none() {
+            let count = raw.chars().count();
+            if cursor <= consumed + count {
+                let mut left = cursor - consumed;
+                position = Some((lines.len() - 1, 0));
+                for (row, line) in lines[first..].iter().enumerate() {
+                    let length = line.chars().count();
+                    if left <= length {
+                        position = Some((first + row, left));
+                        break;
                     }
+                    left -= length;
                 }
-                if !chunk.is_empty() {
-                    current = chunk;
-                    current_chars = count;
-                }
-                continue;
             }
-            if current_chars + wlen > width {
-                out.push(std::mem::take(&mut current));
-                current_chars = 0;
-                if word.starts_with(' ') {
+            consumed += count + 1;
+        }
+    }
+    WrappedInput {
+        cursor: position.unwrap_or((lines.len(), 0)),
+        lines,
+    }
+}
+
+fn wrap_input_line(mut remaining: &str, width: usize, lines: &mut Vec<String>) {
+    let mut current = String::new();
+    let mut count = 0;
+    while !remaining.is_empty() {
+        let spaces = remaining.starts_with(' ');
+        let end = remaining
+            .find(|ch| (ch == ' ') != spaces)
+            .unwrap_or(remaining.len());
+        let word = &remaining[..end];
+        remaining = &remaining[end..];
+        let length = word.chars().count();
+        if length >= width {
+            if count != 0 {
+                lines.push(std::mem::take(&mut current));
+                count = 0;
+            }
+            for ch in word.chars() {
+                current.push(ch);
+                count += 1;
+                if count == width {
+                    lines.push(std::mem::take(&mut current));
+                    count = 0;
+                }
+            }
+        } else {
+            if count + length > width {
+                lines.push(std::mem::take(&mut current));
+                count = 0;
+                if spaces {
                     continue;
                 }
             }
-            current.push_str(&word);
-            current_chars += wlen;
-        }
-        out.push(current);
-    }
-    if out.is_empty() {
-        out.push(String::new());
-    }
-    out
-}
-
-fn split_keep_spaces(line: &str) -> Vec<String> {
-    let mut tokens: Vec<String> = Vec::new();
-    let mut buf = String::new();
-    let mut in_space = false;
-    for c in line.chars() {
-        let is_space = c == ' ';
-        if buf.is_empty() {
-            in_space = is_space;
-            buf.push(c);
-        } else if is_space == in_space {
-            buf.push(c);
-        } else {
-            tokens.push(std::mem::take(&mut buf));
-            buf.push(c);
-            in_space = is_space;
+            current.push_str(word);
+            count += length;
         }
     }
-    if !buf.is_empty() {
-        tokens.push(buf);
-    }
-    tokens
-}
-
-/// Convert cursor (char index in flat input) to (row, col) inside the wrapped view.
-fn cursor_visual_pos(text: &str, cursor: usize, width: usize) -> (usize, usize) {
-    if width == 0 {
-        return (0, 0);
-    }
-    let mut row = 0usize;
-    let col = 0usize;
-    let mut consumed = 0usize;
-    for raw_line in text.split('\n') {
-        let line_chars = raw_line.chars().count();
-        if cursor <= consumed + line_chars {
-            let in_line = cursor - consumed;
-            let lines = wrap_input_lines(raw_line, width);
-            let mut left = in_line;
-            for (i, l) in lines.iter().enumerate() {
-                let lc = l.chars().count();
-                if left <= lc {
-                    return (row + i, left);
-                }
-                left -= lc;
-            }
-            return (row + lines.len().saturating_sub(1), 0);
-        }
-        let lines = wrap_input_lines(raw_line, width);
-        row += lines.len();
-        consumed += line_chars + 1; // +1 for the \n
-    }
-    (row, col)
+    lines.push(current);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_input_uses_character_offsets_across_logical_lines() {
+        let input = wrap_input("abc def\n😀б", 9, 4);
+        assert_eq!(input.lines, ["abc ", "def", "😀б"]);
+        assert_eq!(input.cursor, (2, 1));
+    }
 
     #[test]
     fn markdown_table_renders_as_box() {
