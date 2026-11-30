@@ -25,12 +25,13 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from contextlib import closing
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
+from codeagents.bench import Record
 from codeagents.tools.citations import ATOM, atom_authors, atom_text
 
 ARXIV_API = "https://export.arxiv.org/api/query"
@@ -68,7 +69,7 @@ class ArxivRecord:
 
 
 @dataclass
-class CitationCheck:
+class CitationCheck(Record):
     arxiv_id: str | None
     title: str
     status: str
@@ -77,9 +78,6 @@ class CitationCheck:
     title_similarity: float | None = None
     authors_listed: int = 0
     authors_matched: int = 0
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
 
 
 class ArxivUnavailable(RuntimeError):

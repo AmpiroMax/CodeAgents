@@ -14,7 +14,7 @@ a bench task.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Generic, TypeVar
+from typing import Any, Callable, Generic, Sequence, TypeVar
 
 from codeagents.bench.graders import Grade
 
@@ -64,12 +64,23 @@ def attempt_temperature(n: int, temperature: float = DEFAULT_TEMPERATURE) -> flo
     return temperature if n > 1 else None
 
 
+def choose_attempt(
+    attempts: Sequence[T], *, passed: Callable[[T], bool], rank: Callable[[T], tuple[float, int]],
+) -> T | None:
+    """First passing attempt, otherwise the highest-scoring eligible attempt."""
+    for attempt in attempts:
+        if passed(attempt):
+            return attempt
+    return max(attempts, key=rank, default=None)
+
+
 def best_of_n(
     run_attempt: Callable[[int], T],
     grade: Callable[[T], Grade],
     n: int,
     *,
     stop_on_pass: bool = True,
+    first_attempt: int = 1,
     should_continue: Callable[[], bool] | None = None,
     on_attempt: Callable[[Attempt[T]], Any] | None = None,
 ) -> BestOfN[T]:
@@ -81,8 +92,8 @@ def best_of_n(
     "is there budget left?").
     """
     result: BestOfN[T] = BestOfN()
-    for index in range(1, max(n, 1) + 1):
-        if index > 1 and should_continue is not None and not should_continue():
+    for index in range(first_attempt, first_attempt + max(n, 1)):
+        if index > first_attempt and should_continue is not None and not should_continue():
             break
         try:
             outcome = run_attempt(index)
@@ -101,9 +112,7 @@ def best_of_n(
             on_attempt(attempt)
         if attempt.passed and stop_on_pass:
             break
-    passing = [a for a in result.attempts if a.passed]
-    if passing:
-        result.chosen = passing[0]
-    elif result.attempts:
-        result.chosen = max(result.attempts, key=lambda a: (a.score, -a.index))
+    result.chosen = choose_attempt(
+        result.attempts, passed=lambda a: a.passed, rank=lambda a: (a.score, -a.index),
+    )
     return result

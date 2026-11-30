@@ -17,24 +17,22 @@ import shutil
 import subprocess
 import sys
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from codeagents.bench import Record
 from codeagents.bench import browser, citations
 from codeagents.bench.tasks import TaskSpec
 
 
 @dataclass
-class Grade:
+class Grade(Record):
     passed: bool
     score: float
     summary: str
     details: dict[str, Any] = field(default_factory=dict)
     error: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
 
 
 @dataclass

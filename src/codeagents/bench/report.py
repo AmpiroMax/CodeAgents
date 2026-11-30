@@ -8,10 +8,11 @@ import json
 import shutil
 import subprocess
 import sys
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from codeagents.bench import Record, SavedRecord
 from codeagents.bench.environment import pin_changes
 
 RESULTS_FILE = "results.jsonl"
@@ -22,7 +23,7 @@ _GRADED = ("passed", "failed")
 
 
 @dataclass
-class ResultRow:
+class ResultRow(SavedRecord):
     night: str
     task: str
     model: str
@@ -43,19 +44,11 @@ class ResultRow:
     def key(self) -> tuple[str, str]:
         return (self.task, self.model)
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
 
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "ResultRow":
-        return cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
-
-
-def write_results(path: Path, rows: Iterable[ResultRow]) -> None:
-    path.write_text(
-        "".join(json.dumps(row.to_dict(), ensure_ascii=False) + "\n" for row in rows),
-        encoding="utf-8",
-    )
+def write_results(path: Path, rows: Iterable[ResultRow], *, append: bool = False) -> None:
+    text = "".join(json.dumps(row.to_dict(), ensure_ascii=False) + "\n" for row in rows)
+    with path.open("a" if append else "w", encoding="utf-8") as handle:
+        handle.write(text)
 
 
 def load_results(path: Path) -> list[ResultRow]:
@@ -77,14 +70,11 @@ def find_previous_night(runs_root: Path, current: Path) -> Path | None:
 
 
 @dataclass
-class NightDiff:
+class NightDiff(Record):
     previous: str | None = None
     regressions: list[dict[str, Any]] = field(default_factory=list)
     improvements: list[dict[str, Any]] = field(default_factory=list)
     pin_changes: list[str] = field(default_factory=list)
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
 
 
 def diff_nights(
@@ -103,7 +93,15 @@ def diff_nights(
         old = before.get(row.key)
         if old is None or old.status not in _GRADED or row.status not in _GRADED:
             continue
-        entry = {
+        if old.status != row.status:
+            changes = diff.regressions if old.status == "passed" else diff.improvements
+        elif old.score - row.score >= SCORE_DROP:
+            changes = diff.regressions
+        elif row.score - old.score >= SCORE_DROP:
+            changes = diff.improvements
+        else:
+            continue
+        changes.append({
             "task": row.task,
             "model": row.model,
             "before": old.status,
@@ -111,15 +109,7 @@ def diff_nights(
             "score_before": old.score,
             "score_after": row.score,
             "summary": row.summary,
-        }
-        if old.status == "passed" and row.status == "failed":
-            diff.regressions.append(entry)
-        elif old.status == "failed" and row.status == "passed":
-            diff.improvements.append(entry)
-        elif old.score - row.score >= SCORE_DROP:
-            diff.regressions.append(entry)
-        elif row.score - old.score >= SCORE_DROP:
-            diff.improvements.append(entry)
+        })
     if previous_env and current_env:
         diff.pin_changes = pin_changes(previous_env, current_env)
     return diff

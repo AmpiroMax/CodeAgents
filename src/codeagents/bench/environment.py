@@ -74,23 +74,22 @@ def ollama_snapshot(models: Iterable[str], *, root: str | None = None) -> dict[s
     return snapshot
 
 
-def _ollama_cli_version() -> str | None:
+def _ollama_stdout(arg: str, timeout: float) -> str:
     try:
-        out = subprocess.run(["ollama", "--version"], capture_output=True, text=True, timeout=15).stdout
+        return subprocess.run(["ollama", arg], capture_output=True, text=True, timeout=timeout).stdout
     except (OSError, subprocess.SubprocessError):
-        return None
-    match = re.search(r"(\d+\.\d+\.\d+\S*)", out)
+        return ""
+
+
+def _ollama_cli_version() -> str | None:
+    match = re.search(r"(\d+\.\d+\.\d+\S*)", _ollama_stdout("--version", 15))
     return match.group(1) if match else None
 
 
 def _ollama_cli_models() -> dict[str, dict[str, Any]]:
     """``ollama list`` fallback: only the 12-character ID prefix of the digest."""
-    try:
-        out = subprocess.run(["ollama", "list"], capture_output=True, text=True, timeout=30).stdout
-    except (OSError, subprocess.SubprocessError):
-        return {}
     models = {}
-    for line in out.splitlines()[1:]:
+    for line in _ollama_stdout("list", 30).splitlines()[1:]:
         parts = line.split()
         if len(parts) >= 2:
             models[parts[0]] = {"digest": parts[1]}

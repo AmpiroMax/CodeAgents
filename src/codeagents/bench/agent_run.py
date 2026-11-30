@@ -21,10 +21,11 @@ import re
 import subprocess
 import threading
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
 
+from codeagents.bench import SavedRecord
 from codeagents.bench.environment import is_fake_model
 from codeagents.bench.tasks import TaskSpec
 
@@ -33,7 +34,7 @@ _FULL_ARGUMENT_TOOLS = {"read_file", "read_pdf", "web_fetch", "web_search", "bas
 
 
 @dataclass
-class AttemptRun:
+class AttemptRun(SavedRecord):
     task: str
     model: str
     attempt: int = 1
@@ -54,14 +55,6 @@ class AttemptRun:
     final_text: str = ""
     # Set when the harness itself failed (crash, killed), not the model.
     error: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "AttemptRun":
-        known = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
-        return cls(**known)
 
 
 def slug(model: str) -> str:

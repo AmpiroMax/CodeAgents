@@ -15,13 +15,14 @@ import signal
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, MutableMapping
 
 from codeagents.bench.agent_run import AttemptRun, ollama_stop, run_agent
 from codeagents.bench.tasks import TaskSpec
 from codeagents.core.config import PROJECT_ROOT
+from codeagents.stores._files import document_fields
 
 # The child gets this long past its own limit to write results before a kill.
 KILL_GRACE_SECONDS = 180
@@ -87,17 +88,7 @@ class InProcessExecutor:
         self.runtime_factory = runtime_factory
 
     def __call__(self, spec: AttemptSpec) -> AttemptRun:
-        return run_agent(
-            spec.task,
-            spec.model,
-            workspace=spec.workspace,
-            run_dir=spec.run_dir,
-            attempt=spec.attempt,
-            temperature=spec.temperature,
-            max_minutes=spec.max_minutes,
-            max_tool_calls=spec.max_tool_calls,
-            runtime_factory=self.runtime_factory,
-        )
+        return run_agent(**document_fields(spec, AttemptSpec), runtime_factory=self.runtime_factory)
 
 
 class SubprocessExecutor:
@@ -155,7 +146,7 @@ class SubprocessExecutor:
                 {
                     "tasks_dir": str(self.tasks_dir),
                     "fixtures_dir": str(self.fixtures_dir),
-                    **{field.name: getattr(spec, field.name) for field in fields(AttemptSpec)},
+                    **document_fields(spec, AttemptSpec),
                     "task": spec.task.id,
                     "workspace": str(spec.workspace),
                     "run_dir": str(spec.run_dir),

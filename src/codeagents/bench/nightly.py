@@ -51,6 +51,7 @@ from codeagents.bench.bestofn import (
     StopAttempts,
     attempt_temperature,
     best_of_n,
+    choose_attempt,
 )
 from codeagents.bench.environment import (
     git_state,
@@ -219,8 +220,7 @@ def run_task_best_of_n(
     grade_context = grade_context or GradeContext()
     temp = attempt_temperature(attempts, temperature)
 
-    def run_attempt(k: int) -> AttemptOutcome:
-        index = first_attempt + k - 1
+    def run_attempt(index: int) -> AttemptOutcome:
         waited = before_attempt(index) if before_attempt is not None else 0.0
         run_dir = attempt_dir(out_dir, task, model, index)
         workspace = task.prepare_workspace(run_dir / "workspace", fixtures_dir=fixtures_dir)
@@ -256,17 +256,13 @@ def run_task_best_of_n(
         )
         return result
 
-    def renumber(attempt: Attempt[AttemptOutcome]) -> None:
-        attempt.index = first_attempt + attempt.index - 1
-        if on_attempt is not None:
-            on_attempt(attempt)
-
     return best_of_n(
         run_attempt,
         grade,
         attempts,
+        first_attempt=first_attempt,
         should_continue=should_continue,
-        on_attempt=renumber,
+        on_attempt=on_attempt,
     )
 
 
@@ -320,9 +316,9 @@ def row_from_best_of_n(row: ResultRow, result: BestOfN[AttemptOutcome], night_di
 def _row_from_attempt_records(row: ResultRow, records: list[dict[str, Any]]) -> ResultRow:
     row.attempts = records
     graded = [record for record in row.attempts if record["status"] in ("passed", "failed")]
-    record = next((record for record in graded if record["status"] == "passed"), None)
-    if record is None:
-        record = max(graded, key=lambda r: (r["score"], -r["attempt"])) if graded else None
+    record = choose_attempt(
+        graded, passed=lambda r: r["status"] == "passed", rank=lambda r: (r["score"], -r["attempt"]),
+    )
     if record is None and records:
         record = records[-1]
     row.status = record["status"] if record is not None else "error"
@@ -483,7 +479,8 @@ def run_nightly(
                     else:
                         row.status, row.summary = "skipped", f"stopped: {aborted}"
                 rows.append(row)
-                write_results(night_dir / RESULTS_FILE, rows)
+                # Append only once the first row has replaced any old checkpoint.
+                write_results(night_dir / RESULTS_FILE, [row], append=len(rows) > 1)
         if options.retry_failed and not aborted:
             tasks_by_id = {task.id: task for task in tasks}
             for row in rows:
