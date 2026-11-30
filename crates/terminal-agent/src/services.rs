@@ -164,12 +164,14 @@ fn main() -> Result<()> {
     };
     match cli.command {
         CommandKind::Daemon => run_daemon(&services()?),
-        CommandKind::Start => start_services(&services()?, false),
         CommandKind::Stop => stop_services(&services()?),
-        CommandKind::Restart => {
+        action @ (CommandKind::Start | CommandKind::Restart) => {
             let services = services()?;
-            stop_services(&services)?;
-            start_services(&services, true)
+            let restarting = matches!(action, CommandKind::Restart);
+            if restarting {
+                stop_services(&services)?;
+            }
+            start_services(&services, restarting)
         }
         CommandKind::Status => print_status(cli.port, ollama_port, services().ok().as_ref()),
         CommandKind::Models => print_models(),
@@ -208,10 +210,8 @@ fn launcher_workspace(raw: &str) -> Option<PathBuf> {
 }
 
 fn resolve_gui_dir(root: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
-    if let Some(p) = explicit {
-        return p.join("index.html").is_file().then(|| p.to_path_buf());
-    }
-    Some(root.join("gui").join("dist")).filter(|p| p.join("index.html").is_file())
+    let dir = explicit.map_or_else(|| root.join("gui/dist"), Path::to_path_buf);
+    dir.join("index.html").is_file().then_some(dir)
 }
 
 /// Port from an `OLLAMA_HOST` value, following Ollama's own rules: an explicit
@@ -255,9 +255,22 @@ enum ServiceKind {
     Other,
 }
 
+impl ServiceKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ollama => "ollama",
+            Self::Backend => "codeagents-api",
+            Self::Other => "dummy",
+        }
+    }
+
+    fn ports(backend: u16, ollama: u16) -> [(Self, u16); 2] {
+        [(Self::Ollama, ollama), (Self::Backend, backend)]
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ServiceSpec {
-    name: String,
     kind: ServiceKind,
     port: u16,
     pid_file: PathBuf,
@@ -267,15 +280,26 @@ struct ServiceSpec {
     cwd: PathBuf,
     env: Vec<(String, String)>,
     markers: Vec<String>,
-    adopt_signature: Option<String>,
     /// Extra lines printed after a successful spawn.
     notes: Vec<String>,
 }
 
+impl ServiceSpec {
+    /// Return the managed PID and remove a stale record.
+    fn owned_pid(&self) -> Option<u32> {
+        let record = read_pid_record(&self.pid_file)?;
+        if owns_process(&record, &self.markers) {
+            Some(record.pid)
+        } else {
+            remove_pid_file_if(&self.pid_file, record.pid);
+            None
+        }
+    }
+}
+
 struct Services {
     log_dir: PathBuf,
-    ollama: ServiceSpec,
-    backend: ServiceSpec,
+    specs: [ServiceSpec; 2],
 }
 
 impl Services {
@@ -288,15 +312,18 @@ impl Services {
     ) -> Result<Self> {
         let root = project_root()?;
         let log_dir = root.join(".codeagents").join("services");
-        Ok(Self {
-            ollama: ollama_spec(&root, &log_dir, ollama_port, explicit_ollama_port),
-            backend: backend_spec(&root, &log_dir, port, workspace, gui_dir),
-            log_dir,
-        })
-    }
-
-    fn specs(&self) -> [&ServiceSpec; 2] {
-        [&self.ollama, &self.backend]
+        let specs = ServiceKind::ports(port, ollama_port).map(|(kind, port)| {
+            provider_spec(
+                kind,
+                port,
+                &root,
+                &log_dir,
+                workspace,
+                gui_dir,
+                explicit_ollama_port,
+            )
+        });
+        Ok(Self { log_dir, specs })
     }
 }
 
@@ -304,89 +331,86 @@ fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
 
-fn ollama_spec(root: &Path, log_dir: &Path, port: u16, set_host: bool) -> ServiceSpec {
-    // Apple-Silicon-optimized defaults, applied only when the user's
-    // environment doesn't already choose a value:
-    //   OLLAMA_FLASH_ATTENTION=1   — Metal flash attention (≈10–25%
-    //                                tokens/sec speedup on most models).
-    //   OLLAMA_KV_CACHE_TYPE=q8_0  — half KV-cache memory at negligible
-    //                                quality loss; lets us push num_ctx
-    //                                higher without spilling to swap.
-    //   OLLAMA_KEEP_ALIVE=30m      — keep recently used model warm so
-    //                                follow-up requests don't eat the
-    //                                multi-second cold-load latency.
-    // A 35B model can occupy over 20 GiB before its context buffers.
-    // Serialize requests and keep only one model resident by default.
-    let defaults = [
-        ("OLLAMA_FLASH_ATTENTION", "1"),
-        ("OLLAMA_KV_CACHE_TYPE", "q8_0"),
-        ("OLLAMA_KEEP_ALIVE", "30m"),
-        ("OLLAMA_NUM_PARALLEL", "1"),
-        ("OLLAMA_MAX_LOADED_MODELS", "1"),
-    ];
-    let mut env_vars: Vec<(String, String)> = defaults
-        .iter()
-        .filter(|(key, _)| env::var_os(key).is_none())
-        .map(|(key, value)| (key.to_string(), value.to_string()))
-        .collect();
-    if set_host {
-        env_vars.push(("OLLAMA_HOST".into(), format!("127.0.0.1:{port}")));
-    }
-    ServiceSpec {
-        name: "ollama".into(),
-        kind: ServiceKind::Ollama,
-        port,
-        pid_file: log_dir.join("ollama.pid"),
-        log_file: log_dir.join("ollama.log"),
-        program: "ollama".into(),
-        args: vec!["serve".into()],
-        cwd: root.to_path_buf(),
-        env: env_vars,
-        markers: strings(OLLAMA_MARKERS),
-        adopt_signature: None,
-        notes: Vec::new(),
-    }
-}
-
-fn backend_spec(
+fn provider_spec(
+    kind: ServiceKind,
+    port: u16,
     root: &Path,
     log_dir: &Path,
-    port: u16,
     workspace: &Path,
     gui_dir: Option<&Path>,
+    explicit_ollama_port: bool,
 ) -> ServiceSpec {
-    let venv_python = root.join(".venv").join("bin").join("python");
-    let program = if venv_python.exists() {
-        venv_python.to_string_lossy().into_owned()
-    } else {
-        "python3".to_string()
+    let mut env = Vec::new();
+    let mut notes = Vec::new();
+    let (stem, markers, program, args) = match kind {
+        ServiceKind::Ollama => {
+            // Metal flash attention and quantized KV cache help fit the
+            // model and its context in unified memory. Serialize requests
+            // and keep only one model resident unless configured otherwise.
+            env.extend(
+                [
+                    ("OLLAMA_FLASH_ATTENTION", "1"),
+                    ("OLLAMA_KV_CACHE_TYPE", "q8_0"),
+                    ("OLLAMA_KEEP_ALIVE", "30m"),
+                    ("OLLAMA_NUM_PARALLEL", "1"),
+                    ("OLLAMA_MAX_LOADED_MODELS", "1"),
+                ]
+                .into_iter()
+                .filter(|(key, _)| env::var_os(key).is_none())
+                .map(|(key, value)| (key.into(), value.into())),
+            );
+            if explicit_ollama_port {
+                env.push(("OLLAMA_HOST".into(), format!("127.0.0.1:{port}")));
+            }
+            (
+                "ollama",
+                OLLAMA_MARKERS,
+                "ollama".into(),
+                strings(&["serve"]),
+            )
+        }
+        ServiceKind::Backend => {
+            let python = root.join(".venv/bin/python");
+            let program = if python.exists() {
+                python.to_string_lossy().into_owned()
+            } else {
+                "python3".into()
+            };
+            let mut args = strings(&[
+                "-m",
+                "codeagents.cli",
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+            ]);
+            args.extend([
+                port.to_string(),
+                "--workspace".into(),
+                workspace.to_string_lossy().into_owned(),
+            ]);
+            notes.push(format!("  workspace: {}", workspace.display()));
+            if let Some(gui) = resolve_gui_dir(root, gui_dir) {
+                args.extend(["--gui-dir".into(), gui.to_string_lossy().into_owned()]);
+                notes.push(format!(
+                    "  web UI: http://127.0.0.1:{port}/ui/  (static dir: {})",
+                    gui.display()
+                ));
+            }
+            ("ca-serve", BACKEND_MARKERS, program, args)
+        }
+        ServiceKind::Other => unreachable!("only providers have configured ports"),
     };
-    let mut args = strings(&["-m", "codeagents.cli", "serve", "--host", "127.0.0.1"]);
-    args.extend(["--port".to_string(), port.to_string()]);
-    args.extend([
-        "--workspace".to_string(),
-        workspace.to_string_lossy().into_owned(),
-    ]);
-    let mut notes = vec![format!("  workspace: {}", workspace.display())];
-    if let Some(gui) = resolve_gui_dir(root, gui_dir) {
-        args.extend(["--gui-dir".to_string(), gui.to_string_lossy().into_owned()]);
-        notes.push(format!(
-            "  web UI: http://127.0.0.1:{port}/ui/  (static dir: {})",
-            gui.display()
-        ));
-    }
     ServiceSpec {
-        name: "codeagents-api".into(),
-        kind: ServiceKind::Backend,
+        kind,
         port,
-        pid_file: log_dir.join("ca-serve.pid"),
-        log_file: log_dir.join("ca-serve.log"),
+        pid_file: log_dir.join(format!("{stem}.pid")),
+        log_file: log_dir.join(format!("{stem}.log")),
         program,
         args,
         cwd: root.to_path_buf(),
-        env: Vec::new(),
-        markers: strings(BACKEND_MARKERS),
-        adopt_signature: Some(BACKEND_SPAWN_SIGNATURE.to_string()),
+        env,
+        markers: strings(markers),
         notes,
     }
 }
@@ -546,17 +570,6 @@ fn owns_process(record: &PidRecord, markers: &[impl AsRef<str>]) -> bool {
     check_ownership(record, proc_info(record.pid).as_ref(), markers) == Ownership::Owned
 }
 
-/// Return the managed PID and remove a stale record.
-fn owned_pid(pid_file: &Path, markers: &[String]) -> Option<u32> {
-    let record = read_pid_record(pid_file)?;
-    if owns_process(&record, markers) {
-        Some(record.pid)
-    } else {
-        remove_pid_file_if(pid_file, record.pid);
-        None
-    }
-}
-
 fn is_adoptable_cmdline(cmdline: &str, signature: &str, port: u16) -> bool {
     cmdline.contains(signature) && cmdline.contains(&format!("--port {port}"))
 }
@@ -566,48 +579,42 @@ fn is_adoptable_cmdline(cmdline: &str, signature: &str, port: u16) -> bool {
 /// lets `restart` apply a new workspace right after an upgrade. Ollama is
 /// never adopted.
 fn adoptable_pid(spec: &ServiceSpec) -> Option<u32> {
-    let signature = spec.adopt_signature.as_deref()?;
-    if !is_port_busy(spec.port) {
+    if spec.kind != ServiceKind::Backend || !is_port_busy(spec.port) {
         return None;
     }
     let pid = pids_for_port(spec.port).into_iter().find(|pid| {
         proc_info(*pid).is_some_and(|info| {
-            !info.is_zombie() && is_adoptable_cmdline(&info.command, signature, spec.port)
+            !info.is_zombie()
+                && is_adoptable_cmdline(&info.command, BACKEND_SPAWN_SIGNATURE, spec.port)
         })
     })?;
     identify(spec)?;
     Some(pid)
 }
 
-fn send_signal(pid: u32, signal: i32) -> bool {
+#[derive(Clone, Copy)]
+enum SignalScope {
+    Process,
+    GroupIfLeader,
+}
+
+fn send_signal(pid: u32, signal: i32, scope: SignalScope) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
     };
-    // Never 0 / -1 / init: those would hit process groups or everything.
+    // Never target 0, -1 or init.
     if pid <= 1 {
         return false;
     }
-    // SAFETY: kill(2) with a positive pid only signals that process.
-    unsafe { libc::kill(pid, signal) == 0 }
-}
-
-/// Signal the process group `pid` leads (services are spawned with their own
-/// group, so Ollama's runners / the backend's tool subprocesses go too), or
-/// just `pid` when it doesn't lead one.
-fn signal_tree(pid: u32, signal: i32) -> bool {
-    let Ok(raw) = i32::try_from(pid) else {
-        return false;
-    };
-    if raw <= 1 {
-        return false;
-    }
-    // SAFETY: getpgid(2) only reads process state.
-    let pgid = unsafe { libc::getpgid(raw) };
-    if pgid == raw {
-        // SAFETY: a negative pid signals exactly the group led by `raw`.
-        unsafe { libc::kill(-raw, signal) == 0 }
-    } else {
-        send_signal(pid, signal)
+    // SAFETY: getpgid only reads state. A negative target addresses exactly
+    // this process's group, and only when that process leads it.
+    unsafe {
+        let target = if matches!(scope, SignalScope::GroupIfLeader) && libc::getpgid(pid) == pid {
+            -pid
+        } else {
+            pid
+        };
+        libc::kill(target, signal) == 0
     }
 }
 
@@ -676,42 +683,26 @@ fn http_probe(port: u16, path: &str) -> Option<String> {
     response.text().ok()
 }
 
-/// Version from a CodeAgents `GET /health` body (`{"ok": true, "version": …}`).
-fn parse_backend_health(body: &str) -> Option<String> {
+fn parse_service_version(kind: ServiceKind, body: &str) -> Option<String> {
     let value: Value = serde_json::from_str(body).ok()?;
-    if value.get("ok").and_then(Value::as_bool) != Some(true) {
-        return None;
+    let version = value["version"].as_str();
+    match kind {
+        ServiceKind::Backend if value["ok"].as_bool() == Some(true) => {
+            Some(version.unwrap_or("unknown").into())
+        }
+        ServiceKind::Ollama => version.map(str::to_owned),
+        _ => None,
     }
-    Some(
-        value
-            .get("version")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_string(),
-    )
 }
 
-/// Version from Ollama's `GET /api/version` body (`{"version": "0.x"}`).
-fn parse_ollama_version(body: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(body).ok()?;
-    value
-        .get("version")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-}
-
-/// Version reported by whatever listens on the spec's port, if it answers
-/// like that kind of service.
+/// Identify a listener only if it answers like the expected provider.
 fn identify(spec: &ServiceSpec) -> Option<String> {
-    match spec.kind {
-        ServiceKind::Backend => http_probe(spec.port, "/health")
-            .as_deref()
-            .and_then(parse_backend_health),
-        ServiceKind::Ollama => http_probe(spec.port, "/api/version")
-            .as_deref()
-            .and_then(parse_ollama_version),
-        ServiceKind::Other => None,
-    }
+    let path = match spec.kind {
+        ServiceKind::Backend => "/health",
+        ServiceKind::Ollama => "/api/version",
+        ServiceKind::Other => return None,
+    };
+    parse_service_version(spec.kind, &http_probe(spec.port, path)?)
 }
 
 fn kind_label(kind: ServiceKind) -> &'static str {
@@ -743,7 +734,7 @@ enum StartOutcome {
 }
 
 fn start_service(spec: &ServiceSpec) -> Result<StartOutcome> {
-    if let Some(pid) = owned_pid(&spec.pid_file, &spec.markers) {
+    if let Some(pid) = spec.owned_pid() {
         return Ok(StartOutcome::Managed {
             pid,
             listening: is_port_busy(spec.port),
@@ -759,16 +750,17 @@ fn start_service(spec: &ServiceSpec) -> Result<StartOutcome> {
     spawn_service(spec).map(StartOutcome::Spawned)
 }
 
+fn open_log(path: &Path) -> io::Result<File> {
+    OpenOptions::new().create(true).append(true).open(path)
+}
+
 fn spawn_service(spec: &ServiceSpec) -> Result<Child> {
     if let Some(dir) = spec.log_file.parent() {
         fs::create_dir_all(dir)?;
     }
     rotate_log(&spec.log_file, LOG_ROTATE_BYTES)
         .with_context(|| format!("failed to rotate {}", spec.log_file.display()))?;
-    let log = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&spec.log_file)
+    let log = open_log(&spec.log_file)
         .with_context(|| format!("failed to open {}", spec.log_file.display()))?;
     let log_err = log.try_clone()?;
     let mut cmd = Command::new(&spec.program);
@@ -829,7 +821,7 @@ const DEFAULT_STOP: StopTiming = StopTiming {
 fn stop_service(spec: &ServiceSpec, timing: StopTiming) -> StopOutcome {
     let started = Instant::now();
     let deadline = started + timing.timeout;
-    let pid = match owned_pid(&spec.pid_file, &spec.markers).or_else(|| adoptable_pid(spec)) {
+    let pid = match spec.owned_pid().or_else(|| adoptable_pid(spec)) {
         Some(pid) => pid,
         None if is_port_busy(spec.port) => {
             return StopOutcome::External {
@@ -840,7 +832,7 @@ fn stop_service(spec: &ServiceSpec, timing: StopTiming) -> StopOutcome {
     };
     let forced = terminate(
         pid,
-        signal_tree,
+        SignalScope::GroupIfLeader,
         (started + timing.grace).min(deadline),
         deadline,
     );
@@ -856,18 +848,13 @@ fn stop_service(spec: &ServiceSpec, timing: StopTiming) -> StopOutcome {
 }
 
 /// Returns whether SIGTERM needed escalation. The caller owns PID validation and cleanup.
-fn terminate(
-    pid: u32,
-    signal: fn(u32, i32) -> bool,
-    term_deadline: Instant,
-    deadline: Instant,
-) -> bool {
-    signal(pid, libc::SIGTERM);
+fn terminate(pid: u32, scope: SignalScope, term_deadline: Instant, deadline: Instant) -> bool {
+    send_signal(pid, libc::SIGTERM, scope);
     let exited = || !process_running(pid);
     if wait_until(term_deadline, exited) {
         return false;
     }
-    signal(pid, libc::SIGKILL);
+    send_signal(pid, libc::SIGKILL, scope);
     wait_until(
         deadline.max(Instant::now() + Duration::from_secs(1)),
         exited,
@@ -876,7 +863,7 @@ fn terminate(
 }
 
 fn describe_start(spec: &ServiceSpec, outcome: &StartOutcome) -> String {
-    let (name, port) = (&spec.name, spec.port);
+    let (name, port) = (spec.kind.name(), spec.port);
     match outcome {
         StartOutcome::Spawned(child) => format!("{name}: started pid {} on :{port}", child.id()),
         StartOutcome::Managed {
@@ -906,7 +893,7 @@ fn describe_start(spec: &ServiceSpec, outcome: &StartOutcome) -> String {
 }
 
 fn describe_stop(spec: &ServiceSpec, outcome: &StopOutcome, timing: StopTiming) -> String {
-    let (name, port) = (&spec.name, spec.port);
+    let (name, port) = (spec.kind.name(), spec.port);
     match outcome {
         StopOutcome::Stopped {
             pid,
@@ -945,8 +932,8 @@ fn report_services<'a, T>(
         .filter_map(|(spec, result)| match result {
             Ok(outcome) => report(spec, outcome),
             Err(err) => {
-                println!("{}: {failure}: {err:#}", spec.name);
-                Some(format!("{}: {err:#}", spec.name))
+                println!("{}: {failure}: {err:#}", spec.kind.name());
+                Some(format!("{}: {err:#}", spec.kind.name()))
             }
         })
         .collect();
@@ -960,8 +947,8 @@ fn report_services<'a, T>(
 fn start_services(services: &Services, restarting: bool) -> Result<()> {
     fs::create_dir_all(&services.log_dir)?;
     let results = services
-        .specs()
-        .into_iter()
+        .specs
+        .iter()
         .map(|spec| (spec, start_service(spec)));
     report_services(results, "failed to start", |spec, outcome| {
         println!("{}", describe_start(spec, &outcome));
@@ -973,12 +960,13 @@ fn start_services(services: &Services, restarting: bool) -> Result<()> {
                 None
             }
             StartOutcome::Conflict { .. } => {
-                Some(format!("{}: port {} is busy", spec.name, spec.port))
+                Some(format!("{}: port {} is busy", spec.kind.name(), spec.port))
             }
             StartOutcome::External { .. } if restarting && spec.kind == ServiceKind::Backend => {
                 Some(format!(
                     "{}: not restarted — stop the backend on :{} yourself, then run restart again",
-                    spec.name, spec.port
+                    spec.kind.name(),
+                    spec.port
                 ))
             }
             _ => None,
@@ -988,7 +976,7 @@ fn start_services(services: &Services, restarting: bool) -> Result<()> {
 
 fn stop_services(services: &Services) -> Result<()> {
     stop_daemon(&services.log_dir);
-    let [ollama, backend] = services.specs();
+    let [ollama, backend] = &services.specs;
     // Stop both at once so the overall wait is one timeout.
     let outcomes = thread::scope(|scope| {
         [backend, ollama]
@@ -1016,7 +1004,7 @@ fn stop_daemon(log_dir: &Path) {
     }
     if owns_process(&record, DAEMON_MARKERS) {
         let deadline = Instant::now() + DAEMON_STOP_TIMEOUT;
-        terminate(record.pid, send_signal, deadline, deadline);
+        terminate(record.pid, SignalScope::Process, deadline, deadline);
         println!("stopped ca-services daemon (pid {})", record.pid);
     }
     remove_pid_file_if(&pid_file, record.pid);
@@ -1076,14 +1064,14 @@ impl Supervisor {
                     let delay = self.retry_after_failure(now, uptime);
                     log(&format!(
                         "{}: pid {pid} exited ({status}) after {}s; restarting in {}s",
-                        self.spec.name,
+                        self.spec.kind.name(),
                         uptime.as_secs(),
                         delay.as_secs()
                     ));
                     return;
                 }
                 Err(err) => {
-                    log(&format!("{}: waitpid failed: {err}", self.spec.name));
+                    log(&format!("{}: waitpid failed: {err}", self.spec.kind.name()));
                     return;
                 }
             }
@@ -1104,7 +1092,7 @@ impl Supervisor {
                 let delay = self.retry_after_failure(now, Duration::ZERO);
                 log(&format!(
                     "{}: start failed: {err:#}; retrying in {}s",
-                    self.spec.name,
+                    self.spec.kind.name(),
                     delay.as_secs()
                 ));
             }
@@ -1148,7 +1136,8 @@ fn run_daemon(services: &Services) -> Result<()> {
     };
     let now = Instant::now();
     let mut supervisors = services
-        .specs()
+        .specs
+        .each_ref()
         .map(|spec| Supervisor::new(spec.clone(), now));
     loop {
         let now = Instant::now();
@@ -1189,7 +1178,7 @@ fn unix_now() -> u64 {
 }
 
 fn append_log_line(path: &Path, message: &str) -> io::Result<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut file = open_log(path)?;
     writeln!(file, "[{}] {message}", unix_now())
 }
 
@@ -1218,7 +1207,7 @@ fn tail_from<R: Read + Seek>(
     }
     let chunk = chunk.max(1) as u64;
     let mut pos = reader.seek(SeekFrom::End(0))?;
-    let mut buf: Vec<u8> = Vec::new();
+    let mut blocks = Vec::new();
     let mut newlines = 0usize;
     // `limit` whole lines need `limit + 1` newlines in view (the one before
     // the first line plus a possible trailing one) — or the file's start.
@@ -1229,61 +1218,65 @@ fn tail_from<R: Read + Seek>(
         let mut block = vec![0u8; step as usize];
         reader.read_exact(&mut block)?;
         newlines += block.iter().filter(|&&b| b == b'\n').count();
-        block.extend_from_slice(&buf);
-        buf = block;
+        blocks.push(block);
     }
-    let text = String::from_utf8_lossy(&buf);
-    let mut lines: Vec<&str> = text.lines().collect();
-    if pos > 0 && !lines.is_empty() {
-        // Starts mid-line (or right after a newline we didn't read).
-        lines.remove(0);
+    let mut buf = blocks.pop().unwrap_or_default();
+    buf.reserve(blocks.iter().map(Vec::len).sum());
+    for block in blocks.into_iter().rev() {
+        buf.extend_from_slice(&block);
     }
-    let start = lines.len().saturating_sub(limit);
-    Ok(lines[start..].iter().map(|line| line.to_string()).collect())
+    let mut lines: Vec<_> = String::from_utf8_lossy(&buf)
+        .lines()
+        .rev()
+        .take(limit)
+        .map(str::to_owned)
+        .collect();
+    lines.reverse();
+    Ok(lines)
 }
 
 fn print_logs(limit: usize) -> Result<()> {
     let root = project_root()?;
-    for name in [
+    let paths = [
         "service_requests.jsonl",
         "inference.jsonl",
         "runtime_requests.jsonl",
         "services/ollama.log",
         "services/ca-serve.log",
         "services/daemon.log",
-    ] {
-        let path = root.join(".codeagents").join(name);
-        println!("== {} ==", path.display());
-        for line in tail_lines(&path, limit)? {
-            println!("{line}");
-        }
-        println!();
+    ];
+    for name in paths {
+        print_log_tail(&root.join(".codeagents").join(name), limit)?;
     }
-    // Also show Ollama's native server log (macOS default location)
-    let ollama_log = dirs_home().join(".ollama").join("logs").join("server.log");
-    if ollama_log.exists() {
-        println!("== {} ==", ollama_log.display());
-        for line in tail_lines(&ollama_log, limit)? {
-            println!("{line}");
-        }
-        println!();
+    // Also show Ollama's native server log (macOS default location).
+    let native = dirs_home().join(".ollama").join("logs").join("server.log");
+    if native.exists() {
+        print_log_tail(&native, limit)?;
     }
+    Ok(())
+}
+
+fn print_log_tail(path: &Path, limit: usize) -> Result<()> {
+    println!("== {} ==", path.display());
+    for line in tail_lines(path, limit)? {
+        println!("{line}");
+    }
+    println!();
     Ok(())
 }
 
 // ─── Status and other commands ──────────────────────────────────────
 
 fn print_status(port: u16, ollama_port: u16, services: Option<&Services>) -> Result<()> {
-    let services_by_port = [
-        ("ollama", ollama_port, services.map(|s| &s.ollama)),
-        ("codeagents-api", port, services.map(|s| &s.backend)),
-    ];
+    let specs = services.map_or([None; 2], |services| services.specs.each_ref().map(Some));
     println!("services:");
-    let listeners = services_by_port.map(|(name, port, spec)| {
-        let owned = spec.and_then(|spec| owned_pid(&spec.pid_file, &spec.markers));
+    let mut slots = specs.into_iter();
+    let listeners = ServiceKind::ports(port, ollama_port).map(|(kind, port)| {
+        let spec = slots.next().flatten();
+        let owned = spec.and_then(ServiceSpec::owned_pid);
         let pids = pids_for_port(port);
-        print_port_status(name, port, &pids, owned, spec.is_some());
-        (name, pids)
+        print_port_status(kind.name(), port, &pids, owned, spec.is_some());
+        (kind.name(), pids)
     });
     if let Some(services) = services {
         let pid_file = services.log_dir.join(DAEMON_PID_FILE);
@@ -1407,61 +1400,39 @@ fn print_global_chats() -> Result<()> {
         println!("Chats will appear here once you create them with `ca`.");
         return Ok(());
     }
-    let raw = fs::read_to_string(&registry_path)?;
-
-    // Build latest state per chat_id
-    let mut latest: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-    for line in raw.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Ok(entry) = serde_json::from_str::<serde_json::Value>(line)
-            && let Some(id) = entry.get("chat_id").and_then(|v| v.as_str())
+    let mut latest = BTreeMap::new();
+    for line in fs::read_to_string(&registry_path)?.lines() {
+        if let Ok(entry) = serde_json::from_str::<Value>(line.trim())
+            && let Some(id) = entry["chat_id"].as_str()
         {
-            latest.insert(id.to_string(), entry);
+            latest.insert(id.to_owned(), entry);
         }
     }
-
     if latest.is_empty() {
         println!("No chats registered yet.");
         return Ok(());
     }
 
-    // Sort by timestamp descending
-    let mut entries: Vec<_> = latest.values().collect();
-    entries.sort_by(|a, b| {
-        let ta = a.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
-        let tb = b.get("timestamp").and_then(|v| v.as_str()).unwrap_or("");
-        tb.cmp(ta)
-    });
-
+    let mut entries: Vec<_> = latest.into_values().collect();
+    entries.sort_by(|a, b| chat_timestamp(b).cmp(chat_timestamp(a)));
     println!("GLOBAL CHATS (all workspaces)");
     println!("───────────────────────────────────────");
     for entry in &entries {
-        let id = entry.get("chat_id").and_then(|v| v.as_str()).unwrap_or("?");
-        let title = entry
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Untitled");
-        let workspace = entry
-            .get("workspace")
-            .and_then(|v| v.as_str())
-            .unwrap_or("?");
-        let msgs = entry
-            .get("message_count")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let ts = entry
-            .get("timestamp")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let short_ts = if ts.len() > 19 { &ts[..19] } else { ts };
-        println!("  {id}  \"{title}\"  msgs={msgs}  {short_ts}");
+        let id = entry["chat_id"].as_str().unwrap_or("?");
+        let title = entry["title"].as_str().unwrap_or("Untitled");
+        let workspace = entry["workspace"].as_str().unwrap_or("?");
+        let msgs = entry["message_count"].as_u64().unwrap_or(0);
+        let ts = chat_timestamp(entry);
+        let ts = if ts.len() > 19 { &ts[..19] } else { ts };
+        println!("  {id}  \"{title}\"  msgs={msgs}  {ts}");
         println!("    workspace: {workspace}");
     }
     println!("\nTotal: {} chat(s)", entries.len());
     Ok(())
+}
+
+fn chat_timestamp(entry: &Value) -> &str {
+    entry["timestamp"].as_str().unwrap_or("")
 }
 
 fn print_memory_for_service(name: &str, pids: &[u32]) -> Result<()> {
@@ -1615,7 +1586,6 @@ mod tests {
         markers: &[&str],
     ) -> ServiceSpec {
         ServiceSpec {
-            name: "dummy".into(),
             kind: ServiceKind::Other,
             port,
             pid_file: dir.join("dummy.pid"),
@@ -1625,7 +1595,6 @@ mod tests {
             cwd: dir.to_path_buf(),
             env: Vec::new(),
             markers: strings(markers),
-            adopt_signature: None,
             notes: Vec::new(),
         }
     }
@@ -1855,6 +1824,8 @@ mod tests {
 
     #[test]
     fn identity_probes_parse_bodies() {
+        let parse_backend_health = |body| parse_service_version(ServiceKind::Backend, body);
+        let parse_ollama_version = |body| parse_service_version(ServiceKind::Ollama, body);
         assert_eq!(
             parse_backend_health(r#"{"ok": true, "version": "0.4.1"}"#),
             Some("0.4.1".into())
@@ -1874,7 +1845,8 @@ mod tests {
 
     #[test]
     fn ollama_defaults_to_one_resident_model_and_one_request_slot() {
-        let spec = ollama_spec(Path::new("."), Path::new("."), 11434, false);
+        let here = Path::new(".");
+        let spec = provider_spec(ServiceKind::Ollama, 11434, here, here, here, None, false);
         for key in ["OLLAMA_NUM_PARALLEL", "OLLAMA_MAX_LOADED_MODELS"] {
             let supplied = spec.env.iter().find(|(name, _)| name == key);
             if env::var_os(key).is_some() {
@@ -2028,7 +2000,7 @@ mod tests {
         let mut spec = http_server_spec(&dir);
         let mut first = spawned(start_service(&spec).unwrap());
         spec.port = await_server_port(&spec);
-        assert_eq!(owned_pid(&spec.pid_file, &spec.markers), Some(first.id()));
+        assert_eq!(spec.owned_pid(), Some(first.id()));
         // A second start sees our own process, not a stranger.
         match start_service(&spec).unwrap() {
             StartOutcome::Managed { pid, listening } => {
@@ -2058,7 +2030,7 @@ mod tests {
         let mut second = spawned(start_service(&spec).unwrap());
         assert_ne!(second.id(), first.id());
         spec.port = await_server_port(&spec);
-        assert_eq!(owned_pid(&spec.pid_file, &spec.markers), Some(second.id()));
+        assert_eq!(spec.owned_pid(), Some(second.id()));
 
         assert!(matches!(
             stop_service(&spec, QUICK_STOP),
@@ -2124,7 +2096,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(owned_pid(&spec.pid_file, &spec.markers), None);
+        assert_eq!(spec.owned_pid(), None);
         assert!(!spec.pid_file.exists(), "stale pid file is cleared");
         assert_eq!(stop_service(&spec, QUICK_STOP), StopOutcome::NotRunning);
 
@@ -2154,7 +2126,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(owned_pid(&spec.pid_file, &spec.markers), Some(pid));
+        assert_eq!(spec.owned_pid(), Some(pid));
 
         stranger.kill().unwrap();
         stranger.wait().unwrap();
