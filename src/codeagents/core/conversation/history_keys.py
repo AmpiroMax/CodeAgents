@@ -26,3 +26,10 @@ def history_key(message: dict[str, Any], *, legacy_environment: bool = False) ->
         message = {**message, "content": message_text(message)}
     encoded = json.dumps(message, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def tool_results_end(messages: list[dict[str, Any]], start: int) -> int:
+    """Return the first position after the tool results starting at start."""
+    while start < len(messages) and messages[start].get("role") == "tool":
+        start += 1
+    return start

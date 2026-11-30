@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from codeagents.core.audio import AUDIO_TOKENS_PER_SECOND, audio_ref_tokens
 from codeagents.core.conversation.tool_images import TOOL_IMAGE
 
 # tiktoken is a hard dep in pyproject; guard against import errors so unit
@@ -259,20 +260,10 @@ class TokenBudget:
         other_tokens = self._count_tokens(extra_text)
         for msg in messages or []:
             calls = msg.get("tool_calls")
-            text_message = msg
-            if isinstance(calls, list) and calls:
-                text_message = {k: v for k, v in msg.items() if k != "tool_calls"}
+            if isinstance(calls, list):
                 tool_tokens += sum(self._count_tokens(json.dumps(call, ensure_ascii=False)) for call in calls)
-            tokens = PER_MESSAGE_OVERHEAD + self._count_tokens(self._stringify_message(text_message))
-            tokens += _audio_tokens(msg)
-            if isinstance(msg.get("content"), list):
-                # An image URL or its base64 representation is not prompt text.
-                # Inline images have no dimensions here. Approximate their
-                # provider-specific visual token count and calibrate on usage.
-                tokens += 1024 * sum(
-                    isinstance(part, dict) and part.get("type") == "image_url"
-                    for part in msg["content"]
-                )
+            text, media_tokens = _message_parts(msg)
+            tokens = PER_MESSAGE_OVERHEAD + self._count_tokens(text) + media_tokens
             if image := msg.get(TOOL_IMAGE):
                 # Provider tokenizers vary by image resolution and tiling. Budget
                 # by patch count rather than encoding the Base64 as text.
@@ -284,7 +275,7 @@ class TokenBudget:
             else:
                 other_tokens += tokens
         for tool in tools or []:
-            tool_tokens += PER_TOOL_OVERHEAD + self._count_tokens(self._stringify_tool(tool))
+            tool_tokens += PER_TOOL_OVERHEAD + self._count_tokens(json.dumps(tool, ensure_ascii=False))
         return tool_tokens, other_tokens
 
     def record(self, *, model: str, predicted: int, actual: int) -> None:
@@ -340,42 +331,11 @@ class TokenBudget:
                     self._encoder = None
             if self._encoder is not None:
                 try:
-                    return len(self._encoder.encode(text, disallowed_special=()))
+                    return len(self._encoder.encode_ordinary(text))
                 except Exception:  # pragma: no cover - defensive
                     pass
         # Fallback: char-based heuristic.
         return max(1, int(len(text) / FALLBACK_CHARS_PER_TOKEN))
-
-    @staticmethod
-    def _stringify_message(msg: dict[str, Any]) -> str:
-        parts: list[str] = []
-        role = msg.get("role")
-        if isinstance(role, str):
-            parts.append(role)
-        content = msg.get("content")
-        if isinstance(content, str):
-            parts.append(content)
-        elif isinstance(content, list):
-            for chunk in content:
-                if isinstance(chunk, dict) and chunk.get("type") in {"input_audio", "image_url"}:
-                    continue  # budgeted separately from text
-                if isinstance(chunk, dict):
-                    parts.append(json.dumps(chunk, ensure_ascii=False))
-                elif isinstance(chunk, str):
-                    parts.append(chunk)
-        tool_calls = msg.get("tool_calls")
-        if isinstance(tool_calls, list):
-            for tc in tool_calls:
-                parts.append(json.dumps(tc, ensure_ascii=False))
-        if msg.get("name"):
-            parts.append(str(msg["name"]))
-        if msg.get("tool_call_id"):
-            parts.append(str(msg["tool_call_id"]))
-        return "\n".join(parts)
-
-    @staticmethod
-    def _stringify_tool(tool: dict[str, Any]) -> str:
-        return json.dumps(tool, ensure_ascii=False)
 
     # ── Persistence ───────────────────────────────────────────────────
 
@@ -409,21 +369,32 @@ class TokenBudget:
             pass
 
 
-def _audio_tokens(msg: dict[str, Any]) -> int:
-    """Audio parts cost tokens by duration, not by their (base64) size."""
+def _message_parts(msg: dict[str, Any]) -> tuple[str, int]:
+    """Text for the tokenizer and the separate cost of its inline media."""
+    role = msg.get("role")
+    parts = [role] if isinstance(role, str) else []
+    media_tokens = 0
     content = msg.get("content")
-    if not isinstance(content, list):
-        return 0
-    from codeagents.core.audio import AUDIO_TOKENS_PER_SECOND, audio_ref_tokens
-
-    total = 0
-    for chunk in content:
-        if not isinstance(chunk, dict) or chunk.get("type") != "input_audio":
-            continue
-        cost = audio_ref_tokens(chunk)
-        data = (chunk.get("input_audio") or {}).get("data")
-        if not cost and isinstance(data, str):
-            # Materialized 16 kHz PCM16 WAV: 32 000 bytes per second.
-            cost = int(len(data) * 3 / 4 / 32_000 * AUDIO_TOKENS_PER_SECOND)
-        total += cost
-    return total
+    if isinstance(content, str):
+        parts.append(content)
+    elif isinstance(content, list):
+        for chunk in content:
+            if isinstance(chunk, str):
+                parts.append(chunk)
+            elif isinstance(chunk, dict):
+                kind = chunk.get("type")
+                if kind == "image_url":
+                    media_tokens += 1024
+                elif kind == "input_audio":
+                    cost = audio_ref_tokens(chunk)
+                    data = (chunk.get("input_audio") or {}).get("data")
+                    if not cost and isinstance(data, str):
+                        # Materialized 16 kHz PCM16 WAV uses 32,000 bytes per second.
+                        cost = int(len(data) * 3 / 4 / 32_000 * AUDIO_TOKENS_PER_SECOND)
+                    media_tokens += cost
+                else:
+                    parts.append(json.dumps(chunk, ensure_ascii=False))
+    for key in ("name", "tool_call_id"):
+        if msg.get(key):
+            parts.append(str(msg[key]))
+    return "\n".join(parts), media_tokens

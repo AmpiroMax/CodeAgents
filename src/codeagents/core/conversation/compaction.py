@@ -25,10 +25,11 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from itertools import compress
 from pathlib import Path
 from typing import Any
 
-from codeagents.core.conversation.history_keys import history_key, message_text
+from codeagents.core.conversation.history_keys import history_key, message_text, tool_results_end
 from codeagents.core.conversation.summarisation import is_summary_block, tool_preview
 from codeagents.core.conversation.tool_images import without_tool_image
 
@@ -110,12 +111,11 @@ def readable_text(content: str) -> str:
         text = json.dumps(value, ensure_ascii=False, indent=1)
     else:
         text = content
-    lines: list[str] = []
-    for line in text.splitlines():
-        while len(line) > _SPILL_LINE_WRAP:
-            lines.append(line[:_SPILL_LINE_WRAP])
-            line = line[_SPILL_LINE_WRAP:]
-        lines.append(line)
+    lines = [
+        line[start:start + _SPILL_LINE_WRAP]
+        for line in text.splitlines()
+        for start in range(0, max(1, len(line)), _SPILL_LINE_WRAP)
+    ]
     return "\n".join(lines) + "\n"
 
 
@@ -463,41 +463,40 @@ def smaller_prompts(
         protected.add(len(messages) - 1)
     tail = active_tool_tail(messages, batches=tool_batches)
     protected.update(range(len(messages) - len(tail), len(messages)))
-    groups: list[range] = []
+    raw_groups, summaries = [], []
     i = 0
     while i < len(messages):
-        end = i + 1
-        while end < len(messages) and messages[end].get("role") == "tool":
-            end += 1
-        group = range(i, end)
-        if protected.isdisjoint(group):
-            groups.append(group)
+        end = tool_results_end(messages, i + 1)
+        if protected.isdisjoint(range(i, end)):
+            groups = summaries if is_summary_block(messages[i]) else raw_groups
+            groups.append((i, end))
         i = end
-    # The synopsis remains useful as raw messages are removed.
-    # Keep the most recent batches as long as there is older work to remove.
-    groups.sort(key=lambda group: is_summary_block(messages[group.start]))
-    raw_count = sum(not is_summary_block(messages[group.start]) for group in groups)
-    group_at = {group.start: group for group in groups}
-    dropped: set[int] = set()
+    # Schedule raw groups first. A strict template may discard an earlier
+    # assistant before its scheduled batch, but that still occupies its slot.
+    groups = raw_groups + summaries
+    group_ends = dict(groups)
+    kept = bytearray(b"\x01") * len(messages)
+
+    def drop(start: int, end: int) -> None:
+        kept[start:end] = bytes(end - start)
+
     batch_size = 1
     start = 0
     previous_length = len(messages)
     while start < len(groups):
-        # Always try the complete raw-history reduction with the summary still
-        # in place before considering a prompt without it.
-        boundary = raw_count if start < raw_count else len(groups)
+        boundary = len(raw_groups) if start < len(raw_groups) else len(groups)
         end = min(start + batch_size, boundary)
-        for group in groups[start:end]:
-            dropped.update(group)
+        for first, stop in groups[start:end]:
+            drop(first, stop)
         # A strict chat template needs its first conversational turn to be a user.
         for i, message in enumerate(messages):
-            if i in dropped or message.get("role") in {"system", "developer"}:
+            if not kept[i] or message.get("role") in {"system", "developer"}:
                 continue
             if message.get("role") == "user":
                 break
-            if i in group_at:
-                dropped.update(group_at[i])
-        candidate = [m for i, m in enumerate(messages) if i not in dropped]
+            if i in group_ends:
+                drop(i, group_ends[i])
+        candidate = list(compress(messages, kept))
         if len(candidate) < previous_length:
             previous_length = len(candidate)
             yield candidate

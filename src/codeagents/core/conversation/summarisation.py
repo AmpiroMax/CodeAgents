@@ -32,7 +32,7 @@ from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from codeagents.core.conversation.history_keys import history_key
+from codeagents.core.conversation.history_keys import history_key, tool_results_end
 from codeagents.core.conversation.observed_paths import observed_paths, split_paths
 from codeagents.core.text import message_content_text
 
@@ -273,9 +273,22 @@ def recent_file_changes(messages: list[dict[str, Any]]) -> str:
     )
 
 
+def _partition_history(
+    messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    other, results = [], []
+    for message in messages:
+        (results if message.get("role") in {"tool", "function"} else other).append(message)
+    return other, results
+
+
 def tool_result_digest(messages: list[dict[str, Any]], *, previous: str = "") -> str:
     """Summarize a pruned batch, keeping its full coverage in the linked archive."""
     results = [m for m in messages if m.get("role") in {"tool", "function"}]
+    return _format_tool_digest(results, previous)
+
+
+def _format_tool_digest(results: list[dict[str, Any]], previous: str = "") -> str:
     if not results:
         return previous
     count = len(results)
@@ -291,9 +304,9 @@ def _summary_corpus(messages: list[dict[str, Any]]) -> list[str]:
     # archive for the details that don't fit in this request.
     limit = 7_000
     if len(messages) > limit // 64:
-        others = [m for m in messages if m.get("role") not in {"tool", "function"}]
+        others, results = _partition_history(messages)
         return [*(_excerpt(_stringify_for_summary(m), 600) for m in [*others[:3], *others[-5:]]),
-                tool_result_digest(messages)]
+                _format_tool_digest(results)]
     parts = [_stringify_for_summary(m) for m in messages]
     share = limit // max(1, len(parts))
     spare = sum(max(0, share - len(part)) for part in parts)
@@ -366,36 +379,34 @@ def collapse_messages(
         m = messages[i]
         if id(m) in aged and m is not pinned_user:
             tail_start = i + 1
-    while tail_start < len(messages) and messages[tail_start].get("role") == "tool":
-        tail_start += 1
+    tail_start = tool_results_end(messages, tail_start)
     # Keep the first conversational role valid for strict chat templates.
     if not any(m.get("role") == "user" and (i < head_idx or m is pinned_user or id(m) not in aged)
                for i, m in enumerate(messages[:tail_start])):
         while tail_start < len(messages) and messages[tail_start].get("role") != "user":
             tail_start += 1
     middle = messages[head_idx:tail_start]
-    retained = [
-        m for m in middle
-        if m is pinned_user or (id(m) in authored and id(m) not in aged)
-        or (m.get("role") in {"system", "developer"} and not is_summary_block(m))
-    ]
-    retained_ids = {id(m) for m in retained}
-    removed = [m for m in middle if id(m) not in retained_ids]
-    if not any(not is_summary_block(m) for m in removed):
-        return SummariseResult(applied=False, new_messages=messages)
-    # Detect existing summary block to re-roll into a v+1.
+    retained, removed, new_old = [], [], []
     prev_summary: str | None = None
-    new_old: list[dict[str, Any]] = []
     prev_version = 0
     for m in middle:
-        if is_summary_block(m):
+        summary = is_summary_block(m)
+        role = m.get("role")
+        authored_user = id(m) in authored
+        keep = m is pinned_user or (authored_user and id(m) not in aged) or (
+            role in {"system", "developer"} and not summary
+        )
+        (retained if keep else removed).append(m)
+        if summary:
             prev_summary = str(m.get("content", ""))
             prev_version = max(prev_version, _summary_version(m))
-        elif id(m) not in retained_ids:
+        elif not keep:
             original = source(m) if source is not None else m
-            if m.get("role") == "user" and id(m) not in authored:
+            if role == "user" and not authored_user:
                 original = {**original, "role": "runtime note"}
             new_old.append(original)
+    if not new_old:
+        return SummariseResult(applied=False, new_messages=messages)
 
     evidence = ""
     if archive is not None:
@@ -422,8 +433,9 @@ def collapse_messages(
 
     if not summary_body:
         # Retain facts from the previous summary alongside the new extract.
-        older_requests = [m for m in new_old if m.get("role") == "user"]
-        activity = [m for m in new_old if m.get("role") != "user"]
+        older_requests, activity = [], []
+        for message in new_old:
+            (older_requests if message.get("role") == "user" else activity).append(message)
         sections = []
         if older_requests:
             sections.append("Earlier requests and corrections\n" + _excerpt(_truncated_fallback(older_requests), 800))
@@ -440,11 +452,7 @@ def collapse_messages(
     summary_text += observed_paths(observation_history if observation_history is not None else new_old, previous_paths)
     summary_msg = {"role": "system", "content": summary_text}
 
-    new_messages: list[dict[str, Any]] = []
-    new_messages.extend(messages[:head_idx])
-    new_messages.append(summary_msg)
-    new_messages.extend(retained)
-    new_messages.extend(messages[tail_start:])
+    new_messages = [*messages[:head_idx], summary_msg, *retained, *messages[tail_start:]]
     summary_msg["seen_users"] = [
         history_key(source(m) if source else m) for m in new_messages if id(m) in authored
     ]
@@ -465,11 +473,11 @@ def collapse_messages(
 def _truncated_fallback(messages: list[dict[str, Any]]) -> str:
     """Bound local work and favor recent activity when the auxiliary call is unavailable."""
     lines: list[str] = []
-    other = [m for m in messages if m.get("role") not in {"tool", "function"}]
+    other, results = _partition_history(messages)
     for m in [*other[:4], *other[max(4, len(other) - 12):]]:
         for line in _stringify_for_summary(m).strip().splitlines()[:4]:
             lines.append(f"- {_excerpt(line, 140)}")
-    digest = tool_result_digest(messages)
+    digest = _format_tool_digest(results)
     if not lines and not digest:
         return "(no earlier content)"
     return "\n".join(filter(None, (_excerpt("\n".join(lines), 1200 if digest else 2400), digest)))

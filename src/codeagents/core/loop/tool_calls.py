@@ -77,17 +77,25 @@ def parse_text_tool_calls(text: str, allowed: set[str]) -> list[dict[str, str]]:
     return calls
 
 
+def _append_call(turn: TurnOutput, call: dict[str, Any]) -> None:
+    # The client event, saved history and tool result share this ID.
+    call["_id"] = f"call_{uuid.uuid4().hex[:16]}"
+    turn.collected_tool_calls.append(call)
+
+
+def _call_event(call: dict[str, Any]) -> StreamToolCallEvent:
+    return StreamToolCallEvent(
+        name=str(call.get("name", "")), arguments=str(call.get("arguments", "")),
+        tool_call_id=str(call["_id"]),
+    )
+
+
 def receive_tool_call(
     state: RunState, turn: TurnOutput, event: dict[str, Any]
 ) -> Generator[AgentStreamEvent, None, None]:
     """A structured call from the stream: id, repair, announce."""
-    # Assign the id before announcing the call so clients,
-    # the persisted chat and the tool result all agree.
-    event["_id"] = f"call_{uuid.uuid4().hex[:16]}"
-    turn.collected_tool_calls.append(event)
-    # Repair first, so the announced, persisted and executed
-    # arguments are the same; unparsable ones are announced
-    # after the re-ask below.
+    _append_call(turn, event)
+    # Unparsable calls are announced after their re-ask.
     # Looking up an unpublished MCP name to repair its arguments can start
     # the server. Unauthorized calls go straight to the normal rejection.
     if event.get("name") in state.allowed_tool_names:
@@ -95,11 +103,7 @@ def receive_tool_call(
         if repaired:
             yield StreamNoticeEvent(level="info", message=repaired)
     if not event.get("_unparsable"):
-        yield StreamToolCallEvent(
-            name=str(event.get("name", "")),
-            arguments=str(event.get("arguments", "")),
-            tool_call_id=str(event.get("_id", "")),
-        )
+        yield _call_event(event)
 
 
 def settle_tool_calls(
@@ -124,14 +128,9 @@ def _recover_text_calls(
                 ),
             )
             for call in recovered:
-                call["_id"] = f"call_{uuid.uuid4().hex[:16]}"
-                turn.collected_tool_calls.append(call)
+                _append_call(turn, call)
                 state.agent._repair_call_arguments(call)
-                yield StreamToolCallEvent(
-                    name=call["name"],
-                    arguments=call["arguments"],
-                    tool_call_id=call["_id"],
-                )
+                yield _call_event(call)
             # The JSON was the call, not prose for the transcript.
             turn.full_content = ""
 
@@ -146,11 +145,7 @@ def _reask_unparsable(
         if call.get("_unparsable"):
             if not turn.output_limit_reached:
                 yield from state.agent._reask_call_arguments(call, model=state.model, mode=state.mode)
-            yield StreamToolCallEvent(
-                name=str(call.get("name", "")),
-                arguments=str(call.get("arguments", "")),
-                tool_call_id=str(call["_id"]),
-            )
+            yield _call_event(call)
 
 
 def assistant_message(turn: TurnOutput) -> dict[str, Any]:
