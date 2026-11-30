@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from pydantic import Field
 
+from codeagents.core.config import PROJECT_ROOT
 from codeagents.observability._jsonl import JsonlLogger, LogEntry
 
 
@@ -18,4 +20,5 @@ class ServiceRequestLogEntry(LogEntry):
 
 
 class ServiceRequestLogger(JsonlLogger[ServiceRequestLogEntry]):
-    filename = "service_requests.jsonl"
+    def __init__(self, path: Path | None = None) -> None:
+        super().__init__(path or PROJECT_ROOT / ".codeagents" / "service_requests.jsonl")

@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from codeagents.core.config import PROJECT_ROOT
 from codeagents.observability._jsonl import JsonlLogger, LogEntry
 
 
@@ -17,9 +18,7 @@ class RuntimeRequestLogEntry(LogEntry):
 
 
 class RuntimeRequestLogger(JsonlLogger[RuntimeRequestLogEntry]):
-    filename = "runtime_requests.jsonl"
-
     def __init__(self, path: Path | None = None) -> None:
         if path is None and (override := os.environ.get("CODEAGENTS_RUNTIME_LOG_PATH")):
             path = Path(override)
-        super().__init__(path)
+        super().__init__(path or PROJECT_ROOT / ".codeagents" / "runtime_requests.jsonl")

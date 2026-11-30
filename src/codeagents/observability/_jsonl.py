@@ -11,9 +11,6 @@ from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
-from codeagents.core.config import PROJECT_ROOT
-
-
 def append_line(path: Path, json_line: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
@@ -29,10 +26,8 @@ Entry = TypeVar("Entry", bound=LogEntry)
 
 
 class JsonlLogger(Generic[Entry]):
-    filename: str
-
-    def __init__(self, path: Path | None = None) -> None:
-        self.path = path or PROJECT_ROOT / ".codeagents" / self.filename
+    def __init__(self, path: Path) -> None:
+        self.path = path
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def record(self, entry: Entry) -> None:

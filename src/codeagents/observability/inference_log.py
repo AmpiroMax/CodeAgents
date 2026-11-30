@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from pydantic import Field
 
+from codeagents.core.config import PROJECT_ROOT
 from codeagents.observability._jsonl import JsonlLogger, LogEntry
 from codeagents.core.schemas import InferenceRequest, InferenceResponse
 
@@ -16,7 +18,8 @@ class InferenceLogEntry(LogEntry):
 
 
 class InferenceLogger(JsonlLogger[InferenceLogEntry]):
-    filename = "inference.jsonl"
+    def __init__(self, path: Path | None = None) -> None:
+        super().__init__(path or PROJECT_ROOT / ".codeagents" / "inference.jsonl")
 
     def record_success(
         self,
