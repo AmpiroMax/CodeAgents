@@ -235,39 +235,43 @@ def _stringify_for_summary(msg: dict[str, Any]) -> str:
 
 
 def recent_file_changes(messages: list[dict[str, Any]]) -> str:
-    """Keep a bounded record of successful filesystem calls when reads displace their results."""
+    """The four most recent distinct files with a confirmed write or edit."""
     statuses = {"edit_file": {"edited"}, "write_file": {"created", "overwritten"}}
     changes: dict[str, str] = {}
-    batch: dict[str, str] = {}
-    for message in messages:
-        role = message.get("role")
-        if role == "assistant":
-            batch = {
-                call["id"]: call["function"]["name"]
-                for call in message.get("tool_calls") or []
-                if call.get("id") and (call.get("function") or {}).get("name") in statuses
-            }
-        elif role == "tool":
-            name = batch.pop(message.get("tool_call_id"), None)
-            if name is None:
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if message.get("role") != "assistant":
+            continue
+        pending = {
+            call["id"]: statuses[call["function"]["name"]]
+            for call in message.get("tool_calls") or []
+            if call.get("id") and (call.get("function") or {}).get("name") in statuses
+        }
+        batch = []
+        index += 1
+        while pending and index < len(messages) and messages[index].get("role") == "tool":
+            result = messages[index]
+            index += 1
+            allowed = pending.pop(result.get("tool_call_id"), None)
+            if allowed is None:
                 continue
             try:
-                result = json.loads(message.get("content"))
+                fields = json.loads(result.get("content"))
             except (TypeError, ValueError):
                 continue
-            if not isinstance(result, dict) or result.get("status") not in statuses[name]:
-                continue
-            path = result.get("resolved_path") or result.get("path")
-            if isinstance(path, str) and path:
-                changes.pop(path, None)
-                changes[path] = result["status"]
-                if len(changes) > 4:
-                    del changes[next(iter(changes))]
-        else:
-            batch.clear()
+            if isinstance(fields, dict) and fields.get("status") in allowed:
+                path = fields.get("resolved_path") or fields.get("path")
+                if isinstance(path, str) and path:
+                    batch.append((path, fields["status"]))
+        for path, status in reversed(batch):
+            changes.setdefault(path, status)
+            if len(changes) == 4:
+                break
+        if len(changes) == 4:
+            break
     if not changes:
         return ""
-    records = [{"path": _excerpt(path, 160), "status": status} for path, status in changes.items()]
+    records = [{"path": _excerpt(path, 160), "status": changes[path]} for path in reversed(changes)]
     return "Latest file writes reported by tools (historical, oldest first): " + json.dumps(
         records, ensure_ascii=False
     )

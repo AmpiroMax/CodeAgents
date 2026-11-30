@@ -388,17 +388,19 @@ def tool_arguments_to_object(arguments: Any) -> dict[str, Any]:
 REASONING_KEYS = ("reasoning_content", "reasoning", "thinking")
 
 
-def pop_reasoning(message: dict[str, Any]) -> tuple[dict[str, Any], str]:
-    """Return a copy of ``message`` without reasoning keys, plus that text."""
-    if not any(k in message for k in REASONING_KEYS):
-        return message, ""
-    out = dict(message)
-    text = ""
+def reasoning_text(message: dict[str, Any]) -> str:
     for key in REASONING_KEYS:
-        value = out.pop(key, None)
-        if isinstance(value, str) and value and not text:
-            text = value
-    return out, text
+        value = message.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def pop_reasoning(message: dict[str, Any]) -> tuple[dict[str, Any], str]:
+    """Remove the provider-specific fields without changing the stored message."""
+    if message.keys().isdisjoint(REASONING_KEYS):
+        return message, ""
+    return {k: v for k, v in message.items() if k not in REASONING_KEYS}, reasoning_text(message)
 
 
 def iter_lines(

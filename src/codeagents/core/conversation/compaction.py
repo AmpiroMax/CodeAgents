@@ -17,6 +17,7 @@ report. Compaction now loses less:
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -192,17 +193,16 @@ def shell_prompt_result(directory: Path, content: str, limit: int) -> str | None
                       ensure_ascii=False)
 
 
-def _write_once(path: Path, content: str) -> bool:
+def _write_once(path: Path, content: str | bytes) -> bool:
     """Publish a complete file atomically, even when two fits save it at once."""
     if path.is_file():
         return True
     temp: Path | None = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8",
-                                         delete=False) as handle:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
             temp = Path(handle.name)
-            handle.write(content)
+            handle.write(content.encode("utf-8") if isinstance(content, str) else content)
             handle.flush()
             os.fsync(handle.fileno())
         try:
@@ -232,7 +232,9 @@ def archive_history(
     header = {"format": "CodeAgents history evidence v1", "previous": str(previous or ""),
               "read": "Join the json chunks for each message number in line order.",
               "tool_results": sum(m.get("role") in {"tool", "function"} for m in messages)}
-    rows = [json.dumps(header, ensure_ascii=True)]
+    rows = io.BytesIO()
+    encode_row = json.JSONEncoder().encode
+    rows.write((encode_row(header) + "\n").encode("ascii"))
     for number, message in enumerate(messages, start=1):
         raw = json.dumps(without_tool_image(message), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         for offset in range(0, len(raw), 150):
@@ -240,9 +242,9 @@ def archive_history(
             if offset == 0 and message.get("role") in {"tool", "function"}:
                 row["call_id"] = str(message.get("tool_call_id", ""))[:100]
                 row["outcome"] = tool_preview(str(message.get("content", "")))[:160]
-            rows.append(json.dumps(row, ensure_ascii=True))
-    content = "\n".join(rows) + "\n"
-    digest = hashlib.sha256(content.encode()).hexdigest()
+            rows.write((encode_row(row) + "\n").encode("ascii"))
+    content = rows.getvalue()
+    digest = hashlib.sha256(content).hexdigest()
     path = directory / f"history-{digest}.jsonl"
     return path if _write_once(path, content) else None
 

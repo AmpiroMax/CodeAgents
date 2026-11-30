@@ -21,9 +21,11 @@ Strategy
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -180,6 +182,8 @@ class TokenBudget:
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _encoder: Any | None = None
     _observed_ctx: dict[str, int] = field(default_factory=dict)
+    # Only successful cl100k counts. Digests bound memory independently of tool output size.
+    _counts: OrderedDict[bytes, int] = field(default_factory=OrderedDict, init=False, repr=False, compare=False)
 
     # ── Public API ────────────────────────────────────────────────────
 
@@ -324,16 +328,24 @@ class TokenBudget:
         if not text:
             return 0
         if _tiktoken is not None:
-            if self._encoder is None:
-                try:
+            try:
+                if self._encoder is None:
                     self._encoder = _tiktoken.get_encoding("cl100k_base")
-                except Exception:  # pragma: no cover
-                    self._encoder = None
-            if self._encoder is not None:
-                try:
+                if len(text) < 64:
                     return len(self._encoder.encode_ordinary(text))
-                except Exception:  # pragma: no cover - defensive
-                    pass
+                key = hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).digest()
+                with self._lock:
+                    cached = self._counts.get(key)
+                if cached is not None:
+                    return cached
+                count = len(self._encoder.encode_ordinary(text))
+                with self._lock:
+                    self._counts[key] = count
+                    if len(self._counts) > 4096:
+                        self._counts.popitem(last=False)
+                return count
+            except Exception:  # A missing encoder or unsupported input still has a size estimate.
+                pass
         # Fallback: char-based heuristic.
         return max(1, int(len(text) / FALLBACK_CHARS_PER_TOKEN))
 

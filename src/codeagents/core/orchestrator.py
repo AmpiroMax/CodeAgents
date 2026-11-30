@@ -37,7 +37,7 @@ from codeagents.core.permissions import (
 from codeagents.core.shell_inspection import inspection_script
 from codeagents.core.command_policy import destructive_reason, pattern_problem, suggest_pattern
 from codeagents.core.runtime.providers import RoutedRuntime
-from codeagents.core.runtime.providers.base import pop_reasoning
+from codeagents.core.runtime.providers.base import pop_reasoning, reasoning_text
 from codeagents.core.runtime.providers.openai_compat import can_start_local
 from codeagents.core.runtime.providers.registry import configured_reasoning_replay
 from codeagents.core.runtime.reasoning import OLLAMA_PREVIOUS_REASONING, ReasoningReplay
@@ -851,10 +851,11 @@ class AgentCore:
             thinking = ""
             if replay_thinking or self._ollama_previous_reasoning is not None:
                 thinking = "\n".join(reason for m in request if m.get("role") == "assistant"
-                                     and (reason := pop_reasoning(m)[1]))
+                                     and (reason := reasoning_text(m)))
             tool_raw, other_raw = self.token_budget.estimate_raw_parts(
-                messages=request, tools=tool_schemas, extra_text=thinking,
+                messages=request, extra_text=thinking,
             )
+            tool_raw += schema_raw
             tool_tokens = self.token_budget.calibrated(model_name, tool_raw)
             other_tokens = self.token_budget.calibrated(model_name, other_raw)
             raw = tool_raw + other_raw
@@ -863,16 +864,15 @@ class AgentCore:
         def over_share() -> bool:
             return policy.over_share(tool_tokens, other_tokens)
 
-        def measure(candidate: list[dict[str, Any]]) -> tuple[int, int, bool]:
+        def measure(candidate: list[dict[str, Any]], *, initial: bool = False) -> tuple[int, int, bool]:
             request = self._request_messages(candidate)
             predicted, raw = prompt_size(request)
+            if initial and not policy.needs_exact_count(predicted, first_fit=first_fit, recovering=recovering):
+                return predicted, raw, False
             exact = self.runtime.count_prompt_tokens(model, messages=request, tool_schemas=tool_schemas)
             return (exact if exact is not None else predicted), raw, exact is not None
 
-        estimate, raw_estimate = prompt_size(self._request_messages(messages))
-        exact = False
-        if policy.needs_exact_count(estimate, first_fit=first_fit, recovering=recovering):
-            estimate, raw_estimate, exact = measure(messages)
+        estimate, raw_estimate, exact = measure(messages, initial=True)
         original = messages
         original_size = (estimate, raw_estimate, exact)
         over_elide = policy.exceeds_initial_target(estimate, over_share=over_share())
@@ -1212,7 +1212,7 @@ class AgentCore:
             original = self._history_source(message)
             clean_message, reasoning = pop_reasoning(message)
             if not reasoning and self._restore_latest_reasoning:
-                _, reasoning = pop_reasoning(original)
+                reasoning = reasoning_text(original)
             if not reasoning or self.token_budget.estimate(model=model_name, extra_text=reasoning) <= room:
                 break
             evidence = archive_history(
@@ -1353,12 +1353,10 @@ class AgentCore:
             if not latest and (not self._keep_tool_reasoning or i <= last_user):
                 break
             if latest or message.get("tool_calls"):
-                _, reasoning = pop_reasoning(message)
-                if not reasoning:
-                    _, reasoning = pop_reasoning(self._history_source(message))
-                if reasoning and not pop_reasoning(request[i])[1]:
+                reasoning = reasoning_text(message) or reasoning_text(self._history_source(message))
+                if reasoning and not reasoning_text(request[i]):
                     request[i] = {**request[i], "reasoning_content": reasoning}
-            if remember_previous_reasoning and latest and i < last_user and pop_reasoning(request[i])[1]:
+            if remember_previous_reasoning and latest and i < last_user and reasoning_text(request[i]):
                 snapshot = {**request[i], OLLAMA_PREVIOUS_REASONING: remember_previous_reasoning}
                 self._ollama_previous_reasoning = (self._history_evidence, rendered[last_user], message, snapshot)
             latest = False

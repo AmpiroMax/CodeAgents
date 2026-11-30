@@ -133,3 +133,18 @@ def test_for_workspace_persists_round_trip(tmp_path: Path) -> None:
     cal = b2.calibration("qwen3:30b")
     assert cal["samples"] >= MIN_CALIBRATION_SAMPLES
     assert cal["factor"] > 1.0
+
+
+def test_repeated_content_reuses_only_successful_token_counts(monkeypatch) -> None:
+    from unittest.mock import Mock
+    from codeagents.core.budget import token_counter
+
+    monkeypatch.setattr(token_counter, "_tiktoken", object())
+    encoder = Mock()
+    encoder.encode_ordinary.side_effect = [ValueError("unavailable"), [0] * 4, [0] * 3]
+    budget = TokenBudget(_encoder=encoder)
+    text = "long tool result " * 40
+    assert budget._count_tokens(text) > 4
+    assert budget._count_tokens(text) == budget._count_tokens(text) == 4
+    assert budget._count_tokens(text[:-1] + "!") == 3
+    assert encoder.encode_ordinary.call_count == 3
