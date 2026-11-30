@@ -4,14 +4,14 @@ import App from "./App";
 import "./App.css";
 import { defaultApiBase } from "./lib/api";
 import { installAuthFetch } from "./lib/auth";
-import { parseEmbedParams } from "./lib/embed";
 import { createHttpSessionsApi } from "./lib/sessionsApi";
 
 async function start() {
   const base = defaultApiBase();
   installAuthFetch(base);
-  const params = parseEmbedParams(window.location.search);
-  const mock = params.mock || import.meta.env.VITE_MOCK === "1";
+  const query = new URLSearchParams(window.location.search);
+  const params = { chatId: query.get("chat")?.trim() || null, projectId: query.get("project")?.trim() || null };
+  const mock = ["1", "true"].includes(query.get("mock")?.trim().toLowerCase() ?? "") || import.meta.env.VITE_MOCK === "1";
   const api = mock
     ? (await import("./lib/sessionsMock")).createMockSessionsApi({ autoRun: true, seed: true, managedLlama: true })
     : createHttpSessionsApi(base);

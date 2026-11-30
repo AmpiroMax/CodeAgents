@@ -73,19 +73,6 @@ TASKS: dict[str, dict[str, str]] = {
             "как запустить."
         ),
     },
-    "dexterous": {
-        "kind": "research",
-        "prompt": (
-            "Найди в интернете свежие (2024–2026) научные статьи по dexterous manipulation "
-            "— ловкой манипуляции объектами роботизированными многопалыми руками. Отбери "
-            "5–8 самых значимых работ и прочитай хотя бы 3 из них (PDF: аннотация, метод, "
-            "результаты). Напиши обзор в файл report.md в текущей папке: для каждой статьи "
-            "— название, авторы, год, ссылка, решаемая задача, метод, ключевые результаты, "
-            "ограничения; в конце — сравнительная таблица и общие тренды направления. "
-            "Не задавай уточняющих вопросов, действуй сам. В конце кратко перечисли, что "
-            "нашёл и где лежит отчёт."
-        ),
-    },
 }
 
 CHROME = (
@@ -310,16 +297,6 @@ def check_task(task: str, ws: Path, run_dir: Path) -> dict[str, Any]:
         # sandbox); grade screenshots in a separate pass in that case.
         if html and CHROME.exists() and not os.environ.get("CODEAGENTS_BENCH_SANDBOXED"):
             checks.update(browser_smoke(html[0], run_dir))
-    else:
-        report = ws / "report.md"
-        if report.exists():
-            text = report.read_text(errors="replace")
-            checks["report_words"] = len(text.split())
-            checks["report_links"] = len(set(re.findall(r"https?://[^\s)\]>]+", text)))
-            checks["arxiv_refs"] = len(set(re.findall(r"\d{4}\.\d{4,5}", text)))
-            checks["has_table"] = "|---" in text or "| ---" in text
-        else:
-            checks["report_words"] = 0
     return checks
 
 
@@ -390,7 +367,8 @@ def write_summary(out_dir: Path, results: list[RunResult]) -> None:
     ]
     for r in results:
         c = r.checks
-        if TASKS[r.task]["kind"] == "game":
+        kind = TASKS.get(r.task, {}).get("kind")
+        if kind == "game":
             browser = c.get("browser") or {}
             check = (
                 f"html={'✓' if c.get('index_html') else '✗'} "
@@ -402,10 +380,10 @@ def write_summary(out_dir: Path, results: list[RunResult]) -> None:
                     f" js_exceptions={len(browser.get('exceptions', []))}"
                     f" reacts_to_keys={'✓' if browser.get('changed') else '✗'}"
                 )
-        elif TASKS[r.task]["kind"] == "cpp":
+        elif kind == "cpp":
             check = f"compiled={c.get('compiled')} self_test={c.get('self_test')}"
         else:
-            check = f"words={c.get('report_words', 0)} links={c.get('report_links', 0)} arxiv={c.get('arxiv_refs', 0)}"
+            check = "archived task"
         lines.append(
             f"| {r.task} | {r.model} | {r.stop_reason} | {r.wall_seconds / 60:.1f} | "
             f"{r.tool_calls} | {r.tool_errors} | {r.max_prompt_tokens} | {check} |"
@@ -440,6 +418,10 @@ def main() -> int:
     ap.add_argument("--skip-existing", action="store_true",
                     help="Skip (task, model) pairs that already have a result.json.")
     args = ap.parse_args()
+    tasks = [t for t in args.tasks.split(",") if t]
+    unknown = set(tasks) - TASKS.keys()
+    if unknown:
+        ap.error(f"unknown tasks {', '.join(sorted(unknown))}. Available tasks are {', '.join(TASKS)}.")
 
     out_dir = Path(args.out).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -453,7 +435,6 @@ def main() -> int:
     for key in ("NO_PROXY", "no_proxy"):
         os.environ[key] = ",".join(filter(None, [os.environ.get(key, ""), "localhost", "127.0.0.1"]))
 
-    tasks = [t for t in args.tasks.split(",") if t]
     models = [m for m in args.models.split(",") if m]
     jobs = [(t, m) for t in tasks for m in models]  # task-major: every model gets task 1 first
     if args.skip_existing:

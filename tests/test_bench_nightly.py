@@ -84,6 +84,34 @@ def test_dry_run_writes_results_and_summaries(tmp_path: Path) -> None:
     assert env["ollama"]["version"] == "0.40.2" and env["git"]["commit"]
 
 
+def test_generic_web_benchmark_runs_and_grades_offline(tmp_path: Path, monkeypatch) -> None:
+    from codeagents.tools import native_code
+
+    url = "https://example.com/visit"
+    requests = []
+
+    def web_search(workspace, args):
+        requests.append(("search", args))
+        return {"results": [{"url": url}]}
+
+    def web_fetch(workspace, args):
+        requests.append(("fetch", args))
+        return {"url": url, "text": "Sunday: 10:00–17:00"}
+
+    monkeypatch.setattr(native_code, "web_search", web_search)
+    monkeypatch.setattr(native_code, "web_fetch", web_fetch)
+    queries = {"query": "museum opening hours", "additional_queries": ["gallery opening hours"]}
+    turns = [
+        {"tool": "web_search", "arguments": queries},
+        {"tool": "web_fetch", "arguments": {"url": url}},
+        {"text": "Sunday hours found on the visitor page."},
+    ]
+    outcome = Harness(tmp_path).run(["web_multi_query"], runtime_factory=lambda _: ScriptedRuntime(turns))
+    [row] = outcome.rows
+    assert row.status == "passed" and row.score == 1.0
+    assert requests == [("search", queries), ("fetch", {"url": url})]
+
+
 def test_regression_against_the_previous_night_notifies(tmp_path: Path) -> None:
     h = Harness(tmp_path)
     previous = h.runs / "2026-10-10-nightly"
@@ -210,7 +238,7 @@ def test_no_retry_without_a_full_slot_of_budget_or_when_off(tmp_path: Path) -> N
 def test_shipped_games_are_retried() -> None:
     tasks = {task.id: task for task in load_tasks()}
     assert tasks["pacman"].retry and tasks["tetris"].retry
-    assert not tasks["dexterous"].retry and not tasks["bugfix"].retry
+    assert not tasks["bugfix"].retry
 
 
 def test_no_budget_left_skips_tasks(tmp_path: Path) -> None:
@@ -335,4 +363,5 @@ def test_cli_bench_nightly_list(monkeypatch, capsys) -> None:
         cli.main()
     assert exc.value.code == 0
     out = capsys.readouterr().out
-    assert "weather_probe.research" in out and "dexterous" in out
+    assert "weather_probe.ask" in out and "web_multi_query" in out
+    assert "weather_probe.research" not in out

@@ -623,14 +623,17 @@ response_format = "FORMAT_HTML"
 def test_agent_exposes_web_tools_with_safe_defaults(tmp_path: Path) -> None:
     agent = AgentCore.from_workspace(tmp_path)
     # Network tools sit under the NETWORK permission ([network] policy).
-    for name in ("web_search", "web_fetch", "paper_search", "read_pdf"):
+    for name in ("web_search", "web_fetch"):
         assert agent.tools.get(name).permission.value == "network", name
 
     visible = {tool.name for tool in agent.tools.list()}
-    assert {"web_search", "web_fetch", "paper_search"}.issubset(visible)
+    assert {"web_search", "web_fetch"}.issubset(visible)
     # curl (≈ web_fetch) and docs_search (≈ web_search with site:) are gone.
     names = {tool.name for tool in agent.tools.list(include_disabled=True)}
-    assert not {"curl", "docs_search"} & names
+    assert names.isdisjoint({
+        "curl", "docs_search", "paper_search", "read_pdf", "news_search", "news_digest",
+        "news_watch", "note", "verify_citations", "plan_research", "kg_query",
+    })
 
 
 # ── Slim, model-facing result shapes ──────────────────────────────────
@@ -730,7 +733,7 @@ def test_web_tool_schemas_hide_infrastructure_params(tmp_path: Path) -> None:
     search_params = set(agent.tools.get("web_search").mcp_input_schema["properties"])
     assert search_params == {"query", "additional_queries", "limit", "provider", "language", "time_range"}
     fetch_props = set(agent.tools.get("web_fetch").mcp_input_schema["properties"])
-    assert fetch_props == {"url", "additional_urls", "max_chars", "provider", "include_html"}
+    assert fetch_props == {"url", "additional_urls", "max_chars", "provider", "include_html", "page_start"}
     rejected = agent.call_tool("web_search", {"query": "q", "searxng_url": "https://evil.example"})
     assert rejected.result["error"] == "invalid_tool_arguments"
 
@@ -936,9 +939,10 @@ def test_web_fetch_routes_pdf_content_to_read_pdf(tmp_path: Path, monkeypatch: A
 
     monkeypatch.setattr(pdf_tools, "read_pdf", fake_read_pdf)
     monkeypatch.setattr(code_tools, "_download", _fake_download(b"%PDF-1.7 ...", "application/pdf"))
-    out = web_fetch(_workspace(tmp_path), {"url": "https://ex.com/download?id=1"})
+    out = web_fetch(_workspace(tmp_path), {"url": "https://ex.com/download?id=1", "page_start": 2})
     assert out["provider"] == "pdf" and out["markdown"] == "Abstract text"
     assert seen[0]["url"] == "https://ex.com/download?id=1"
+    assert seen[0]["page_start"] == 2
 
 
 def test_fetch_text_api_and_listener(monkeypatch: Any) -> None:

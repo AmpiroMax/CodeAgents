@@ -69,8 +69,7 @@ PYTHONPATH=src python3 -m codeagents.cli bench nightly --models gpt-oss:20b --ta
 ## Nightly Regression Suite
 
 `codeagents bench nightly` (or `scripts/nightly.py`) runs the tasks in
-`bench/tasks/*.toml` — Pac-Man and Tetris (browser check), the dexterous
-literature review (arXiv citation check), the weather question in every mode
+`bench/tasks/*.toml` — Pac-Man and Tetris (browser check), the weather question in every mode
 (must use the web, not refuse), a loop trap and a pytest bug fix — against the
 models in `bench/nightly.toml`, one attempt at a time, each in a fresh
 workspace under `sandbox-exec`. It holds a `caffeinate` assertion, refuses to
@@ -90,9 +89,6 @@ Fairness and noise:
   GGUF models (gemma4) repeat.
 - From half of a task's time limit on, each agent request ends with a
   harness note on the minutes used and left (`time_notes` in `run.json`).
-- The citation grader caches arXiv lookups in
-  `~/.cache/codeagents/arxiv.sqlite3` and reads arxiv.org/abs pages when the
-  API rate-limits.
 
 ```bash
 .venv/bin/python scripts/nightly.py --list                    # tasks
@@ -241,10 +237,9 @@ message and the run's `model_info` event says what and why
 (`{"model", "profile", "auto": true, "route", "reason"}`):
 
 1. an explicit model choice always wins (no routing);
-2. an image → `vision`; a voice message is transcribed first
-   (`docs/audio.md`) and its text routed like typed text — only a recording
-   without a transcript goes to a model that can listen;
-3. `plan` mode → `[routing].plan_model` when set; `research` mode → `general`;
+2. an image → `vision`; a voice-only message without a transcript prefers an
+   audio-capable model when one is available ([audio input](audio.md));
+3. `plan` mode → `[routing].plan_model` when set;
 4. the text: code signals (file names, tracebacks, code blocks, "fix",
    "тест", "сайт", "игру", …) → `code`; world questions (weather, news,
    prices, "погода", "курс", "сегодня", …) → `general`; math/proofs →

@@ -4,7 +4,7 @@ import { MODE_COLORS } from "../lib/modeColors";
 import type { ModelGroup } from "../lib/models";
 import type { ConnectionState } from "../lib/runStore";
 import { MODE_LABELS, SESSION_MODES, type SessionMode } from "../lib/sessionModes";
-import { IconPlus, IconSidebar, IconStop } from "./Icons";
+import { IconSidebar, IconStop } from "./Icons";
 import { DockChatMenu } from "./DockLayout";
 import { ModelPicker } from "./ModelPicker";
 import { ReasoningPicker, type ReasoningPickerProps } from "./ReasoningPicker";
@@ -27,7 +27,6 @@ export function ChatHeader({
   onModelChange,
   onStop,
   onRename,
-  onNewChat,
   previewOpen = false,
   onTogglePreview = null,
   extraControls = null,
@@ -57,8 +56,6 @@ export function ChatHeader({
   onModelChange: (model: string) => void;
   onStop: () => void;
   onRename: (() => void) | null;
-  /** Shown when there is no sidebar (embedded in an editor). */
-  onNewChat: (() => void) | null;
   /** Page preview side panel (see PreviewPanel). */
   previewOpen?: boolean;
   onTogglePreview?: (() => void) | null;
@@ -115,17 +112,6 @@ export function ChatHeader({
       </div>
       <div className="chat-header-controls">
         {extraControls}
-        {onNewChat ? (
-          <button
-            aria-label="New chat"
-            className="icon-button"
-            onClick={onNewChat}
-            title="New chat (⌘N)"
-            type="button"
-          >
-            <IconPlus />
-          </button>
-        ) : null}
         {onTogglePreview ? (
           <button
             aria-label={previewOpen ? "Hide page preview" : "Preview page"}

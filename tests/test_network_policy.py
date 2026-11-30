@@ -81,30 +81,12 @@ def test_network_target() -> None:
         "docs.python.org",
     )
     assert network_target("web_search", {"query": "weather"}) == (True, None)
-    assert network_target("paper_search", {"query": "x"}) == (True, None)
-    assert network_target("read_pdf", {"url": "2401.12345"}) == (True, "arxiv.org")
-    assert network_target("read_pdf", {"url": "export.arxiv.org/abs/2401.12345"}) == (
-        True,
-        "arxiv.org",
-    )
-    assert network_target("read_pdf", {"path": "2401.12345"}) == (True, "arxiv.org")
-    assert network_target("read_pdf", {"url": "https://example.org/a.pdf"}) == (
-        True,
-        "example.org",
-    )
-    # A PMCID is read from Europe PMC's full-text API.
-    assert network_target("read_pdf", {"url": "PMC1234567"}) == (True, "www.ebi.ac.uk")
-    assert network_target(
-        "read_pdf", {"url": "https://europepmc.org/article/PMC/PMC1234567"}
-    ) == (True, "www.ebi.ac.uk")
-    # A local PDF never goes online, whatever the policy.
-    assert network_target("read_pdf", {"path": "papers/a.pdf"}) == (False, None)
 
 
-def _agent(tmp_path: Path, network: NetworkPolicy, *, allow_network: bool = True) -> AgentCore:
+def _agent(tmp_path: Path, network: NetworkPolicy) -> AgentCore:
     return AgentCore(
         workspace=Workspace.from_path(tmp_path),
-        policy=PermissionPolicy(allow_network=allow_network, network=network),
+        policy=PermissionPolicy(network=network),
     )
 
 
@@ -124,13 +106,11 @@ def test_ask_policy_prompts_and_remembers_per_host(tmp_path: Path) -> None:
     assert again is False
     other, _ = agent._confirmation_requirements("web_fetch", {"url": "https://other.org/"}, spec)
     assert other is True
-    # Host-less tools remember per tool; a local read_pdf never asks.
+    # Host-less tools remember per tool.
     search = agent.tools.get("web_search")
     assert agent.call_tool("web_search", {"query": "x"}).confirmation_required is True
     agent._persist_remembered_approval("web_search", {"query": "x"}, search)
     assert agent._confirmation_requirements("web_search", {"query": "y"}, search) == (False, "")
-    pdf = agent.tools.get("read_pdf")
-    assert agent._confirmation_requirements("read_pdf", {"path": "a.pdf"}, pdf) == (False, "")
 
 
 def test_never_policy_refuses_without_calling_the_tool(
@@ -148,9 +128,6 @@ def test_never_policy_refuses_without_calling_the_tool(
     assert result.result["error"] == "network_disabled"
     assert "never" in result.result["message_to_model"]
     assert agent.call_tool("web_search", {"query": "q"}).result["error"] == "network_disabled"
-    # A local PDF still reads under "never".
-    local = agent.call_tool("read_pdf", {"path": "missing.pdf"})
-    assert "network_disabled" not in str(local.result)
 
 
 def test_always_policy_runs_web_tools_without_prompt(
@@ -184,7 +161,7 @@ def test_web_tools_visible_in_every_mode(tmp_path: Path) -> None:
                 allowed_permissions=_allowed_permissions_for_mode(mode), mode=mode
             )
         }
-        assert {"web_search", "web_fetch", "paper_search", "read_pdf"} <= names, mode
+        assert {"web_search", "web_fetch"} <= names, mode
         assert ("bash" in names) == (mode in {"agent", "plan"})
 
 
@@ -405,7 +382,6 @@ def test_mcp_run_tool_honours_never_policy(tmp_path: Path, monkeypatch: pytest.M
         lambda: PermissionPolicy(network=NetworkPolicy(mode=NetworkMode.NEVER)),
     )
     assert _network_refusal(registry, "web_fetch", {"url": "https://example.com/"})
-    assert _network_refusal(registry, "read_pdf", {"path": "a.pdf"}) is None
     assert _network_refusal(registry, "read_file", {"path": "a"}) is None
 
 

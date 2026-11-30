@@ -1,4 +1,4 @@
-"""CORS for browser GUI clients; CLI/TUI do not send ``Origin``."""
+"""CORS for browser GUI clients; CLI clients do not send ``Origin``."""
 
 from __future__ import annotations
 

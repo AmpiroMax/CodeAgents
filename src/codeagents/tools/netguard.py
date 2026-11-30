@@ -1,4 +1,4 @@
-"""SSRF guard for URLs the model picks (web_fetch, read_pdf).
+"""SSRF guard for URLs the model picks (web_fetch).
 
 A prompt-injected page must not turn the agent into a proxy for the user's
 machine or LAN: localhost services, the router, ``169.254.169.254`` cloud

@@ -13,7 +13,6 @@ import {
   type MicSupport,
   type RecorderEvent,
   type RecorderState,
-  type VoiceMode,
 } from "../lib/audio";
 
 /** A finished recording, handed to ``onClip``. */
@@ -23,7 +22,6 @@ export type RecordedClip = {
   mime: string;
   filename: string;
   durationMs: number;
-  mode: VoiceMode;
 };
 
 export type VoiceRecorder = {
@@ -31,10 +29,10 @@ export type VoiceRecorder = {
   support: MicSupport;
   /** Milliseconds recorded so far (ticks while recording). */
   elapsed: number;
-  start: (mode: VoiceMode) => void;
+  start: () => void;
   /** Finish and hand the clip to ``onClip``. */
   stop: () => void;
-  /** Discard the recording (or ignore a pending upload/transcription). */
+  /** Discard the recording or ignore a pending clip. */
   cancel: () => void;
   dismissError: () => void;
 };
@@ -43,7 +41,7 @@ type FeaturePolicyDocument = Document & {
   featurePolicy?: { allowsFeature?: (feature: string) => boolean };
 };
 
-function detectMic(embedded: boolean): MicSupport {
+function detectMic(): MicSupport {
   if (typeof window === "undefined" || typeof navigator === "undefined") {
     return { available: false, reason: "No microphone outside a browser." };
   }
@@ -59,7 +57,6 @@ function detectMic(embedded: boolean): MicSupport {
     hasMediaRecorder: typeof MediaRecorder !== "undefined",
     secureContext: window.isSecureContext !== false,
     policyAllows,
-    embedded,
   });
 }
 
@@ -75,7 +72,6 @@ function releaseStream(stream: MediaStream | null): void {
  * composer and the global shortcuts see them).
  */
 export function useVoiceRecorder(opts: {
-  embedded: boolean;
   onClip: (clip: RecordedClip) => Promise<void>;
 }): VoiceRecorder {
   const [state, setState] = useState<RecorderState>(IDLE_RECORDER);
@@ -90,7 +86,7 @@ export function useVoiceRecorder(opts: {
   /** Bumped on every start/cancel; late callbacks of an older attempt are ignored. */
   const attemptRef = useRef(0);
 
-  const baseSupport = useMemo(() => detectMic(opts.embedded), [opts.embedded]);
+  const baseSupport = useMemo(detectMic, []);
   const support = useMemo<MicSupport>(
     () => (blockedReason ? { available: false, reason: blockedReason } : baseSupport),
     [baseSupport, blockedReason],
@@ -125,11 +121,11 @@ export function useVoiceRecorder(opts: {
   }, []);
 
   const start = useCallback(
-    (mode: VoiceMode) => {
+    () => {
       if (!support.available) return;
       const cur = stateRef.current;
       if (cur.phase !== "idle" && cur.phase !== "error") return;
-      transition({ type: "start", mode });
+      transition({ type: "start" });
       const attempt = ++attemptRef.current;
       const constraints: MediaStreamConstraints = {
         audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
@@ -181,7 +177,6 @@ export function useVoiceRecorder(opts: {
       return;
     }
     const attempt = attemptRef.current;
-    const mode = next.mode;
     const durationMs = next.durationMs;
     recorder.onstop = () => {
       const type = baseMime(recorder.mimeType) || "audio/webm";
@@ -196,7 +191,6 @@ export function useVoiceRecorder(opts: {
         mime: type,
         filename: recordingFilename(type, new Date()),
         durationMs,
-        mode,
       };
       onClipRef.current(clip).then(
         () => {

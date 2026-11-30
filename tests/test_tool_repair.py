@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -129,7 +130,8 @@ def test_schema_problems_and_example_calls(tools) -> None:
     )
     assert '"edits"' in example_call(edit, {"edits": []})
     # No Example: line in the description — built from the schema.
-    assert example_call(tools.get("assemble_report")) == 'assemble_report {"report_id": "<report_id>"}'
+    fetch = replace(tools.get("web_fetch"), description="Fetch a URL.")
+    assert example_call(fetch) == 'web_fetch {"url": "<url>"}'
     schema = tool_json_schema(tools.get("read_file"))
     assert schema["required"] == ["path"] and schema["properties"]["limit"] == {"type": "integer"}
 

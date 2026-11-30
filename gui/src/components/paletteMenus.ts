@@ -1,6 +1,6 @@
 /** Command-palette menus (moved out of App.tsx). */
 import type { ThemeSetting } from "../design-system/ThemeProvider";
-import type { Plan, ResearchReport, ToolInfo, ToolsByMode } from "../lib/api";
+import type { Plan, ToolInfo, ToolsByMode } from "../lib/api";
 import type { ModelGroup } from "../lib/models";
 import { MODE_LABELS, SESSION_MODES, type SessionMode } from "../lib/sessionModes";
 import type { SidebarGroup } from "../lib/sidebar";
@@ -125,8 +125,6 @@ export type PaletteContext = {
   themeSetting: ThemeSetting;
   allPlans: Plan[];
   toolsByMode: ToolsByMode | null;
-  reports: ResearchReport[];
-  embedded: boolean;
   sidebarCollapsed: boolean;
   previewOpen?: boolean;
   actions: {
@@ -146,7 +144,6 @@ export type PaletteContext = {
     togglePreview?: () => void;
     reindex: () => void;
     toggleSidebar: () => void;
-    openReport: (reportId: string) => void;
     renameActiveChat: () => void;
     deleteActiveChat: () => void;
   };
@@ -278,31 +275,15 @@ export function buildPaletteCommands(ctx: PaletteContext): PaletteCommand[] {
       hint: "rebuild semantic search",
       action: a.reindex,
     },
-  ];
-  if (!ctx.embedded) {
-    cmds.push({
+    {
       id: "toggle-sidebar",
       label: ctx.sidebarCollapsed ? "Show sidebar" : "Hide sidebar",
       hint: "⌘B",
       action: a.toggleSidebar,
-    });
-  }
+    },
+  ];
   if (ctx.activeChatId) {
     cmds.push(
-      {
-        id: "research-reports",
-        label: "Research reports",
-        hint: `${ctx.reports.length} in this chat`,
-        children: () =>
-          ctx.reports.length
-            ? ctx.reports.map((r) => ({
-                id: `report-${r.id}`,
-                label: r.query || r.id,
-                hint: r.status,
-                action: () => a.openReport(r.id),
-              }))
-            : [{ id: "no-reports", label: "(no research reports in this chat)" }],
-      },
       { id: "rename-chat", label: "Rename current chat…", action: a.renameActiveChat },
       {
         id: "delete-chat",

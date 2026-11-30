@@ -7,21 +7,17 @@ import {
   type AudioModelRow,
   type AudioModelsResult,
 } from "../lib/audio";
-import { buildModelGroups, type ModelGroup, type ModelInfo, type ProviderInfo } from "../lib/models";
+import { AUTO_MODEL, buildModelGroups, type ModelGroup, type ModelInfo, type ProviderInfo } from "../lib/models";
 import type { SessionsApi } from "../lib/sessionsApi";
 
 export type ModelCatalog = {
   groups: ModelGroup[];
   providers: ProviderInfo[];
-  /** ``GET /audio/models`` (all models); ``null`` until loaded or on old backends. */
-  audio: AudioModelsResult | null;
   /** What the mic should do for the selected model. */
   decision: AudioDecision;
   refresh: () => void;
 };
 
-/** The router's model when a message names none (``POST /messages`` without ``model``). */
-const DEFAULT_TASK = "general";
 const CAPS_TTL_MS = 5 * 60 * 1000;
 
 /**
@@ -62,7 +58,7 @@ export function useModelCatalog(
     };
   }, [api, healthOk, version]);
 
-  const lookup = model || DEFAULT_TASK;
+  const lookup = model || AUTO_MODEL;
   const fromCatalog = audio ? findAudioRow(audio.models, lookup) : null;
   useEffect(() => {
     if (!audio || fromCatalog || healthOk === false) return;
@@ -79,7 +75,7 @@ export function useModelCatalog(
   }, [api, audio, fromCatalog, healthOk, lookup]);
 
   const caps = fromCatalog ?? extraCaps[lookup] ?? null;
-  const decision = useMemo(() => decideAudio({ model, caps, catalog: audio }), [audio, caps, model]);
+  const decision = useMemo(() => decideAudio(model, caps), [caps, model]);
   const groups = useMemo(
     () => buildModelGroups({ models, providers, inference, audio: audio?.models ?? [] }),
     [audio, inference, models, providers],
@@ -90,5 +86,5 @@ export function useModelCatalog(
     setVersion((v) => v + 1);
   }, []);
 
-  return { groups, providers, audio, decision, refresh };
+  return { groups, providers, decision, refresh };
 }

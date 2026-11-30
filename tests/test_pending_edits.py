@@ -126,7 +126,7 @@ def test_unknown_and_invalid_ids(ws: Workspace) -> None:
 def test_extension_markers_reach_the_agent_and_the_log(ws: Workspace) -> None:
     edit_id = _edit(ws, "src/app.py", "x = 1", "x = 10")
     directory = pending_dir(ws.root)
-    # What extensions/codeagents-diff does on Reject.
+    # Reject a pending edit through its persisted decision marker.
     for suffix in (".json", ".original", ".proposed"):
         (directory / f"{edit_id}{suffix}").unlink()
     (directory / f"{edit_id}.rejected").write_text(

@@ -86,65 +86,6 @@ export type BudgetPreview = {
 };
 
 // Phase 2.B research types ────────────────────────────────────────
-export type ResearchSection = {
-  title: string;
-  questions: string[];
-  facts: Array<{ claim: string; span?: string; source_url?: string }>;
-  draft: string;
-  status: string;
-};
-
-export type ResearchReport = {
-  version: number;
-  id: string;
-  chat_id: string;
-  query: string;
-  status: string;
-  outline: ResearchSection[];
-  sources: Array<{ url: string; ts?: number }>;
-  clarify: {
-    questions: string[];
-    answers: Array<{ question: string; answer: string }>;
-    skipped: boolean;
-  };
-  created_ts: number;
-  updated_ts: number;
-};
-
-export async function listResearchReports(
-  base: string,
-  chatId: string,
-): Promise<ResearchReport[]> {
-  const r = await fetch(`${base}/research/${enc(chatId)}`);
-  if (!r.ok) return [];
-  const j = (await r.json()) as { reports?: ResearchReport[] };
-  return j.reports ?? [];
-}
-
-export async function loadResearchReport(
-  base: string,
-  chatId: string,
-  reportId: string,
-): Promise<{ report: ResearchReport; markdown: string } | null> {
-  const r = await fetch(
-    `${base}/research/${enc(chatId)}/${enc(reportId)}`,
-  );
-  if (!r.ok) return null;
-  return (await r.json()) as { report: ResearchReport; markdown: string };
-}
-
-export async function cancelResearchReport(
-  base: string,
-  chatId: string,
-  reportId: string,
-): Promise<boolean> {
-  const r = await fetch(
-    `${base}/research/${enc(chatId)}/${enc(reportId)}/cancel`,
-    { method: "POST" },
-  );
-  return r.ok;
-}
-
 export async function fetchBudgetPreview(base: string, signal?: AbortSignal): Promise<BudgetPreview | null> {
   return optionalJson<BudgetPreview>(`${base}/budget/preview`, { signal });
 }

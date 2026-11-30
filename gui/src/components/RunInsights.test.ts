@@ -3,9 +3,8 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { stopInfo, type RunOutcome } from "../lib/runInsights";
 import type { AudioRef, TimelineItem } from "../lib/timeline";
-import { ChatTimeline, hasItemsAfter } from "./ChatTimeline";
+import { ChatTimeline } from "./ChatTimeline";
 import { StopBanner, StopBannerView } from "./StopBanner";
-import { TranscriptBlock, TranscriptEditContext, TranscriptEditorView } from "./TranscriptEditor";
 
 const SLOW =
   "Generation slowed to 7.1 tok/s (usually ~21 tok/s for qwen3:32b). The Mac may be thermally throttling.";
@@ -74,62 +73,6 @@ const clip: AudioRef = {
   transcript: "найди погоду в масве",
 };
 
-describe("transcript editing", () => {
-  const withEdit = (node: ReactNode, dropsLater = false) =>
-    render(
-      createElement(
-        TranscriptEditContext.Provider,
-        { value: { dropsLater: () => dropsLater, submit: vi.fn() } },
-        node,
-      ),
-    );
-
-  it("offers «Исправить расшифровку» on a stored voice message of an idle chat", () => {
-    const html = withEdit(createElement(TranscriptBlock, { clip, messageIndex: 0 }));
-    expect(html).toContain("найди погоду в масве");
-    expect(html).toContain(">Исправить расшифровку<");
-  });
-
-  it("hides the button while running, for unsent messages and file-only clips", () => {
-    expect(render(createElement(TranscriptBlock, { clip, messageIndex: 0 }))).not.toContain("Исправить");
-    expect(withEdit(createElement(TranscriptBlock, { clip }))).not.toContain("Исправить");
-    expect(withEdit(createElement(TranscriptBlock, { clip: { ...clip, attachmentId: null }, messageIndex: 0 }))).not.toContain(
-      "Исправить",
-    );
-  });
-
-  it("marks a corrected transcript and lets a missing one be typed in", () => {
-    const edited = withEdit(createElement(TranscriptBlock, { clip: { ...clip, transcriptEdited: true }, messageIndex: 0 }));
-    expect(edited).toContain('<span class="transcript-edited-tag">исправлено</span>');
-    const missing = withEdit(createElement(TranscriptBlock, { clip: { ...clip, transcript: undefined }, messageIndex: 0 }));
-    expect(missing).toContain(">Ввести расшифровку<");
-  });
-
-  it("renders the editor with resend, save and the drop warning", () => {
-    const props = {
-      draft: "найди погоду в Москве",
-      busy: false,
-      error: null,
-      dropsLater: true,
-      onDraftChange: vi.fn(),
-      onResend: vi.fn(),
-      onSave: vi.fn(),
-      onCancel: vi.fn(),
-    };
-    const html = render(createElement(TranscriptEditorView, props));
-    expect(html).toContain(">найди погоду в Москве</textarea>");
-    expect(html).toContain(">Отправить заново<");
-    expect(html).toContain(">Сохранить<");
-    expect(html).toContain("Ответы после этого сообщения будут удалены");
-    const busy = render(createElement(TranscriptEditorView, { ...props, busy: true, dropsLater: false, error: "Ошибка" }));
-    expect(busy).toContain("Отправка…");
-    expect(busy).toContain('role="alert"');
-    expect(busy).not.toContain("будут удалены");
-    const empty = render(createElement(TranscriptEditorView, { ...props, draft: "  " }));
-    expect((empty.match(/disabled=""/g) ?? []).length).toBe(2); // save + resend
-  });
-});
-
 describe("ChatTimeline", () => {
   const items: TimelineItem[] = [
     { id: "u", kind: "message", role: "user", text: "", attachments: [], audio: [clip], messageIndex: 0 },
@@ -137,25 +80,22 @@ describe("ChatTimeline", () => {
     { id: "n", kind: "notice", level: "warn", message: SLOW },
   ];
 
-  it("wires transcript editing, the slow notice and the footer", () => {
+  it("renders historical playback, transcript text, the slow notice and the footer", () => {
     const html = render(
       createElement(ChatTimeline, {
         items,
         onApproveTool: vi.fn(),
         onRejectTool: vi.fn(),
-        transcriptEdit: { submit: vi.fn() },
+        audioSrc: (id) => `/fixture/attachments/${id}`,
         footer: createElement("div", { className: "footer-probe" }, "banner"),
       }),
     );
-    expect(html).toContain(">Исправить расшифровку<");
+    expect(html).toContain('<audio controls="" preload="metadata" src="/fixture/attachments/a_1">');
+    expect(html).toContain('<div class="audio-clip-transcript">найди погоду в масве</div>');
+    expect(html).not.toMatch(/<textarea|Исправить расшифровку|Отправить заново/);
     expect(html).toContain("notice-row notice-slow");
     expect(html).toContain("Модель замедлилась");
     expect(html).toContain('<div class="footer-probe">banner</div>');
   });
 
-  it("knows what a rerun would drop", () => {
-    expect(hasItemsAfter(items, 0)).toBe(true);
-    expect(hasItemsAfter(items.slice(0, 1), 0)).toBe(false);
-    expect(hasItemsAfter(items, 5)).toBe(false);
-  });
 });

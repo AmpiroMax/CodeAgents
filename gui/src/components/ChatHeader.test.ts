@@ -20,7 +20,6 @@ const props: ComponentProps<typeof ChatHeader> = {
   onModelChange: vi.fn(),
   onStop: vi.fn(),
   onRename: null,
-  onNewChat: null,
   selectedPermission: "full_access",
   activePermissionLevel: "minimal",
   onPermissionChange: vi.fn(),

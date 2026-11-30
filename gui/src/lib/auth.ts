@@ -3,8 +3,7 @@
  *
  * The server puts the token into the /ui/ shell as
  * ``<meta name="codeagents-api-token">`` (plus an HttpOnly cookie). The GUI
- * sends it as ``Authorization: Bearer`` on every request to the API: the
- * cookie alone is not sent when VS Code iframes the GUI. ``installAuthFetch``
+ * sends it as ``Authorization: Bearer`` on each API request. ``installAuthFetch``
  * wraps ``fetch`` once at startup, so every call site — present and future —
  * is covered. Media URLs (``<audio src>``) cannot carry a header and get
  * ``?token=`` instead (``withTokenParam``).

@@ -226,6 +226,7 @@ def test_interrupt_extends_the_compacted_prefix(agent):
     ]
     agent._start_compaction_state(Chat.from_prompt("synthetic"), messages, "agent")
     fitted, _ = agent._fit_context(messages, model=model, model_name=model.name, tool_schemas=None)
+    agent._context.mark_dispatched(fitted)
     wire = agent._request_messages(fitted)
     assert len(fitted) < len(messages)
     assert agent._last_estimate <= 10_000
@@ -325,6 +326,7 @@ def test_completed_followup_reuses_the_local_fit_when_the_raw_history_matches(ag
     interrupted = Chat.from_prompt("synthetic", meta={"last_run": {"status": "cancelled"}})
     agent._start_compaction_state(interrupted, messages, "agent")
     fitted, _ = agent._fit_context(messages, model=model, model_name=model.name, tool_schemas=None)
+    agent._context.mark_dispatched(fitted)
     first = agent._request_messages(fitted)
     assert "Compacted history evidence" in first[0]["content"] and agent.context_summary_meta is None
 
@@ -691,7 +693,7 @@ def test_cold_run_keeps_only_current_generation_of_requests_verbatim(agent, monk
 
     def fit(meta):
         raw = deepcopy(history)
-        agent._last_fit = None  # API restart; only the persisted chat and checkpoint are available.
+        agent._context.last_fit = None  # API restart; only the persisted chat and checkpoint are available.
         chat = Chat.from_prompt("fixture", meta=meta)
         agent._start_compaction_state(chat, raw, "agent")
         fitted, _ = agent._fit_context(raw, model=model, model_name=model.name, tool_schemas=None)
@@ -704,3 +706,24 @@ def test_cold_run_keeps_only_current_generation_of_requests_verbatim(agent, monk
     history.extend([{"role": "assistant", "content": "More steps " * 7000}, {"role": "user", "content": new[1]}])
     assert fit({"context_summary": saved}) == new
     assert agent.context_summary_meta["text"].startswith("[summary v2]")
+
+
+def test_unsent_fit_does_not_replace_the_warm_prefix():
+    from codeagents.core.conversation.context_request import RequestContext
+
+    context = RequestContext(start_fit_pending=True)
+    original = [{"role": "system", "content": "System"}, {"role": "user", "content": "First"}]
+    scope = ("fixture",)
+    context.begin_fit(original)
+    context.stage_fit(original, scope)
+    context.mark_dispatched(original)
+
+    candidate = [*original, {"role": "assistant", "content": "An unsent candidate"}]
+    context.begin_fit(candidate)
+    context.stage_fit(candidate, scope)
+    context.mark_dispatched(candidate.copy())  # a different request was dispatched
+
+    followup = [*original, {"role": "user", "content": "Resume"}]
+    resumed, warm, _ = context.restore(followup, scope=scope, budget=8192, start_target=10_000, interrupted=True)
+    assert warm
+    assert resumed == followup and resumed[0] is original[0]

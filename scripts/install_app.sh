@@ -34,7 +34,7 @@ if [[ ! -d ".venv" ]]; then
 fi
 
 .venv/bin/python -m pip install -e . >/dev/null
-cargo build --release -p codeagents-terminal --bin ca-services
+cargo build --release --locked -p ca-services
 
 (
   cd "$ROOT_DIR/gui"

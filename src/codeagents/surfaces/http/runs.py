@@ -45,7 +45,6 @@ from codeagents.core.chat_attachments import (
     chat_attachments_dir,
     load_attachment,
     public_attachment,
-    save_attachment_transcript,
 )
 from codeagents.core.permissions import LivePermissions, PermissionLevel
 from codeagents.core.routing import cancel_confirmation
@@ -259,23 +258,6 @@ def _user_message_position(chat: Chat, message_index: int) -> int:
     raise MessageNotFoundError(message_index)
 
 
-def _recording_slot(message: UserMessage, message_index: int, attachment_id: str | None) -> int:
-    """Content position of the (``attachment_id``) recording of ``message``."""
-    slots = [
-        i
-        for i, item in enumerate(message.content)
-        if isinstance(item, AudioContent) and item.path
-        and (attachment_id is None or item.attachment_id == attachment_id)
-    ]
-    if not slots:
-        if attachment_id:
-            raise ValueError(f"message {message_index} has no recording {attachment_id}")
-        raise ValueError(f"message {message_index} has no voice recording")
-    if len(slots) > 1:
-        raise ValueError(f"message {message_index} has several recordings: pass attachment_id")
-    return slots[0]
-
-
 def _public_recording(directory: Path, content: AudioContent) -> dict[str, Any]:
     """``run_start.attachments`` row of a stored recording (its transcript
     is the message's, which may have been corrected)."""
@@ -380,7 +362,7 @@ class _Run:
     plan_updated: bool = False
     start_seq: int = 0
     end_seq: int | None = None
-    status: str | None = None  # completed | cancelled | error, once ended
+    finalizing: bool = False  # cancellation cut-off, protected by the chat condition
     cancel: threading.Event = field(default_factory=threading.Event)
     pending_decisions: set[str] = field(default_factory=set)
     observations: ObservationHistory = field(default_factory=ObservationHistory)
@@ -419,13 +401,12 @@ class _ChatState:
     active: _Run | None = None
     queued: deque[_Submission] = field(default_factory=deque)
     preparing: _Submission | None = None
-    editing: bool = False
     status: str = "idle"
     project_id: str | None = None  # as of the latest run
 
     @property
     def starting(self) -> bool:
-        return self.preparing is not None or self.editing
+        return self.preparing is not None
 
     @property
     def busy(self) -> bool:
@@ -614,11 +595,13 @@ class RunManager:
                               permission_level=permission_level)
         snapshot = None
         with state.cond:
-            if state.editing or self._stopping.is_set():
+            if self._stopping.is_set():
                 raise ChatBusyError(chat_id)
             active = state.active
             current = active or state.preparing
-            if expected_run_id is not None and (current is None or current.run_id != expected_run_id):
+            if expected_run_id is not None and (
+                current is None or current.run_id != expected_run_id or (active and active.finalizing)
+            ):
                 raise StaleRunError(expected_run_id)
             if current is None:
                 state.preparing = message
@@ -694,11 +677,9 @@ class RunManager:
             chat, run = self._prepare(chat_id, message, rerun_index=rerun_index)
         else:
             chat, run = self._prepare(chat_id, message)
-        if self._stopping.is_set():
-            raise ChatBusyError(chat_id)
-        agent = self.agent_pool.get(run.workspace, chat_id, pin=True)
         run.history = chat
         run.cancel = message.cancel
+        start_error = None
         with state.cond:
             run.reasoning_updates = message.reasoning_updates
             run.activation_capture = message.activation_capture or ActivationCapture.from_meta(chat.meta)
@@ -708,12 +689,19 @@ class RunManager:
 
             thread = threading.Thread(
                 target=self._run_thread,
-                args=(state, run, chat, agent, lease),
+                args=(state, run, chat, lease),
                 name=f"run-{run.run_id}",
                 daemon=True,
             )
-            self._threads[chat_id] = thread
-            thread.start()
+            try:
+                thread.start()
+            except RuntimeError as exc:
+                start_error = exc
+            else:
+                self._threads[chat_id] = thread
+        if start_error is not None:
+            self._emit(state, run, {"type": "error", "message": str(start_error)})
+            self._finish(state, run, chat, None, "error", lease)
 
     def _record_start_locked(self, state: _ChatState, run: _Run) -> None:
         start_row: dict[str, Any] = {
@@ -744,7 +732,7 @@ class RunManager:
         state = self._state(validate_chat_id(chat_id))
         with state.cond:
             run = state.active
-            if not run or run.run_id != run_id or run.cancel.is_set():
+            if not run or run.run_id != run_id or run.finalizing or run.cancel.is_set():
                 raise StaleRunError(chat_id)
             if run.mode != "agent":
                 raise ValueError("Only Agent runs have adjustable permissions")
@@ -757,75 +745,6 @@ class RunManager:
     def start_inbox_run(self, chat_id: str) -> dict[str, str]:
         """SessionHost: start a run whose only input is the unread inbox."""
         return self.start_run(chat_id, text=None)
-
-    def set_transcript(
-        self,
-        chat_id: str,
-        message_index: int,
-        transcript: str,
-        *,
-        attachment_id: str | None = None,
-    ) -> UserMessage:
-        """Replace the transcript of a recording in a stored user message.
-
-        The recording stays attached; the content item gets
-        ``meta.transcript_edited`` (and the speech-to-text original in
-        ``meta.transcript_original``), so every model gets the corrected
-        text — models that listen next to the recording. The attachment's
-        own metadata is updated too, so re-attaching it reuses the fix.
-        ``attachment_id`` picks the recording when the message has several.
-
-        Refused (:class:`ChatBusyError`) while a run is active: the run owns
-        the message list and would write the old transcript back.
-        """
-        validate_chat_id(chat_id)
-        if isinstance(message_index, bool) or not isinstance(message_index, int):
-            raise ValueError("message index must be an integer")
-        text = transcript.strip() if isinstance(transcript, str) else ""
-        if not text:
-            raise ValueError("transcript must be a non-empty string")
-        state = self._state(chat_id)
-        with state.cond:
-            if state.busy:
-                raise ChatBusyError(chat_id)
-            state.editing = True
-        edited: dict[str, Any] = {}
-        try:
-
-            def _apply(chat: Chat) -> Chat:
-                pos = _user_message_position(chat, message_index)
-                message = chat.messages[pos]
-                slot = _recording_slot(message, message_index, attachment_id)
-                content = message.content[slot]
-                meta = dict(content.meta or {})
-                if not meta.get("transcript_edited"):
-                    meta["transcript_original"] = content.audio
-                meta["transcript_edited"] = True
-                items = list(message.content)
-                items[slot] = content.model_copy(update={"audio": text, "meta": meta})
-                messages = list(chat.messages)
-                messages[pos] = message.model_copy(update={"content": items})
-                edited.update(message=messages[pos], content=items[slot])
-                return Chat(id=chat.id, messages=messages, meta=chat.meta, functions=chat.functions)
-
-            with self.lock_chat_run(chat_id):
-                chat = self.chat_store.mutate(chat_id, _apply)
-        finally:
-            with state.cond:
-                state.editing = False
-                state.cond.notify_all()
-        content = edited["content"]
-        if content.attachment_id and (content.base or "chat") == "chat":
-            try:
-                save_attachment_transcript(
-                    chat_attachments_dir(self.chat_store.root, chat_id),
-                    content.attachment_id,
-                    {"text": text, "engine": "user"},
-                )
-            except Exception:
-                pass  # the chat has the fix; the attachment copy is a cache
-        self.publish_chat_updated(chat)
-        return edited["message"]
 
     def publish_inbox(self, *, chat_id: str, from_chat_id: str, preview: str) -> None:
         self.bus.publish(
@@ -842,28 +761,37 @@ class RunManager:
 
         The run stops at its next event (the generator is closed on the run
         thread). A pending tool approval is rejected so a run blocked on it
-        wakes up immediately.
+        wakes up immediately. A targeted request can only discard the queue
+        if it still matches a cancellable run or a queued submission.
         """
         state = self._states.get(chat_id)
         if state is None:
             return False
         with state.cond:
-            if discard_queue:
+            if discard_queue and run_id is None:
                 state.queued.clear()
-            elif run_id is not None:
+            if run_id is not None:
                 for message in state.queued:
                     if message.run_id == run_id:
-                        state.queued.remove(message)
+                        if discard_queue:
+                            state.queued.clear()
+                        else:
+                            state.queued.remove(message)
                         return True
             preparing = state.preparing
             if preparing and (run_id is None or preparing.run_id == run_id):
                 preparing.cancel.set()
+                if discard_queue:
+                    state.queued.clear()
                 return True
             run = state.active
-            if run is None or run.ended or (run_id is not None and run.run_id != run_id):
+            if run is None or run.finalizing or (run_id is not None and run.run_id != run_id):
                 return False
+            if discard_queue:
+                state.queued.clear()
             run.cancel.set()
             pending = list(run.pending_decisions)
+            run.pending_decisions.clear()
         for decision_id in pending:
             cancel_confirmation(decision_id)
         return True
@@ -1088,11 +1016,12 @@ class RunManager:
         return self.default_workspace
 
     def _run_thread(
-        self, state: _ChatState, run: _Run, chat: Chat, agent: Any, lease: ExitStack
+        self, state: _ChatState, run: _Run, chat: Chat, lease: ExitStack
     ) -> None:
         status = "completed"
         last_flush = time.monotonic()
         gen = None
+        agent = None
 
         def handoff_requested() -> bool:
             with state.cond:
@@ -1103,46 +1032,47 @@ class RunManager:
         telemetry = publish_inference_progress.set(True)
         reasoning = live_reasoning.set(run.reasoning_updates)
         capture = read_activation_capture.set(lambda: run.activation_capture)
-        _set_should_stop(agent, run.cancel.is_set)
         try:
             if run.cancel.is_set() or self._stopping.is_set():
-                status = "cancelled"
-            else:
-                grants = {}
-                if run.permissions.level == "minimal":
-                    grants["minimal_access"] = True
-                elif run.permissions.level == "full_access":
-                    grants["full_access"] = True
-                agent_chat = chat
-                if run.interrupted_run is not None:
-                    # Feed the existing cancellation-aware prompt path without
-                    # replacing the last finalized run in stored metadata.
-                    agent_chat = chat.model_copy(
-                        update={"meta": {**chat.meta, "last_run": run.interrupted_run}}
-                    )
-                if isinstance(getattr(agent, "workspace", None), Workspace):
-                    agent.workspace.chat_store_root = self.chat_store.root
-                    if run.mode == "agent":
-                        agent.workspace.live_permissions = run.permissions
-                gen = agent.complete_chat_stream(agent_chat, task=run.task, **grants)
-                for event in gen:
-                    row = event if isinstance(event, dict) else stream_event_to_json(event)
-                    self._emit(state, run, row)
-                    etype = row.get("type")
-                    if etype == "done" and row.get("stop_reason") in ("error", "stalled"):
-                        status = "error"
-                    if run.cancel.is_set():
-                        status = "cancelled"
-                        break
-                    now = time.monotonic()
-                    if (
-                        etype in BOUNDARY_TYPES
-                        or etype in ("context_usage", "model_info")
-                        or (etype == "inference_progress" and run.inference.tool_sample_seq == state.seq)
-                        or now - last_flush >= self.flush_interval
-                    ):
-                        self._persist(run, chat, agent)
-                        last_flush = now
+                return
+            agent = self.agent_pool.get(run.workspace, run.chat_id, pin=True)
+            if run.cancel.is_set() or self._stopping.is_set():
+                return
+            _set_should_stop(agent, run.cancel.is_set)
+            grants = {}
+            if run.permissions.level == "minimal":
+                grants["minimal_access"] = True
+            elif run.permissions.level == "full_access":
+                grants["full_access"] = True
+            agent_chat = chat
+            if run.interrupted_run is not None:
+                # Feed the existing cancellation-aware prompt path without
+                # replacing the last finalized run in stored metadata.
+                agent_chat = chat.model_copy(
+                    update={"meta": {**chat.meta, "last_run": run.interrupted_run}}
+                )
+            if isinstance(getattr(agent, "workspace", None), Workspace):
+                agent.workspace.chat_store_root = self.chat_store.root
+                if run.mode == "agent":
+                    agent.workspace.live_permissions = run.permissions
+            gen = agent.complete_chat_stream(agent_chat, task=run.task, **grants)
+            for event in gen:
+                row = event if isinstance(event, dict) else stream_event_to_json(event)
+                self._emit(state, run, row)
+                etype = row.get("type")
+                if etype == "done" and row.get("stop_reason") in ("error", "stalled"):
+                    status = "error"
+                if run.cancel.is_set():
+                    break
+                now = time.monotonic()
+                if (
+                    etype in BOUNDARY_TYPES
+                    or etype in ("context_usage", "model_info")
+                    or (etype == "inference_progress" and run.inference.tool_sample_seq == state.seq)
+                    or now - last_flush >= self.flush_interval
+                ):
+                    self._persist(run, chat, agent)
+                    last_flush = now
         except CancelledError:
             status = "cancelled"
         except Exception as exc:  # the agent loop itself blew up
@@ -1155,10 +1085,6 @@ class RunManager:
                     gen.close()  # GeneratorExit inside the agent loop
                 except Exception:
                     pass
-            if run.cancel.is_set():
-                status = "cancelled"
-            if status != "completed" and (usage := run.inference.interrupted_usage()) is not None:
-                self._emit(state, run, usage)
             if isinstance(getattr(agent, "workspace", None), Workspace):
                 agent.workspace.live_permissions = None
             handoff_after_step.reset(handoff)
@@ -1166,14 +1092,9 @@ class RunManager:
             publish_inference_progress.reset(telemetry)
             live_reasoning.reset(reasoning)
             read_activation_capture.reset(capture)
-            _set_should_stop(agent, None)
-            saved = self._persist(run, chat, agent, status=status)
-            try:
-                self.agent_pool.release(run.workspace, run.chat_id)
-            except Exception:
-                pass
-            lease.close()
-            self._finish(state, run, status, saved)
+            if agent is not None:
+                _set_should_stop(agent, None)
+            self._finish(state, run, chat, agent, status, lease)
 
     def _persist(
         self,
@@ -1198,7 +1119,9 @@ class RunManager:
                 inference_history=run.inference,
             )
         except Exception:
-            # Persistence must never kill a run; the next flush retries.
+            if status is not None:
+                raise
+            # The next incremental or terminal flush retries the snapshot.
             return None
         if (status == "completed" and saved is not None and run.mode == "agent"
                 and new_messages and isinstance(new_messages[-1], AssistantMessage)
@@ -1207,7 +1130,7 @@ class RunManager:
                 flat = default_plans_dir()
                 store = PlanStore(root=flat) if flat else PlanStore(chats_dir=self.chat_store.root)
                 save_written_plan(new_messages[-1], store, chat_id=saved.id, workspace=str(run.workspace))
-            except (OSError, ValueError, RuntimeError) as exc:
+            except Exception as exc:
                 logging.getLogger(__name__).warning("Could not save working steps from chat %s: %s", saved.id, exc)
         if status is not None and saved is not None and self.indexer is not None and not self._stopping.is_set():
             try:
@@ -1217,7 +1140,6 @@ class RunManager:
         return saved
 
     def _record_end_locked(self, state: _ChatState, run: _Run, status: str) -> None:
-        run.status = status
         event = self._append_locked(state, run, {"type": "run_end", "status": status})
         run.end_seq = event["seq"]
         run.pending_decisions.clear()
@@ -1230,12 +1152,34 @@ class RunManager:
         self._trim_and_notify_locked(state)
         self._publish_status(run.chat_id, run.project_id, state.status)
 
-    def _finish(self, state: _ChatState, run: _Run, status: str, saved: Chat | None) -> None:
+    def _finish(
+        self, state: _ChatState, run: _Run, chat: Chat, agent: Any, status: str, lease: ExitStack
+    ) -> None:
         with state.cond:
-            self._record_end_locked(state, run, status)
-            if saved is not None:
-                self.publish_chat_updated(saved)
-            next_message = self._reserve_next_locked(state)
+            if run.cancel.is_set() or self._stopping.is_set():
+                status = "cancelled"
+            run.finalizing = True
+
+        saved = None
+        try:
+            if status != "completed" and (usage := run.inference.interrupted_usage()) is not None:
+                self._emit(state, run, usage)
+            saved = self._persist(run, chat, agent, status=status)
+        except Exception as exc:
+            status = "error"
+            self._emit(state, run, {"type": "error", "message": f"Could not save the turn: {exc}"})
+        finally:
+            if agent is not None:
+                try:
+                    self.agent_pool.release(run.workspace, run.chat_id)
+                except Exception:
+                    pass
+            with state.cond:
+                lease.close()
+                self._record_end_locked(state, run, status)
+                if saved is not None:
+                    self.publish_chat_updated(saved)
+                next_message = self._reserve_next_locked(state)
         self._start_queued(state, run.chat_id, next_message, history_saved=saved is not None)
 
     def _reserve_next_locked(self, state: _ChatState) -> _Submission | None:

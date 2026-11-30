@@ -1,7 +1,7 @@
 /**
  * Audio input for the composer (docs/audio.md, docs/api-sessions-v2.md →
  * *Attachments and audio*): the recording state machine, data-URL helpers,
- * recorder MIME selection and the "voice message vs. dictation" decision.
+ * recorder MIME selection and native-audio capability hints.
  *
  * Everything here is pure (no DOM, no MediaRecorder) so it runs under
  * vitest; ``hooks/useVoiceRecorder.ts`` wires it to the browser.
@@ -16,10 +16,6 @@ export type Attachment = {
   bytes: number;
   duration_s: number | null;
 };
-
-/** ``voice``: the model hears the recording itself; ``dictation``: the
- *  recording is transcribed into the composer. */
-export type VoiceMode = "voice" | "dictation";
 
 /** A recording or audio file waiting in the composer. It is uploaded when
  *  the message is sent (an upload needs the chat, which a draft may not
@@ -40,14 +36,14 @@ export const MAX_RECORDING_MS = 20 * 60 * 1000;
 export type RecorderState =
   | { phase: "idle" }
   /** Waiting for ``getUserMedia`` (the permission prompt may be up). */
-  | { phase: "requesting"; mode: VoiceMode }
-  | { phase: "recording"; mode: VoiceMode; startedAt: number }
-  /** Stopped; the clip is being uploaded or transcribed. */
-  | { phase: "processing"; mode: VoiceMode; durationMs: number }
+  | { phase: "requesting" }
+  | { phase: "recording"; startedAt: number }
+  /** Stopped; the clip is being prepared for sending. */
+  | { phase: "processing"; durationMs: number }
   | { phase: "error"; message: string };
 
 export type RecorderEvent =
-  | { type: "start"; mode: VoiceMode }
+  | { type: "start" }
   | { type: "granted"; at: number }
   | { type: "denied"; message: string }
   | { type: "stop"; at: number }
@@ -66,11 +62,11 @@ export function recorderReducer(state: RecorderState, event: RecorderEvent): Rec
   switch (event.type) {
     case "start":
       return state.phase === "idle" || state.phase === "error"
-        ? { phase: "requesting", mode: event.mode }
+        ? { phase: "requesting" }
         : state;
     case "granted":
       return state.phase === "requesting"
-        ? { phase: "recording", mode: state.mode, startedAt: event.at }
+        ? { phase: "recording", startedAt: event.at }
         : state;
     case "denied":
       return state.phase === "requesting" ? { phase: "error", message: event.message } : state;
@@ -78,7 +74,7 @@ export function recorderReducer(state: RecorderState, event: RecorderEvent): Rec
       if (state.phase !== "recording") return state;
       const durationMs = Math.max(0, event.at - state.startedAt);
       if (durationMs < MIN_RECORDING_MS) return { phase: "error", message: TOO_SHORT_MESSAGE };
-      return { phase: "processing", mode: state.mode, durationMs };
+      return { phase: "processing", durationMs };
     }
     case "cancel":
       return state.phase === "idle" ? state : IDLE_RECORDER;
@@ -262,7 +258,7 @@ export async function blobToDataUrl(blob: Blob, mime?: string): Promise<string> 
   return toDataUrl(mime || blob.type, bytesToBase64(bytes));
 }
 
-// ── capabilities: voice message or dictation? ────────────────────────
+// ── capabilities: native voice messages ────────────────────────
 
 /** One row of ``GET /audio/models``. */
 export type AudioModelRow = {
@@ -276,93 +272,24 @@ export type AudioModelRow = {
 
 export type AudioModelsResult = {
   models: AudioModelRow[];
-  transcribe_model: string | null;
-  /** Server-side speech-to-text (``[stt]``): voice messages reach every
-   *  model as a transcript. ``null``/absent on older servers. */
-  stt?: { engine: string; model: string } | null;
-};
+}
 
 export type AudioDecision = {
-  /** ``null`` while unknown (loading, old backend, error). */
-  canListen: boolean | null;
-  /** What the mic does unless the user picked the other mode. */
-  defaultMode: VoiceMode;
-  /** ``false`` when the server said no model can transcribe. */
-  dictationAvailable: boolean;
-  /** Shown next to the mic (tooltip) and when a voice message would only
-   *  reach the model as a text placeholder. */
-  hint: string | null;
-  /** Shown while audio is attached to a message for a model that can't
-   *  listen (dictation is no remedy for an attached file). */
-  attachedHint: string | null;
+  canListen: boolean;
+  hint: string;
 };
 
-const SUGGESTED_LISTENERS = "Gemma 4 E4B / Qwen3-Omni";
-
-/**
- * Decide what the mic should do for the selected model.
- *
- * - can listen → voice message (the model hears the recording natively);
- * - cannot, but some model can → dictation by default, plus a hint naming
- *   models that can listen;
- * - nothing can listen → voice message still works (the model gets a text
- *   placeholder), dictation is unavailable;
- * - unknown → voice message (the server degrades gracefully).
- */
-export function decideAudio(input: {
-  model: string;
-  caps: AudioModelRow | null;
-  catalog: AudioModelsResult | null;
-}): AudioDecision {
-  const { caps, catalog } = input;
-  const label =
-    input.model === "auto" ? "the model Auto picks" : input.model || caps?.name || "the default model";
-  const listeners = (catalog?.models ?? []).filter((m) => m.can_listen).map((m) => m.name);
-  const uniqueListeners = [...new Set(listeners)];
-  const dictationAvailable = catalog ? catalog.transcribe_model !== null : true;
-  if (!caps) {
-    return { canListen: null, defaultMode: "voice", dictationAvailable, hint: null, attachedHint: null };
-  }
-  if (caps.can_listen) {
+export function decideAudio(model: string, caps: AudioModelRow | null): AudioDecision {
+  const label = model === "auto" || !model ? "Auto" : model;
+  if (caps?.can_listen) {
     const clip = caps.max_clip_s ? ` (in ${Math.round(caps.max_clip_s)} s windows)` : "";
-    return {
-      canListen: true,
-      defaultMode: "voice",
-      dictationAvailable,
-      hint: `${label} listens to voice messages${clip}.`,
-      attachedHint: null,
-    };
+    return { canListen: true, hint: `${label} listens to voice messages${clip}.` };
   }
-  if (catalog?.stt) {
-    // The server transcribes first; the model answers the text.
-    return {
-      canListen: false,
-      defaultMode: "voice",
-      dictationAvailable: true,
-      hint: `Voice messages are transcribed (${catalog.stt.engine}) and sent to ${label} as text.`,
-      attachedHint: null,
-    };
-  }
-  if (catalog && catalog.transcribe_model === null) {
-    return {
-      canListen: false,
-      defaultMode: "voice",
-      dictationAvailable: false,
-      hint:
-        `No model here can listen to audio — ${label} gets a text placeholder for voice messages. ` +
-        `Install ${SUGGESTED_LISTENERS} to enable listening and dictation (docs/audio.md).`,
-      attachedHint:
-        `${label} can't listen — attached audio reaches it only as a text placeholder ` +
-        `(install ${SUGGESTED_LISTENERS} to change that).`,
-    };
-  }
-  const suggest = uniqueListeners.length ? uniqueListeners.slice(0, 2).join(" / ") : SUGGESTED_LISTENERS;
   return {
     canListen: false,
-    defaultMode: "dictation",
-    dictationAvailable,
-    hint: `${label} can't listen — switch to ${suggest}, or use dictation.`,
-    attachedHint: `${label} can't listen — attached audio reaches it only as a text placeholder; switch to ${suggest}.`,
+    hint: caps
+      ? `${label} can't listen to audio. Choose a model with the mic glyph to send recordings.`
+      : "Audio support is unconfirmed. Choose a model with the mic glyph to send recordings.",
   };
 }
 
@@ -370,46 +297,6 @@ export function decideAudio(input: {
 export function findAudioRow(rows: AudioModelRow[], model: string): AudioModelRow | null {
   if (!model) return null;
   return rows.find((r) => r.key === model) ?? rows.find((r) => r.name === model) ?? null;
-}
-
-/** User-facing text for a failed ``POST /audio/transcribe``. */
-export function transcribeErrorMessage(status: number, code: string, message: string): string {
-  if (code === "no_audio_model" || status === 503) {
-    return (
-      "No model here can transcribe audio. Install Gemma 4 E4B (Ollama ≥ 0.40) or run Qwen3-Omni " +
-      "in llama-server — see docs/audio.md."
-    );
-  }
-  if (code === "model_cannot_listen") {
-    return `${message || "This model can't listen to audio."} Pick a model with the mic glyph for dictation.`;
-  }
-  if (status === 404) {
-    return "This server has no dictation endpoint (POST /audio/transcribe) — update CodeAgents.";
-  }
-  return `Transcription failed: ${message || `HTTP ${status}`}`;
-}
-
-/**
- * ``model`` for ``POST /audio/transcribe``. The server's speech-to-text
- * engine (``[stt]``, what voice messages use) is preferred whenever it
- * exists; otherwise a selected model that can listen transcribes, and
- * without one the server picks a listener (``null`` = leave it out).
- */
-export function dictationModel(input: {
-  selected: string;
-  canListen: boolean | null;
-  hasStt: boolean;
-}): string | null {
-  if (input.hasStt || !input.selected || input.canListen !== true) return null;
-  return input.selected;
-}
-
-/** Insert dictated text into a draft: a space (not a blank line) between. */
-export function appendDictation(draft: string, text: string): string {
-  const t = text.trim();
-  if (!t) return draft;
-  if (!draft.trim()) return t;
-  return /\s$/.test(draft) ? `${draft}${t}` : `${draft} ${t}`;
 }
 
 // ── microphone availability ──────────────────────────────────────────
@@ -422,22 +309,20 @@ export type MicEnvironment = {
   secureContext: boolean;
   /** ``document.featurePolicy.allowsFeature("microphone")`` where known. */
   policyAllows: boolean | null;
-  embedded: boolean;
 };
 
 export function micSupport(env: MicEnvironment): MicSupport {
-  const where = env.embedded ? "inside the editor's webview" : "in this browser";
   if (!env.secureContext) {
     return { available: false, reason: "The microphone needs a secure page (https or 127.0.0.1)." };
   }
   if (!env.hasGetUserMedia || env.policyAllows === false) {
     return {
       available: false,
-      reason: `The microphone isn't available ${where} — attach an audio file instead (or open the CodeAgents app).`,
+      reason: "The microphone isn't available in this browser — attach an audio file instead.",
     };
   }
   if (!env.hasMediaRecorder) {
-    return { available: false, reason: `Recording isn't supported ${where} — attach an audio file instead.` };
+    return { available: false, reason: "Recording isn't supported in this browser — attach an audio file instead." };
   }
   return { available: true };
 }

@@ -27,8 +27,6 @@ import {
   type SessionSummary,
   type SessionsApi,
   type SessionsEvent,
-  type TranscribeBody,
-  type TranscribeResult,
   type UploadAttachmentBody,
 } from "./sessionsApi";
 
@@ -130,7 +128,7 @@ export type MockOptions = {
   /** Re-send this many already-seen events on every connect (simulates a
    *  server that replays conservatively; clients must dedupe by seq). */
   replayOverlap?: number;
-  /** ``false``: no model can listen (``/audio/transcribe`` answers 503). */
+  /** ``false``: all mock models lack native audio support. */
   listeners?: boolean;
   /** Allow the demo llama.cpp provider's model to be started from Providers. */
   managedLlama?: boolean;
@@ -507,7 +505,7 @@ export class MockSessionsApi implements SessionsApi {
       "Here is a short list with one-line summaries…",
     );
     this.addChat(papers.id, "Summarise attention.pdf", "ask");
-    // A voice message the speech-to-text misheard, and a run that stalled:
+    // A historical voice message with an inaccurate transcript and a stalled run:
     // «Исправить расшифровку» and the stop banner (try "#stall" / "#limit"
     // in a message for more).
     const voice = this.addChat(games.id, "Погода голосом");
@@ -699,7 +697,7 @@ export class MockSessionsApi implements SessionsApi {
       const said = "files" in source
         ? body.text || `(voice message: ${source.files.map((f) => f.name).join(", ")})`
         : source.text || source.recordings.map((r) => String(r.transcript ?? r.name)).join(", ");
-      void this.script(rec, said, mode, body.model ?? "", "files" in source ? source.files.length : 0);
+      void this.script(rec, said, mode, body.model ?? "");
     }
     return runId;
   }
@@ -712,34 +710,6 @@ export class MockSessionsApi implements SessionsApi {
       throw invalidRequest(`message ${messageIndex} is not a user message`);
     }
     return { pos, message };
-  }
-
-  async setTranscript(
-    chatId: string,
-    messageIndex: number,
-    transcript: string,
-    attachmentId?: string | null,
-  ): Promise<void> {
-    const rec = this.idleRecord(chatId);
-    const text = transcript.trim();
-    if (!text) throw invalidRequest("transcript must be a non-empty string");
-    const { pos, message } = this.userMessageAt(rec, messageIndex);
-    let i = -1;
-    for (const [index, block] of message.content.entries()) {
-      if (block.type !== "audio" || typeof block.path !== "string" || (attachmentId && block.attachment_id !== attachmentId)) continue;
-      if (i >= 0) throw invalidRequest(`message ${messageIndex} has several recordings: pass attachment_id`);
-      i = index;
-    }
-    if (i < 0) throw invalidRequest(`message ${messageIndex} has no voice recording`);
-    const block = message.content[i]!;
-    const meta = { ...((block.meta as Record<string, unknown> | undefined) ?? {}) };
-    if (!meta.transcript_edited) meta.transcript_original = block.audio ?? "";
-    meta.transcript_edited = true;
-    const content = [...message.content];
-    content[i] = { ...block, audio: text, meta };
-    const messages = [...rec.chat.messages];
-    messages[pos] = { ...message, content };
-    rec.chat = { ...rec.chat, messages };
   }
 
   async rerunMessage(
@@ -815,18 +785,6 @@ export class MockSessionsApi implements SessionsApi {
     return (await fetch(url, { signal })).blob();
   }
 
-  async transcribe(body: TranscribeBody): Promise<TranscribeResult> {
-    await this.delay(3);
-    if (!this.opts.listeners) {
-      throw new ApiError(503, "no_audio_model", "No configured or installed model can listen to audio.");
-    }
-    const row = body.model ? this.audioRow(body.model) : null;
-    if (row && !row.can_listen) {
-      throw new ApiError(400, "model_cannot_listen", `Model '${row.name}' cannot listen to audio.`);
-    }
-    return { text: "this is a mock transcription", model: row?.name ?? "gemma4:e4b", duration_s: 2.4 };
-  }
-
   private audioRow(model: string): AudioModelRow {
     const found = MOCK_AUDIO.find((r) => r.key === model || r.name === model);
     const row = found ?? {
@@ -846,8 +804,7 @@ export class MockSessionsApi implements SessionsApi {
 
   async audioModels(model?: string): Promise<AudioModelsResult> {
     const rows = model ? [this.audioRow(model)] : MOCK_AUDIO.map((r) => this.withListeners(r));
-    const listener = this.opts.listeners ? MOCK_AUDIO.find((r) => r.can_listen) : undefined;
-    return { models: rows, transcribe_model: listener?.name ?? null };
+    return { models: rows };
   }
 
   async listModels(): Promise<ModelInfo[]> {
@@ -956,7 +913,7 @@ export class MockSessionsApi implements SessionsApi {
 
   // ── scripted fake agent (dev) ──────────────────────────────────────
   private async script(
-    rec: ChatRecord, text: string, mode: string, model: string, audioCount: number,
+    rec: ChatRecord, text: string, mode: string, model: string,
   ): Promise<void> {
     const chatId = rec.summary.id;
     // A new run or restart replaces the buffer, even if a test reuses a run id.
@@ -970,10 +927,6 @@ export class MockSessionsApi implements SessionsApi {
     };
 
     if (!(await step({ type: "model_info", model: model || "mock-model" }))) return;
-    if (audioCount > 0 && !this.audioRow(model || "general").can_listen) {
-      const message = `${audioCount} audio attachment sent to '${model || "gemma4:31b"}' as a text placeholder: this model cannot listen to audio`;
-      if (!(await step({ type: "notice", level: "warn", message }))) return;
-    }
     for (const event of [
       { type: "thinking", content: `Looking at the request (${mode} mode)…` },
       { type: "tool_call_start", index: 0, name: "list_dir" },

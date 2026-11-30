@@ -17,9 +17,9 @@ inference is routed through an OpenAI-compatible local runtime
 or [MLX](https://github.com/ml-explore/mlx)). No SaaS, no telemetry, no
 key needed for the core flow.
 
-The product surface (chat, command palette, plans, deep research,
+The product surface (chat, command palette, plans, voice messages,
 Markdown rendering) was inspired by [opencode](https://github.com/opencode-ai/opencode);
-the LSP / RAG / KG / MCP layers are our own.
+the LSP / RAG / MCP layers are our own.
 
 <a name="codebase-map"></a>
 
@@ -50,7 +50,7 @@ bash scripts/install_app.sh   # builds .venv, gui bundle, ca-services, .app
 The script:
 
 1. creates `./.venv` and installs the Python package in editable mode;
-2. builds the Rust services helper (`ca-services`);
+2. builds the Rust services helper (`ca-services`) from `crates/services/`;
 3. builds the React GUI (`gui/dist/`);
 4. assembles `/Applications/CodeAgents.app` with everything bundled.
 
@@ -95,27 +95,6 @@ code/JSON files you can edit — see "Tools" and "Prompts" below.
 Tab cycles between modes; the accent colour, available tools and system
 prompt swap automatically.
 
-### Historical research workflow
-
-The former `research` mode used a four-phase chat workflow. The current registry maps the legacy mode name to `ask`.
-
-1. **Clarify (chat-only).** On the very first turn the model replies
-   with 3-4 short clarifying questions and stops. No tool calls. The
-   user answers in chat as plain text.
-2. **Plan.** The model calls `plan_research(query=…)` and receives a
-   3-6 section outline. The plan is stored under `report_id`.
-3. **Per-section research loop.** For each section: `expand_query` →
-   `web_search` → `web_fetch` → `extract_facts(report_id, section_idx)`.
-   Stops after 3 iterations, when no new claims are extracted, or when
-   ≤ 1k tokens of headroom remain.
-4. **Draft + assemble.** `draft_section(report_id, section_idx)` per
-   section, then `assemble_report(report_id)` concatenates everything
-   into `report.md` with `[n]` citations resolving to `report.sources`.
-
-The mode also has read-only access to the **knowledge graph**
-(`kg_query`, `kg_resolve_conflicts`) so cross-report claims can be
-de-duplicated.
-
 ## Tools
 
 ### Where they live
@@ -130,16 +109,23 @@ tools/
 ├── filesystem.py        # read_file / write_file / edit_file / ls / pwd / grep / glob_files / rm
 ├── shell.py             # bash + subprocess helpers
 ├── web.py               # web_fetch / web_search + provider stack
-├── papers.py            # paper_search (arXiv + Semantic Scholar)
 ├── plans.py             # create_plan / patch_plan / mark_step / list_plans
 ├── workspace_ctl.py     # cd / change_workspace
 ├── rag.py               # search_code (vector+lexical) / recall_chat
 ├── lsp.py               # lsp_definition / lsp_references / lsp_hover / lsp_workspace_symbol / lsp_diagnostics
 ├── code_context.py      # umbrella tool combining LSP + RAG
-├── pdf.py               # read_pdf
-├── kg.py                # knowledge-graph add/query/resolve
-└── research.py          # plan_research / expand_query / extract_facts / draft_section / assemble_report
+├── news.py              # news feed search and digest helpers
+└── pdf.py               # PDF extraction used by web_fetch
 ```
+
+### Web and news
+
+`web_search` can use SearXNG, Brave, Ollama Cloud, Yandex, Tavily,
+DuckDuckGo, Jina and other configured providers. In automatic mode it tries
+providers in order, prioritizing date filtering when requested. `web_fetch`
+reads pages directly with Jina Reader and Ollama Cloud available as fallbacks.
+PDF URLs return extracted text through `web_fetch`; pass `page_start` to
+continue reading. The news feed uses the shared web stack.
 
 ### CRUD a tool
 
@@ -301,9 +287,7 @@ plus GPU info via `nvidia-smi`.
 
 CodeAgents stands on shoulders. Worth a star:
 
-- **[Ollama](https://github.com/ollama/ollama)** — the local runtime
-  every chat ultimately talks to; `web_search` / `web_fetch` Cloud
-  endpoints are also used when an Ollama key is present.
+- **[Ollama](https://github.com/ollama/ollama)** — a local runtime and an optional cloud provider for `web_search` and `web_fetch`.
 - **[opencode](https://github.com/opencode-ai/opencode)** — UX
   inspiration for the command palette, the compact tool surface, and
   the Tab-based mode switcher.
@@ -320,13 +304,6 @@ CodeAgents stands on shoulders. Worth a star:
   & **[markdownify](https://github.com/matthewwithanm/python-markdownify)**
   — HTML → Markdown for `web_fetch`.
 
-The deep-research pipeline draws on
-[local-deep-research](https://github.com/LearningCircuit/local-deep-research)
-and the survey work in
-[arxiv.org/abs/2506.12594](https://arxiv.org/abs/2506.12594),
-[arxiv.org/abs/2504.21776](https://arxiv.org/abs/2504.21776),
-[arxiv.org/abs/2508.12752](https://arxiv.org/abs/2508.12752).
-
 ## Documents
 
 - `docs/architecture.md` — system architecture and module boundaries.
@@ -336,7 +313,6 @@ and the survey work in
 - `docs/local-inference-service.md` — shared local inference service.
 - `docs/runtime.md` — Ollama, llama.cpp and MLX setup.
 - `docs/services_manager.md` — `ca-services` (launching, logging, profiling).
-- `docs/speech-future-plan.md` — ASR / TTS plans (out of current scope).
-- `docs/terminal_cli.md` — install and use the Rust `ca` terminal client.
+- `docs/audio.md` — native audio input, model capabilities and upload limits.
 - `docs/references/ollama/` — mirrored Ollama docs (tool calling, web search, integrations) plus `llms.txt` index.
 - `docs/research/AGENT_SYSTEMS_READING_LIST.md` — curated reading list.

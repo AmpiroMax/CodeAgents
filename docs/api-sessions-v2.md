@@ -1,9 +1,7 @@
 # Sessions API v2 — projects, server-owned runs, inter-session messaging
 
-Shared contract for the backend (`src/codeagents/surfaces/http/`), the desktop
-GUI (`gui/`) and the VS Code / Cursor extension (`extensions/codeagents-vscode/`).
-All three are implemented against this document; change it first if the
-contract has to move.
+Shared contract for the backend (`src/codeagents/surfaces/http/`) and the desktop
+GUI (`gui/`).
 
 Base URL: `http://127.0.0.1:8765` (configurable). All bodies are JSON
 (`Content-Type: application/json`). Streams are NDJSON (one JSON object per
@@ -85,7 +83,6 @@ Chats without a project are listed by `GET /chats?project_id=none` (existing
 | GET | `/chats/{id}/events?after=<seq>` | — | NDJSON stream (below) |
 | POST | `/chats/{id}/cancel` | optional `{run_id: string}` | `{cancelled: boolean}` |
 | POST | `/chat/confirm` | `{decision_id, approved, remember?}` | `{delivered: boolean}` (`false`: already answered, e.g. from another window); `410` once the prompt is closed, `404` for an unknown id (see *Errors*) |
-| PATCH | `/chats/{id}/messages/{index}` | `{transcript: string, attachment_id?: string}` | `{message}` — corrects a voice message's transcript (below); `409 {error: "busy"}` while a run is active |
 | POST | `/chats/{id}/messages/{index}/rerun` | `{mode?: string, model?: string}` | `202 {run_id, chat_id}` — runs user message `index` again (below); `409 {error: "busy"}` |
 
 `POST /chats/{id}/messages` appends the user message to the stored chat on the
@@ -207,27 +204,17 @@ follow-up once it starts. The Agent permissions selector also updates the active
 `run_start.permission_level` reports the initial grant and `permissions_changed` reports live changes. Ask and Plan runs
 always report `default`.
 
-### Correcting a transcript, running a message again
+### Running a message again
 
-`{index}` is the message's `index` in `GET /chats/{id}`. Unknown index:
-`404 {error: "message_not_found"}`; not a user message, no recording, an
-empty transcript: `400 {error}`.
+`{index}` is the user message's `index` in `GET /chats/{id}`. An unknown
+index returns `404 {error: "message_not_found"}`. A non-user message returns
+`400 {error}`.
 
-- `PATCH /chats/{id}/messages/{index}` replaces the speech-to-text transcript
-  of the message's recording (`attachment_id` picks one when there are
-  several). The recording stays attached; the audio item gets
-  `meta: {transcript_edited: true, transcript_original: "<what STT heard>"}`.
-  Models that cannot listen get the corrected text instead of the recording;
-  models that listen get it as a text part after the recording. The
-  attachment's own metadata gets the transcript too, so attaching it again
-  reuses the fix. Nothing is re-run.
-- `POST /chats/{id}/messages/{index}/rerun` drops every message after user
-  message `index` (their recall chunks too) and starts a run for it without
-  appending anything — the "edit and resend" of a voice message, and
-  «Повторить» after a stalled run. The run is an ordinary run: `run_start`
-  (with the message's text as `user_text` and its recordings, with their
-  current transcripts, as `attachments`), events, `run_end`. Unread inbox
-  mail waits for the next regular message.
+- `POST /chats/{id}/messages/{index}/rerun` drops later messages and their
+  recall chunks, then starts a run for the stored user message. The
+  `run_start` event carries the message text as `user_text` and the recordings
+  as `attachments`, including any historical transcripts. Unread inbox mail
+  waits for the next regular message.
 
 ### `meta.last_run`
 
@@ -334,8 +321,7 @@ type Attachment = {
 |---|---|---|---|
 | POST | `/chats/{id}/attachments` | `{content_base64: string, filename?: string, mime?: string}` | `Attachment` |
 | GET | `/chats/{id}/attachments/{attachment_id}` | — | the original upload as bytes (`Content-Type` = its mime; `?format=wav` → the 16 kHz mono WAV models get); honours a single `Range: bytes=a-b` |
-| POST | `/audio/transcribe` | `{content_base64: string, filename?: string, mime?: string, model?: string, language?: string}` | `{text, model, duration_s}` |
-| GET | `/audio/models` | `?model=<key or name>` (optional) | `{models: [{key, name, provider, can_listen, max_clip_s, source}], transcribe_model: string \| null}` |
+| GET | `/audio/models` | `?model=<key or name>` (optional) | `{models: [{key, name, provider, can_listen, max_clip_s, source}]}` |
 
 - `content_base64` is raw base64 **or a data URL** (`FileReader.readAsDataURL`
   output, e.g. `data:audio/webm;codecs=opus;base64,…`); the mime comes from
@@ -354,14 +340,7 @@ type Attachment = {
 - When the run's model cannot listen, the run has a
   `{"type": "notice", "level": "warn", "message": "1 audio attachment sent to '<model>' as a text placeholder: …"}`
   event.
-- `POST /audio/transcribe` is for dictation into the composer: it uses
-  `model` (must be able to listen: else `400 {error: "model_cannot_listen", message}`)
-  or the first model that can, and answers
-  `503 {error: "no_audio_model", message}` when there is none. Runtime
-  failures are `502 {error}`. `GET /audio/models` tells a client which of
-  the two to offer (voice message to an audio model vs. dictation); it asks
-  the runtimes (Ollama `/api/show`, llama-server `/props`) but never loads a
-  model.
+- `GET /audio/models` reports audio-input capabilities without loading a model.
 
 Browser sketch:
 
@@ -379,7 +358,6 @@ const post = (path, body) =>
     .then((r) => r.json());
 const att = await post(`/chats/${chatId}/attachments`, { content_base64: dataUrl, filename: "voice.webm" });
 await post(`/chats/${chatId}/messages`, { text: "", attachments: [att.attachment_id] });
-// dictation instead: const { text } = await post("/audio/transcribe", { content_base64: dataUrl });
 ```
 
 ## Inter-session tools (agent-facing)
@@ -401,17 +379,6 @@ gets `list_sessions` / `read_session` only — see the backend notes below.)
   own (e.g. a restricted session → agent): the message is still queued and the
   result is `{status: "queued", started: false, note: "…cannot start a run
   in a more privileged session…"}`.
-
-## Embedding (VS Code / Cursor)
-
-The GUI supports `/ui/?embed=vscode&project=<id>&chat=<id>`: no project
-sidebar, the given chat open. Inside an iframe the GUI talks to its host with
-`window.parent.postMessage`:
-
-- GUI → host: `{type: "openFile", path, line?}`, `{type: "ready"}`.
-- Host → GUI: `{type: "insertText", text}` (append to the composer). The GUI
-  only accepts host messages in embed mode, from `window.parent`, with a
-  `vscode-webview://…` origin (or its own origin).
 
 ## Backend implementation notes
 

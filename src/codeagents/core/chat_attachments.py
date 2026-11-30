@@ -209,23 +209,6 @@ def public_attachment(meta: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def save_attachment_transcript(
-    directory: Path, attachment_id: str, transcript: dict[str, Any]
-) -> dict[str, Any]:
-    """Store a speech-to-text result (:mod:`codeagents.core.stt`) in the
-    attachment's metadata, so the recording is not transcribed twice."""
-    meta = load_attachment(directory, attachment_id)
-    meta["transcript"] = str(transcript.get("text") or "")
-    meta["transcript_engine"] = {
-        key: transcript[key] for key in ("engine", "model", "language") if transcript.get(key)
-    }
-    path = Path(directory) / f"{attachment_id}.json"
-    tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
-    return meta
-
-
 def audio_content_from_attachment(meta: dict[str, Any]) -> Any:
     from codeagents.core.schemas import AudioContent
 
@@ -306,7 +289,6 @@ __all__ = [
     "load_attachment",
     "public_attachment",
     "resolve_audio_path",
-    "save_attachment_transcript",
     "save_audio_attachment",
     "save_chat_base64_upload",
     "save_workspace_audio",

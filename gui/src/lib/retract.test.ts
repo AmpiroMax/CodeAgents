@@ -191,7 +191,6 @@ describe("persisted voice messages", () => {
     expect(clip).toMatchObject({
       attachmentId: "a_1",
       transcript: "найди погоду в Москве",
-      transcriptEdited: true,
     });
   });
 });

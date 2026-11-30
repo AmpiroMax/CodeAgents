@@ -5,7 +5,6 @@ Modules:
 * :mod:`codeagents.rag.workspace_index` — sqlite-vec backed code/symbol/chunk index.
 * :mod:`codeagents.rag.chat_embeddings` — per-chat message embeddings + recall.
 * :mod:`codeagents.rag.background_worker` — async indexer driving the workspace index.
-* :mod:`codeagents.rag.kg_indexer` — knowledge-graph community indexer.
 """
 
 from codeagents.rag.background_worker import WorkspaceIndexWorker

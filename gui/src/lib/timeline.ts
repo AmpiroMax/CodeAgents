@@ -26,10 +26,9 @@ export type AudioRef = {
   name: string;
   durationS: number | null;
   mime: string;
-  /** Speech-to-text transcript (the server transcribes voice messages). */
+  /** Transcript stored with a historical voice message. */
   transcript?: string;
-  /** The user corrected the transcript (``meta.transcript_edited``). */
-  transcriptEdited?: boolean;
+
 };
 
 export type TimelineItem =
@@ -76,7 +75,6 @@ export type TimelineItem =
       reason?: string;
       auto?: boolean;
     }
-  | { id: string; kind: "transcript"; text: string; engine: string }
   | { id: string; kind: "done"; model: string; stopReason: string }
   | { id: string; kind: "error"; message: string };
 
@@ -102,10 +100,6 @@ export function audioRefFromBlock(block: WireContent): AudioRef | null {
   };
   // On file-backed audio, ``audio`` is the transcript.
   if (typeof block.audio === "string" && block.audio.trim()) ref.transcript = block.audio.trim();
-  const meta = block.meta;
-  if (ref.transcript && meta && typeof meta === "object" && (meta as Record<string, unknown>).transcript_edited === true) {
-    ref.transcriptEdited = true;
-  }
   return ref;
 }
 
@@ -330,16 +324,6 @@ export function appendStreamRow(
       if (row.auto === true) item.auto = true;
       return [...items, item];
     }
-    case "transcript":
-      return [
-        ...items,
-        {
-          id: `transcript-${items.length}`,
-          kind: "transcript",
-          text: String(row.text ?? ""),
-          engine: String(row.engine ?? ""),
-        },
-      ];
     case "tool_call_start": {
       // The runtime guarantees one ``tool_call_start`` per call (gated on
       // ``is_new`` per (turn, index) tuple). We must NOT dedup by row.index
@@ -533,7 +517,7 @@ export function applyRetract(items: TimelineItem[], info: RetractInfo): Timeline
 /**
  * Drop the current turn's partial output: streamed text and thinking, and
  * tool cards that never got their complete call, after the last settled
- * point (a finished or pending tool, a message, model/transcript rows).
+ * point (a finished or pending tool, a message, model rows).
  * Notices and errors stay. Returns ``items`` itself when nothing changes.
  */
 export function dropPartialTurn(items: TimelineItem[]): TimelineItem[] {

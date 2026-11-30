@@ -1,4 +1,4 @@
-/** NDJSON lines from ``POST /chat/stream`` (same wire format as the Rust TUI). */
+/** NDJSON lines from ``POST /chat/stream``. */
 
 export type StreamRow = { type: string } & Record<string, unknown>;
 

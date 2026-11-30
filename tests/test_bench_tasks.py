@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -23,12 +24,12 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_repo_tasks_load_with_a_grader_each() -> None:
     tasks = load_tasks()
     ids = [task.id for task in tasks]
-    assert {"pacman", "tetris", "dexterous", "loop_trap", "bugfix"} <= set(ids)
-    assert {f"weather_probe.{mode}" for mode in ("agent", "ask", "plan", "research")} <= set(ids)
+    assert {"pacman", "tetris", "loop_trap", "bugfix", "web_multi_query"} <= set(ids)
+    assert {f"weather_probe.{mode}" for mode in ("agent", "ask", "plan")} <= set(ids)
     assert all(task.grader_kind in GRADER_KINDS for task in tasks)
     assert set(GRADER_KINDS) == set(graders.GRADERS)
-    # Cheap probes first, the long research task last.
-    assert ids[0].startswith("weather_probe.") and ids[-1] == "dexterous"
+    # Cheap probes first.
+    assert ids[0].startswith("weather_probe.")
 
 
 def test_tournament_prompts_are_unchanged() -> None:
@@ -37,9 +38,28 @@ def test_tournament_prompts_are_unchanged() -> None:
         from agent_bench import TASKS
     finally:
         sys.path.remove(str(ROOT / "scripts"))
-    tasks = {task.id: task for task in load_tasks(only=["pacman", "tetris", "dexterous"])}
-    for task_id in ("pacman", "tetris", "dexterous"):
+    tasks = {task.id: task for task in load_tasks(only=["pacman", "tetris"])}
+    for task_id in ("pacman", "tetris"):
         assert tasks[task_id].prompt == TASKS[task_id]["prompt"]
+
+
+def test_tournament_regrader_preserves_archived_results(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    from grade_bench import main
+
+    archive = tmp_path / "dexterous" / "fake" / "result.json"
+    archive.parent.mkdir(parents=True)
+    data = {"task": "dexterous", "model": "fake", "checks": {"report_words": 100}}
+    archive.write_text(json.dumps(data), encoding="utf-8")
+    game = tmp_path / "pacman" / "fake" / "result.json"
+    game.parent.mkdir(parents=True)
+    game.write_text(json.dumps({"task": "pacman", "model": "fake"}), encoding="utf-8")
+
+    monkeypatch.setattr(sys, "argv", ["grade_bench.py", str(tmp_path)])
+    assert main() == 0
+    assert json.loads(archive.read_text(encoding="utf-8")) == data
+    summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert "archived task" in summary and "pacman" in summary
 
 
 def test_modes_list_expands_into_one_task_per_mode() -> None:
@@ -48,13 +68,12 @@ def test_modes_list_expands_into_one_task_per_mode() -> None:
         ("weather_probe.agent", "agent", "weather_probe"),
         ("weather_probe.ask", "ask", "weather_probe"),
         ("weather_probe.plan", "plan", "weather_probe"),
-        ("weather_probe.research", "ask", "weather_probe"),
     ]
     assert probes[0].prompt == "Какая погода в Москве сегодня?"
 
 
 def test_select_by_family_or_id_and_reject_unknown() -> None:
-    assert len(load_tasks(only=["weather_probe"])) == 4
+    assert len(load_tasks(only=["weather_probe"])) == 3
     assert [t.id for t in load_tasks(only=["weather_probe.ask", "bugfix"])] == [
         "weather_probe.ask",
         "bugfix",

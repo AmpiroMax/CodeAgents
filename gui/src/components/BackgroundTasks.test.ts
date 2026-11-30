@@ -230,8 +230,6 @@ describe("palette", () => {
       themeSetting: "auto",
       allPlans: [],
       toolsByMode: null,
-      reports: [],
-      embedded: false,
       sidebarCollapsed: false,
       actions: new Proxy({ openBackground: open }, { get: (t, k) => (k in t ? t[k as "openBackground"] : vi.fn()) }),
     } as unknown as PaletteContext;

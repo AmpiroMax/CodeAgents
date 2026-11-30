@@ -108,7 +108,7 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
     ),
     native_tool(
         'web_fetch',
-        'Fetch main content as markdown. With additional_urls, read pages concurrently and share max_chars across their excerpts; returns {pages: [...]} in input order. Returns {title, markdown, truncated, links (<= 10), published?}; markdown is capped by max_chars (default 8000). Use for docs, GitHub pages, articles; follow links[].url to navigate. PDF URLs are routed through read_pdf (for papers prefer read_pdf with find). Example: web_fetch {"url": "https://docs.python.org/3/library/venv.html", "max_chars": 4000}',
+        'Fetch main content as markdown. With additional_urls, read pages concurrently and share max_chars across their excerpts; returns {pages: [...]} in input order. Returns {title, markdown, truncated, links (<= 10), published?}; markdown is capped by max_chars (default 8000). Use for docs, GitHub pages, articles; follow links[].url to navigate. PDF URLs return extracted text; use page_start to continue. Example: web_fetch {"url": "https://docs.python.org/3/library/venv.html", "max_chars": 4000}',
         permission=Permission.NETWORK,
         input_schema=object_schema(
             {
@@ -126,6 +126,10 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
                     'enum': ['auto', 'jina', 'direct', 'ollama'],
                     'description': 'auto (default): download on this machine; a cloud reader only for pages that need JavaScript. direct: never use the cloud.',
                 },
+                'page_start': {
+                    'type': 'integer',
+                    'description': 'First page to read for PDFs (default 1).',
+                },
                 'include_html': {
                     'type': 'boolean',
                     'description': 'Also return raw_html (capped by max_chars). Default false.',
@@ -133,32 +137,6 @@ NATIVE_TOOL_SPECS: tuple[ToolSpec, ...] = (
             },
             required=['url'],
         ),
-    ),
-    native_tool(
-        'paper_search',
-        'Find scientific papers (merged, deduped). Default source=all: arXiv + Semantic Scholar (+ OpenAlex when keyed). Other sources: crossref (journals, DOIs), europepmc (biomedicine; pmcid = open full text), hf_daily (Hugging Face daily AI papers; query optional, date=YYYY-MM-DD). Returns compact results: title, authors, year, venue, citations, abstract (<= 600 chars), arxiv_id or doi, pdf_url, url. Use sort="date" for recent work and year_from to filter by year. Then read a paper in pieces: read_pdf {"url": <arxiv_id, pmcid or pdf_url>, "find": "Results"}.\n\nExample: paper_search {"query":"dexterous manipulation","limit":5,"sort":"date","year_from":2025}\nExample: paper_search {"query":"CRISPR off-target","source":"europepmc"}\nExample: paper_search {"query":"robot","source":"hf_daily","date":"2026-10-09"}',
-        required_param(
-            'query',
-            'Topic keywords, e.g. "dexterous manipulation tactile". arXiv field syntax (ti:, au:, cat:cs.RO) also works. Optional for source=hf_daily.',
-        ),
-        optional_param('limit', 'Maximum number of papers. Default: 8, max: 20', type='integer'),
-        optional_param(
-            'source',
-            'Where to search. Default: all',
-            enum=('all', 'arxiv', 'semantic_scholar', 'openalex', 'crossref', 'europepmc', 'hf_daily'),
-        ),
-        optional_param(
-            'year_from',
-            'Only papers published in this year or later, e.g. 2024',
-            type='integer',
-        ),
-        optional_param(
-            'sort',
-            'relevance (default) or date (newest first)',
-            enum=('relevance', 'date'),
-        ),
-        optional_param('date', 'Day for source=hf_daily, YYYY-MM-DD (default: today)'),
-        permission=Permission.NETWORK,
     ),
     native_tool(
         'rm',

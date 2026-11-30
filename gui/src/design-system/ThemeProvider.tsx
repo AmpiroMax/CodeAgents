@@ -14,9 +14,6 @@ type ThemeContextValue = {
   themeSetting: ThemeSetting;
   currentTheme: ResolvedTheme;
   setThemeSetting: (setting: ThemeSetting) => void;
-  setPreviewTheme: (setting: ThemeSetting | null) => void;
-  savePreview: () => void;
-  cancelPreview: () => void;
 };
 
 const THEME_KEY = "codeagents.theme";
@@ -45,7 +42,6 @@ function readSavedTheme(): ThemeSetting {
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const [themeSetting, setThemeSettingState] = useState<ThemeSetting>(readSavedTheme);
-  const [previewTheme, setPreviewTheme] = useState<ThemeSetting | null>(null);
   const [system, setSystem] = useState<ResolvedTheme>(systemTheme);
 
   useEffect(() => {
@@ -58,9 +54,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     return () => media.removeEventListener("change", onChange);
   }, []);
 
-  const activeSetting = previewTheme ?? themeSetting;
   const currentTheme: ResolvedTheme =
-    activeSetting === "auto" ? system : activeSetting;
+    themeSetting === "auto" ? system : themeSetting;
 
   useEffect(() => {
     document.documentElement.dataset.theme = currentTheme;
@@ -72,20 +67,10 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       currentTheme,
       setThemeSetting: (setting) => {
         setThemeSettingState(setting);
-        setPreviewTheme(null);
         window.localStorage.setItem(THEME_KEY, setting);
       },
-      setPreviewTheme,
-      savePreview: () => {
-        if (previewTheme) {
-          setThemeSettingState(previewTheme);
-          window.localStorage.setItem(THEME_KEY, previewTheme);
-          setPreviewTheme(null);
-        }
-      },
-      cancelPreview: () => setPreviewTheme(null),
     }),
-    [currentTheme, previewTheme, themeSetting],
+    [currentTheme, themeSetting],
   );
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;

@@ -38,7 +38,6 @@ export function matchShortcut(event: KeyLike, shortcut: Shortcut): boolean {
 export type AppShortcutContext = {
   paletteOpen: boolean;
   modalOpen: boolean;
-  embedded: boolean;
   running: boolean;
   /** Tab cycles the mode only from here (or with nothing focused). */
   isComposerFocused: () => boolean;
@@ -66,7 +65,7 @@ export function buildAppShortcuts(ctx: AppShortcutContext): Shortcut[] {
     palette("k"),
     palette("p"),
     { id: "new-chat", key: "n", mod: true, run: ctx.newChat },
-    { id: "sidebar", key: "b", mod: true, enabled: () => !ctx.embedded, run: ctx.toggleSidebar },
+    { id: "sidebar", key: "b", mod: true, run: ctx.toggleSidebar },
     { id: "prev-chat", code: "BracketLeft", mod: true, shift: true, run: () => ctx.stepChat(-1) },
     { id: "next-chat", code: "BracketRight", mod: true, shift: true, run: () => ctx.stepChat(1) },
     { id: "mode", key: "Tab", enabled: ctx.isComposerFocused, run: ctx.cycleMode },
@@ -74,7 +73,6 @@ export function buildAppShortcuts(ctx: AppShortcutContext): Shortcut[] {
       id: "escape",
       key: "Escape",
       // Esc stops the open chat's run; otherwise (desktop only) asks to quit.
-      enabled: () => ctx.running || !ctx.embedded,
       run: () => (ctx.running ? ctx.cancelRun() : ctx.askExit()),
     },
   ];

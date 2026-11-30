@@ -1,17 +1,11 @@
-"""Edit a stored user message and run it again (Sessions API v2).
+"""Run a stored user message again (Sessions API v2).
 
-* ``PATCH /chats/{chat_id}/messages/{index}`` ``{transcript, attachment_id?}``
-  — correct the speech-to-text transcript of a voice message; the recording
-  stays attached. ``200 {message}``.
 * ``POST /chats/{chat_id}/messages/{index}/rerun`` ``{mode?, model?, permission_level?}`` — drop
-  everything after user message ``index`` and start a run for it again (a
-  corrected voice message, or «Повторить» after a stalled run).
+  everything after user message ``index`` and start a run for it again.
   ``202 {run_id, chat_id}`` like ``POST /chats/{id}/messages``.
 
-Both answer ``409 {error: "busy"}`` while a run is active and
-``404 {error: "message_not_found"}`` for an unknown index. Logic:
-:meth:`codeagents.surfaces.http.runs.RunManager.set_transcript` and
-``start_run(rerun_index=…)``.
+Answers ``409 {error: "busy"}`` while a run is active and
+``404 {error: "message_not_found"}`` for an unknown index.
 """
 
 from __future__ import annotations
@@ -30,20 +24,6 @@ def _message_index(raw: str) -> int:
 
 
 class MessagesApiMixin:
-    def _patch_chat_message(self, chat_id: str, index: str) -> None:
-        payload = self._payload  # type: ignore[attr-defined]
-        transcript = payload.get("transcript")
-        if not isinstance(transcript, str) or not transcript.strip():
-            raise ValueError("transcript must be a non-empty string")
-        attachment_id = self._optional_string("attachment_id")  # type: ignore[attr-defined]
-        message = self._runs().set_transcript(  # type: ignore[attr-defined]
-            chat_id,
-            _message_index(index),
-            transcript,
-            attachment_id=attachment_id or None,
-        )
-        self._respond({"message": message.model_dump(mode="json", exclude_none=True)})  # type: ignore[attr-defined]
-
     def _post_chat_message_rerun(self, chat_id: str, index: str) -> None:
         payload = self._payload  # type: ignore[attr-defined]
         mode = payload.get("mode")

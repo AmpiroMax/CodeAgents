@@ -6,7 +6,7 @@ import {
   type StopAction,
   type StopInfo,
 } from "../lib/runInsights";
-import { rerunErrorText } from "../lib/transcriptEdit";
+import { rerunErrorText } from "../lib/rerun";
 import "./RunInsights.css";
 
 /** The banner itself (presentational). */

@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 from codeagents.core.model_confirmation import ASK_USER_REASON, reason_parameter
-from codeagents.core.schemas import Chat, FunctionMessage, FunctionParameter, FunctionSpec
+from codeagents.core.schemas import Chat, FunctionMessage, FunctionParameter, FunctionSpec, Message
 
 DISCOVER = FunctionSpec(
     name="discover_tools",
@@ -23,6 +23,7 @@ _AGENT_START = {
     "use_skill", "view_image", "screenshot",
 }
 _MAX_MATCHES = 4
+_RECENT_TOOLS = 2 * _MAX_MATCHES
 
 
 class ToolDiscovery:
@@ -40,20 +41,22 @@ class ToolDiscovery:
         self._refresh()
 
     def _refresh(self) -> None:
+        catalog = self._catalog()
+        if self._supplied is None:
+            self._tools = {spec.name: spec for spec in catalog}
+            return
         self._tools = {}
-        for spec in self._catalog():
-            if self._supplied is not None:
-                if spec.name not in self._supplied:
-                    continue
-                supplied = self._supplied[spec.name]
-                # Caller descriptions/schemas may predate the loop's approval field.
-                if not spec.name.startswith("mcp__"):
-                    params = [p for p in supplied.parameters if p.name != ASK_USER_REASON]
-                    if any(p.name == ASK_USER_REASON for p in spec.parameters):
-                        params.append(reason_parameter())
-                    supplied = supplied.model_copy(update={"parameters": params})
-                spec = supplied
-            self._tools[spec.name] = spec
+        for spec in catalog:
+            supplied = self._supplied.get(spec.name)
+            if supplied is None:
+                continue
+            if not spec.name.startswith("mcp__"):
+                # Older caller schemas may predate the approval field.
+                params = [p for p in supplied.parameters if p.name != ASK_USER_REASON]
+                if any(p.name == ASK_USER_REASON for p in spec.parameters):
+                    params.append(reason_parameter())
+                supplied = supplied.model_copy(update={"parameters": params})
+            self._tools[spec.name] = supplied
 
     @property
     def searchable(self) -> bool:
@@ -94,21 +97,41 @@ class ToolDiscovery:
             self._extra = list(permitted[len(self._focused_prefix):])
         return self.schemas()
 
+    def _saved_matches(self, messages: Iterable[Message]) -> Iterator[list[str]]:
+        last_payload = None
+        for message in messages:
+            if not isinstance(message, FunctionMessage) or message.name != DISCOVER.name:
+                continue
+            payload = message.text()
+            if payload == last_payload:
+                continue  # Consecutive identical searches leave the same wire order.
+            last_payload = payload
+            try:
+                result = json.loads(payload)
+            except ValueError:
+                continue
+            matches = result.get("matches") if isinstance(result, dict) else None
+            if isinstance(matches, list):
+                yield list(dict.fromkeys(name for name in matches[:_MAX_MATCHES]
+                                         if isinstance(name, str) and name in self._tools))
+
     def restore(self, chat: Chat) -> None:
-        """Replay completed searches in order, using today's allowed catalog."""
+        """Restore the most recent tools allowed in this run, in their original wire order."""
         if not self.searchable:
             return
-        for message in chat.messages:
-            if isinstance(message, FunctionMessage) and message.name == DISCOVER.name:
-                try:
-                    result = json.loads(message.text())
-                except ValueError:
-                    continue
-                matches = result.get("matches") if isinstance(result, dict) else None
-                if isinstance(matches, list):
-                    allowed = [name for name in matches[:_MAX_MATCHES]
-                               if isinstance(name, str) and name in self._tools]
-                    self._remember(list(dict.fromkeys(allowed)))
+        if self._extra:
+            for matches in self._saved_matches(chat.messages):
+                self._remember(matches)
+            return
+        base = self._initial if self._focused_prefix is None else self._focused_prefix
+        newest: dict[str, None] = {}
+        for matches in self._saved_matches(reversed(chat.messages)):
+            for name in reversed(matches):
+                if name not in base:
+                    newest[name] = None
+            if len(newest) >= _RECENT_TOOLS:
+                break
+        self._extra = list(newest)[:_RECENT_TOOLS][::-1]
 
     def discover(self, args: Any) -> dict[str, Any]:
         query = args.get("query") if isinstance(args, dict) else None
@@ -118,12 +141,15 @@ class ToolDiscovery:
         query = query.strip().casefold()
         exact = next((name for name in self._tools if name.casefold() == query), None)
         if exact is not None:
-            self._remember([exact])
-            return {"matches": [exact]}
-        if query == "plan":
+            matches = [exact]
+        elif query == "plan":
             matches = [name for name in ("create_plan", "mark_step", "patch_plan", "list_plans") if name in self._tools]
-            self._remember(matches)
-            return {"matches": matches}
+        else:
+            matches = self._ranked_matches(query)
+        self._remember(matches)
+        return {"matches": matches}
+
+    def _ranked_matches(self, query: str) -> list[str]:
         words = set(re.findall(r"[^\W_]+", query))
 
         def score(tool: FunctionSpec) -> tuple[bool, int, int]:
@@ -136,13 +162,11 @@ class ToolDiscovery:
 
         ranked = [(score(t), t.name) for t in self._tools.values()]
         ranked.sort(key=lambda pair: pair[0], reverse=True)
-        matches = [name for relevance, name in ranked if any(relevance)][:_MAX_MATCHES]
-        self._remember(matches)
-        return {"matches": matches}
+        return [name for relevance, name in ranked if any(relevance)][:_MAX_MATCHES]
 
     def _remember(self, matches: list[str]) -> None:
         # Keep room for two searches while preserving the initial coding tools.
         self._extra = [n for n in self._extra if n not in matches]
         base = self._initial if self._focused_prefix is None else self._focused_prefix
         self._extra.extend(n for n in matches if n not in base)
-        self._extra = self._extra[-2 * _MAX_MATCHES:]
+        self._extra = self._extra[-_RECENT_TOOLS:]

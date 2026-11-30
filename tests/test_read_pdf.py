@@ -1,4 +1,4 @@
-"""read_pdf: arXiv source normalisation, compact output, find windowing,
+"""read_pdf: compact output, find windowing,
 download cap and caching. PDFs are generated in-test; no network."""
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ import pytest
 
 from codeagents.core.workspace import Workspace
 from codeagents.tools import pdf as pdf_mod
-from codeagents.tools.pdf import normalize_pdf_source, read_pdf
+from codeagents.tools.pdf import read_pdf
 
 
 def _escape(text: str) -> str:
@@ -88,9 +88,8 @@ PAPER_PAGES = [
 @pytest.fixture(autouse=True)
 def pypdf_engine(monkeypatch: pytest.MonkeyPatch) -> None:
     """These tests pin the pypdf plain-text path (exact line layout); the
-    Markdown engine and arXiv HTML are covered in test_read_pdf_structured."""
+    The Markdown engine is covered in test_read_pdf_structured."""
     monkeypatch.setattr(pdf_mod, "PDF_ENGINE", "pypdf")
-    monkeypatch.setattr(pdf_mod, "_fetch_text", lambda url, *, timeout: None)
 
 
 @pytest.fixture
@@ -105,61 +104,12 @@ def paper(tmp_path: Path) -> Path:
     return path
 
 
-# ── normalisation ─────────────────────────────────────────────────────
-
-
-@pytest.mark.parametrize(
-    "raw, expected",
-    [
-        ("2401.12345", "https://arxiv.org/pdf/2401.12345"),
-        ("2401.12345v2", "https://arxiv.org/pdf/2401.12345v2"),
-        ("arXiv:2401.12345", "https://arxiv.org/pdf/2401.12345"),
-        ("hep-th/9901001", "https://arxiv.org/pdf/hep-th/9901001"),
-        ("https://arxiv.org/abs/2401.12345", "https://arxiv.org/pdf/2401.12345"),
-        ("http://arxiv.org/abs/2401.12345v3", "https://arxiv.org/pdf/2401.12345v3"),
-        ("arxiv.org/abs/2401.12345", "https://arxiv.org/pdf/2401.12345"),
-        ("https://www.arxiv.org/pdf/2401.12345.pdf", "https://arxiv.org/pdf/2401.12345"),
-        ("https://arxiv.org/html/2401.12345v1", "https://arxiv.org/pdf/2401.12345v1"),
-        ("https://example.com/paper.pdf", "https://example.com/paper.pdf"),
-        ("papers/local.pdf", "papers/local.pdf"),
-    ],
-)
-def test_normalize_pdf_source(raw: str, expected: str) -> None:
-    assert normalize_pdf_source(raw) == expected
-
-
-def test_arxiv_id_is_downloaded_from_pdf_url(
-    workspace: Workspace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    seen: list[str] = []
-    payload = make_pdf(PAPER_PAGES)
-
-    def fake_download(url: str, *, timeout: int, dest: str | None = None) -> str:
-        seen.append(url)
-        Path(dest).write_bytes(payload)
-        return dest
-
-    monkeypatch.setattr(pdf_mod, "_download_pdf", fake_download)
-    first = read_pdf(workspace, {"url": "2401.12345", "find": "Results"})
-    second = read_pdf(workspace, {"path": "arxiv.org/abs/2401.12345", "find": "Conclusion"})
-
-    assert seen == ["https://arxiv.org/pdf/2401.12345"]  # second call hits the cache
-    assert first["source"] == "https://arxiv.org/pdf/2401.12345"
-    assert first["match"]["page"] == 2
-    assert second["match"]["page"] == 3
-    cache = workspace.root / ".codeagents" / "pdf_cache"
-    assert len(list(cache.glob("*.pdf"))) == 1
-    assert len(list(cache.glob("*.pages.json"))) == 1
-
-
 # ── compact output ────────────────────────────────────────────────────
 
 
 def test_read_pdf_compact_shape(workspace: Workspace, paper: Path) -> None:
     res = read_pdf(workspace, {"path": "paper.pdf"})
-    assert set(res) == {"source", "title", "n_pages", "pages_read", "text", "truncated", "cite_as"}
-    assert res["cite_as"] == "S1"
-    assert read_pdf(workspace, {"path": "paper.pdf", "find": "Results"})["cite_as"] == "S1"
+    assert set(res) == {"source", "title", "n_pages", "pages_read", "text", "truncated"}
     assert res["n_pages"] == 3
     assert res["pages_read"] == "1-3"
     assert res["truncated"] is False
@@ -167,6 +117,27 @@ def test_read_pdf_compact_shape(workspace: Workspace, paper: Path) -> None:
     assert res["text"].startswith("--- Page 1 ---\n")
     assert "--- Page 3 ---" in res["text"]
     assert "87% success" in res["text"]
+
+
+def test_web_fetch_extracts_and_pages_a_pdf(workspace: Workspace, paper: Path, monkeypatch) -> None:
+    from codeagents.tools.web import web_fetch
+
+    downloads = []
+
+    def download(url, *, timeout, dest):
+        downloads.append(url)
+        Path(dest).write_bytes(paper.read_bytes())
+        return dest
+
+    url = "https://example.org/document.pdf"
+    monkeypatch.setattr(pdf_mod, "_download_pdf", download)
+    first = web_fetch(workspace, {"url": url, "max_chars": 350})
+    second = web_fetch(workspace, {"url": url, "page_start": 2})
+    assert first["provider"] == "pdf"
+    assert first["markdown"].startswith("--- Page 1 ---")
+    assert len(first["markdown"]) <= 350 and first["truncated"]
+    assert second["markdown"].startswith("--- Page 2 ---")
+    assert downloads == [url]
 
 
 def test_read_pdf_prefers_metadata_title(workspace: Workspace, tmp_path: Path) -> None:

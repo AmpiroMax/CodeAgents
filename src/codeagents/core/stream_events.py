@@ -24,19 +24,6 @@ class StreamModelInfoEvent(BaseModel):
     route: str | None = None
 
 
-class StreamTranscriptEvent(BaseModel):
-    """Speech-to-text result for a voice message of the user's turn."""
-
-    type: Literal["transcript"] = "transcript"
-    message_index: int = 0
-    attachment_id: str | None = None
-    text: str = ""
-    engine: str = ""
-    model: str = ""
-    language: str | None = None
-    seconds: float | None = None
-
-
 class StreamDeltaEvent(BaseModel):
     type: Literal["delta"] = "delta"
     content: str = ""
@@ -155,22 +142,6 @@ class StreamTerminalOutputEvent(BaseModel):
     chunk: str = ""
 
 
-class StreamResearchProgressEvent(BaseModel):
-    """Side-channel update from deep-research tools (Phase 2.B.3-4).
-
-    Emitted whenever a research tool finishes successfully, so the GUI's
-    ResearchViewer can render live progress (plan drafted, section drafted,
-    report assembled, ...) without parsing tool JSON results in two places.
-    """
-
-    type: Literal["research_progress"] = "research_progress"
-    chat_id: str = ""
-    report_id: str = ""
-    stage: str = ""  # plan_ready | queries_ready | section_drafted | assembled | ...
-    section_idx: int | None = None
-    detail: dict[str, Any] = {}
-
-
 class NeuronActivation(BaseModel):
     index: int = Field(ge=0)
     value: FiniteFloat
@@ -242,7 +213,7 @@ class StreamContextUsageEvent(BaseModel):
 
     Emitted at most once per agent turn after the underlying LLM stream finishes
     (when the runtime has reported a usage block). Purely informational; older
-    clients (TUI etc.) ignore unknown event types via ``parse_stream_event``.
+    clients ignore unknown event types via ``parse_stream_event``.
     """
 
     type: Literal["context_usage"] = "context_usage"
@@ -308,8 +279,6 @@ AgentStreamEvent = (
     | StreamActivationSampleEvent
     | StreamContextUsageEvent
     | StreamInferenceProgressEvent
-    | StreamResearchProgressEvent
-    | StreamTranscriptEvent
 )
 
 

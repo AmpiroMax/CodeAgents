@@ -73,9 +73,6 @@ export type SendMessageResult = { run_id: string; chat_id: string; queued?: true
 
 /** ``content_base64`` is raw base64 or a data URL. */
 export type UploadAttachmentBody = { content_base64: string; filename?: string; mime?: string };
-export type TranscribeBody = UploadAttachmentBody & { model?: string; language?: string };
-export type TranscribeResult = { text: string; model: string; duration_s: number | null };
-
 /** ``409 {error: "busy"}`` from ``POST /chats/{id}/messages``. */
 export class BusyError extends Error {
   constructor(message = "This chat is already running.") {
@@ -142,15 +139,6 @@ export interface SessionsApi {
   /** Server-side auto-title (old endpoint ``POST /chats/{id}/title``). */
   autoTitle(chatId: string, prompt: string, model?: string): Promise<string>;
   sendMessage(chatId: string, body: SendMessageBody): Promise<SendMessageResult>;
-  /** Correct the transcript of a stored voice message
-   *  (``PATCH /chats/{id}/messages/{index}``); the recording stays.
-   *  Throws ``BusyError`` while a run is active, ``ApiError`` otherwise. */
-  setTranscript(
-    chatId: string,
-    messageIndex: number,
-    transcript: string,
-    attachmentId?: string | null,
-  ): Promise<void>;
   /** Run stored user message ``messageIndex`` again; everything after it
    *  is dropped (``POST /chats/{id}/messages/{index}/rerun``). Throws
    *  ``BusyError`` while a run is active, ``ApiError`` otherwise. */
@@ -187,8 +175,6 @@ export interface SessionsApi {
   attachmentUrl(chatId: string, attachmentId: string, opts?: { wav?: boolean }): string;
   fetchWorkspaceImage(chatId: string, path: string, signal: AbortSignal): Promise<Blob>;
   fetchAttachment(chatId: string, attachmentId: string, signal: AbortSignal): Promise<Blob>;
-  /** Dictation. Throws ``ApiError`` (``503 no_audio_model``, ``400 model_cannot_listen``, ``502``). */
-  transcribe(body: TranscribeBody): Promise<TranscribeResult>;
   /** Who can listen; ``model`` narrows it to one model (key or name). */
   audioModels(model?: string): Promise<AudioModelsResult>;
   /** Configured model profiles with provider + locality (``GET /models``). */
@@ -421,11 +407,6 @@ export function createHttpSessionsApi(base: string): SessionsApi {
       const body = withCanonicalMode(message);
       return requestSend<SendMessageResult>(`${chatPath(chatId)}/messages`, jsonRequest("POST", body));
     },
-    async setTranscript(chatId, messageIndex, transcript, attachmentId) {
-      const body: Record<string, string> = { transcript };
-      if (attachmentId) body.attachment_id = attachmentId;
-      await requestEdit<unknown>(`${chatPath(chatId)}/messages/${messageIndex}`, jsonRequest("PATCH", body));
-    },
     async rerunMessage(chatId, messageIndex, opts = {}) {
       await savingReasoning.get(chatId);
       const body: Record<string, string> = {};
@@ -485,15 +466,6 @@ export function createHttpSessionsApi(base: string): SessionsApi {
     },
     async fetchAttachment(chatId, attachmentId, signal) {
       return fetchBlob(attachmentPath(chatId, attachmentId), { signal });
-    },
-    async transcribe(body) {
-      const j = await requestTyped<{ text?: unknown; model?: unknown; duration_s?: unknown }>(`${b}/audio/transcribe`, jsonRequest("POST", body));
-      const duration = Number(j.duration_s);
-      return {
-        text: typeof j.text === "string" ? j.text : "",
-        model: typeof j.model === "string" ? j.model : "",
-        duration_s: Number.isFinite(duration) ? duration : null,
-      };
     },
     async audioModels(model) {
       const q = model ? `?model=${enc(model)}` : "";

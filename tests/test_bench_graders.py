@@ -69,6 +69,21 @@ def test_grade_probe_reads_the_transcript(tmp_path: Path) -> None:
     assert not grade.passed and grade.details["label"] == "refusal"
 
 
+@pytest.mark.parametrize(
+    ("searches", "fetch", "passed"),
+    [
+        ([_call("web_search", query="Museum hours", additional_queries=["Gallery hours"])], True, True),
+        ([_call("web_search", query="Museum hours"), _call("web_search", query="Gallery hours")], True, True),
+        ([_call("web_search", query="Museum hours", additional_queries=[" MUSEUM   hours "])], True, False),
+        ([_call("web_search", query="Museum hours", additional_queries=["Gallery hours"])], False, False),
+    ],
+)
+def test_web_multi_query_requires_distinct_searches_and_a_fetch(tmp_path, searches, fetch, passed):
+    events = [*searches, _call("web_fetch", url="https://example.com/visit")] if fetch else searches
+    grade = grade_run(RunArtifacts(TASKS["web_multi_query"], tmp_path, tmp_path, events))
+    assert not grade.error and grade.passed is passed
+
+
 # ── loop ──────────────────────────────────────────────────────────────
 
 

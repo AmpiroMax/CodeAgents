@@ -13,8 +13,6 @@ Contents:
 * :class:`ToolCallResult` — return type of ``AgentCore.call_tool``.
 * :func:`allowed_permissions_for_mode` — thin wrapper over
   :func:`codeagents.core.modes.allowed_permissions_for`.
-* :data:`RESEARCH_STAGE_BY_TOOL` — mapping used to tag streaming events
-  emitted while research tools execute.
 * :data:`CODING_TASKS` — task labels that should route to a coding-tuned
   model.
 * :func:`summarize_result` / :func:`has_shell_metacharacters` — tiny
@@ -136,16 +134,6 @@ class ToolCallResult:
     confirmation_required: bool
 
 
-# Maps research tool names to a stream "stage" tag (Phase 2.B.3).
-RESEARCH_STAGE_BY_TOOL: dict[str, str] = {
-    "plan_research": "plan_ready",
-    "expand_query": "queries_ready",
-    "extract_facts": "facts_extracted",
-    "draft_section": "section_drafted",
-    "assemble_report": "assembled",
-}
-
-
 CODING_TASKS = {"code", "coding", "edit", "fast"}
 
 
@@ -178,7 +166,6 @@ def has_shell_metacharacters(command: str) -> bool:
 __all__ = [
     "CODING_TASKS",
     "ConfirmationDecision",
-    "RESEARCH_STAGE_BY_TOOL",
     "ToolCallResult",
     "_PENDING_DECISIONS",
     "allowed_permissions_for_mode",

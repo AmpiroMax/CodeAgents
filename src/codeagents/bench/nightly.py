@@ -5,7 +5,7 @@ overnight on a laptop.
     .venv/bin/python scripts/nightly.py --dry-run          # fake model, no Ollama
 
 Runs serially, task-major (every model gets the cheap probes first and the
-long research task last), one attempt at a time. Tasks marked ``retry =
+longer tasks last), one attempt at a time. Tasks marked ``retry =
 true`` (the games) that failed get one more attempt at the end of the night,
 at the model's own temperature, while the budget still holds a full slot;
 the row then shows the better attempt and ``attempts`` 2. Every attempt gets a fresh

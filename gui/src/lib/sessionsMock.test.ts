@@ -46,19 +46,14 @@ describe("MockSessionsApi — audio", () => {
   it("answers the capability and catalog endpoints", async () => {
     const api = new MockSessionsApi({ stepMs: 1 });
     const all = await api.audioModels();
-    expect(all.transcribe_model).toBe("gemma4:e4b");
+    expect(all.models).toContainEqual(expect.objectContaining({ name: "gemma4:e4b", can_listen: true }));
     expect((await api.audioModels("gemma4:31b")).models[0]?.can_listen).toBe(false);
     expect((await api.listModels()).some((m) => m.locality === "cloud")).toBe(true);
     const providers = await api.listProviders(true);
     expect(providers.find((p) => p.id === "llamacpp")?.healthy).toBe(false);
-    await expect(api.transcribe({ content_base64: "AAAA" })).resolves.toMatchObject({ text: expect.any(String) });
 
     const deaf = new MockSessionsApi({ stepMs: 1, listeners: false });
-    expect((await deaf.audioModels()).transcribe_model).toBeNull();
-    await expect(deaf.transcribe({ content_base64: "AAAA" })).rejects.toMatchObject({
-      status: 503,
-      code: "no_audio_model",
-    });
+    expect((await deaf.audioModels()).models.every((model) => !model.can_listen)).toBe(true);
   });
 });
 

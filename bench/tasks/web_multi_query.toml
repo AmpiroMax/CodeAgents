@@ -1,0 +1,16 @@
+id = "web_multi_query"
+title = "Compare public opening hours"
+mode = "ask"
+order = 20
+max_minutes = 5
+max_tool_calls = 8
+prompt = """
+Find the regular Sunday opening hours of the British Museum and the National
+Gallery in London. Search for each institution separately or batch the two
+queries, then open the official visitor pages. Give each site's hours and link.
+"""
+
+[grader]
+kind = "probe"
+min_search_queries = 2
+require_fetch = true

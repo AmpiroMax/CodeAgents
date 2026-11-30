@@ -25,7 +25,7 @@ enabled = true
 command = "uvx"
 args = ["mcp-server-time"]
 permission = "read_only"
-modes = ["agent", "ask", "plan", "research"]
+modes = ["agent", "ask", "plan"]
 description = "Current time and time-zone conversion."
 startup_timeout = 60
 
@@ -62,21 +62,6 @@ args = ["mcp-server-git"]
 permission = "workspace_write"
 modes = ["agent"]
 description = "Git repository tools."
-startup_timeout = 60
-
-# alphaXiv (remote): paper search, summaries, full text. Needs an alphaXiv
-# account: either run it through mcp-remote, which signs in through the
-# browser on first start (comment out url/headers, uncomment command/args),
-# or put a token in ALPHAXIV_TOKEN for the Authorization header.
-[mcp.alphaxiv]
-enabled = false
-url = "https://api.alphaxiv.org/mcp/v1"
-headers = { Authorization = "Bearer ${ALPHAXIV_TOKEN}" }
-# command = "npx"
-# args = ["-y", "mcp-remote", "https://api.alphaxiv.org/mcp/v1"]
-permission = "network"
-modes = ["research", "agent"]
-description = "alphaXiv: research papers."
 startup_timeout = 60
 
 [mcp.filesystem]

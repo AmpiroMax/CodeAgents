@@ -1,5 +1,6 @@
 import json
 
+from codeagents.core.conversation.context_request import RequestContext
 from codeagents.observability.prompt_metrics import describe_prompt, prompt_prepared
 
 
@@ -64,7 +65,7 @@ def test_stream_announces_wire_names_once_before_decode():
 
     agent = SimpleNamespace(runtime=SimpleNamespace(chat_stream=stream), _last_context_window=8192,
                             _last_estimate=265, _request_messages=lambda m: m, _turn_limits=dict,
-                            last_prompt_snapshot=None, workspace=SimpleNamespace(chat_id="test"),
+                            _context=RequestContext(), workspace=SimpleNamespace(chat_id="test"),
                             token_budget=SimpleNamespace(_count_tokens=len))
     names = [*sent, "bash"]
     state = RunState(agent=agent, model="fixture", model_name="fixture", mode="agent", messages=[],
@@ -78,3 +79,57 @@ def test_stream_announces_wire_names_once_before_decode():
     assert announced["phase"] == "waiting" and announced["tool_schema_names"] == sent
     first_decode = next(i for i, r in enumerate(rows) if r.get("phase") == "decoding")
     assert rows.index(announced) < first_decode
+
+
+def test_prefix_diff_survives_tool_return_and_locates_summary_and_schema_changes():
+    context = RequestContext()
+    system = {"role": "system", "content": "System"}
+    user = {"role": "user", "content": "Inspect the fixture."}
+    call = {"role": "assistant", "tool_calls": [{"id": "fixture", "function": {"name": "read"}}]}
+    result = {"role": "tool", "tool_call_id": "fixture", "content": "private fixture output"}
+    tools = [{"function": {"name": "read"}}, {"function": {"name": "list"}}]
+
+    def record(messages, schemas, *, chat_id="fixture", model="first"):
+        event = prompt_prepared({"model": model, "messages": messages, "tools": schemas}, "fixture")
+        return context.record_provider_prompt(chat_id, event["scope"], event["parts"])[1]
+
+    assert record([system, user], tools) == {}
+    continued = record([system, user, call, result], tools)
+    assert continued["common_prefix_tokens"] == continued["previous_tokens"]
+    assert "first_changed_message_index" not in continued
+    assert "first_changed_tool_schema_index" not in continued
+
+    # A newly written summary changes a message and discovery can change a
+    # schema independently in the same request.
+    summary = {**system, "content": "System\n<compacted-history>Summary</compacted-history>"}
+    changed_tools = [tools[0], {"function": {"name": "list", "parameters": {"type": "object"}}}]
+    changed = record([summary, user, call, result], changed_tools)
+    assert changed["first_changed_message_index"] == 0
+    assert changed["first_changed_tool_schema_index"] == 1
+    assert "private fixture output" not in repr(context.last_sent)
+
+    # Cache markers may move without changing the prompt body.
+    marked = {**summary, "cache_control": {"type": "ephemeral"}}
+    marker_only = record([marked, user, call, result], changed_tools)
+    assert marker_only["common_prefix_tokens"] == marker_only["previous_tokens"]
+    assert "first_changed_message_index" not in marker_only
+
+    truncated = record([summary, user], changed_tools[:1])
+    assert truncated["first_changed_message_index"] == 2
+    assert truncated["first_changed_tool_schema_index"] == 1
+    assert record([summary, user], changed_tools[:1], model="second") == {"prefix_scope_changed": 1}
+    assert record([summary, user], changed_tools[:1], chat_id="other") == {}
+
+
+def test_schema_fingerprints_ignore_nested_markers_but_counts_keep_them():
+    first = {"function": {"name": "read", "description": 'Literal "cache_control": text'}}
+    second = {"name": "list", "input_schema": {"type": "object"}}
+    marked = {**second, "input_schema": {**second["input_schema"], "cache_control": {"type": "ephemeral"}}}
+    before = prompt_prepared({"tools": [first, second]}, "fixture")["parts"]
+    after = prompt_prepared({"tools": [first, marked]}, "fixture")["parts"]
+    assert after[0].fingerprint == before[0].fingerprint
+    assert after[0].schemas == before[0].schemas
+    assert after[0].counts["tool_schemas"] > before[0].counts["tool_schemas"]
+    _, change = describe_prompt(after, before)
+    assert change["common_prefix_tokens"] == after[0].counts["tool_schemas"]
+    assert "first_changed_tool_schema_index" not in change

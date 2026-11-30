@@ -1,4 +1,5 @@
 """Sessions handoff at a real tool-batch boundary, with a scripted model."""
+import json
 import threading
 
 import pytest
@@ -67,6 +68,22 @@ def test_after_step_preserves_batch_and_next_prompt(tmp_path, monkeypatch, cance
         status, started = send("Write both files.", model="general", permission_level="full_access")
         assert status == 202 and forming_call.wait(5)
         run_id = started["run_id"]
+
+        connection, response = api.stream(path + "/events")
+        try:
+            assert response.status == 200
+            live = []
+            for line in response:
+                event = json.loads(line)
+                live.append(event)
+                if event["type"] == "tool_call_delta":
+                    break
+            assert [(e["type"], e["index"]) for e in live[-2:]] == [
+                ("tool_call_start", 0), ("tool_call_delta", 0),
+            ]
+            assert live[-1]["delta"] == '{"path":'
+        finally:
+            connection.close()
         stale = (409, {"error": "stale_run"})
         assert send("Wrong run", when_busy="after_step", expected_run_id="older") == stale
         status, receipt = send("Change direction.", when_busy="after_step", expected_run_id=run_id)
@@ -102,6 +119,10 @@ def test_after_step_preserves_batch_and_next_prompt(tmp_path, monkeypatch, cance
             assert prompts[1][-1]["role"] == "user" and "Change direction." in prompts[1][-1]["content"]
             assert send("Late request", when_busy="after_step", expected_run_id=run_id) == stale
             old = api.events(chat_id, after=1)
+            replay = api.events(chat_id, after=live[-1]["seq"])
+            assert replay == [e for e in old if e["seq"] > live[-1]["seq"]]
+            assert [e["_id"] for e in replay if e["type"] == "tool_call"] == ids
+            assert [e["_id"] for e in replay if e["type"] == "tool_result"] == ids
             assert [(e["type"], e.get("stop_reason")) for e in old[-2:]] == [
                 ("done", "after_step"), ("run_end", None),
             ]

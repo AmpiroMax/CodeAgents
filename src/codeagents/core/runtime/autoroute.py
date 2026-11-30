@@ -26,7 +26,7 @@ class TurnSignals:
     text: str = ""
     images: int = 0
     recordings: int = 0
-    # Recordings without a transcript (speech-to-text failed or is off).
+    # Recordings without a stored transcript.
     untranscribed: int = 0
     # Runtime name of the model that answered the previous turn, if any.
     previous_model: str = ""

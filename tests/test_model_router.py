@@ -145,14 +145,11 @@ def test_profile_keys_parse(tmp_path: Path) -> None:
     assert cfg.models["general"].reasoning_effort is None
     assert cfg.routing.classifier == "fast" and cfg.routing.classifier_timeout == 0.5
     assert cfg.routing.plan_model == ""
-    assert cfg.stt.engine == "auto"
 
 
-def test_bad_effort_and_stt_engine_are_rejected(tmp_path: Path) -> None:
+def test_bad_effort_is_rejected(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="reasoning_effort"):
         _config(tmp_path, LINEUP.replace('reasoning_effort = "medium"', 'reasoning_effort = "not-a-level"'))
-    with pytest.raises(ValueError, match=r"\[stt\]\.engine"):
-        _config(tmp_path, extra='\n[stt]\nengine = "whisper"\n')
 
 
 def test_shipped_lineup() -> None:

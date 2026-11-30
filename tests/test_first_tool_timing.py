@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 from sessions_fakes import FakeFactory, collect, make_manager
 
+from codeagents.core.conversation.context_request import RequestContext
 from codeagents.core.loop import model_call
 from codeagents.core.loop.state import RunState, TurnOutput
 from codeagents.core.stream_events import stream_event_to_json
@@ -45,6 +46,7 @@ def test_first_tool_time_uses_observation_and_request_start(monkeypatch, early_e
             yield event
 
     agent = SimpleNamespace(
+        _context=RequestContext(),
         runtime=SimpleNamespace(chat_stream=stream),
         _request_messages=lambda messages: messages, _turn_limits=dict,
         _last_context_window=4096, _last_estimate=800,

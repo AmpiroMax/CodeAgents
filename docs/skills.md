@@ -51,12 +51,12 @@ override a user or built-in skill:
 1. `<workspace>/.codeagents/skills/<name>/SKILL.md`
 2. `<workspace>/.claude/skills/<name>/SKILL.md` (Claude Code project skills work as-is)
 3. `~/.codeagents/skills/<name>/SKILL.md` (override the folder with `CODEAGENTS_USER_SKILLS_DIR`)
-4. `registry/skills/<name>/SKILL.md`: built-in `browser-game`, `paper-review` and `python-project`
+4. `registry/skills/<name>/SKILL.md`: built-in `browser-game`, `desktop-game` and `python-project`
 
 The listing is sorted by name and capped at 30 skills / 1.5k characters; any
 remaining skills are named in one overflow line. It changes only when skill
 files change, so it stays in the cacheable prefix. `use_skill` is available in
-every mode (agent, plan, ask, research).
+every mode (agent, plan, ask).
 
 Project skills and AGENTS.md come from the repository you open and go into
 the prompt as written. Treat them like code from that repository, and don't
@@ -83,7 +83,7 @@ task {"description": "find config loading",
   system prompt (rules, AGENTS.md, environment) and the `prompt`. It never sees
   the parent conversation, so the prompt must be self-contained.
 - Toolbox (`explore`): `read_file`, `ls`, `grep`, `glob_files`, `web_search`,
-  `web_fetch`, `paper_search`, `read_pdf`. It is read-only and cannot call `task`,
+  `web_fetch`. It is read-only and cannot call `task`,
   so there is no recursion. The budget is 25 tool calls. When it runs out, the model
   is asked to answer with what it has, and stray calls get an error instead of running.
 - The parent gets only `{"status", "answer", "tool_calls", …}`. The answer is capped

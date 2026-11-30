@@ -31,7 +31,7 @@ class Workspace:
     # "no chat context yet" — plans then land in the orphan bucket.
     chat_id: str = ""
     # Model profile of the active chat turn (set per turn by AgentCore). Tools
-    # that make their own LLM sub-calls (research) use it so they run on the
+    # that make their own LLM sub-calls use it so they run on the
     # chat's model instead of loading — and swapping in — another one.
     chat_model: Any = None
     chat_store_root: Path | None = field(default=None, init=False)

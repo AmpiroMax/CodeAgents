@@ -10,7 +10,6 @@ export function EmptyState({
   hasChat: boolean;
   chatLoaded: boolean;
   project: Project | null;
-  /** null hides the button (e.g. when embedded). */
   onNewProject: (() => void) | null;
 }) {
   if (hasChat) {

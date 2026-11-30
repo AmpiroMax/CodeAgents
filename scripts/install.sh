@@ -2,7 +2,6 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BIN_NAME="ca"
 SERVICES_BIN_NAME="ca-services"
 INSTALL_DIR="${CODEAGENTS_INSTALL_DIR:-$HOME/.local/bin}"
 
@@ -13,17 +12,15 @@ if [[ ! -d ".venv" ]]; then
 fi
 
 .venv/bin/python -m pip install -e .
-cargo build --release -p codeagents-terminal
+cargo build --release --locked -p ca-services
 
 mkdir -p "$INSTALL_DIR"
-ln -sf "$ROOT_DIR/target/release/$BIN_NAME" "$INSTALL_DIR/$BIN_NAME"
 ln -sf "$ROOT_DIR/target/release/$SERVICES_BIN_NAME" "$INSTALL_DIR/$SERVICES_BIN_NAME"
 
 cat <<EOF
-Installed $BIN_NAME -> $INSTALL_DIR/$BIN_NAME
 Installed $SERVICES_BIN_NAME -> $INSTALL_DIR/$SERVICES_BIN_NAME
 
-If '$BIN_NAME' is not found, add this to your shell config:
+If '$SERVICES_BIN_NAME' is not found, add this to your shell config:
 
   export PATH="$INSTALL_DIR:\$PATH"
 
@@ -36,7 +33,4 @@ CLI service manager:
   $SERVICES_BIN_NAME start
   $SERVICES_BIN_NAME status
 
-Terminal UI (expects API on :8765):
-
-  $BIN_NAME
 EOF

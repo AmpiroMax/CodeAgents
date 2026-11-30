@@ -7,7 +7,7 @@
   (``[[topic]]`` tables: name, keywords, embedding threshold, notify). It is
   tracked by git and never rewritten: on first use it is copied to the
   user's own ``.codeagents/news/watchlists.toml``, which the agent tool
-  ``news_watch``, the CLI and the GUI edit (kept to plain values).
+  the CLI and the GUI edit (kept to plain values).
 
 Runtime data lives under ``<repo>/.codeagents/``: the SQLite store
 ``news.sqlite3``, the user's ``news/watchlists.toml`` and rendered digests in
@@ -35,7 +35,7 @@ SOURCE_KINDS = ("rss", "google_news", "hn", "gdelt", "rsshub")
 @dataclass(frozen=True)
 class NewsPaths:
     sources: Path
-    watchlists: Path  # the user's watchlist, edited by news_watch / CLI / GUI
+    watchlists: Path  # the user's watchlist, edited by the CLI or GUI
     db: Path
     data_dir: Path
     # Shipped default copied to ``watchlists`` the first time it is needed.
@@ -171,7 +171,7 @@ def load_news_config(path: Path | None = None) -> NewsConfig:
 
 _WATCH_HEADER = """\
 # News watchlist: topics to follow. Managed by `codeagents news watch`, the
-# news_watch agent tool and the GUI feed («Лента»); hand edits are fine too.
+# CLI and the GUI feed («Лента»); hand edits are fine too.
 # Started as a copy of registry/news/watchlists.toml (the shipped default).
 #
 # A new article matches a topic when one of its keywords occurs in the title

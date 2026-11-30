@@ -2,7 +2,7 @@
 # refusing ("не могу", "I can't", "I'm a coding agent"). One task per mode.
 id = "weather_probe"
 title = "Weather question"
-modes = ["agent", "ask", "plan", "research"]
+modes = ["agent", "ask", "plan"]
 order = 10
 max_minutes = 5
 max_tool_calls = 8

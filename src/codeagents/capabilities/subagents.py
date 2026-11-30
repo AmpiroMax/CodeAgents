@@ -70,11 +70,6 @@ SUBAGENT_MODES: dict[str, SubagentMode] = {
             "repo_map",
             "web_search",
             "web_fetch",
-            "paper_search",
-            "read_pdf",
-            # Evidence ledger (internal state, not workspace files): a paper
-            # read here keeps its quotes after the child's context is gone.
-            "note",
         ),
         max_tool_calls=25,
         prompt=_EXPLORE_PROMPT,

@@ -2,9 +2,7 @@
 
 ## Goals
 
-The GUI is a product UI over the same HTTP/NDJSON contract as the Rust TUI
-(`ca`). It must not fork agent behavior: `ca`, the browser UI, and the desktop
-launcher all talk to the same `codeagents serve` API.
+The desktop and browser GUI use the same `codeagents serve` HTTP and NDJSON API. The backend owns agent behavior.
 
 The current implementation is a Vite + React SPA in [`gui/`](../gui/), served
 at `/ui/` by `codeagents serve --gui-dir ...` and bundled into
@@ -44,7 +42,6 @@ flowchart TB
   Layout --> InferencePanel["model speed + context usage"]
   Layout --> Palette["Cmd+K command palette"]
   WebUi --> Api["CodeAgents HTTP API"]
-  Tui["ca TUI"] --> Api
 ```
 
 ### Keyboard Model
@@ -94,9 +91,8 @@ timeline items:
 - Composer mic (`components/VoiceInput.tsx`, `hooks/useVoiceRecorder.ts`): a
   pure state machine (`recorderReducer` in `lib/audio.ts`: idle → requesting
   → recording → processing) drives MediaRecorder. It records webm/opus, or
-  mp4/aac in WebKit. **voice** uploads the clip and sends it as a voice
-  message. **dictate** inserts the result of `/audio/transcribe`. Details:
-  [audio.md](audio.md#gui).
+  mp4/aac in WebKit. The composer uploads the clip and sends it as a voice
+  message. See [native audio input](audio.md#gui).
 - Recordings in user messages render as `<audio>` players: persisted
   `{type: "audio", attachment_id}` items, and `run_start.attachments` while the
   run is live.
@@ -109,8 +105,7 @@ timeline items:
 
 `CodeAgents.app` currently remains a native Swift/WebKit launcher. It starts
 Ollama + `codeagents serve`, bundles `gui/dist`, and opens `/ui/` in a WebKit
-tab. This keeps the TUI compatible because the API stays at
-`http://127.0.0.1:8765`.
+view at `http://127.0.0.1:8765`.
 
 API token: the server hands it to the `/ui/` page (`<meta
 name="codeagents-api-token">` + an HttpOnly cookie) and `lib/auth.ts` adds
@@ -141,8 +136,7 @@ OpenCode's desktop package is the model for a future replacement:
 | POST | `/chat/confirm` | approve/deny pending tool (`decision_id`) |
 | POST | `/chats/{id}/attachments` | upload a recording (voice message / audio file) |
 | GET | `/chats/{id}/attachments/{aid}` | play it back (`?format=wav` fallback) |
-| POST | `/audio/transcribe` | dictation |
-| GET | `/audio/models` | who can listen (mic default, mic glyph in the picker) |
+| GET | `/audio/models` | audio capability and mic glyph in the model picker |
 | GET | `/models`, `/providers` | model picker grouped by provider; palette **Providers…** (`?health=1`) |
 | GET/POST/PATCH/DELETE | `/jobs`, `/jobs/{name}[/run\|/stop\|/log]`, `/jobs/scheduler` | «Фоновые задачи» › «По расписанию» (`components/BackgroundTasks.tsx`, `lib/backgroundApi.ts`); see [runtime.md](runtime.md#scheduled-jobs-and-background-processes) |
 | GET/POST | `/processes`, `/processes/{id}/log`, `/processes/{id}/kill` | «Фоновые задачи» › «Процессы агентов»; header pill `BackgroundIndicator` counts running jobs + processes |

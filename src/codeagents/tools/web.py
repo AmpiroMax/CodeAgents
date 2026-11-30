@@ -1497,12 +1497,12 @@ def fetch_text(
     of the main content, ``published`` the page date (YYYY-MM-DD) or None,
     ``url`` the final URL after redirects. Local download and extraction
     first; cloud readers only as in :func:`_fetch_page`. Raises
-    :class:`WebFetchError` (also for PDFs: use read_pdf) or ValueError.
+    :class:`WebFetchError` (including non-HTML content) or ValueError.
     """
     url = _require_url({"url": url}, "url")
     page = _fetch_page(url, provider=provider, timeout=timeout)
     if page.get("pdf"):
-        raise WebFetchError(f"{url} is a PDF: use codeagents.tools.pdf.read_pdf")
+        raise WebFetchError(f"{url} is a PDF: fetch it with web_fetch")
     text = str(page.get("markdown") or "")
     if not text.strip():
         raise WebFetchError("; ".join(page.get("errors") or []) or f"no text at {url}")
@@ -1604,31 +1604,31 @@ def _web_fetch_view(page: dict[str, Any], *, max_chars: int, include_html: bool,
 
 
 def _pdf_fetch_view(
-    workspace: Workspace, url: str, *, max_chars: int, timeout: int
+    workspace: Workspace, url: str, *, max_chars: int, timeout: int, page_start: int
 ) -> dict[str, Any] | None:
-    """web_fetch of a PDF through ``read_pdf``; None when it is not a PDF after all."""
+    """Extract a PDF for web_fetch; return None if the signature is invalid."""
     try:
         from codeagents.tools.pdf import read_pdf
 
         pdf_res = read_pdf(
             workspace,
-            {"url": url, "max_chars": max_chars, "timeout": max(timeout, 45)},
+            {"url": url, "max_chars": max_chars, "timeout": max(timeout, 45), "page_start": page_start},
         )
     except Exception as exc:
-        return {"error": f"web_fetch->read_pdf failed: {exc}", "url": url}
+        return {"error": f"web_fetch PDF extraction failed: {exc}", "url": url}
     if "error" in pdf_res:
         if "bad signature" in str(pdf_res.get("error", "")):
             return None
         return {**pdf_res, "url": url, "provider": "pdf"}
+    markdown = pdf_res.get("text", "")
     out = {
         "url": url,
         "title": pdf_res.get("title", ""),
         "provider": "pdf",
-        "markdown": pdf_res.get("text", ""),
-        "truncated": bool(pdf_res.get("truncated")),
+        "markdown": markdown[:max_chars],
+        "truncated": len(markdown) > max_chars or bool(pdf_res.get("truncated")),
         "n_pages": pdf_res.get("n_pages"),
         "pages_read": pdf_res.get("pages_read"),
-        "hint": "Use read_pdf with find='Results' etc. to read other sections.",
     }
     if pdf_res.get("next"):
         out["next"] = pdf_res["next"]
@@ -1699,7 +1699,9 @@ def _fetch_one(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     # short-circuit to ``read_pdf`` so the model gets actual text instead
     # of a garbled binary blob from the HTML pipeline.
     if _looks_like_pdf_url(url):
-        pdf_view = _pdf_fetch_view(workspace, url, max_chars=max_chars, timeout=timeout)
+        pdf_view = _pdf_fetch_view(
+            workspace, url, max_chars=max_chars, timeout=timeout, page_start=args.get("page_start", 1)
+        )
         if pdf_view is not None:
             return pdf_view
 
@@ -1719,7 +1721,9 @@ def _fetch_one(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         except Exception as exc:
             return {"error": f"web_fetch failed: {exc}", "url": url, "provider": provider}
         if fetched.get("pdf"):
-            pdf_view = _pdf_fetch_view(workspace, url, max_chars=max_chars, timeout=timeout)
+            pdf_view = _pdf_fetch_view(
+                workspace, url, max_chars=max_chars, timeout=timeout, page_start=args.get("page_start", 1)
+            )
             return pdf_view or {"error": "web_fetch failed: unreadable PDF", "url": url}
         page = {
             "url": url,
@@ -1868,7 +1872,7 @@ def search(
     workspace: Workspace | None = None,
     timeout: int = 30,
 ) -> dict[str, Any]:
-    """Python API over web_search for other tools (news, research).
+    """Python API over web_search for other tools (news).
 
     Returns ``{query, provider, results: [{title, url, snippet, published?}],
     answer?, time_range?, time_range_applied?, cached}``; when every provider

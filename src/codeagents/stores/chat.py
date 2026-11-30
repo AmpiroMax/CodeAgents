@@ -23,7 +23,7 @@ _GLOBAL_DIR = Path.home() / ".codeagents"
 _GLOBAL_REGISTRY = Path(os.environ.get("CODEAGENTS_CHAT_REGISTRY_PATH") or _GLOBAL_DIR / "chat_registry.jsonl").expanduser()
 
 
-# The chat library shared by every client (TUI / GUI / SDK) lives in the
+# The chat library shared by every client (GUI / SDK) lives in the
 # repo's ``.codeagents/chats`` (an editable install runs from the repo), so
 # the user can inspect the ``.json`` files directly. The
 # ``CODEAGENTS_CHATS_DIR`` env var still overrides this for tests and
@@ -37,7 +37,7 @@ def default_chats_dir() -> Path:
 
     1. ``CODEAGENTS_CHATS_DIR`` env var (absolute or ``~`` accepted) — escape
        hatch for tests and special setups.
-    2. :data:`DEFAULT_CHATS_DIR` — ``<repo>/.codeagents/chats``, so TUI, GUI
+    2. :data:`DEFAULT_CHATS_DIR` — ``<repo>/.codeagents/chats``, so GUI
        and the SDK all see the same library.
     """
 
@@ -101,7 +101,7 @@ class ChatStore:
 
     By default chats live in a single global directory (see
     :func:`default_chats_dir`) so the same history is visible from every
-    workspace and every client (TUI / GUI). The ``workspace`` argument is kept
+    workspace and every client. The ``workspace`` argument is kept
     for back-compat — callers can still pin a chat library to a specific
     directory if they want — but new code should prefer
     :meth:`ChatStore.global_default`.

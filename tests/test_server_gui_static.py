@@ -61,7 +61,7 @@ def test_ui_index_and_health(tmp_path: Path) -> None:
         server.server_close()
 
 
-def test_ui_may_only_be_framed_by_itself_and_vscode_webviews(tmp_path: Path) -> None:
+def test_ui_may_only_be_framed_by_itself(tmp_path: Path) -> None:
     gui = tmp_path / "g"
     (gui / "assets").mkdir(parents=True)
     (gui / "index.html").write_text("<html/>", encoding="utf-8")
@@ -69,7 +69,7 @@ def test_ui_may_only_be_framed_by_itself_and_vscode_webviews(tmp_path: Path) -> 
     server = _start_with_gui(tmp_path, gui)
     try:
         host, port = server.server_address[:2]
-        for path in ("/ui/?embed=vscode", "/ui/chats/x", "/ui/assets/app.js"):
+        for path in ("/ui/", "/ui/chats/x", "/ui/assets/app.js"):
             conn = http.client.HTTPConnection(host, port, timeout=5)
             conn.request("GET", path, headers={"Sec-Fetch-Dest": "iframe"})
             r = conn.getresponse()
@@ -78,7 +78,7 @@ def test_ui_may_only_be_framed_by_itself_and_vscode_webviews(tmp_path: Path) -> 
             csp = r.getheader("Content-Security-Policy") or ""
             directives = [d.strip() for d in csp.split(";") if d.strip()]
             assert directives == [
-                "frame-ancestors 'self' vscode-webview: vscode-file: https://*.vscode-cdn.net"
+                "frame-ancestors 'self'"
             ], path
             conn.close()
     finally:

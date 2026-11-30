@@ -13,7 +13,7 @@ import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { StatusIcon } from "../design-system/primitives";
 import { formatDuration } from "../lib/audio";
-import { parseFileRef, type FileRef } from "../lib/embed";
+import { parseFileRef } from "../lib/fileRef";
 import { toolArgumentPreview } from "../lib/fileToolPreview";
 import { isSlowNotice, slowNoticeText } from "../lib/runInsights";
 import { fileWriteResult, summarizeToolArgs } from "../lib/toolPresentation";
@@ -25,14 +25,9 @@ import { toolImageRef, type FetchToolImage } from "../lib/toolImage";
 import { useScrollFollow } from "../hooks/useScrollFollow";
 import { EditReviewControls } from "./EditReviewControls";
 import { IconWave } from "./Icons";
-import { TranscriptBlock, TranscriptEditContext, type TranscriptEditApi } from "./TranscriptEditor";
 import "./ChatTimeline.css";
 
 const PIN_TOP_OFFSET_PX = 12;
-
-/** When set (embedded in VS Code / Cursor), file references in markdown and
- *  tool cards become buttons that ask the host to open the file. */
-const OpenFileContext = createContext<((ref: FileRef) => void) | null>(null);
 
 export type AudioSrcFor = (attachmentId: string, opts?: { wav?: boolean }) => string;
 
@@ -68,7 +63,7 @@ function WorkspaceImagePreview({ preview, fetchImage, onClose }: {
   );
 }
 
-function AudioClip({ clip, messageIndex }: { clip: AudioRef; messageIndex?: number }) {
+function AudioClip({ clip }: { clip: AudioRef }) {
   const srcFor = useContext(AudioSrcContext);
   // The original upload first; if the browser can't decode it (AIFF in
   // Chrome, …) fall back to the server's 16 kHz WAV copy.
@@ -99,33 +94,9 @@ function AudioClip({ clip, messageIndex }: { clip: AudioRef; messageIndex?: numb
           <a href={src}>{clip.name}</a>
         </audio>
       ) : null}
-      <TranscriptBlock clip={clip} messageIndex={messageIndex} />
+      {clip.transcript ? <div className="audio-clip-transcript">{clip.transcript}</div> : null}
     </div>
   );
-}
-
-function FileRefButton({ fileRef, children }: { fileRef: FileRef; children: ReactNode }) {
-  const open = useContext(OpenFileContext);
-  if (!open) return <>{children}</>;
-  return (
-    <button
-      className="file-ref"
-      onClick={(e) => {
-        e.preventDefault();
-        open(fileRef);
-      }}
-      title={`Open ${fileRef.path}${fileRef.line ? `:${fileRef.line}` : ""} in the editor`}
-      type="button"
-    >
-      {children}
-    </button>
-  );
-}
-
-function textOf(children: ReactNode): string {
-  if (typeof children === "string" || typeof children === "number") return String(children);
-  if (Array.isArray(children)) return children.map(textOf).join("");
-  return "";
 }
 
 const MARKDOWN_LINKS: Components = {
@@ -149,7 +120,7 @@ const MARKDOWN_LINKS: Components = {
       );
     }
     const ref = href ? parseFileRef(href) : null;
-    if (ref) return <FileRefButton fileRef={ref}>{children}</FileRefButton>;
+    if (ref) return <>{children}</>;
     return (
       <a href={href} rel="noreferrer" target="_blank">
         {children}
@@ -158,28 +129,11 @@ const MARKDOWN_LINKS: Components = {
   },
 };
 
-const MARKDOWN_FILE_REFS: Components = {
-  ...MARKDOWN_LINKS,
-  code({ className, children }) {
-    const text = textOf(children);
-    const ref = !className && !text.includes("\n") ? parseFileRef(text) : null;
-    if (ref) {
-      return (
-        <FileRefButton fileRef={ref}>
-          <code>{children}</code>
-        </FileRefButton>
-      );
-    }
-    return <code className={className}>{children}</code>;
-  },
-};
-
 function Markdown({ source }: { source: string }) {
-  const open = useContext(OpenFileContext);
   return (
     <div className="md">
       <ReactMarkdown
-        components={open ? MARKDOWN_FILE_REFS : MARKDOWN_LINKS}
+        components={MARKDOWN_LINKS}
         remarkPlugins={[remarkGfm, remarkWorkspaceImageSpaces]}
       >
         {source}
@@ -202,19 +156,16 @@ export function ChatTimeline({
   items,
   onApproveTool,
   onRejectTool,
-  onOpenFile,
   audioSrc,
   fetchImage = null,
   fetchWorkspaceImage = null,
   emptyState,
-  transcriptEdit = null,
   footer = null,
   awaitingModel = false,
 }: {
   items: TimelineItem[];
   onApproveTool: (decisionId: string) => void;
   onRejectTool: (decisionId: string) => void;
-  onOpenFile?: (ref: FileRef) => void;
   /** Playback URL for a recording of this chat. */
   audioSrc?: AudioSrcFor;
   fetchImage?: FetchToolImage | null;
@@ -222,7 +173,6 @@ export function ChatTimeline({
   emptyState?: ReactNode;
   /** Correcting voice transcripts («Исправить расшифровку»); ``null``
    *  while a run is active. */
-  transcriptEdit?: Pick<TranscriptEditApi, "submit"> | null;
   /** Rendered after the last item (the stop banner). */
   footer?: ReactNode;
   awaitingModel?: boolean;
@@ -269,21 +219,11 @@ export function ChatTimeline({
     () => ({ fetchImage: fetchWorkspaceImage, open: setImagePreview }),
     [fetchWorkspaceImage],
   );
-  const openFile = useMemo(() => onOpenFile ?? null, [onOpenFile]);
   const srcFor = useMemo(() => audioSrc ?? null, [audioSrc]);
-  const editApi = useMemo<TranscriptEditApi | null>(
-    () =>
-      transcriptEdit
-        ? { dropsLater: (index: number) => hasItemsAfter(items, index), submit: transcriptEdit.submit }
-        : null,
-    [items, transcriptEdit],
-  );
   return (
-    <OpenFileContext.Provider value={openFile}>
       <AudioSrcContext.Provider value={srcFor}>
         <FetchImageContext.Provider value={fetchImage}>
         <WorkspaceImageContext.Provider value={imageContext}>
-        <TranscriptEditContext.Provider value={editApi}>
         <div className="timeline" ref={scrollRef} onWheel={follow.onWheel} onScroll={follow.onScroll}>
           <div className="timeline-inner">
             {items.length === 0
@@ -309,7 +249,6 @@ export function ChatTimeline({
             <div className="timeline-tail" ref={tailRef} aria-hidden />
           </div>
         </div>
-        </TranscriptEditContext.Provider>
         {imagePreview && fetchWorkspaceImage && (
           <WorkspaceImagePreview preview={imagePreview} fetchImage={fetchWorkspaceImage}
             onClose={() => setImagePreview(null)} />
@@ -317,15 +256,7 @@ export function ChatTimeline({
         </WorkspaceImageContext.Provider>
         </FetchImageContext.Provider>
       </AudioSrcContext.Provider>
-    </OpenFileContext.Provider>
   );
-}
-
-/** Whether anything follows the stored message ``messageIndex`` in the
- *  timeline (a rerun of it would drop that). */
-export function hasItemsAfter(items: TimelineItem[], messageIndex: number): boolean {
-  const pos = items.findIndex((i) => i.kind === "message" && i.messageIndex === messageIndex);
-  return pos >= 0 && pos < items.length - 1;
 }
 
 // Memoised: unchanged items keep their identity across live events, so
@@ -363,7 +294,6 @@ const TimelineEntry = memo(function TimelineEntry({
                 <AudioClip
                   clip={clip}
                   key={`${clip.attachmentId ?? clip.name}-${i}`}
-                  messageIndex={item.role === "user" ? item.messageIndex : undefined}
                 />
               ))}
             </div>
@@ -411,12 +341,6 @@ const TimelineEntry = memo(function TimelineEntry({
           <StatusIcon status="muted" /> model: {item.model || "loading"}
           {item.auto ? " · auto" : ""}
           {item.reason ? <span className="model-route-reason"> — {item.reason}</span> : null}
-        </article>
-      );
-    case "transcript":
-      return (
-        <article className="notice-row transcript-row" title={item.engine ? `speech-to-text: ${item.engine}` : undefined}>
-          <StatusIcon status="muted" /> transcript: «{item.text}»
         </article>
       );
     case "notice":
@@ -502,7 +426,7 @@ function ToolCard({
         {isRunning ? <span aria-hidden="true" className="tool-spinner" />
           : !needsTarget && <StatusIcon status={item.status} />}
         <strong className="tool-name">{item.name}</strong>
-        {summary && <ToolSummary summary={summary} writtenPath={writeResult?.path} link={!needsTarget} />}
+        {summary && <span className="tool-summary">{summary}</span>}
         <span className="tool-meta">
           {generating ? "Генерация вызова" : needsTarget ? "Выбор файла" : item.status}
           {item.startedAt > 0 && (isRunning || item.completedAt !== undefined) ? (
@@ -547,19 +471,6 @@ function ToolElapsed({ startedAt, completedAt }: { startedAt: number; completedA
   }, [completedAt]);
   const seconds = Math.max(0, Math.floor(((completedAt ?? now) - startedAt) / 1000));
   return <> · {seconds}s</>;
-}
-
-function ToolSummary({ summary, writtenPath, link }: { summary: string; writtenPath?: string; link: boolean }) {
-  const open = useContext(OpenFileContext);
-  const ref = open && link ? (writtenPath ? { path: writtenPath } : parseFileRef(summary)) : null;
-  if (ref) {
-    return (
-      <span className="tool-summary">
-        <FileRefButton fileRef={ref}>{summary}</FileRefButton>
-      </span>
-    );
-  }
-  return <span className="tool-summary">{summary}</span>;
 }
 
 function DiffCard({ diff }: { diff: NonNullable<Extract<TimelineItem, { kind: "tool" }>["diff"]> }) {

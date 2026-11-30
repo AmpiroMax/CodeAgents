@@ -131,7 +131,7 @@ class RoutedRuntime:
 
     # Chat ──────────────────────────────────────────────────────────────
     # A profile's ``reasoning_effort`` applies when the caller passes none
-    # (titles and transcription pass "none" explicitly).
+    # (titles pass "none" explicitly).
 
     def chat(
         self, *, model: ModelProfile, chat: Chat, reasoning_effort: str | None = None

@@ -19,7 +19,7 @@ allow_shell_dangerous = false
 # Allow foreground queries such as ls, grep and find with read-only options.
 allow_shell_inspection = true
 
-# Network tools: web_search, web_fetch, read_pdf of a URL, paper_search
+# Network tools: web_search, web_fetch
 # (bash is not covered: it runs under [sandbox] below).
 [network]
 # "always" - run without asking (searching and reading public pages)
@@ -27,7 +27,7 @@ allow_shell_inspection = true
 # "never"  - refuse; only hosts in allow_domains are reachable
 policy = "always"
 # Hosts (and their subdomains) that never prompt and stay reachable under
-# "never", e.g. ["arxiv.org", "wttr.in", "docs.python.org"].
+# "never", e.g. ["wttr.in", "docs.python.org"].
 allow_domains = []
 # SSRF guard: refuse URLs that resolve to localhost, private, link-local or
 # cloud-metadata addresses, and non-http(s) schemes; re-checked on every

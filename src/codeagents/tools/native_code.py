@@ -20,7 +20,6 @@ from codeagents.tools.filesystem import (
     rm,
     write_file,
 )
-from codeagents.tools.papers import paper_search
 from codeagents.tools.plans import (
     create_plan_tool,
     list_plans_tool,
@@ -67,7 +66,7 @@ def register_code_tools(
 ) -> None:
     for handler in (
         read_file, pwd, ls, grep, glob_files, cd, change_workspace, web_search, web_fetch,
-        paper_search, recall_chat, search_code, list_sessions, read_session, send_to_session, rm,
+        recall_chat, search_code, list_sessions, read_session, send_to_session, rm,
     ):
         registry.register(NATIVE_SPECS_BY_NAME[handler.__name__], handler=partial(handler, workspace))
     for name, handler in (

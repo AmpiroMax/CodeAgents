@@ -153,10 +153,9 @@ args = ["mcp-server-time"]
 def test_registry_mcp_toml_is_valid() -> None:
     registry = Path(__file__).resolve().parents[1] / "registry" / "mcp.toml"
     specs = {s.name: s for s in load_mcp_specs(registry)}
-    assert {"time", "playwright", "fetch", "git", "alphaxiv"} <= set(specs)
+    assert {"time", "playwright", "fetch", "git"} <= set(specs)
     assert specs["time"].modes == ("agent", "ask", "plan")
     assert specs["playwright"].args[-1] == "--headless" and not specs["playwright"].enabled
-    assert specs["alphaxiv"].url == "https://api.alphaxiv.org/mcp/v1"
 
 
 class _S:

@@ -41,12 +41,11 @@ from codeagents.core.runtime.providers import RoutedRuntime
 from codeagents.core.runtime.providers.base import pop_reasoning, reasoning_text
 from codeagents.core.runtime.providers.openai_compat import can_start_local
 from codeagents.core.runtime.providers.registry import configured_reasoning_replay
-from codeagents.core.runtime.reasoning import OLLAMA_PREVIOUS_REASONING, ReasoningReplay
+from codeagents.core.runtime.reasoning import ReasoningReplay
 from codeagents.core.schemas import (
     AssistantMessage,
     Chat,
     FunctionSpec,
-    latest_assistant_reasoning,
     SystemMessage,
     TextContent,
     ThinkingContent,
@@ -77,14 +76,12 @@ from codeagents.core.conversation.tool_repair import (
     tool_json_schema,
 )
 from codeagents.core.conversation.compaction import (
-    FittedHistory,
     PromptTooLarge,
     active_tool_tail,
     apply_saved_summary,
     archive_history,
     goal_note,
     history_pointer,
-    render_compacted_prompt,
     shell_prompt_result,
     smaller_prompts,
     spill,
@@ -94,6 +91,7 @@ from codeagents.core.conversation.compaction import (
     checkpoint_record,
     first_user_request,
 )
+from codeagents.core.conversation.context_request import RequestContext
 from codeagents.core.conversation.context_fitting import (
     ELIDE_FRACTION,
     OTHER_PROMPT_TARGET,
@@ -231,7 +229,6 @@ class AgentCore:
         # so the GUI can show "tokens: last X · next ~Y / ctx".
         self._last_prompt_tokens: int = 0
         self._cached_prompt_tokens = 0
-        self.last_prompt_snapshot: tuple[str, bytes, list[Any]] | None = None
         self._last_context_window: int = 0
         self._last_estimate: int = 0
         self._last_raw_estimate: int = 0
@@ -241,31 +238,8 @@ class AgentCore:
         self._turn_max_tokens: int | None = None
         # Usual decode speed per model: (EMA tokens/s, samples).
         self._speed_baseline: dict[str, tuple[float, int]] = {}
-        # Compaction state of the current request (_start_compaction_state).
-        self._saved_summary: dict[str, Any] | None = None
-        self._resuming_interruption = False
-        self._steering_cancelled_run = False
-        self._start_fit_pending = False
-        self._full_fit_history: list[dict[str, Any]] | None = None
-        self._fit_retained_count = 0
-        self._last_fit: FittedHistory | None = None
+        self._context = RequestContext()
         self._last_discovery_focus: tuple[tuple[Any, ...], tuple[str, ...] | None] | None = None
-        self._active_summary: dict[str, Any] | None = None
-        self._history_evidence: Path | None = None
-        self._history_sources: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
-        self._restore_latest_reasoning = False
-        self._keep_tool_reasoning = False
-        self._ollama_previous_reasoning: tuple[
-            Path | None, dict[str, Any], dict[str, Any], dict[str, Any]
-        ] | None = None
-        self._pruned_tool_digest = ""
-        self._latest_instruction: dict[str, Any] | None = None
-        self._summary_attempted = False
-        self.context_summary_meta: dict[str, Any] | None = None
-        self._compacted = False
-        self._turn_goal_note = ""
-        self._turn_mode = "agent"
-        self._original_request = ""
         # Set by whoever drives a turn (the server's run: its Stop button) so
         # work that streams nothing to the caller for a long time — a ``task``
         # sub-agent generating — can still stop early. None = never asked.
@@ -377,8 +351,6 @@ class AgentCore:
 
         Events are forwarded in real-time for responsive streaming.
         If the turn ends with tool calls, we execute them and continue.
-        The TUI handles visual reclassification of deltas as thinking
-        when tool_calls follow.
 
         The loop runs as stages in :mod:`codeagents.core.loop` (prepare,
         call the model, parse tool calls, run tools, continue or stop);
@@ -534,12 +506,12 @@ class AgentCore:
     def _start_schema_pressure(
         self, messages: list[dict[str, Any]], *, model: Any, tool_schemas: list[dict[str, Any]] | None,
     ) -> bool:
-        if self._resuming_interruption:
+        if self._context.resuming_interruption:
             return False
         return self._over_start_schema_budget(messages, model=model, tool_schemas=tool_schemas)
 
     def _required_context(self, messages: list[dict[str, Any]]) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-        latest = self._latest_instruction
+        latest = self._context.latest_instruction
         if latest is None:
             latest = next((m for m in reversed(messages) if m.get("role") == "user"), None)
         required = [
@@ -569,12 +541,12 @@ class AgentCore:
 
     def _context_scope(self, model: Any) -> tuple[Any, ...]:
         provider = self.config.provider_for(model)
-        return (self.workspace.chat_id, self.workspace.root, self.workspace.permission_level, self._turn_mode,
+        return (self.workspace.chat_id, self.workspace.root, self.workspace.permission_level, self._context.turn_mode,
                 model.key, model.name, provider.id, provider.kind, provider.base_url)
 
     def _restore_discovery_focus(self, model: Any) -> tuple[str, ...] | None:
         previous = self._last_discovery_focus
-        if self._resuming_interruption and previous is not None and previous[0] == self._context_scope(model):
+        if self._context.resuming_interruption and previous is not None and previous[0] == self._context_scope(model):
             return previous[1]
         return None
 
@@ -607,52 +579,33 @@ class AgentCore:
         Budget against the window minus an output reserve. Archive before
         replacing stale results or completed history.
         """
+        context = self._context
         notices: list[str] = []
         self._turn_max_tokens = None
         provider = self.config.provider_for(model)
         ctx_window = self._effective_context_window(model)
         output_cap = configured_output_cap(model_name)
         budget = prompt_budget(ctx_window, output_cap)
-        first_fit = self._start_fit_pending
-        interrupted = self._resuming_interruption
-        self._start_fit_pending = False
-        self._resuming_interruption = False
-        if first_fit:
-            self._full_fit_history = messages.copy()
-        elif self._full_fit_history is not None:
-            self._full_fit_history.extend(messages[self._fit_retained_count:])
+        first_fit, interrupted = context.begin_fit(messages)
         replay = self._reasoning_replay(model)
-        self._keep_tool_reasoning = replay.qwen_variant is not None
-        self._restore_latest_reasoning = replay.latest
+        context.keep_tool_reasoning = replay.qwen_variant is not None
+        context.restore_latest_reasoning = replay.latest
         replay_thinking = replay.latest or replay.history_model is not None
         scope = self._context_scope(model)
         preserved = False
         reused_summary = False
-        prior = self._last_fit
-        if first_fit and prior is not None and (
-            interrupted or (
-                prior.evidence is not None and self._saved_summary == prior.summary
-                and (prior.summary is not None or budget > START_PROMPT_TARGET)
+        if first_fit:
+            messages, preserved, reused_summary = context.restore(
+                messages, scope=scope, budget=budget, start_target=START_PROMPT_TARGET, interrupted=interrupted,
             )
-        ):
-            restored = prior.extend(messages, scope=scope, source=self._history_source)
-            if restored is not None:
-                messages = restored
-                self._compacted = prior.evidence is not None
-                self._history_evidence = prior.evidence
-                self._active_summary = prior.summary
-                self._turn_goal_note = prior.goal
-                self._pruned_tool_digest = prior.tool_digest
-                self._history_sources.update(prior.sources)
-                preserved = True
-                if prior.summary is not None and self._saved_summary == prior.summary:
-                    self._saved_summary = None
-                    reused_summary = True
-                    if not interrupted:
-                        notices.append("context: reused the saved summary of older messages.")
+            if reused_summary and not interrupted:
+                notices.append("context: reused the saved summary of older messages.")
 
+        retained_prefix = context.fit_retained_count
+        if preserved and context.last_fit is not None:
+            retained_prefix = len(context.last_fit.retained)
         starting = first_fit and not preserved
-        continuing = not first_fit and self._full_fit_history is not None and not recovering
+        continuing = not first_fit and context.full_fit_history is not None and not recovering
         tool_tokens = other_tokens = 0
         schema_raw, _ = self.token_budget.estimate_raw_parts(tools=tool_schemas)
         schema_tokens = self.token_budget.calibrated(model_name, schema_raw)
@@ -673,7 +626,7 @@ class AgentCore:
         def prompt_size(request: list[dict[str, Any]]) -> tuple[int, int]:
             nonlocal tool_tokens, other_tokens
             thinking = ""
-            if replay_thinking or self._ollama_previous_reasoning is not None:
+            if replay_thinking or context.ollama_previous_reasoning is not None:
                 thinking = "\n".join(reason for m in request if m.get("role") == "assistant"
                                      and (reason := reasoning_text(m)))
             tool_raw, other_raw = self.token_budget.estimate_raw_parts(
@@ -700,28 +653,28 @@ class AgentCore:
         original = messages
         original_size = (estimate, raw_estimate, exact)
         over_elide = policy.exceeds_initial_target(estimate, over_share=over_share())
-        if (starting or over_elide) and self._saved_summary is not None:
-            reference = self._saved_summary.get("evidence")
+        if (starting or over_elide) and context.saved_summary is not None:
+            reference = context.saved_summary.get("evidence")
             evidence = Path(reference) if isinstance(reference, str) else None
             directory = spill_dir(self.workspace.root, self.workspace.chat_id)
             reused = None
             if evidence is not None and evidence.parent == directory and evidence.is_file():
                 reused = apply_saved_summary(
-                    messages, self._saved_summary, pinned_user=latest, source=self._history_source,
+                    messages, context.saved_summary, pinned_user=latest, source=self._history_source,
                 )
             if reused is not None:
                 reused_summary = True
                 messages = reused
-                self._history_evidence = evidence
-                self._active_summary = self._saved_summary
-                self._compacted = True
+                context.history_evidence = evidence
+                context.active_summary = context.saved_summary
+                context.compacted = True
                 notices.append("context: reused the saved summary of older messages.")
                 estimate, raw_estimate = prompt_size(self._request_messages(messages))
-            self._saved_summary = None
+            context.saved_summary = None
         tool_room = max(512, TOOL_PROMPT_TARGET - schema_tokens)
         protected_prefix = 0
         if rolling or (warm_limit and estimate <= warm_limit):
-            protected_prefix = len(prior.retained) if preserved and prior is not None else self._fit_retained_count
+            protected_prefix = retained_prefix
         if provider.kind != "anthropic":
             messages = self._compact_call_arguments(
                 messages, model_name=model_name, limit=tool_room, stale_limit=tool_room,
@@ -775,10 +728,10 @@ class AgentCore:
         if policy.should_collapse(
             estimate, over_share=over_share(), keep_warm_prefix=keep_warm_prefix, reused_summary=reused_summary,
         ):
-            kind = summary_kind(self._turn_mode, messages)
+            kind = summary_kind(context.turn_mode, messages)
 
             def summarise(corpus: str) -> str:
-                self._summary_attempted = True
+                context.summary_attempted = True
                 return self._summarise_corpus(
                     corpus, model=model, kind=kind, target=min(600, summary_target_tokens(ctx_window))
                 )
@@ -787,28 +740,28 @@ class AgentCore:
                 messages,
                 summarise=summarise if policy.needs_aux_summary(
                     original_size[0], starting=starting, recovering=recovering,
-                    cancelled_run=self._steering_cancelled_run, already_attempted=self._summary_attempted,
+                    cancelled_run=context.steering_cancelled_run, already_attempted=context.summary_attempted,
                 ) else None,
                 keep_tail=max(KEEP_TAIL, len(working_tail), len(messages) // 2)
                 if rolling else max(KEEP_TAIL, len(hot_tail)),
                 pinned_user=latest, source=self._history_source, archive=self._archive_history,
-                observation_history=self._full_fit_history,
+                observation_history=context.full_fit_history,
             )
             if not rolling and not result.applied and (estimate > target or over_share()):
                 result = collapse_messages(
                     messages, summarise=None, keep_tail=max(2, len(hot_tail)), pinned_user=latest,
-                    source=self._history_source, archive=self._archive_history, observation_history=self._full_fit_history,
+                    source=self._history_source, archive=self._archive_history, observation_history=context.full_fit_history,
                 )
             if result.applied:
                 record = checkpoint_record(
-                    self._full_fit_history or messages, result.new_messages,
+                    context.full_fit_history or messages, result.new_messages,
                     head=result.head_idx, tail_size=len(messages) - result.tail_start,
-                    source=self._history_source, kind=kind, evidence=self._history_evidence,
+                    source=self._history_source, kind=kind, evidence=context.history_evidence,
                 )
                 if record is not None:
-                    self._active_summary = self.context_summary_meta = record
+                    context.active_summary = context.summary_checkpoint = record
                 messages = result.new_messages
-                self._compacted = True
+                context.compacted = True
                 notices.append(
                     f"context: created a {kind} summary of {result.dropped} older messages. "
                     f"Estimated input before summary: {estimate} tokens. Model window: {ctx_window} tokens."
@@ -822,21 +775,21 @@ class AgentCore:
             if plan_digest is None:
                 plan_digest = self._active_plan_digest()
             if file_changes is None:
-                file_changes = recent_file_changes(self._full_fit_history or messages)
-            goal = goal_note(self._original_request, messages, plan_digest)
-            self._turn_goal_note = "\n\n".join(filter(None, (file_changes, goal)))
+                file_changes = recent_file_changes(context.full_fit_history or messages)
+            goal = goal_note(context.original_request, messages, plan_digest)
+            context.turn_goal_note = "\n\n".join(filter(None, (file_changes, goal)))
 
-        if self._compacted and not keep_warm_prefix and (messages is not original or starting):
+        if context.compacted and not keep_warm_prefix and (messages is not original or starting):
             pin_goal()
 
-        if target > 0 and not keep_warm_prefix and (over_elide or self._compacted or recovering):
-            if self._compacted or not (starting or recovering):
+        if target > 0 and not keep_warm_prefix and (over_elide or context.compacted or recovering):
+            if context.compacted or not (starting or recovering):
                 estimate, raw_estimate, exact = measure(messages)
             if estimate > target or over_share():
                 before = messages
                 batches = ACTIVE_TOOL_BATCHES if not recovering and (not budget or estimate <= budget) else 1
                 keep_partial = False
-                if self._steering_cancelled_run and not recovering:
+                if context.steering_cancelled_run and not recovering:
                     for i, message in enumerate(messages[1:], 1):
                         if message is latest and messages[i - 1].get("role") == "assistant":
                             tokens = self.token_budget.estimate(model=model_name, messages=[messages[i - 1]])
@@ -858,12 +811,12 @@ class AgentCore:
                         removed = [m for m in messages if id(m) not in kept]
                         if not self._archive_history(removed):
                             continue
-                        self._pruned_tool_digest = tool_result_digest(
-                            [self._history_source(m) for m in removed], previous=self._pruned_tool_digest,
+                        context.pruned_tool_digest = tool_result_digest(
+                            [self._history_source(m) for m in removed], previous=context.pruned_tool_digest,
                         )
                         messages = smaller
                         pin_goal()
-                        self._compacted = True
+                        context.compacted = True
                         estimate, raw_estimate, exact = measure(messages)
                         if estimate <= target and not over_share():
                             break
@@ -877,11 +830,11 @@ class AgentCore:
             # required prompt dominates, keep any history that would buy no room.
             messages = original
             estimate, raw_estimate, exact = original_size
-            self._active_summary = self.context_summary_meta = None
-            self._history_evidence = None
-            self._pruned_tool_digest = ""
-            self._compacted = False
-            self._turn_goal_note = ""
+            context.active_summary = context.summary_checkpoint = None
+            context.history_evidence = None
+            context.pruned_tool_digest = ""
+            context.compacted = False
+            context.turn_goal_note = ""
             notices.clear()
         # The clean-start target and normal output reserve are soft. The
         # actual context window still needs room for at least one reply token.
@@ -922,18 +875,9 @@ class AgentCore:
                 self._turn_max_tokens = room
         elif budget and estimate > budget:
             self._turn_max_tokens = max(1, ceiling - estimate + int(exact))
-        if self.context_summary_meta is not None and self._history_evidence is not None:
-            self.context_summary_meta["evidence"] = str(self._history_evidence)
-        self._fit_retained_count = len(messages)
-        if self._full_fit_history is not None:
-            self._last_fit = FittedHistory(
-                scope=scope, source=self._full_fit_history, retained=messages.copy(),
-                evidence=self._history_evidence, summary=self._active_summary, goal=self._turn_goal_note,
-                sources=self._history_sources.copy(), end=len(self._full_fit_history),
-                tool_digest=self._pruned_tool_digest,
-            )
-        else:
-            self._last_fit = None
+        if context.summary_checkpoint is not None and context.history_evidence is not None:
+            context.summary_checkpoint["evidence"] = str(context.history_evidence)
+        context.stage_fit(messages, scope)
         return messages, notices
 
     def _cap_result(self, result_text: str, call_id: str, model_name: str, *, tool_name: str = "") -> str:
@@ -1007,7 +951,7 @@ class AgentCore:
                 new_calls[pos] = {**call, "function": {**fn, "arguments": short}}
             if new_calls is not None:
                 new = {**message, "tool_calls": new_calls}
-                self._history_sources[id(new)] = (new, self._history_source(message))
+                self._context.history_sources[id(new)] = (new, self._history_source(message))
                 if compacted is messages:
                     compacted = messages.copy()
                 compacted[i] = new
@@ -1040,7 +984,7 @@ class AgentCore:
                 continue
             original = self._history_source(message)
             clean_message, reasoning = pop_reasoning(message)
-            if not reasoning and self._restore_latest_reasoning:
+            if not reasoning and self._context.restore_latest_reasoning:
                 reasoning = reasoning_text(original)
             if not reasoning or self.token_budget.estimate(model=model_name, extra_text=reasoning) <= room:
                 break
@@ -1055,7 +999,7 @@ class AgentCore:
                 ),
             )
             shortened = {**clean_message, "reasoning_content": preview}
-            self._history_sources[id(shortened)] = (shortened, original)
+            self._context.history_sources[id(shortened)] = (shortened, original)
             return [*messages[:i], shortened, *messages[i + 1:]]
         return messages
 
@@ -1074,33 +1018,28 @@ class AgentCore:
         """Per-request state of _fit_context (saved summary, pinned goal)."""
         saved = (chat.meta or {}).get("context_summary")
         previous = chat.meta.get("last_run")
-        self._steering_cancelled_run = isinstance(previous, dict) and previous.get("status") == "cancelled"
-        # A cancelled entry survives an app restart. Only an existing agent
-        # has a prefix worth preserving outside the normal startup budget.
-        previous_model = previous.get("model") if self._steering_cancelled_run else None
+        cancelled = isinstance(previous, dict) and previous.get("status") == "cancelled"
+        previous_model = previous.get("model") if cancelled else None
         selected = self.workspace.chat_model
-        self._resuming_interruption = bool(
-            self._last_model and self._steering_cancelled_run
-            and previous_model in (None, self._last_model)
-            and (selected is None or selected.name == self._last_model)
+        self._context = RequestContext(
+            last_fit=self._context.last_fit,
+            last_sent=self._context.last_sent,
+            steering_cancelled_run=cancelled,
+            resuming_interruption=bool(
+                self._last_model and cancelled and previous_model in (None, self._last_model)
+                and (selected is None or selected.name == self._last_model)
+            ),
+            start_fit_pending=True,
+            saved_summary=saved if isinstance(saved, dict) else None,
+            latest_instruction=next((m for m in reversed(messages) if m.get("role") == "user"), None),
+            turn_mode=mode,
+            original_request=first_user_request(messages),
         )
-        self._start_fit_pending = True
         self._cached_prompt_tokens = 0
-        self._saved_summary = saved if isinstance(saved, dict) else None
-        self._active_summary = None
-        self._history_evidence = None
-        self._history_sources.clear()
-        self._restore_latest_reasoning = False
-        self._keep_tool_reasoning = False
-        self._pruned_tool_digest = ""
-        self._summary_attempted = False
-        self._turn_goal_note = ""
-        self._ollama_previous_reasoning = None
-        self._latest_instruction = next((m for m in reversed(messages) if m.get("role") == "user"), None)
         if raw is not None:
             for prepared, original in zip(messages, raw):
                 if prepared.get("role") == "user" and prepared is not original:
-                    self._history_sources[id(prepared)] = (prepared, original)
+                    self._context.history_sources[id(prepared)] = (prepared, original)
         # Some providers intentionally omit historical thinking on replay.
         stored = (m for m in chat.messages if isinstance(m, AssistantMessage))
         replayed = (m for m in messages if m.get("role") == "assistant")
@@ -1108,25 +1047,20 @@ class AgentCore:
             reasoning = "".join(block.thinking for block in original.content
                                 if isinstance(block, ThinkingContent))
             if reasoning and not payload.get("reasoning_content"):
-                self._history_sources[id(payload)] = (payload, {**payload, "reasoning_content": reasoning})
-        # Persisted into chat meta by the run (surfaces/http/persistence.run_meta).
-        self.context_summary_meta = None
-        self._compacted = False
-        self._turn_mode = mode
-        self._original_request = first_user_request(messages)
+                self._context.history_sources[id(payload)] = (payload, {**payload, "reasoning_content": reasoning})
 
     def _history_source(self, message: dict[str, Any]) -> dict[str, Any]:
-        return self._history_sources.get(id(message), (message, message))[1]
+        return self._context.source(message)
 
     def _archive_history(self, messages: list[dict[str, Any]]) -> str:
         evidence = archive_history(
             spill_dir(self.workspace.root, self.workspace.chat_id),
             [self._history_source(message) for message in messages],
-            previous=self._history_evidence,
+            previous=self._context.history_evidence,
         )
         if evidence is None:
             return ""
-        self._history_evidence = evidence
+        self._context.history_evidence = evidence
         return history_pointer(evidence)
 
     def _archive_replacements(self, messages: list[dict[str, Any]], fitted: list[dict[str, Any]]) -> bool:
@@ -1135,61 +1069,18 @@ class AgentCore:
         if not changed or not self._archive_history([old for old, _ in changed]):
             return False
         for old, new in changed:
-            self._history_sources[id(new)] = (new, self._history_source(old))
-        self._compacted = True
+            self._context.history_sources[id(new)] = (new, self._history_source(old))
+        self._context.compacted = True
         return True
 
     def _request_messages(
         self, messages: list[dict[str, Any]], *, remember_previous_reasoning: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Render evidence and the pinned task without modifying retained messages."""
-        evidence = history_pointer(self._history_evidence) if self._history_evidence else ""
-        more_evidence = ""
-        summary_evidence = (self._active_summary or {}).get("evidence")
-        if (evidence and self.context_summary_meta is None and isinstance(summary_evidence, str)
-                and summary_evidence != str(self._history_evidence)
-                and any(is_summary_block(message) for message in messages)):
-            # Keep the saved synopsis and its original evidence as one stable
-            # prefix. Later pruning has its own archive head after the reminder.
-            more_evidence = evidence
-            evidence = history_pointer(Path(summary_evidence))
-        note = "\n\n".join(filter(None, (evidence, self._pruned_tool_digest, self._turn_goal_note, more_evidence)))
-        rendered = render_compacted_prompt(messages, note)
-        request = latest_assistant_reasoning(rendered)
-        previous = self._ollama_previous_reasoning
-        if not self._restore_latest_reasoning and previous is None:
-            return request
-        # Native Qwen templates render each assistant's reasoning during the
-        # current tool chain. Keep its previously sent prefix until compaction.
-        last_user = next((i for i in range(len(rendered) - 1, -1, -1)
-                          if rendered[i].get("role") == "user"), -1)
-        if previous is not None:
-            archive, user, assistant, snapshot = previous
-            if archive == self._history_evidence and last_user >= 0 and rendered[last_user] is user:
-                for i in range(last_user - 1, -1, -1):
-                    if rendered[i] is assistant:
-                        request[i] = snapshot.copy()
-                        break
-            else:
-                self._ollama_previous_reasoning = None
-        if not self._restore_latest_reasoning:
-            return request
-        latest = True
-        for i in range(len(rendered) - 1, -1, -1):
-            message = rendered[i]
-            if message.get("role") != "assistant":
-                continue
-            if not latest and (not self._keep_tool_reasoning or i <= last_user):
-                break
-            if latest or message.get("tool_calls"):
-                reasoning = reasoning_text(message) or reasoning_text(self._history_source(message))
-                if reasoning and not reasoning_text(request[i]):
-                    request[i] = {**request[i], "reasoning_content": reasoning}
-            if remember_previous_reasoning and latest and i < last_user and reasoning_text(request[i]):
-                snapshot = {**request[i], OLLAMA_PREVIOUS_REASONING: remember_previous_reasoning}
-                self._ollama_previous_reasoning = (self._history_evidence, rendered[last_user], message, snapshot)
-            latest = False
-        return request
+        return self._context.render(messages, remember_previous_reasoning=remember_previous_reasoning)
+
+    @property
+    def context_summary_meta(self) -> dict[str, Any] | None:
+        return self._context.summary_checkpoint
 
     def _active_plan_digest(self) -> str:
         """Return this chat's active Agent checklist, if any."""

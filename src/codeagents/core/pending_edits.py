@@ -7,8 +7,7 @@
   unified diff, ``created_at``);
 * ``<id>.original`` / ``<id>.proposed`` — the file before / after the edit.
 
-A decision — from the GUI (``POST /chats/{id}/edits/{edit_id}/accept|reject``)
-or from the ``codeagents-diff`` VS Code extension — removes that triple and
+A GUI decision (``POST /chats/{id}/edits/{edit_id}/accept|reject``) removes that triple and
 drops an ``<id>.accepted`` / ``<id>.rejected`` marker. The agent reads (and
 clears) the markers on its next turn (:func:`decisions_note`), so it learns
 that a change was undone instead of assuming it is still there.
@@ -346,7 +345,7 @@ def consume_decisions(root: Path) -> list[dict[str, Any]]:
         out = []
         for edit_id, row in sorted(markers.items(), key=lambda kv: kv[1]["decided_at"] or 0):
             if edit_id not in logged:
-                # The VS Code extension decided: keep the outcome for the GUI.
+                # Persist decisions written by older clients for display in the GUI.
                 try:
                     _append_log(directory, row)
                 except OSError:

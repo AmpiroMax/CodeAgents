@@ -7,9 +7,9 @@ import { EditReviewContext } from "../hooks/useEditReview";
 import { appendStreamRow, wireMessagesToTimeline } from "../lib/timeline";
 import { ChatTimeline } from "./ChatTimeline";
 
-function renderTimeline({ items }: ChatRunState, onOpenFile?: () => void) {
+function renderTimeline({ items }: ChatRunState) {
   return renderToStaticMarkup(
-    createElement(ChatTimeline, { items, onApproveTool: vi.fn(), onRejectTool: vi.fn(), onOpenFile }),
+    createElement(ChatTimeline, { items, onApproveTool: vi.fn(), onRejectTool: vi.fn() }),
   );
 }
 
@@ -83,7 +83,7 @@ describe("live command card", () => {
 });
 
 describe("write targets", () => {
-  it("links to the reported path and leaves drafts unlinked", () => {
+  it("shows the reported path and flags drafts", () => {
     const path = "src/main.cpp";
     const actual = "/my workspace/build/src/main.cpp";
     const started = applyRunEvent(initialRunState("test"), {
@@ -92,9 +92,9 @@ describe("write targets", () => {
     const finish = (result: object) => applyRunEvent(started, {
       type: "tool_result", name: "write_file", _id: "write", result: JSON.stringify(result),
     }, 2000);
-    expect(renderTimeline(finish({ status: "created", path, resolved_path: actual }), vi.fn()))
-      .toContain(`title="Open ${actual} in the editor"`);
-    const draft = renderTimeline(finish({ status: "target_selection_required", path, draft_id: "draft" }), vi.fn());
+    expect(renderTimeline(finish({ status: "created", path, resolved_path: actual })))
+      .toContain(actual);
+    const draft = renderTimeline(finish({ status: "target_selection_required", path, draft_id: "draft" }));
     expect(draft).toContain("Выбор файла");
     expect(draft).not.toContain('class="file-ref"');
   });

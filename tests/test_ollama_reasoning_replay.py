@@ -268,6 +268,7 @@ def test_sage_long_tool_reasoning_uses_the_rolling_input_budget(tmp_path, monkey
         assert not any(getattr(event, "level", None) == "warn" for event in fit_turn_context(state))
 
     def wire():
+        agent._context.mark_dispatched(state.messages)
         return _build(provider, model, agent._request_messages(state.messages), tools=tools)
 
     fit()
@@ -304,7 +305,7 @@ def test_sage_long_tool_reasoning_uses_the_rolling_input_budget(tmp_path, monkey
             "last_run": {"status": "cancelled" if restore else "completed", "model": model.name},
         })
         agent._start_compaction_state(chat, state.messages, "agent")
-        assert agent._resuming_interruption is restore
+        assert agent._context.resuming_interruption is restore
     else:
         state.messages = [*previous, current, result]
 
@@ -412,3 +413,21 @@ def test_compatible_gateway_keeps_configured_replay_without_using_ollama_metadat
     replay = runtime.reasoning_replay(model)
     assert not replay.latest and not replay.qwen_variant and not replay.history_model
     assert adapter.opener.requests == []
+
+
+def test_measurement_of_another_layout_keeps_the_qwen_prefix_snapshot(tmp_path):
+    from codeagents.core.conversation.context_request import RequestContext
+    from codeagents.core.runtime.reasoning import OLLAMA_PREVIOUS_REASONING
+
+    assistant = {"role": "assistant", "content": "Previous reply", "reasoning_content": "Previous reasoning"}
+    user = {"role": "user", "content": "Continue"}
+    context = RequestContext(restore_latest_reasoning=True, keep_tool_reasoning=True)
+    context.render([assistant, user], remember_previous_reasoning="thinking")
+    followup = [assistant, user, {"role": "assistant", "content": "Tool step"}]
+    request = context.render(followup)
+    assert request[0][OLLAMA_PREVIOUS_REASONING] == "thinking"
+
+    context.history_evidence = tmp_path / "alternate.jsonl"
+    context.render(followup)
+    context.history_evidence = None
+    assert context.render(followup) == request

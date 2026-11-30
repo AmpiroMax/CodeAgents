@@ -24,7 +24,6 @@ import { PlanBanner } from "./components/PlanBanner";
 import { PlanViewer } from "./components/PlanViewer";
 import { PreviewPanel } from "./components/PreviewPanel";
 import { ProjectDialog } from "./components/ProjectDialog";
-import { ResearchViewer } from "./components/ResearchViewer";
 import { SIDEBAR_DEFAULT, Sidebar, clampSidebarWidth } from "./components/Sidebar";
 import { InferencePanel } from "./components/InferencePanel";
 import { StopBanner } from "./components/StopBanner";
@@ -33,7 +32,6 @@ import { useTheme } from "./design-system/ThemeProvider";
 import { useBackendInfo, useBudgetPreview } from "./hooks/useBackendInfo";
 import { useChatMenus, type ChatDialog } from "./hooks/useChatMenus";
 import { EditReviewContext, useEditReview } from "./hooks/useEditReview";
-import { useEmbedHost } from "./hooks/useEmbedHost";
 import { useModelCatalog } from "./hooks/useModelCatalog";
 import { usePersistentState } from "./hooks/usePersistentState";
 import { usePlans } from "./hooks/usePlans";
@@ -45,27 +43,16 @@ import { useSessionStream } from "./hooks/useSessionStream";
 import { useSessionsStatus } from "./hooks/useSessionsStatus";
 import { useShortcuts } from "./hooks/useShortcuts";
 import { probeAudioDuration, useVoiceRecorder, type RecordedClip } from "./hooks/useVoiceRecorder";
-import {
-  appendDictation,
-  blobToDataUrl,
-  dictationModel,
-  isCapturing,
-  transcribeErrorMessage,
-  type PendingAudio,
-  type VoiceMode,
-} from "./lib/audio";
+import type { PendingAudio } from "./lib/audio";
 import { AUTO_MODEL, findPickerModel, isAutoModel } from "./lib/models";
 import { lastWrittenHtml } from "./lib/preview";
 import {
   DECISION_CLOSED_NOTE,
   DecisionClosedError,
-  listResearchReports,
   refreshIndex,
   type Plan,
-  type ResearchReport,
 } from "./lib/api";
 import { hasNativeFeature, installBridge } from "./lib/bridge";
-import { appendInsertedText, resolveFilePath, type EmbedParams, type FileRef } from "./lib/embed";
 import {
   isRunActive,
   mergePersistedWithRun,
@@ -76,7 +63,6 @@ import { RunStore } from "./lib/runStore";
 import { parsePermissionSelections, type PermissionLevel } from "./lib/agentPermissions";
 import { submitMessage } from "./lib/sendMessage";
 import {
-  ApiError,
   BusyError,
   SESSION_MODES,
   normalizeMode,
@@ -124,10 +110,9 @@ function metaString(chat: WireChat | null, key: string): string {
   return typeof v === "string" ? v : "";
 }
 
-type AppProps = { params: EmbedParams; api: SessionsApi; base: string; mock: boolean };
+type AppProps = { params: { chatId: string | null; projectId: string | null }; api: SessionsApi; base: string; mock: boolean };
 
 function AppInner({ params, api, base, mock }: AppProps) {
-  const embedded = params.embed !== null;
   const bridge = useMemo(() => installBridge(window), []);
   const canPickFolder = useMemo(() => hasNativeFeature(window, "pickFolder"), []);
   const store = useMemo(() => new RunStore(), []);
@@ -135,21 +120,20 @@ function AppInner({ params, api, base, mock }: AppProps) {
 
   // ── selection ──────────────────────────────────────────────────────
   const [activeChatId, setActiveChatId] = useState<string | null>(
-    () => params.chatId ?? (embedded ? null : readStoredChat()),
+    () => params.chatId ?? readStoredChat(),
   );
   const [draftProjectId, setDraftProjectId] = useState<string | null>(params.projectId);
   const activeChatRef = useRef(activeChatId);
   activeChatRef.current = activeChatId;
 
   useEffect(() => {
-    if (embedded) return;
     try {
       if (activeChatId) window.localStorage.setItem(ACTIVE_CHAT_KEY, activeChatId);
       else window.localStorage.removeItem(ACTIVE_CHAT_KEY);
     } catch {
       // storage unavailable — fine
     }
-  }, [activeChatId, embedded]);
+  }, [activeChatId]);
 
   // ── layout ─────────────────────────────────────────────────────────
   const [sidebarWidth] = usePersistentState<number>(
@@ -164,7 +148,7 @@ function AppInner({ params, api, base, mock }: AppProps) {
     "codeagents.collapsedGroups",
     {},
   );
-  const showSidebar = !embedded && !sidebarCollapsed;
+  const showSidebar = !sidebarCollapsed;
 
   // ── per-chat UI state (all keyed so nothing leaks between chats) ───
   const draftKey = activeChatId ?? `new:${draftProjectId ?? ""}`;
@@ -205,8 +189,6 @@ function AppInner({ params, api, base, mock }: AppProps) {
     });
   }, []);
 
-  const draftKeyRef = useRef(draftKey);
-  draftKeyRef.current = draftKey;
 
   useEffect(() => {
     attachmentDraftKey.current = draftKey;
@@ -370,13 +352,6 @@ function AppInner({ params, api, base, mock }: AppProps) {
   const refreshCatalog = catalog.refresh;
   const pickedModel = findPickerModel(catalog.groups, model);
   const audioDecision = catalog.decision;
-  const [voicePref, setVoicePref] = useState<{ model: string; mode: VoiceMode } | null>(null);
-  // The user's choice holds for the model it was made for; otherwise the
-  // mic follows the model (voice message if it can listen, else dictation).
-  const preferred = voicePref && voicePref.model === model ? voicePref.mode : audioDecision.defaultMode;
-  const voiceMode: VoiceMode =
-    preferred === "dictation" && !audioDecision.dictationAvailable ? "voice" : preferred;
-
   // Clear the "finished while away" dot once the chat is opened.
   useEffect(() => {
     if (!activeChatId) return;
@@ -452,10 +427,6 @@ function AppInner({ params, api, base, mock }: AppProps) {
   const [stepsOpen, setStepsOpen] = usePersistentState("codeagents.stepsOpen", true);
   const [planViewer, setPlanViewer] = useState<Plan | null>(null);
 
-  // ── research reports (palette → viewer) ────────────────────────────
-  const [reports, setReports] = useState<ResearchReport[]>([]);
-  const [activeResearchId, setActiveResearchId] = useState<string | null>(null);
-
   // ── overlays ───────────────────────────────────────────────────────
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [observationsOpen, setObservationsOpen] = usePersistentState("codeagents.observationsOpen", false);
@@ -484,21 +455,8 @@ function AppInner({ params, api, base, mock }: AppProps) {
     !!dialog ||
     !!menu ||
     !!planViewer ||
-    !!activeResearchId ||
     permissionVisible ||
     shuttingDown;
-
-  useEffect(() => {
-    if (!paletteOpen || !activeChatId || mock) return;
-    let cancelled = false;
-    void listResearchReports(base, activeChatId).then((r) => {
-      if (!cancelled) setReports(r);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeChatId, base, mock, paletteOpen]);
-
 
   // Accept / reject on diff cards; the newest page the agent wrote → preview.
   const editReview = useEditReview(base, activeChatId, timelineItems, {
@@ -651,6 +609,10 @@ function AppInner({ params, api, base, mock }: AppProps) {
       const key = draftKey;
       const text = drafts[key] ?? "";
       const clips = [...audioClips, ...extraClips];
+      if (clips.length && !audioDecision.canListen) {
+        setErrorFor(key, audioDecision.hint);
+        return;
+      }
       if (!text.trim() && files.length === 0 && clips.length === 0) return;
       // Clear optimistically; restore the text if sending failed.
       setDrafts((cur) => ({ ...cur, [key]: "" }));
@@ -675,7 +637,7 @@ function AppInner({ params, api, base, mock }: AppProps) {
         }
       }
     },
-    [audioClips, draftKey, drafts, files, sending, sendText],
+    [audioClips, audioDecision, draftKey, drafts, files, sending, sendText, setErrorFor],
   );
   const sendRef = useRef(send);
   sendRef.current = send;
@@ -701,16 +663,11 @@ function AppInner({ params, api, base, mock }: AppProps) {
     onStarted: markStarted,
     sendText,
   });
-  const transcriptEdit = useMemo(
-    () => (activeChatId && !running ? { submit: runActions.submitTranscript } : null),
-    [activeChatId, runActions.submitTranscript, running],
-  );
-
-  // ── microphone: voice messages and dictation ───────────────────────
+  // ── microphone: native voice messages ───────────────────────
   const composerDisabled = !projects.loaded || !!projects.error;
-  const hasStt = !!catalog.audio?.stt;
-  const voiceCtx = useRef({ running, composerDisabled, model, canListen: audioDecision.canListen, hasStt });
-  voiceCtx.current = { running, composerDisabled, model, canListen: audioDecision.canListen, hasStt };
+  const deferVoice = running || composerDisabled || !audioDecision.canListen;
+  const deferVoiceRef = useRef(deferVoice);
+  deferVoiceRef.current = deferVoice;
 
   const newClipKey = useCallback(() => {
     clipCounter.current += 1;
@@ -719,83 +676,44 @@ function AppInner({ params, api, base, mock }: AppProps) {
 
   const onClip = useCallback(
     async (clip: RecordedClip) => {
-      if (clip.mode === "dictation") {
-        const key = draftKeyRef.current;
-        const { model: selected, canListen, hasStt } = voiceCtx.current;
-        const transcriber = dictationModel({ selected, canListen, hasStt });
-        let text: string;
-        try {
-          const result = await api.transcribe({
-            content_base64: await blobToDataUrl(clip.blob, clip.mime),
-            filename: clip.filename,
-            mime: clip.mime,
-            // The server's STT engine, else a selected model that can listen.
-            ...(transcriber ? { model: transcriber } : {}),
-          });
-          text = result.text;
-        } catch (e) {
-          if (!(e instanceof ApiError)) throw new Error(errorText(e));
-          // The catalog was stale (models went away): re-ask who can listen.
-          if (e.status === 503 || e.code === "model_cannot_listen") refreshCatalog();
-          throw new Error(transcribeErrorMessage(e.status, e.code, e.message));
-        }
-        if (!text.trim()) throw new Error("Nothing was recognised in the recording.");
-        setDrafts((cur) => ({ ...cur, [key]: appendDictation(cur[key] ?? "", text) }));
-        focusComposer();
-        return;
-      }
       const pending: PendingAudio = {
         key: newClipKey(),
         file: new File([clip.blob], clip.filename, { type: clip.mime }),
         durationS: clip.durationMs / 1000,
         recorded: true,
       };
-      const { running: busy, composerDisabled: blocked } = voiceCtx.current;
-      if (busy || blocked) {
+      if (deferVoiceRef.current) {
         // Sent with the next message.
         setAudioClips((cur) => [...cur, pending]);
         return;
       }
       void sendRef.current([pending]);
     },
-    [api, focusComposer, newClipKey, refreshCatalog],
+    [newClipKey],
   );
 
-  const recorder = useVoiceRecorder({ embedded, onClip });
-  const startRecording = recorder.start;
+  const recorder = useVoiceRecorder({ onClip });
   const voice = useMemo<VoiceControls>(
     () => ({
       support: recorder.support,
       state: recorder.state,
       elapsed: recorder.elapsed,
-      mode: voiceMode,
       decision: audioDecision,
-      onModeChange: (m) => setVoicePref({ model, mode: m }),
-      onStart: () => startRecording(voiceMode),
+      onStart: recorder.start,
       onStop: recorder.stop,
       onCancel: recorder.cancel,
     }),
     [
       audioDecision,
-      model,
       recorder.cancel,
       recorder.elapsed,
       recorder.state,
       recorder.stop,
       recorder.support,
-      startRecording,
-      voiceMode,
+      recorder.start,
     ],
   );
-  const micBusy = isCapturing(recorder.state) || recorder.state.phase === "processing";
-  const voiceNote =
-    audioDecision.canListen !== false
-      ? null
-      : audioClips.length > 0
-        ? audioDecision.attachedHint
-        : voiceMode === "voice" && (audioDecision.dictationAvailable || micBusy)
-          ? audioDecision.hint
-          : null;
+  const voiceNote = audioClips.length && !audioDecision.canListen ? audioDecision.hint : null;
   const recorderError = recorder.state.phase === "error" ? recorder.state.message : null;
   const error = recorderError ?? sendError;
 
@@ -865,31 +783,6 @@ function AppInner({ params, api, base, mock }: AppProps) {
 
   const approveTool = useCallback((id: string) => void answerTool(id, true), [answerTool]);
   const rejectTool = useCallback((id: string) => void answerTool(id, false), [answerTool]);
-
-  const host = useEmbedHost(params, {
-    onInsertText: (text) => {
-      setDrafts((cur) => ({ ...cur, [draftKey]: appendInsertedText(cur[draftKey] ?? "", text) }));
-      focusComposer();
-    },
-    onThemeKind: (kind) => theme.setPreviewTheme(kind),
-  });
-
-  const setPreviewTheme = theme.setPreviewTheme;
-  useEffect(() => {
-    if (embedded && params.theme) setPreviewTheme(params.theme);
-  }, [embedded, params.theme, setPreviewTheme]);
-
-  const onOpenFile = useCallback(
-    (ref: FileRef) => {
-      const baseDir = metaString(chat, "cwd") || metaString(chat, "workspace") || viewProject?.root || "";
-      host.post({
-        type: "openFile",
-        path: resolveFilePath(ref.path, baseDir),
-        ...(ref.line ? { line: ref.line } : {}),
-      });
-    },
-    [chat, host, viewProject?.root],
-  );
 
   // ── dialogs for sidebar actions ────────────────────────────────────
   const onChatDeleted = useCallback(
@@ -1021,14 +914,13 @@ function AppInner({ params, api, base, mock }: AppProps) {
       buildAppShortcuts({
         paletteOpen,
         modalOpen,
-        embedded,
         running,
         isComposerFocused: () =>
           document.activeElement === composerRef.current ||
           document.activeElement === document.body ||
           document.activeElement === null,
         togglePalette: () => setPaletteOpen((v) => !v),
-        newChat: () => startDraft(embedded ? viewProjectId : null),
+        newChat: () => startDraft(null),
         toggleSidebar: () => setSidebarCollapsed((v) => !v),
         stepChat,
         cycleMode,
@@ -1038,7 +930,6 @@ function AppInner({ params, api, base, mock }: AppProps) {
     [
       cancelRun,
       cycleMode,
-      embedded,
       modalOpen,
       paletteOpen,
       running,
@@ -1063,12 +954,10 @@ function AppInner({ params, api, base, mock }: AppProps) {
         themeSetting: theme.themeSetting,
         allPlans,
         toolsByMode,
-        reports,
-        embedded,
         sidebarCollapsed,
         previewOpen,
         actions: {
-          newChat: () => startDraft(embedded ? viewProjectId : null),
+          newChat: () => startDraft(null),
           newProject: () => setDialog({ kind: "project" }),
           openChat,
           setMode: (m) => setModeByKey((cur) => ({ ...cur, [draftKey]: m })),
@@ -1087,7 +976,6 @@ function AppInner({ params, api, base, mock }: AppProps) {
           togglePreview: () => setPreviewOpen((v) => !v),
           reindex: () => void refreshIndex(base),
           toggleSidebar: () => setSidebarCollapsed((v) => !v),
-          openReport: setActiveResearchId,
           renameActiveChat: () => {
             if (activeChatId) renameChatDialog(activeChatId, title);
           },
@@ -1105,7 +993,6 @@ function AppInner({ params, api, base, mock }: AppProps) {
       chatProjectId,
       deleteChatDialog,
       draftKey,
-      embedded,
       groups,
       mode,
       model,
@@ -1113,7 +1000,6 @@ function AppInner({ params, api, base, mock }: AppProps) {
       previewOpen,
       refreshPlans,
       renameChatDialog,
-      reports,
       setDefaultModel,
       setPreviewOpen,
       setSidebarCollapsed,
@@ -1132,7 +1018,7 @@ function AppInner({ params, api, base, mock }: AppProps) {
     <EmptyState
       chatLoaded={!!chat}
       hasChat={!!activeChatId}
-      onNewProject={embedded ? null : () => setDialog({ kind: "project" })}
+      onNewProject={() => setDialog({ kind: "project" })}
       project={viewProject}
     />
   );
@@ -1235,7 +1121,6 @@ function AppInner({ params, api, base, mock }: AppProps) {
           setModelByKey((cur) => ({ ...cur, [draftKey]: m }));
           setDefaultModel(m);
         }}
-        onNewChat={embedded && viewProjectId ? () => startDraft(viewProjectId) : null}
         onRename={activeChatId ? () => renameChatDialog(activeChatId, title) : null}
         onStop={() => void cancelRun()}
         onToggleSidebar={() => setSidebarCollapsed(false)}
@@ -1281,7 +1166,7 @@ function AppInner({ params, api, base, mock }: AppProps) {
         projectPath={viewProject?.root || metaString(chat, "workspace") || null}
         running={running}
         runtimeBase={mock ? undefined : base}
-        showSidebarToggle={!embedded && sidebarCollapsed}
+        showSidebarToggle={sidebarCollapsed}
         title={title}
       />
       <div className="chat-body">
@@ -1301,9 +1186,7 @@ function AppInner({ params, api, base, mock }: AppProps) {
             items={timelineItems}
             key={activeChatId ?? `draft-${draftProjectId ?? ""}`}
             onApproveTool={approveTool}
-            onOpenFile={embedded ? onOpenFile : undefined}
             onRejectTool={rejectTool}
-            transcriptEdit={transcriptEdit}
             footer={
               <StopBanner
                 onContinue={runActions.continueRun}
@@ -1323,9 +1206,8 @@ function AppInner({ params, api, base, mock }: AppProps) {
       <Composer
         audioClips={audioClips}
         canSend={
-          !sending && (input.trim().length > 0 || files.length > 0 || audioClips.length > 0)
+          !sending && (!audioClips.length || audioDecision.canListen) && (input.trim().length > 0 || files.length > 0 || audioClips.length > 0)
         }
-        compact={embedded}
         disabled={composerDisabled}
         error={error}
         files={files}
@@ -1354,7 +1236,7 @@ function AppInner({ params, api, base, mock }: AppProps) {
   );
 
   return (
-    <div className={`app-shell${embedded ? " embedded" : ""}`} data-mode={mode}>
+    <div className="app-shell" data-mode={mode}>
       <ModeStyles version={modesVersion} />
       <DockLayout
         sidebarWidth={clampSidebarWidth(sidebarWidth)}
@@ -1422,24 +1304,6 @@ function AppInner({ params, api, base, mock }: AppProps) {
       />
       {planViewer && <PlanViewer key={planViewer.id} base={base} onClose={() => setPlanViewer(null)}
         plan={allPlans.find(p => p.id === planViewer.id) ?? planViewer} />}
-      {activeResearchId && activeChatId ? (
-        <ResearchViewer
-          base={base}
-          chatId={activeChatId}
-          onClose={() => setActiveResearchId(null)}
-          onSubmitClarify={(payload) => {
-            const text =
-              "skipped" in payload
-                ? `submit_clarify_answers: skipped report_id=${payload.reportId}`
-                : `Here are my clarifying answers for report ${payload.reportId}:\n${payload.answers
-                    .map((a) => `- Q: ${a.question}\n  A: ${a.answer}`)
-                    .join("\n")}`;
-            setActiveResearchId(null);
-            void sendText(text);
-          }}
-          reportId={activeResearchId}
-        />
-      ) : null}
       {dialog?.kind === "confirm" ? (
         <ConfirmDialog onClose={() => setDialog(null)} request={dialog.request} />
       ) : null}

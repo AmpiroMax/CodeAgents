@@ -150,13 +150,7 @@ export function normalizeAudioModels(raw: unknown): AudioModelsResult {
       source: str(m.source),
     });
   }
-  const result: AudioModelsResult = {
-    models,
-    transcribe_model: typeof r.transcribe_model === "string" && r.transcribe_model ? r.transcribe_model : null,
-  };
-  const stt = r.stt && typeof r.stt === "object" ? (r.stt as Record<string, unknown>) : null;
-  if (stt && str(stt.engine)) result.stt = { engine: str(stt.engine), model: str(stt.model) };
-  return result;
+  return { models };
 }
 
 // ── grouping ─────────────────────────────────────────────────────────

@@ -44,7 +44,6 @@
   align-items: center;
   gap: 6px;
 }
-.transcript-editor-actions button,
 .stop-banner-actions button {
   font: inherit;
 }
@@ -74,87 +73,6 @@
 }
 .slow-glyph {
   font-size: 11px;
-}
-
-/* ── voice transcript: fix and send again ─────────────────────────── */
-.audio-clip-transcript-row {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-}
-.transcript-edited-tag {
-  margin-left: 6px;
-  color: var(--text-dim);
-  font-size: 11px;
-  font-style: italic;
-}
-.transcript-edit-button {
-  padding: 0;
-  color: var(--text-dim);
-  font: inherit;
-  font-size: 11.5px;
-}
-.transcript-edit-button:hover,
-.transcript-edit-button:focus-visible {
-  color: var(--link);
-  text-decoration: underline;
-}
-.audio-clip:has(.transcript-editor) {
-  width: 100%;
-  max-width: 640px;
-}
-.transcript-editor {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 4px;
-}
-.transcript-editor textarea {
-  width: 100%;
-  min-width: 260px;
-  color: var(--text);
-  font: inherit;
-  font-size: 13px;
-  line-height: 1.45;
-  resize: vertical;
-}
-.transcript-editor textarea:focus {
-  border-color: var(--accent);
-  outline: none;
-}
-.transcript-editor-note {
-  color: var(--warn);
-  font-size: 11.5px;
-}
-.transcript-editor-error {
-  color: var(--danger);
-  font-size: 11.5px;
-}
-.transcript-editor-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
-}
-.transcript-editor-hint {
-  margin-right: auto;
-  color: var(--text-dim);
-  font-size: 11px;
-}
-.transcript-editor-actions button.ghost {
-  border-color: transparent;
-  background: transparent;
-  color: var(--text-muted);
-}
-.transcript-editor-actions button.primary {
-  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
-  background: color-mix(in srgb, var(--accent) 20%, transparent);
-}
-.transcript-editor-actions button:disabled {
-  cursor: default;
-  opacity: 0.55;
 }
 
 /* ── composer: quiet one-off notes («Запрос уже неактуален») ─────── */

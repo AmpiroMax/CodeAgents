@@ -3,7 +3,6 @@ import {
   IDLE_RECORDER,
   MIN_RECORDING_MS,
   TOO_SHORT_MESSAGE,
-  appendDictation,
   audioMimeOf,
   baseMime,
   blobToDataUrl,
@@ -23,9 +22,7 @@ import {
   recorderReducer,
   recordingFilename,
   splitDataUrl,
-  transcribeErrorMessage,
   type AudioModelRow,
-  type AudioModelsResult,
   type RecorderEvent,
   type RecorderState,
 } from "./audio";
@@ -36,45 +33,36 @@ function run(events: RecorderEvent[], from: RecorderState = IDLE_RECORDER): Reco
 
 describe("recorderReducer", () => {
   it("goes idle → requesting → recording → processing → idle", () => {
-    let s = recorderReducer(IDLE_RECORDER, { type: "start", mode: "voice" });
-    expect(s).toEqual({ phase: "requesting", mode: "voice" });
+    let s = recorderReducer(IDLE_RECORDER, { type: "start" });
+    expect(s).toEqual({ phase: "requesting" });
     expect(isCapturing(s)).toBe(true);
     s = recorderReducer(s, { type: "granted", at: 1000 });
-    expect(s).toEqual({ phase: "recording", mode: "voice", startedAt: 1000 });
+    expect(s).toEqual({ phase: "recording", startedAt: 1000 });
     expect(elapsedMs(s, 4200)).toBe(3200);
     s = recorderReducer(s, { type: "stop", at: 8000 });
-    expect(s).toEqual({ phase: "processing", mode: "voice", durationMs: 7000 });
+    expect(s).toEqual({ phase: "processing", durationMs: 7000 });
     expect(isCapturing(s)).toBe(false);
     expect(elapsedMs(s, 99999)).toBe(7000);
     expect(recorderReducer(s, { type: "done" })).toEqual(IDLE_RECORDER);
   });
 
-  it("keeps the mode it was started with", () => {
-    const s = run([
-      { type: "start", mode: "dictation" },
-      { type: "granted", at: 0 },
-      { type: "stop", at: 2000 },
-    ]);
-    expect(s).toMatchObject({ phase: "processing", mode: "dictation" });
-  });
-
   it("rejects recordings shorter than the server minimum", () => {
     const s = run([
-      { type: "start", mode: "voice" },
+      { type: "start" },
       { type: "granted", at: 0 },
       { type: "stop", at: MIN_RECORDING_MS - 1 },
     ]);
     expect(s).toEqual({ phase: "error", message: TOO_SHORT_MESSAGE });
     expect(
-      run([{ type: "start", mode: "voice" }, { type: "granted", at: 0 }, { type: "stop", at: MIN_RECORDING_MS }]),
+      run([{ type: "start" }, { type: "granted", at: 0 }, { type: "stop", at: MIN_RECORDING_MS }]),
     ).toMatchObject({ phase: "processing" });
   });
 
   it("cancels from any active phase", () => {
     for (const events of [
-      [{ type: "start", mode: "voice" }],
-      [{ type: "start", mode: "voice" }, { type: "granted", at: 0 }],
-      [{ type: "start", mode: "voice" }, { type: "granted", at: 0 }, { type: "stop", at: 900 }],
+      [{ type: "start" }],
+      [{ type: "start" }, { type: "granted", at: 0 }],
+      [{ type: "start" }, { type: "granted", at: 0 }, { type: "stop", at: 900 }],
     ] as RecorderEvent[][]) {
       expect(run([...events, { type: "cancel" }])).toEqual(IDLE_RECORDER);
     }
@@ -82,16 +70,15 @@ describe("recorderReducer", () => {
   });
 
   it("surfaces permission and processing failures, then dismisses", () => {
-    const denied = run([{ type: "start", mode: "voice" }, { type: "denied", message: "nope" }]);
+    const denied = run([{ type: "start" }, { type: "denied", message: "nope" }]);
     expect(denied).toEqual({ phase: "error", message: "nope" });
     expect(recorderReducer(denied, { type: "dismiss" })).toEqual(IDLE_RECORDER);
     // A new recording may start straight from the error state.
-    expect(recorderReducer(denied, { type: "start", mode: "dictation" })).toEqual({
+    expect(recorderReducer(denied, { type: "start" })).toEqual({
       phase: "requesting",
-      mode: "dictation",
     });
     const failed = run([
-      { type: "start", mode: "dictation" },
+      { type: "start" },
       { type: "granted", at: 0 },
       { type: "stop", at: 3000 },
       { type: "failed", message: "503" },
@@ -100,9 +87,9 @@ describe("recorderReducer", () => {
   });
 
   it("ignores events that make no sense in the current phase", () => {
-    const recording = run([{ type: "start", mode: "voice" }, { type: "granted", at: 5 }]);
+    const recording = run([{ type: "start" }, { type: "granted", at: 5 }]);
     for (const ev of [
-      { type: "start", mode: "dictation" },
+      { type: "start" },
       { type: "granted", at: 99 },
       { type: "done" },
       { type: "dismiss" },
@@ -204,86 +191,28 @@ const row = (name: string, can: boolean, key = name): AudioModelRow => ({
 });
 
 describe("decideAudio", () => {
-  const catalog: AudioModelsResult = {
-    models: [row("gemma4:31b", false, "general"), row("gemma4:e4b", true, "listen")],
-    transcribe_model: "gemma4:e4b",
-  };
+  const models = [row("gemma4:31b", false, "general"), row("gemma4:e4b", true, "listen")];
 
-  it("sends voice messages to a model that can listen", () => {
-    const d = decideAudio({ model: "gemma4:e4b", caps: catalog.models[1]!, catalog });
-    expect(d).toMatchObject({ canListen: true, defaultMode: "voice", dictationAvailable: true });
-    expect(d.hint).toContain("30 s");
-  });
-
-  it("defaults to dictation and suggests a listener when the model is deaf", () => {
-    const d = decideAudio({ model: "gemma4:31b", caps: catalog.models[0]!, catalog });
-    expect(d).toMatchObject({ canListen: false, defaultMode: "dictation", dictationAvailable: true });
-    expect(d.hint).toBe("gemma4:31b can't listen — switch to gemma4:e4b, or use dictation.");
-    expect(d.attachedHint).toContain("text placeholder; switch to gemma4:e4b");
-  });
-
-  it("names the usual listeners when the catalog has none to suggest", () => {
-    const d = decideAudio({
-      model: "x",
-      caps: row("x", false),
-      catalog: { models: [row("x", false)], transcribe_model: "remote-omni" },
+  it("allows voice messages when the selected model can listen", () => {
+    expect(decideAudio("gemma4:e4b", models[1]!)).toEqual({
+      canListen: true, hint: "gemma4:e4b listens to voice messages (in 30 s windows).",
     });
-    expect(d.hint).toContain("Gemma 4 E4B / Qwen3-Omni");
   });
 
-  it("keeps voice messages (placeholder) when nothing can listen", () => {
-    const d = decideAudio({
-      model: "",
-      caps: row("gemma4:31b", false, "general"),
-      catalog: { models: [row("gemma4:31b", false, "general")], transcribe_model: null },
+  it("requires confirmed native audio support", () => {
+    expect(decideAudio("gemma4:31b", models[0]!)).toMatchObject({
+      canListen: false, hint: expect.stringContaining("Choose a model with the mic glyph"),
     });
-    expect(d).toMatchObject({ canListen: false, defaultMode: "voice", dictationAvailable: false });
-    expect(d.hint).toContain("text placeholder");
-  });
-
-  it("keeps voice messages for any model when the server transcribes them", () => {
-    const d = decideAudio({
-      model: "auto",
-      caps: row("gemma4:31b", false, "general"),
-      catalog: { ...catalog, stt: { engine: "qwen3-asr", model: "Qwen3-ASR" } },
-    });
-    expect(d).toMatchObject({ canListen: false, defaultMode: "voice", dictationAvailable: true, attachedHint: null });
-    expect(d.hint).toBe("Voice messages are transcribed (qwen3-asr) and sent to the model Auto picks as text.");
-  });
-
-  it("is optimistic while unknown", () => {
-    expect(decideAudio({ model: "m", caps: null, catalog: null })).toEqual({
-      canListen: null,
-      defaultMode: "voice",
-      dictationAvailable: true,
-      hint: null,
-      attachedHint: null,
+    expect(decideAudio("auto", null)).toMatchObject({
+      canListen: false, hint: expect.stringContaining("Audio support is unconfirmed"),
     });
   });
 
   it("finds a model's row by key or runtime name", () => {
-    expect(findAudioRow(catalog.models, "listen")?.name).toBe("gemma4:e4b");
-    expect(findAudioRow(catalog.models, "gemma4:31b")?.key).toBe("general");
-    expect(findAudioRow(catalog.models, "")).toBeNull();
-    expect(findAudioRow(catalog.models, "nope")).toBeNull();
-  });
-});
-
-describe("dictation + errors", () => {
-  it("appends dictated text with a single space", () => {
-    expect(appendDictation("", "  hello world ")).toBe("hello world");
-    expect(appendDictation("Fix", "the bug")).toBe("Fix the bug");
-    expect(appendDictation("Fix\n", "the bug")).toBe("Fix\nthe bug");
-    expect(appendDictation("Fix", "   ")).toBe("Fix");
-  });
-
-  it("explains transcription failures", () => {
-    expect(transcribeErrorMessage(503, "no_audio_model", "none")).toContain("Gemma 4 E4B");
-    expect(transcribeErrorMessage(400, "model_cannot_listen", "Model 'x' cannot listen.")).toContain(
-      "Model 'x' cannot listen.",
-    );
-    expect(transcribeErrorMessage(404, "", "")).toContain("/audio/transcribe");
-    expect(transcribeErrorMessage(502, "runtime", "timeout")).toBe("Transcription failed: timeout");
+    expect(findAudioRow(models, "listen")?.name).toBe("gemma4:e4b");
+    expect(findAudioRow(models, "gemma4:31b")?.key).toBe("general");
+    expect(findAudioRow(models, "")).toBeNull();
+    expect(findAudioRow(models, "nope")).toBeNull();
   });
 });
 
@@ -293,18 +222,17 @@ describe("microphone availability", () => {
     hasMediaRecorder: true,
     secureContext: true,
     policyAllows: null,
-    embedded: false,
   };
 
   it("is available in a normal secure page", () => {
     expect(micSupport(ok)).toEqual({ available: true });
   });
 
-  it("is unavailable inside a VS Code webview without getUserMedia or the iframe permission", () => {
-    const noApi = micSupport({ ...ok, embedded: true, hasGetUserMedia: false });
+  it("requires microphone APIs, permission policy and a secure context", () => {
+    const noApi = micSupport({ ...ok, hasGetUserMedia: false });
     expect(noApi.available).toBe(false);
-    if (!noApi.available) expect(noApi.reason).toContain("editor's webview");
-    expect(micSupport({ ...ok, embedded: true, policyAllows: false }).available).toBe(false);
+    if (!noApi.available) expect(noApi.reason).toContain("in this browser");
+    expect(micSupport({ ...ok, policyAllows: false }).available).toBe(false);
     expect(micSupport({ ...ok, hasMediaRecorder: false }).available).toBe(false);
     expect(micSupport({ ...ok, secureContext: false }).available).toBe(false);
   });

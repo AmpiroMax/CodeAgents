@@ -3,7 +3,7 @@
 One request runs as a pipeline of stages (:func:`run_agent_loop` in
 :mod:`.driver`), each in its own module:
 
-1. :mod:`.prepare` — speech-to-text, routing, toolbox, system prompt,
+1. :mod:`.prepare` — routing, toolbox, system prompt,
    recall, environment note; before every request, fit the context
    window (elision, spill, summaries, output reserve);
 2. :mod:`.model_call` — one streamed request, the stall watchdog;

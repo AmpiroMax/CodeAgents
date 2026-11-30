@@ -62,7 +62,15 @@ function PromptBreakdown({ breakdown, change, names }: {
       {change && change.previous_tokens != null ? <dl className="prompt-change">
         <Details caption="Совпадающее начало" value={`≈ ${number(change.common_prefix_tokens)}`} />
         <Details caption="Добавлено и изменено" value={`≈ ${number(change.new_tokens)}`} />
+        {change.first_changed_tool_schema_index != null && <Details
+          caption="Первое отличие в списке инструментов"
+          value={`№ ${change.first_changed_tool_schema_index + 1}${names?.[change.first_changed_tool_schema_index] ? " · " + names[change.first_changed_tool_schema_index] : ""}`}
+        />}
+        {change.first_changed_message_index != null && <Details
+          caption="Первое отличие в сообщениях запроса" value={`№ ${change.first_changed_message_index + 1}`}
+        />}
       </dl> : null}
+      {change?.prefix_scope_changed === 1 && <p>Модель или параметры запроса изменились. Совпадение с прошлым входом не измерялось.</p>}
     </div>
   );
 }

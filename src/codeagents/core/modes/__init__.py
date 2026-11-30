@@ -24,8 +24,8 @@ def normalize_mode(value: object, *, fallback: PublicMode | None = None) -> Publ
 
 
 _READ_TOOLS = (
-    "read_file", "read_pdf", "ls", "pwd", "grep", "glob_files", "search_code", "recall_chat",
-    "web_search", "web_fetch", "paper_search", "news_search", "news_digest",
+    "read_file", "ls", "pwd", "grep", "glob_files", "search_code", "recall_chat",
+    "web_search", "web_fetch",
     "lsp_definition", "lsp_references", "lsp_hover", "lsp_workspace_symbol",
     "lsp_diagnostics", "code_context", "repo_map", "use_skill", "list_sessions", "read_session", "view_image",
 )

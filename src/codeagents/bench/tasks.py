@@ -26,7 +26,7 @@ TASKS_DIR = BENCH_DIR / "tasks"
 FIXTURES_DIR = BENCH_DIR / "fixtures"
 
 MODES = PUBLIC_MODES
-GRADER_KINDS = ("game", "citations", "probe", "loop", "pytest")
+GRADER_KINDS = ("game", "probe", "loop", "pytest")
 _FIXTURE_IGNORE = shutil.ignore_patterns("__pycache__", ".pytest_cache", "*.pyc", ".DS_Store")
 
 

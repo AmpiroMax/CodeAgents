@@ -48,11 +48,10 @@ describe("shortcuts", () => {
     expect(pickShortcut(key({ key: "k", metaKey: true }), list, true)?.id).toBe("palette");
   });
 
-  it("app key map: Esc stops a run, else asks to quit (never when embedded)", () => {
+  it("app key map: Esc stops a run, else asks to quit", () => {
     const ctx = {
       paletteOpen: false,
       modalOpen: false,
-      embedded: false,
       running: true,
       isComposerFocused: () => true,
       togglePalette: vi.fn(),
@@ -68,7 +67,6 @@ describe("shortcuts", () => {
     expect(ctx.cancelRun).toHaveBeenCalledTimes(1);
     pickShortcut(esc, buildAppShortcuts({ ...ctx, running: false }), false)?.run(new KeyboardEventStub() as KeyboardEvent);
     expect(ctx.askExit).toHaveBeenCalledTimes(1);
-    expect(pickShortcut(esc, buildAppShortcuts({ ...ctx, running: false, embedded: true }), false)).toBeNull();
     // A modal owns Esc.
     expect(pickShortcut(esc, buildAppShortcuts(ctx), true)).toBeNull();
   });
@@ -77,7 +75,6 @@ describe("shortcuts", () => {
     const base = {
       paletteOpen: false,
       modalOpen: false,
-      embedded: false,
       running: false,
       isComposerFocused: () => false,
       togglePalette: vi.fn(),
@@ -96,7 +93,6 @@ describe("shortcuts", () => {
     expect(pickShortcut(k, buildAppShortcuts({ ...base, modalOpen: true }), true)).toBeNull();
     // Tab only cycles the mode from the composer.
     expect(pickShortcut(key({ key: "Tab" }), buildAppShortcuts(base), false)).toBeNull();
-    expect(pickShortcut(key({ key: "b", ctrlKey: true }), buildAppShortcuts({ ...base, embedded: true }), false)).toBeNull();
   });
 
   it("respects enabled()", () => {

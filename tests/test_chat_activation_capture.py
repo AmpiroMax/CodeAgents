@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from codeagents.core.conversation.context_request import RequestContext
 from codeagents.core.config import load_app_config
 from codeagents.core.loop.model_call import stream_turn
 from codeagents.core.loop.state import RunState
@@ -185,6 +186,7 @@ def test_patch_during_active_run_targets_next_worker_request(tmp_path, monkeypat
         def __init__(self, _root):
             self.config = config
             self.runtime = RoutedRuntime(config)
+            self._context = RequestContext()
             self._last_context_window = 8192
             self._last_estimate = 1
 

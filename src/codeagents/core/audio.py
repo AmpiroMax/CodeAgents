@@ -1,9 +1,7 @@
 """Native audio input for models with their own audio encoders.
 
 Audio-capable models (Gemma 4 E2B/E4B/12B, Qwen3-Omni, ...) receive the
-recording itself as OpenAI-style ``input_audio`` parts. Voice messages are
-also transcribed first (:mod:`codeagents.core.stt`); models that can't
-listen get that transcript instead of a placeholder. See ``docs/audio.md``.
+recording itself as OpenAI-style ``input_audio`` parts. See ``docs/audio.md``.
 
 Flow::
 
@@ -67,10 +65,6 @@ class AudioError(ValueError):
 
 class NoAudioModelError(RuntimeError):
     """No configured or installed model can listen to audio."""
-
-
-class ModelCannotListenError(ValueError):
-    """The explicitly requested model has no audio input."""
 
 
 # ── capability table ────────────────────────────────────────────────────
@@ -628,7 +622,6 @@ class AudioReport:
     seconds: float = 0.0
     degraded: int = 0  # recordings replaced by a placeholder: can't listen / unreadable
     skipped: int = 0  # older recordings left out by the replay budget (by design)
-    transcribed: int = 0  # sent as their speech-to-text transcript (can't listen)
     reasons: list[str] = field(default_factory=list)
 
     @property
@@ -697,9 +690,7 @@ def _materialize_one(
     path = ref.get("path")
     transcript = ref.get("transcript")
     if not caps.can_listen and isinstance(transcript, str) and transcript.strip():
-        # Speech-to-text already turned it into text (core/stt.py): the
-        # user's words, not a degraded placeholder.
-        report.transcribed += 1
+        # Keep historical transcripts available to text-only models.
         return [{"type": "text", "text": voice_transcript_text(ref)}]
     if not caps.can_listen:
         reason = "this model cannot listen to audio"
@@ -792,13 +783,7 @@ def _redact_part(part: Any) -> Any:
     return part
 
 
-# ── transcription (dictation) ───────────────────────────────────────────
-
-TRANSCRIBE_SYSTEM_PROMPT = (
-    "You are a speech-to-text engine. Transcribe the recording verbatim in the "
-    "language it is spoken{language}. Output only the transcript: no comments, "
-    "no timestamps, no quotes, no translation."
-)
+# ── model discovery ─────────────────────────────────────────────────────
 
 
 def audio_profiles(config: Any, router: Any, runtime: Any, requested: list[str], *,
@@ -821,23 +806,8 @@ def pick_audio_model(
     config: Any,
     runtime: Any,
     router: Any,
-    requested: str | None = None,
 ) -> tuple[Any, AudioCaps]:
-    """The model to listen with: ``requested`` if given, else the first
-    configured profile that can listen, else an installed model of a known
-    audio family that the runtime confirms.
-
-    Raises :class:`ModelCannotListenError` / :class:`NoAudioModelError`.
-    """
-    if requested:
-        profile = router.for_task(requested)
-        caps = _safe_caps(runtime, profile)
-        if not caps.can_listen:
-            raise ModelCannotListenError(
-                f"model '{profile.name}' cannot listen to audio ({caps.source}); "
-                "see docs/audio.md for audio-capable models"
-            )
-        return profile, caps
+    """Find a configured or installed model that can listen."""
     seen: set[tuple[str, str | None]] = set()
     for profile in config.models.values():
         key = (profile.name, profile.provider)
@@ -874,118 +844,6 @@ def _safe_caps(runtime: Any, profile: Any) -> AudioCaps:
         return AudioCaps(False, source="none")
 
 
-def transcribe_bytes(
-    data: bytes,
-    *,
-    runtime: Any,
-    router: Any,
-    config: Any,
-    filename: str | None = None,
-    mime: str | None = None,
-    model: str | None = None,
-    language: str | None = None,
-) -> dict[str, Any]:
-    """Ask an audio-capable model to transcribe ``data``.
-
-    Returns ``{"text", "model", "duration_s"}``. Raises
-    :class:`NoAudioModelError`, :class:`ModelCannotListenError`,
-    :class:`AudioError` or the runtime's error.
-    """
-    return _transcribe(
-        data, runtime=runtime, router=router, config=config, model=model,
-        filename=filename, mime=mime, language=language,
-    )
-
-
-def transcribe_wav(
-    path: Path | str,
-    *,
-    runtime: Any,
-    router: Any,
-    config: Any,
-    model: str | None = None,
-    language: str | None = None,
-) -> dict[str, Any]:
-    """:func:`transcribe_bytes` for a 16 kHz WAV already on disk (a chat
-    attachment): no conversion. Same result and errors."""
-    return _transcribe(Path(path), runtime=runtime, router=router, config=config, model=model, language=language)
-
-
-def _transcribe(
-    source: bytes | Path,
-    *,
-    runtime: Any,
-    router: Any,
-    config: Any,
-    model: str | None,
-    language: str | None,
-    filename: str | None = None,
-    mime: str | None = None,
-) -> dict[str, Any]:
-    from codeagents.core.schemas import (
-        AudioContent,
-        Chat,
-        SystemMessage,
-        TextContent,
-        UserMessage,
-    )
-
-    profile, _ = pick_audio_model(config=config, runtime=runtime, router=router, requested=model)
-    ext = audio_extension(filename, mime) if not isinstance(source, Path) else None
-    with tempfile.TemporaryDirectory(prefix="codeagents-transcribe-") as tmp:
-        workspace = Path(tmp)
-        uploads = workspace / ".codeagents" / "uploads"
-        uploads.mkdir(parents=True)
-        wav = uploads / "input.wav"
-        if isinstance(source, Path):
-            info = read_wav_info(source)
-            duration_s = info.duration_s if info is not None else 0.0
-            name = source.name
-            shutil.copyfile(source, wav)
-        else:
-            upload = workspace / f"upload{ext}"
-            upload.write_bytes(source)
-            duration_s = normalize_audio(upload, upload).duration_s
-            upload.replace(wav)
-            name = Path(filename).name if filename else "recording"
-        hint = f" (expected language: {language})" if language else ""
-        chat = Chat(
-            messages=[
-                SystemMessage(
-                    index=0,
-                    content=[TextContent(text=TRANSCRIBE_SYSTEM_PROMPT.format(language=hint))],
-                ),
-                UserMessage(
-                    index=1,
-                    content=[
-                        TextContent(text="Transcribe this recording."),
-                        AudioContent(
-                            path=".codeagents/uploads/input.wav",
-                            base="workspace",
-                            name=name,
-                            duration_s=duration_s,
-                            mime="audio/wav",
-                        ),
-                    ],
-                ),
-            ],
-            meta={"workspace": tmp, "task": "transcribe"},
-        )
-        text = runtime.chat(model=profile, chat=chat, reasoning_effort="none")
-    return {"text": clean_transcript(text), "model": profile.name, "duration_s": round(duration_s, 2)}
-
-
-_QUOTE_PAIRS = {('"', '"'), ("'", "'"), ("«", "»"), ("“", "”"), ("„", "“")}
-
-
-def clean_transcript(text: str) -> str:
-    """Drop stray ``<think>`` blocks and quotes wrapped around the whole answer."""
-    text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
-    if len(text) >= 2 and (text[0], text[-1]) in _QUOTE_PAIRS:
-        text = text[1:-1].strip()
-    return text
-
-
 __all__ = [
     "AUDIO_FAMILIES",
     "AUDIO_REF_KEY",
@@ -994,7 +852,6 @@ __all__ = [
     "AudioError",
     "AudioFamily",
     "AudioReport",
-    "ModelCannotListenError",
     "NoAudioModelError",
     "NormalizedAudio",
     "WavInfo",
@@ -1018,5 +875,4 @@ __all__ = [
     "redact_audio_payload",
     "resolve_audio_caps",
     "slice_wav",
-    "transcribe_bytes",
 ]

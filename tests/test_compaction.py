@@ -297,17 +297,16 @@ def _calls(*names: str) -> list[dict[str, Any]]:
 
 
 def test_summary_kind_follows_the_task() -> None:
-    assert summary_kind("research", []) == "research"
     assert summary_kind("agent", _calls("read_file", "edit_file")) == "code"
-    assert summary_kind("agent", _calls("paper_search", "read_pdf")) == "research"
+    assert summary_kind("agent", _calls("web_search", "web_fetch")) == "web"
     assert summary_kind("ask", []) == "conversation"
 
 
 def test_summary_prompts_keep_numbers_names_and_sources() -> None:
-    research = summary_prompt("research", 900)
-    assert "authors" in research and "arXiv/DOI" in research and "read in full" in research
-    assert "copy exact values verbatim" in research and "Never invent" in research
-    assert "Full text saved" in research and "at most 900 tokens" in research
+    web = summary_prompt("web", 900)
+    assert "authors" in web and "publisher" in web and "read in full" in web
+    assert "copy exact values verbatim" in web and "Never invent" in web
+    assert "Full text saved" in web and "at most 900 tokens" in web
     assert "Files changed" in summary_prompt("code", 400)
     assert summary_target_tokens(32768) == 983 and summary_target_tokens(8192) == 400
     assert summary_target_tokens(1_000_000) == 1500

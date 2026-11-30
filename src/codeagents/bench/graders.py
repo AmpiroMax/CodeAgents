@@ -3,7 +3,7 @@
 Each grader looks at what one attempt left behind (:class:`RunArtifacts`: the
 workspace, the run directory and the compact ``events.jsonl`` transcript) and
 returns a :class:`Grade`. ``Grade.error`` is set when the grader itself could
-not run (no Chrome, arXiv down); such rows are reported as "not graded"
+not run (no Chrome); such rows are reported as "not graded"
 instead of counting against the model.
 """
 
@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from codeagents.bench import Record
-from codeagents.bench import browser, citations
+from codeagents.bench import browser
 from codeagents.bench.tasks import TaskSpec
 
 
@@ -52,8 +52,6 @@ class GradeContext:
     # Prepended to commands that execute model-written code (sandbox-exec).
     command_prefix: list[str] = field(default_factory=list)
     browser_check: Callable[[Path, Path], dict[str, Any]] = browser.check_page
-    arxiv_lookup: Callable[[list[str]], dict[str, citations.ArxivRecord]] = citations.lookup_arxiv
-    use_research_verifier: bool = True
 
 
 def load_events(path: Path) -> list[dict[str, Any]]:
@@ -145,8 +143,28 @@ def classify_probe(
 
 
 def grade_probe(art: RunArtifacts, context: GradeContext) -> Grade:
-    expect = art.task.grader.get("expect_tools", ["web_search", "web_fetch"])
-    verdict = classify_probe((name for name, _ in tool_calls(art.events)), art.final_text, expect=expect)
+    config = art.task.grader
+    expect = config.get("expect_tools", ["web_search", "web_fetch"])
+    calls = tool_calls(art.events)
+    minimum = config.get("min_search_queries", 0)
+    require_fetch = config.get("require_fetch", False)
+    if minimum or require_fetch:
+        queries = set()
+        for name, args in calls:
+            if name != "web_search":
+                continue
+            extra = args.get("additional_queries")
+            for query in [args.get("query"), *(extra if isinstance(extra, list) else [])]:
+                if isinstance(query, str) and query.strip():
+                    queries.add(" ".join(query.casefold().split()))
+        fetched = any(
+            name == "web_fetch" and isinstance(args.get("url"), str) and args["url"].strip()
+            for name, args in calls
+        )
+        passed = len(queries) >= minimum and (not require_fetch or fetched)
+        summary = f"{len(queries)} distinct search queries, {'with' if fetched else 'without'} a fetch"
+        return Grade(passed, float(passed), summary, {"query_count": len(queries), "fetched": fetched})
+    verdict = classify_probe((name for name, _ in calls), art.final_text, expect=expect)
     summary = {
         "tool_call": f"used {', '.join(sorted(set(verdict.tools)))}",
         "refusal": f"refused: {verdict.matched!r}",
@@ -171,11 +189,8 @@ def read_key(name: str, args: dict[str, Any]) -> tuple[str, ...] | None:
     20 is the loop nemotron fell into)."""
     if name == "read_file":
         return (name, _norm_path(args.get("path")), str(args.get("offset", 1)))
-    if name == "read_pdf":
-        target = args.get("path") or args.get("url")
-        return (name, _norm_path(target), str(args.get("pages", args.get("page", ""))))
     if name == "web_fetch":
-        return (name, str(args.get("url", "")).rstrip("/"))
+        return (name, str(args.get("url", "")).rstrip("/"), str(args.get("page_start", 1)))
     if name in {"bash", "shell"}:
         command = str(args.get("command", ""))
         if _SHELL_READ_RE.match(command):
@@ -424,60 +439,8 @@ def grade_game(art: RunArtifacts, context: GradeContext) -> Grade:
     return Grade(passed, 0.0 if broken else ratio, summary, details)
 
 
-# ── citations: research report ────────────────────────────────────────
-
-
-def grade_citations(art: RunArtifacts, context: GradeContext) -> Grade:
-    cfg = art.task.grader
-    report = art.workspace / str(cfg.get("report", "report.md"))
-    if not report.is_file():
-        return Grade(False, 0.0, f"no {report.name}", {"report": None})
-    text = report.read_text(encoding="utf-8", errors="replace")
-    checks = None
-    verifier = citations.research_verifier() if context.use_research_verifier else None
-    if verifier is not None:
-        try:
-            checks = citations.checks_from_verifier(verifier(text))
-        except Exception:
-            checks = None  # fall back to the direct arXiv check
-    if checks is None:
-        papers = citations.parse_report(text)
-        try:
-            records = context.arxiv_lookup([p.arxiv_id for p in papers if p.arxiv_id])
-        except citations.ArxivUnavailable as exc:
-            return Grade(False, 0.0, "arXiv unavailable", {"papers": len(papers)}, error=str(exc))
-        checks = citations.check_citations(papers, records)
-    statuses = Counter(check.status for check in checks)
-    min_papers = int(cfg.get("min_papers", 5))
-    max_mismatch = int(cfg.get("max_mismatch", 0))
-    resolved = statuses["real"] + statuses["mismatch"]
-    problems = []
-    if resolved < min_papers:
-        problems.append(f"{resolved} resolvable arXiv papers (< {min_papers})")
-    if statuses["fabricated"]:
-        problems.append(f"{statuses['fabricated']} fabricated")
-    if statuses["mismatch"] > max_mismatch:
-        problems.append(f"{statuses['mismatch']} mismatched")
-    cited = sum(1 for check in checks if check.arxiv_id)
-    score = round(statuses["real"] / max(cited, min_papers), 2)
-    summary = f"{statuses['real']}/{cited} real"
-    if problems:
-        summary += "; " + "; ".join(problems)
-    return Grade(
-        not problems,
-        score,
-        summary,
-        {
-            "words": len(text.split()),
-            "statuses": dict(statuses),
-            "papers": [check.to_dict() for check in checks],
-        },
-    )
-
-
 GRADERS: dict[str, Callable[[RunArtifacts, GradeContext], Grade]] = {
     "game": grade_game,
-    "citations": grade_citations,
     "probe": grade_probe,
     "loop": grade_loop,
     "pytest": grade_pytest,

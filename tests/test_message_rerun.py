@@ -1,6 +1,5 @@
-"""Correcting a voice message's transcript and running a message again.
+"""Running a stored message again.
 
-``PATCH /chats/{id}/messages/{index}`` and
 ``POST /chats/{id}/messages/{index}/rerun`` (docs/api-sessions-v2.md), plus
 ``meta.last_run`` — how the latest run ended — that the GUI's stop banner
 and speed line read after a reload.
@@ -26,7 +25,6 @@ from codeagents.core.audio import AudioCaps, audio_ref_part, materialize_audio
 from codeagents.core.chat_attachments import (
     audio_content_from_attachment,
     chat_attachments_dir,
-    load_attachment,
     store_audio_bytes,
 )
 from codeagents.core.schemas import AssistantMessage, AudioContent, Chat, TextContent, UserMessage
@@ -140,71 +138,16 @@ def harness(tmp_path: Path):
     h.close()
 
 
-# ── PATCH /chats/{id}/messages/{index} ──────────────────────────────────
-
-
-def test_transcript_fix_keeps_the_recording(harness: Harness) -> None:
-    h = harness
-    chat, meta = h.voice_chat()
-    status, body = h.request("PATCH", f"/chats/{chat.id}/messages/0", {"transcript": f"  {MEANT} "})
-    assert status == 200, body
-    [audio] = body["message"]["content"]
-    assert audio["type"] == "audio" and audio["audio"] == MEANT
-    assert audio["attachment_id"] == meta["attachment_id"] and audio["path"] == meta["path"]
-    assert audio["meta"] == {"transcript_edited": True, "transcript_original": HEARD}
-
-    stored = h.store.load(chat.id)
-    assert len(stored.messages) == 4  # nothing else changes
-    content = stored.messages[0].content[0]
-    assert isinstance(content, AudioContent) and content.audio == MEANT
-    # The attachment's own copy follows (re-attaching it reuses the fix).
-    saved = load_attachment(chat_attachments_dir(h.store.root, chat.id), meta["attachment_id"])
-    assert saved["transcript"] == MEANT and saved["transcript_engine"] == {"engine": "user"}
-
-    # A second fix keeps the speech-to-text original.
-    status, body = h.request("PATCH", f"/chats/{chat.id}/messages/0", {"transcript": "ещё раз"})
-    assert status == 200
-    assert body["message"]["content"][0]["meta"]["transcript_original"] == HEARD
-
-
-def test_transcript_fix_errors(harness: Harness) -> None:
-    h = harness
-    chat, meta = h.voice_chat()
-    path = f"/chats/{chat.id}/messages"
-    assert h.request("PATCH", f"{path}/9", {"transcript": "x"}) == (404, {"error": "message_not_found"})
-    status, body = h.request("PATCH", f"{path}/1", {"transcript": "x"})
-    assert status == 400 and "not a user message" in body["error"]
-    status, body = h.request("PATCH", f"{path}/2", {"transcript": "x"})
-    assert status == 400 and "no voice recording" in body["error"]
-    status, body = h.request("PATCH", f"{path}/0", {"transcript": "x", "attachment_id": "a_000000000000"})
-    assert status == 400 and "no recording a_000000000000" in body["error"]
-    assert h.request("PATCH", f"{path}/0", {"transcript": "  "})[0] == 400
-    assert h.request("PATCH", f"{path}/0", {})[0] == 400
-    assert h.request("PATCH", f"{path}/zero", {"transcript": "x"})[0] == 400
-    assert h.request("PATCH", "/chats/nope/messages/0", {"transcript": "x"}) == (
-        404,
-        {"error": "chat_not_found"},
-    )
-    # The right recording by id works.
-    body = {"transcript": MEANT, "attachment_id": meta["attachment_id"]}
-    assert h.request("PATCH", f"{path}/0", body)[0] == 200
-
-
-def test_transcript_fix_waits_for_the_run(tmp_path: Path) -> None:
+def test_rerun_rejects_an_active_run(tmp_path: Path) -> None:
     gate = Gate()
     h = Harness(tmp_path, FakeFactory(gate.script))
     try:
         chat, _meta = h.voice_chat(later=False)
         assert h.request("POST", f"/chats/{chat.id}/messages", {"text": "go"})[0] == 202
         assert gate.reached.wait(5)
-        assert h.request("PATCH", f"/chats/{chat.id}/messages/0", {"transcript": MEANT}) == (
-            409,
-            {"error": "busy"},
-        )
         assert h.request("POST", f"/chats/{chat.id}/messages/0/rerun", {}) == (409, {"error": "busy"})
         gate.release.set()
         wait_for(lambda: not h.runs.is_active(chat.id))
-        assert h.request("PATCH", f"/chats/{chat.id}/messages/0", {"transcript": MEANT})[0] == 200
     finally:
         gate.release.set()
         h.close()
@@ -216,7 +159,8 @@ def test_transcript_fix_waits_for_the_run(tmp_path: Path) -> None:
 def test_rerun_cuts_after_the_message_and_runs_it_again(harness: Harness) -> None:
     h = harness
     chat, meta = h.voice_chat()
-    assert h.request("PATCH", f"/chats/{chat.id}/messages/0", {"transcript": MEANT})[0] == 200
+    status, _ = h.request("PATCH", f"/chats/{chat.id}/messages/0", {"transcript": MEANT})
+    assert status == 400  # rejected by the legacy chat PATCH handler
     status, body = h.request(
         "POST", f"/chats/{chat.id}/messages/0/rerun", {"model": "qwen3:8b", "mode": "ask"}
     )
@@ -228,13 +172,13 @@ def test_rerun_cuts_after_the_message_and_runs_it_again(harness: Harness) -> Non
     assert start["mode"] == "ask" and start["model"] == "qwen3:8b"
     [attachment] = start["attachments"]
     assert attachment["attachment_id"] == meta["attachment_id"]
-    assert attachment["transcript"] == MEANT
+    assert attachment["transcript"] == HEARD
     assert events[-1]["type"] == "run_end" and events[-1]["status"] == "completed"
 
-    # The agent saw only the corrected voice message…
+    # The agent saw only the original voice message…
     sent, task = h.factory.agents[0].calls[0]
     assert task == "qwen3:8b" and len(sent.messages) == 1
-    assert sent.messages[0].content[0].audio == MEANT
+    assert sent.messages[0].content[0].audio == HEARD
     # …and the stored chat is that message plus the new reply.
     stored = h.store.load(chat.id)
     assert [m.role for m in stored.messages] == ["user", "assistant"]

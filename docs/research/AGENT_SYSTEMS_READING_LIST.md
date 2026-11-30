@@ -51,4 +51,4 @@
 - Логи: `InferenceLogger` → `.codeagents/inference.jsonl`, `AuditLog` → `audit.jsonl`, HTTP → `service_requests.jsonl`, запросы к рантайму → `runtime_log`.
 - Снимок диска / процессов Ollama / NVIDIA: **GET `/metrics/resources`** (см. `src/codeagents/resource_metrics.py`).
 
-Полноценный GUI «как OpenCode / Claude Code» — отдельный крупный слой (Tauri/Electron/Web + стрим NDJSON); текущий **Rust TUI** и расширение diff — задел под тот же бэкенд.
+Текущий [GUI CodeAgents](../gui-architecture.md) работает через HTTP и поток NDJSON.

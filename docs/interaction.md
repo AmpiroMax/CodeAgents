@@ -4,7 +4,7 @@
 
 The MVP has two user-facing interfaces.
 
-`CLI/TUI`
+`CLI`
 : Main interface for coding work inside a selected workspace. It should support commands like `ask`, `code`, `plan`, `apply`, `test`, `tools`, and `index`.
 
 `Local Chat/API`

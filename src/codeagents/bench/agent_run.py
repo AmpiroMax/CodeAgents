@@ -30,7 +30,7 @@ from codeagents.bench.environment import is_fake_model
 from codeagents.bench.tasks import TaskSpec
 
 # Read-like tool arguments are kept whole so the loop grader can parse them.
-_FULL_ARGUMENT_TOOLS = {"read_file", "read_pdf", "web_fetch", "web_search", "bash", "ls", "grep"}
+_FULL_ARGUMENT_TOOLS = {"read_file", "web_fetch", "web_search", "bash", "ls", "grep"}
 
 
 @dataclass

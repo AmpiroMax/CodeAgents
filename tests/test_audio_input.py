@@ -38,7 +38,7 @@ from codeagents.core.audio import (
 from codeagents.core.budget.params import ModelParams
 from codeagents.core.budget.token_counter import TokenBudget
 from codeagents.core.chat_attachments import resolve_audio_path
-from codeagents.core.config import ModelProfile, ProviderConfig, SttConfig
+from codeagents.core.config import ModelProfile, ProviderConfig
 from codeagents.core.runtime.providers import anthropic as anthropic_mod
 from codeagents.core.runtime.providers import ollama as ollama_mod
 from codeagents.core.runtime.providers import openai_compat as openai_mod
@@ -663,6 +663,50 @@ def test_anthropic_gets_text_placeholder(fixed_params: None, clip: Path) -> None
 # ── agent loop ──────────────────────────────────────────────────────────
 
 
+def test_voice_auto_routes_directly_to_the_listening_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fixed_params: None, clip: Path,
+) -> None:
+    from codeagents.core.config import load_app_config
+    from codeagents.core.orchestrator import AgentCore
+
+    config_path = tmp_path / "models.toml"
+    config_path.write_text(
+        """
+[runtime]
+base_url = "http://127.0.0.1:9999/v1"
+default_model = "general"
+
+[stt]
+engine = "qwen3-asr"
+
+[models.general]
+name = "text-only"
+
+[models.listen]
+name = "gemma4:e4b"
+caps = ["audio_in"]
+""",
+        encoding="utf-8",
+    )
+    agent = AgentCore(workspace=Workspace.from_path(tmp_path), config=load_app_config(config_path))
+    opener = FakeOpener({"/chat/completions": lambda: FakeResponse(lines=SSE_OK)})
+    monkeypatch.setattr(agent.runtime.providers.get("default"), "opener", opener)
+    uploads = tmp_path / ".codeagents" / "uploads"
+    uploads.mkdir(parents=True, exist_ok=True)
+    clip.rename(uploads / "clip.wav")
+    audio = AudioContent(path=".codeagents/uploads/clip.wav", base="workspace", duration_s=3.0)
+    chat = Chat(messages=[UserMessage(content=[audio])], meta={"mode": "ask", "workspace": str(tmp_path)})
+
+    events = list(agent.complete_chat_stream(chat, task="auto"))
+    assert events[0].type == "model_info" and events[0].model == "gemma4:e4b"
+    assert all(event.type != "transcript" for event in events)
+    assert chat.messages[0].content[0].audio == ""
+    [request] = opener.calls("/chat/completions")
+    user = next(message for message in request["body"]["messages"] if message["role"] == "user")
+    [recording] = [part for part in user["content"] if part["type"] == "input_audio"]
+    assert decoded_seconds(recording["input_audio"]["data"]) == pytest.approx(3.0)
+
+
 def test_agent_loop_passes_references_and_surfaces_notice_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -689,9 +733,6 @@ def test_agent_loop_passes_references_and_surfaces_notice_once(
             name = "big-model-1"
             provider = "cloud"
             context_tokens = 100000
-
-            [stt]
-            engine = "off"
             """
         ),
         encoding="utf-8",
@@ -735,36 +776,21 @@ def test_agent_loop_passes_references_and_surfaces_notice_once(
     assert user["content"][1]["x_audio_ref"]["path"] == str((tmp_path / ".codeagents/uploads/q.wav").resolve())
 
 
-# ── HTTP: attachments, messages, transcription ──────────────────────────
+# ── HTTP: attachments, messages, capabilities ──────────────────────────
 
 
 class FakeAudioRuntime:
-    """Just enough RoutedRuntime for /audio/transcribe and /audio/models."""
+    """Just enough RoutedRuntime for /audio/models."""
 
     def __init__(self, listening: set[str], installed: list[str] | None = None) -> None:
         self.listening = listening
         self.installed = installed or []
-        self.calls: list[dict[str, Any]] = []
 
     def audio_caps(self, model: ModelProfile) -> AudioCaps:
         return AudioCaps(model.name in self.listening, 30.0, "runtime")
 
     def list_models(self) -> list[str]:
         return list(self.installed)
-
-    def chat(self, *, model: ModelProfile, chat: Chat, reasoning_effort: str | None = None) -> str:
-        messages = chat.to_openai_messages()
-        ref = messages[-1]["content"][-1]["x_audio_ref"]
-        self.calls.append(
-            {
-                "model": model.name,
-                "reasoning_effort": reasoning_effort,
-                "messages": messages,
-                "file_ok": read_wav_info(ref["path"]) is not None,
-            }
-        )
-        return '"hello world"'
-
 
 class FakeRouter:
     def for_task(self, name: str | None) -> ModelProfile:
@@ -784,8 +810,6 @@ class AudioHarness:
                 "listen": profile("gemma4:e4b", provider=None),
             },
             runtime=SimpleNamespace(default_provider="default"),
-            # Only the chat model transcribes here (no in-process ASR engine).
-            stt=SttConfig(engine="native"),
         )
 
         class H(AgentRequestHandler):
@@ -912,9 +936,12 @@ def test_voice_only_message_and_errors(audio_harness: AudioHarness) -> None:
 
     assert h.request("POST", f"/chats/{chat.id}/messages", {"attachments": [att["attachment_id"]]})[0] == 202
     wait_for(lambda: not h.runs.is_active(chat.id))
-    assert h.events(chat.id)[0]["user_text"] == ""
+    events = h.events(chat.id)
+    assert events[0]["user_text"] == ""
+    assert all(event["type"] != "transcript" for event in events)
     stored = h.store.load(chat.id).messages[0]
     assert [c.type for c in stored.content] == ["audio"]
+    assert stored.content[0].audio == ""
 
     bad = [
         ({"text": "x", "attachments": ["a_000000000000"]}, 400),  # unknown id
@@ -983,29 +1010,7 @@ def test_attachment_download_with_ranges(audio_harness: AudioHarness) -> None:
     assert h.raw("GET", f"/chats/{chat.id}/attachments/..%2F..%2Fchat.json")[0] == 404
 
 
-def test_transcribe_endpoint(audio_harness: AudioHarness) -> None:
-    h = audio_harness
-    runtime: FakeAudioRuntime = h.server.RequestHandlerClass.agent.runtime  # type: ignore[attr-defined]
-    recording = "data:audio/wav;base64," + _b64(wav_bytes([(1.5, True)]))
-    status, body = h.request("POST", "/audio/transcribe", {"content_base64": recording, "language": "ru"})
-    assert status == 200, body
-    assert body == {"text": "hello world", "model": "gemma4:e4b", "duration_s": 1.5, "engine": "native"}
-    [call] = runtime.calls
-    assert call["model"] == "gemma4:e4b" and call["reasoning_effort"] == "none" and call["file_ok"]
-    assert "ru" in call["messages"][0]["content"]
-
-    status, body = h.request(
-        "POST", "/audio/transcribe", {"content_base64": recording, "model": "gemma4:31b"}
-    )
-    assert status == 400 and body["error"] == "model_cannot_listen"
-
-    runtime.listening.clear()
-    status, body = h.request("POST", "/audio/transcribe", {"content_base64": recording})
-    assert status == 503 and body["error"] == "no_audio_model" and "docs/audio.md" in body["message"]
-    assert h.request("POST", "/audio/transcribe", {"content_base64": "%%%"})[0] == 400
-
-
-def test_transcribe_finds_installed_audio_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_audio_catalog_finds_installed_audio_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CODEAGENTS_CHATS_DIR", str(tmp_path / "chats"))
     runtime = FakeAudioRuntime({"qwen3-omni-30b-a3b"}, installed=["llama3:8b", "qwen3-omni-30b-a3b"])
     h = AudioHarness(tmp_path, runtime)
@@ -1015,14 +1020,14 @@ def test_transcribe_finds_installed_audio_models(tmp_path: Path, monkeypatch: py
         names = {row["name"]: row for row in body["models"]}
         assert set(names) == {"gemma4:31b", "gemma4:e4b", "qwen3-omni-30b-a3b"}  # llama3 is no audio family
         assert names["qwen3-omni-30b-a3b"]["can_listen"] is True
-        assert body["transcribe_model"] == "qwen3-omni-30b-a3b"
+        assert set(body) == {"models"}
         status, one = h.request("GET", "/audio/models?model=gemma4:e4b")
         assert [row["name"] for row in one["models"]] == ["gemma4:e4b"]
         assert one["models"][0]["can_listen"] is False
 
         recording = _b64(wav_bytes([(1.0, True)]))
         status, body = h.request("POST", "/audio/transcribe", {"content_base64": recording})
-        assert status == 200 and body["model"] == "qwen3-omni-30b-a3b"
+        assert (status, body) == (404, {"error": "not_found"})
     finally:
         h.close()
 

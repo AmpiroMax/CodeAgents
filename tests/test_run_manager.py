@@ -774,3 +774,90 @@ def test_interrupt_replays_partial_reasoning_and_text_in_same_chat(tmp_path):
     assert "Found version " in received[0][1]["content"]
     assert received[0][2]["content"] == "focus on macOS"
     assert len(manager.chat_store.list()) == 1
+
+
+def test_finalizing_run_rejects_stale_actions_and_keeps_queued_turn(tmp_path, monkeypatch):
+    from codeagents.surfaces.http.runs import StaleRunError
+
+    writing, release = threading.Event(), threading.Event()
+    manager = make_manager(tmp_path, FakeFactory())
+    chat_id = manager.chat_store.create().id
+    persist = manager._persist
+
+    def pause_terminal_write(run, chat, agent, *, status=None):
+        if status is not None and not writing.is_set():
+            writing.set()
+            assert release.wait(5)
+        return persist(run, chat, agent, status=status)
+
+    monkeypatch.setattr(manager, "_persist", pause_terminal_write)
+    try:
+        first = manager.start_run(chat_id, text="First")
+        assert writing.wait(5)
+        queued = manager.start_run(chat_id, text="Second", when_busy="after")
+        assert not manager.cancel(chat_id, first["run_id"], discard_queue=True)
+        with pytest.raises(StaleRunError):
+            manager.start_run(chat_id, text="Too late", when_busy="interrupt",
+                              expected_run_id=first["run_id"])
+        with pytest.raises(StaleRunError):
+            manager.set_run_permissions(chat_id, first["run_id"], "minimal")
+        assert manager.chat_store.load(chat_id).meta["run_in_flight"]["run_id"] == first["run_id"]
+        release.set()
+        assert manager.wait_idle(chat_id)
+        old = collect(manager, chat_id, after=1)
+        assert [(e["run_id"], e["status"]) for e in old if e["type"] == "run_end"] == [
+            (first["run_id"], "completed"),
+        ]
+        saved = manager.chat_store.load(chat_id)
+        assert "run_in_flight" not in saved.meta
+        assert saved.meta["last_run"]["run_id"] == queued["run_id"]
+        assert [m.text() for m in saved.messages if m.role == "user"] == ["First", "Second"]
+    finally:
+        release.set()
+        manager.shutdown()
+
+
+def test_agent_startup_failure_finalizes_prepared_turn(tmp_path):
+    def factory(_):
+        raise RuntimeError("agent startup failed")
+
+    manager = make_manager(tmp_path, factory)
+    chat_id = manager.chat_store.create().id
+    receipt = manager.start_run(chat_id, text="Start")
+    assert manager.wait_idle(chat_id)
+    assert _types(collect(manager, chat_id)) == ["run_start", "error", "run_end"]
+    saved = manager.chat_store.load(chat_id)
+    assert "run_in_flight" not in saved.meta
+    assert saved.meta["last_run"]["run_id"] == receipt["run_id"]
+    assert saved.meta["last_run"]["status"] == "error"
+    assert saved.meta["last_run"]["error_message"] == "agent startup failed"
+
+
+def test_terminal_write_failure_reports_error_and_retains_recovery_marker(tmp_path, monkeypatch):
+    manager = make_manager(tmp_path, FakeFactory())
+    chat_id = manager.chat_store.create().id
+    persist = manager._persist
+
+    def fail_terminal_write(run, chat, agent, *, status=None):
+        if status is not None:
+            raise OSError("storage unavailable")
+        return persist(run, chat, agent)
+
+    monkeypatch.setattr(manager, "_persist", fail_terminal_write)
+    receipt = manager.start_run(chat_id, text="First")
+    assert manager.wait_idle(chat_id)
+    events = collect(manager, chat_id)
+    assert events[-2]["message"] == "Could not save the turn: storage unavailable"
+    assert [(e["run_id"], e["status"]) for e in events if e["type"] == "run_end"] == [
+        (receipt["run_id"], "error"),
+    ]
+    saved = manager.chat_store.load(chat_id)
+    assert saved.meta["run_in_flight"]["run_id"] == receipt["run_id"]
+    assert "last_run" not in saved.meta
+    monkeypatch.setattr(manager, "_persist", persist)
+    next_run = manager.start_run(chat_id, text="Retry")
+    assert manager.wait_idle(chat_id)
+    saved = manager.chat_store.load(chat_id)
+    assert "run_in_flight" not in saved.meta
+    assert saved.meta["last_run"]["run_id"] == next_run["run_id"]
+    assert saved.meta["last_run"]["status"] == "completed"

@@ -19,14 +19,14 @@ def test_diff_flags_pass_to_fail_and_big_score_drops() -> None:
         _row("pacman", "qwen", "passed", 1.0),
         _row("tetris", "qwen", "passed", 1.0),
         _row("bugfix", "gpt", "failed", 0.0),
-        _row("dexterous", "gpt", "failed", 0.6),
+        _row("web_multi_query", "gpt", "failed", 0.6),
         _row("probe", "gpt", "passed", 1.0),
     ]
     after = [
         _row("pacman", "qwen", "failed", 0.0, "page hung"),
         _row("tetris", "qwen", "passed", 0.58),
         _row("bugfix", "gpt", "passed", 1.0),
-        _row("dexterous", "gpt", "failed", 0.2),
+        _row("web_multi_query", "gpt", "failed", 0.2),
         _row("probe", "gpt", "error", 0.0),  # not graded tonight: no verdict
         _row("new_task", "gpt", "failed", 0.0),
     ]
@@ -34,7 +34,7 @@ def test_diff_flags_pass_to_fail_and_big_score_drops() -> None:
     assert [(e["task"], e["after"]) for e in diff.regressions] == [
         ("pacman", "failed"),
         ("tetris", "passed"),
-        ("dexterous", "failed"),
+        ("web_multi_query", "failed"),
     ]
     assert [e["task"] for e in diff.improvements] == ["bugfix"]
     assert "page hung" in report._diff_line(diff.regressions[0])

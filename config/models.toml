@@ -64,16 +64,6 @@ classifier_timeout = 2.5
 # not name a model explicitly; Build runs on the local code model.
 # plan_model = "general"
 
-# Voice messages: speech-to-text first, then the chosen (or auto) model.
-# engine: "auto" (Qwen3-ASR → GigaAM → native) | "qwen3-asr" | "gigaam" |
-#         "native" (an audio-capable chat model, e.g. gemma4:e4b) | "off"
-# Qwen3-ASR needs `pip install 'codeagents[stt]'`; the 8-bit 1.7B weights
-# (2.5 GB, same output as fp16 "Qwen/Qwen3-ASR-1.7B") download on first use.
-[stt]
-engine = "auto"
-qwen3_asr_model = "mlx-community/Qwen3-ASR-1.7B-8bit"
-language = ""
-
 [models.general]
 name = "gemma4:31b"
 role = "general"

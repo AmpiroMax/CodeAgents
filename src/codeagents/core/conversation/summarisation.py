@@ -19,9 +19,7 @@ When it is unavailable, keep a bounded local extract. The caller can
 archive all removed content before either form replaces it.
 
 The prompt depends on the task (:func:`summary_kind`): a coding session, a
-research session and a plain conversation lose different things when
-summarised, and research summaries that drop authors and numbers are
-where models start inventing them (overnight benchmark, 2026-10-10).
+web lookup and a plain conversation need different summaries.
 """
 
 from __future__ import annotations
@@ -43,7 +41,7 @@ KEEP_TAIL = 10  # how many recent messages to leave intact (excl. last system)
 
 _SUMMARY_RULES = (
     "Rules: copy exact values verbatim — numbers with their units, names of people, "
-    "authors, functions and files, versions, IDs (arXiv, DOI), URLs, paths, commands and "
+    "authors, functions and files, versions, identifiers, URLs, paths, commands and "
     "error messages. Never invent or round a value you are unsure about; leave it out "
     "instead. Keep every 'Full text saved' file path so details can be re-read. Say what "
     "was verified (read in full, test passed) and what was only seen "
@@ -61,9 +59,9 @@ SUMMARY_PROMPTS: dict[str, str] = {
         "screenshot verifies capture, and inspecting pixels verifies only the visible scene. "
         "Label claimed behavior as unverified unless a matching check exercised it."
     ),
-    "research": (
-        "Summarise this research session between a user and an AI agent. Cover the "
-        "Question; Sources (one line each: title — authors — year — venue or arXiv/DOI — "
+    "web": (
+        "Summarise this web lookup between a user and an AI agent. Cover the "
+        "Question; Sources (one line each: title — authors — year — publisher — "
         "URL — read in full or only seen in search results); Findings per source, with "
         "exact numbers; Open questions and sources still to read."
     ),
@@ -81,16 +79,13 @@ _CODE_TOOLS = frozenset(
     {"write_file", "edit_file", "create_file", "bash", "shell", "rm", "mv", "mkdir",
      "run_python", "python_module", "run_tests"}
 )
-_RESEARCH_TOOLS = frozenset(
-    {"paper_search", "read_pdf", "web_search", "web_fetch", "docs_search", "extract_facts",
-     "plan_research", "draft_section", "assemble_report", "curl"}
+_WEB_TOOLS = frozenset(
+    {"web_search", "web_fetch", "docs_search", "curl"}
 )
 
 
 def summary_kind(mode: str, messages: list[dict[str, Any]]) -> str:
-    """``code`` | ``research`` | ``conversation`` — which summary prompt fits."""
-    if mode == "research":
-        return "research"
+    """``code`` | ``web`` | ``conversation`` — which summary prompt fits."""
     used = {
         str((call.get("function") or {}).get("name", ""))
         for m in messages
@@ -99,8 +94,8 @@ def summary_kind(mode: str, messages: list[dict[str, Any]]) -> str:
     }
     if used & _CODE_TOOLS:
         return "code"
-    if used & _RESEARCH_TOOLS:
-        return "research"
+    if used & _WEB_TOOLS:
+        return "web"
     return "conversation"
 
 
@@ -158,7 +153,7 @@ _TOOL_FACTS = (
     "status", "error", "exit_code", "pipeline_exit_codes", "path", "resolved_path", "draft_id",
     "command_path", "selection_id", "loop_guard", "offset", "limit",
     "source", "url", "title", "authors",
-    "year", "arxiv_id", "doi", "cite_as", "total_lines", "command", "cwd", "query",
+    "year", "total_lines", "command", "cwd", "query",
 )
 _TOOL_BODY = ("text", "content", "stdout", "stderr", "output", "markdown", "body", "result")
 

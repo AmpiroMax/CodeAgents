@@ -231,19 +231,14 @@ describe("normalisation", () => {
           { name: "" },
           { key: "g", name: "gemma4:31b", can_listen: "yes", max_clip_s: null },
         ],
-        transcribe_model: "gemma4:e4b",
       }),
     ).toEqual({
       models: [
         { key: "listen", name: "gemma4:e4b", provider: "default", can_listen: true, max_clip_s: 30, source: "ollama" },
         { key: "g", name: "gemma4:31b", provider: "", can_listen: false, max_clip_s: null, source: "" },
       ],
-      transcribe_model: "gemma4:e4b",
     });
-    expect(normalizeAudioModels(null)).toEqual({ models: [], transcribe_model: null });
-    expect(
-      normalizeAudioModels({ models: [], transcribe_model: "x", stt: { engine: "qwen3-asr", model: "m" } }).stt,
-    ).toEqual({ engine: "qwen3-asr", model: "m" });
+    expect(normalizeAudioModels(null)).toEqual({ models: [] });
   });
 
   it("describes hosts and the cloud badge", () => {

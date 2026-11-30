@@ -277,7 +277,7 @@ def rechunk_for_animation(text: str, target: int = 16) -> list[str]:
 
     Used to animate tool-call argument streaming when the upstream runtime
     delivers the whole JSON in one go (e.g. Ollama's harmony parser does this
-    for gpt-oss). Keeping the chunk small lets the TUI redraw between pieces.
+    for gpt-oss). Keeping the chunk small lets the client redraw between pieces.
     """
     # A complete file can arrive in one provider event. Every synthetic
     # delta is also serialized, persisted and delivered to every client.

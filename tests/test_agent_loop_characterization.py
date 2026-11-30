@@ -115,15 +115,6 @@ def _lines(prefix: str, n: int, width: int = 72) -> str:
     return "".join(f"{prefix} {i:04d} " + "x" * (width - len(prefix) - 7) + "\n" for i in range(n))
 
 
-def _fake_research_tool(agent: AgentCore) -> None:
-    agent.tools._handlers["expand_query"] = lambda args: {
-        "report_id": "r1",
-        "status": "queries_ready",
-        "count": 2,
-        "queries": [f"{args.get('subgoal')} 2026", f"{args.get('subgoal')} review"],
-    }
-
-
 def _verify_elision(record: dict[str, Any], workspace: Path) -> None:
     _, after_read, after_batch, after_followup = record["requests"]
     original = after_read["messages"][-1]
@@ -386,12 +377,6 @@ SCENARIOS: list[Scenario] = [
         # Replay the local checkpoint without another summarisation call.
         followup_turns=[[delta("Lines of x.")]],
         verify=_verify_saved_summary,
-    ),
-    Scenario(
-        "research_progress",
-        [[call("expand_query", {"subgoal": "solar"})], [delta("Queries ready.")]],
-        mode="agent",
-        setup=_fake_research_tool,
     ),
     Scenario(
         "subagent_task",

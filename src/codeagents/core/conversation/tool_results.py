@@ -37,9 +37,9 @@ def cap_tool_text(
     )
 
 
-# Preserve citation and retrieval fields when the full result leaves the prompt.
+# Preserve retrieval fields when the full result leaves the prompt.
 _STUB_KEYS = ("status", "error", "source", "url", "path", "title", "authors", "year",
-              "arxiv_id", "doi", "cite_as", "header", "exit_code")
+              "header", "exit_code")
 # The bulk of a result; its first lines stay in the stub as a preview.
 _STUB_BODY_KEYS = ("text", "content", "markdown", "stdout", "output", "body", "result")
 ELIDED_MARK = "…[older tool output elided"
@@ -68,7 +68,7 @@ def stub_head(content: str) -> str:
     results = value.get("results")
     if isinstance(results, list):
         kept["results"] = [
-            {k: r[k] for k in ("title", "authors", "year", "arxiv_id", "url") if k in r}
+            {k: r[k] for k in ("title", "authors", "year", "url") if k in r}
             for r in results[:10]
             if isinstance(r, dict)
         ]

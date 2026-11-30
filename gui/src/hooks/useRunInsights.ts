@@ -11,7 +11,7 @@ import {
 } from "../lib/runInsights";
 import type { ChatRunState } from "../lib/runState";
 import type { SessionsApi } from "../lib/sessionsApi";
-import { isMissingEndpoint, submitTranscriptEdit } from "../lib/transcriptEdit";
+import { isMissingEndpoint } from "../lib/rerun";
 
 export type RunInsights = {
   /** How the latest finished run ended (``null`` while one is active). */
@@ -38,12 +38,6 @@ export type RunActions = {
   /** «Продолжить»: ask the agent to go on. */
   continueRun: () => Promise<void>;
   /** «Исправить расшифровку»: save the transcript, optionally run again. */
-  submitTranscript: (req: {
-    messageIndex: number;
-    attachmentId: string | null;
-    text: string;
-    rerun: boolean;
-  }) => Promise<void>;
 };
 
 /**
@@ -86,23 +80,8 @@ export function useRunActions(opts: {
     await sendText(CONTINUE_PROMPT);
   }, [sendText]);
 
-  const submitTranscript = useCallback<RunActions["submitTranscript"]>(
-    async (req) => {
-      if (!chatId) return;
-      const started = await submitTranscriptEdit(
-        { api, reload },
-        { chatId, ...req, mode, model: runModel, permissionLevel },
-      );
-      if (started) {
-        onStarted(chatId);
-        void reload();
-      }
-    },
-    [api, chatId, mode, permissionLevel, onStarted, reload, runModel],
-  );
-
   return useMemo(
-    () => ({ retryLast, continueRun, submitTranscript }),
-    [continueRun, retryLast, submitTranscript],
+    () => ({ retryLast, continueRun }),
+    [continueRun, retryLast],
   );
 }

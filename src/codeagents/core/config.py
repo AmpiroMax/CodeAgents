@@ -191,33 +191,12 @@ class RoutingConfig:
 
 
 @dataclass(frozen=True)
-class SttConfig:
-    """``[stt]``: speech-to-text front end for voice messages (``core.stt``)."""
-
-    # "auto" (Qwen3-ASR → GigaAM → native), "qwen3-asr", "gigaam", "native"
-    # (an audio-capable chat model such as gemma4:e4b) or "off".
-    engine: str = "auto"
-    qwen3_asr_model: str = "mlx-community/Qwen3-ASR-1.7B-8bit"
-    gigaam_model: str = "v3_e2e_rnnt"
-    # Spoken language hint ("" = detect).
-    language: str = ""
-    # Profile/model for the native engine ("" = first model that can listen).
-    native_model: str = ""
-    # Seconds an idle in-process ASR model stays loaded.
-    keep_loaded_s: float = 300.0
-
-
-STT_ENGINES = ("auto", "qwen3-asr", "gigaam", "native", "off")
-
-
-@dataclass(frozen=True)
 class AppConfig:
     runtime: RuntimeConfig
     models: dict[str, ModelProfile]
     # Configured ``[providers.*]`` (without the implicit ``default``).
     providers: dict[str, ProviderConfig] = field(default_factory=dict)
     routing: RoutingConfig = field(default_factory=RoutingConfig)
-    stt: SttConfig = field(default_factory=SttConfig)
 
     def model(self, key: str | None = None) -> ModelProfile:
         selected = key or self.runtime.default_model
@@ -343,7 +322,6 @@ def load_app_config(path: Path | None = None) -> AppConfig:
         models=models,
         providers=providers,
         routing=_parse_routing(raw.get("routing", {}), config_path),
-        stt=_parse_stt(raw.get("stt", {}), config_path),
     )
 
 
@@ -401,23 +379,6 @@ def _parse_routing(raw: Any, config_path: Path) -> RoutingConfig:
         classifier=str(raw.get("classifier") or "").strip(),
         classifier_timeout=timeout,
         plan_model=str(raw.get("plan_model") or "").strip(),
-    )
-
-
-def _parse_stt(raw: Any, config_path: Path) -> SttConfig:
-    if not isinstance(raw, dict):
-        raise ValueError(f"[stt] must be a table in {config_path}")
-    engine = str(raw.get("engine") or SttConfig.engine).strip().lower()
-    if engine not in STT_ENGINES:
-        raise ValueError(f"[stt].engine must be one of {', '.join(STT_ENGINES)}")
-    defaults = SttConfig()
-    return SttConfig(
-        engine=engine,
-        qwen3_asr_model=str(raw.get("qwen3_asr_model") or defaults.qwen3_asr_model),
-        gigaam_model=str(raw.get("gigaam_model") or defaults.gigaam_model),
-        language=str(raw.get("language") or "").strip(),
-        native_model=str(raw.get("native_model") or "").strip(),
-        keep_loaded_s=float(raw.get("keep_loaded_s", defaults.keep_loaded_s)),
     )
 
 

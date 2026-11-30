@@ -10,7 +10,7 @@ scripts/install_app.sh
 
 This builds **`/Applications/CodeAgents.app`** (override with `CODEAGENTS_APP_INSTALL_DIR`), bundles:
 
-- `ca-services` (Rust) in `Contents/Resources/`
+- `ca-services` (built from the Rust crate at `crates/services/`) in `Contents/Resources/`
 - built web UI (`gui/dist`) in `Contents/Resources/gui/`
 - native shell (`CodeAgents`) with **WebKit** for the chat tab
 
@@ -45,7 +45,7 @@ Global flags:
 | `--workspace` | Agent workspace passed to `codeagents serve` (default: `~/.codeagents/launcher.toml` or `~/Documents`). |
 | `--gui-dir` | Directory with `index.html` for `/ui/` (default: `<root>/gui/dist` if present). |
 
-Commands: `start`, `stop`, `restart`, `status`, `models`, `install`, `chat`, `logs`, `chats`, `daemon`.
+Commands: `start`, `stop`, `restart`, `status`, `models`, `install`, `logs`, `daemon`.
 
 Ownership and lifecycle:
 
@@ -60,8 +60,6 @@ Example:
 ```bash
 ca-services --root /path/to/CodeAgents --workspace /path/to/project --gui-dir /path/to/CodeAgents/gui/dist start
 ```
-
-TUI **`ca`** talks to `http://127.0.0.1:8765` by default; if the app (or `ca-services start`) has started the API, **`ca` works without a separate `serve` command**.
 
 ## Logs
 

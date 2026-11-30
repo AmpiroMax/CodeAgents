@@ -1,7 +1,6 @@
 /* ─────────────────────────────────────────────────────────────────────
    Tokens. Palette values live in --c-*; components use the public tokens
-   (--bg, --text, …). Embedded in VS Code / Cursor the public tokens map to
-   the editor's --vscode-* variables, falling back to the app palette.
+   (--bg, --text, …).
    ───────────────────────────────────────────────────────────────────── */
 :root {
   color-scheme: dark;
@@ -68,34 +67,6 @@
   --c-info: #1f6fd6;
   --c-shadow: rgba(0, 0, 0, 0.14);
   --c-backdrop: rgba(20, 20, 20, 0.28);
-}
-
-/* VS Code / Cursor webview: inherit the editor theme when the host
-   forwards its variables (see useEmbedHost), else keep the app palette. */
-:root[data-embed="vscode"] {
-  --bg: var(--vscode-editor-background, var(--c-bg));
-  --bg-sidebar: var(--vscode-sideBar-background, var(--c-bg-sidebar));
-  --surface: var(--vscode-editorWidget-background, var(--c-surface));
-  --surface-2: var(--vscode-input-background, var(--c-surface-2));
-  --surface-3: var(--vscode-list-hoverBackground, var(--c-surface-3));
-  --border: var(--vscode-panel-border, var(--c-border));
-  --border-subtle: var(--vscode-editorGroup-border, var(--c-border-subtle));
-  --text: var(--vscode-foreground, var(--c-text));
-  --text-muted: var(--vscode-descriptionForeground, var(--c-text-muted));
-  --text-dim: var(--vscode-disabledForeground, var(--c-text-dim));
-  --code-bg: var(--vscode-textCodeBlock-background, var(--c-code-bg));
-  --danger: var(--vscode-errorForeground, var(--c-danger));
-  --warn: var(--vscode-editorWarning-foreground, var(--c-warn));
-  --link: var(--vscode-textLink-foreground, var(--c-info));
-  --sans: var(
-    --vscode-font-family,
-    -apple-system,
-    BlinkMacSystemFont,
-    "Segoe UI",
-    system-ui,
-    sans-serif
-  );
-  --mono: var(--vscode-editor-font-family, ui-monospace, "SF Mono", Menlo, Consolas, monospace);
 }
 
 /* Fallback mode accents; ModeStyles overrides them from GET /modes. */
@@ -195,8 +166,6 @@ kbd {
 
 /* ── buttons ──────────────────────────────────────────────────────── */
 .tool-actions button,
-.research-viewer-actions button,
-.transcript-editor-actions button,
 .stop-banner-actions button,
 .edit-review-buttons button {
   border: 1px solid var(--border);
@@ -206,12 +175,10 @@ kbd {
   cursor: pointer;
 }
 .tool-actions button,
-.transcript-editor-actions button,
 .stop-banner-actions button,
 .edit-review-buttons button {
   color: var(--text);
 }
-.transcript-editor-actions button,
 .stop-banner-actions button,
 .edit-review-buttons button {
   padding: 3px 10px;
@@ -727,8 +694,7 @@ a.preview-action:hover,
   font-size: 12px;
 }
 .mode-switch button:hover,
-.footer-kbd:hover,
-.voice-mode-switch button:hover:not(:disabled) {
+.footer-kbd:hover {
   color: var(--text);
 }
 .mode-switch button.active {
@@ -1398,8 +1364,7 @@ a.preview-action:hover,
 }
 
 .send-button,
-.rec-stop,
-.research-viewer-clarify-actions button {
+.rec-stop {
   border: 0;
   background: var(--text);
   color: var(--bg);
@@ -1484,29 +1449,6 @@ a.preview-action:hover,
   background: color-mix(in srgb, var(--danger) 16%, transparent);
   color: var(--danger);
 }
-.voice-mode-switch {
-  display: inline-flex;
-  padding: 1px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-}
-.voice-mode-switch button {
-  padding: 0 6px;
-  border: 0;
-  border-radius: 4px;
-  background: transparent;
-  color: var(--text-dim);
-  font-size: 10.5px;
-  line-height: 16px;
-  cursor: pointer;
-}
-.voice-mode-switch button.active.deaf {
-  color: var(--warn);
-}
-.voice-mode-switch button:disabled {
-  cursor: default;
-  opacity: 0.5;
-}
 .composer-box.capturing {
   border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
 }
@@ -1567,8 +1509,7 @@ a.preview-action:hover,
   line-height: 1;
   cursor: pointer;
 }
-.rec-cancel:hover,
-.voice-mode-switch button.active {
+.rec-cancel:hover {
   background: var(--surface-3);
   color: var(--text);
 }
@@ -1754,7 +1695,6 @@ a.preview-action:hover,
 .palette-backdrop,
 .plan-viewer-backdrop,
 .metrics-overlay,
-.research-viewer-overlay,
 .overlay-backdrop {
   position: fixed;
   inset: 0;
@@ -1766,8 +1706,7 @@ a.preview-action:hover,
   display: grid;
   place-items: center;
 }
-.metrics-overlay,
-.research-viewer-overlay {
+.metrics-overlay {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1777,7 +1716,6 @@ a.preview-action:hover,
 .shutdown-card,
 .plan-viewer,
 .metrics-panel,
-.research-viewer,
 .overlay-panel {
   border: 1px solid var(--border);
   background: var(--surface);
@@ -1794,7 +1732,6 @@ a.preview-action:hover,
 }
 .plan-viewer-header,
 .metrics-header,
-.research-viewer-header,
 .overlay-panel-header {
   display: flex;
   border-bottom: 1px solid var(--border-subtle);
@@ -1880,13 +1817,6 @@ a.preview-action:hover,
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text);
-}
-.research-viewer-clarify-row input,
-.transcript-editor textarea {
-  padding: 6px 8px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--bg);
 }
 .field-input {
   flex: 1;
@@ -2004,8 +1934,7 @@ a.preview-action:hover,
 .palette-back,
 .dock-move-options button,
 .news-cluster-head,
-.news-topic-name,
-.transcript-edit-button {
+.news-topic-name {
   border: 0;
   background: transparent;
   cursor: pointer;
@@ -2235,121 +2164,6 @@ a.preview-action:hover,
   padding-left: 0;
   color: var(--text-muted);
   list-style: none;
-}
-
-/* ── research viewer ──────────────────────────────────────────────── */
-.research-viewer-overlay {
-  z-index: 75;
-  padding: 24px;
-}
-.research-viewer {
-  width: min(960px, 100%);
-  max-height: 92vh;
-  overflow-y: auto;
-  padding: 20px 24px;
-  border-radius: 12px;
-}
-.research-viewer-header {
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 14px;
-  padding-bottom: 12px;
-}
-.research-viewer-title {
-  font-size: 16px;
-  font-weight: 600;
-}
-.research-viewer-status {
-  margin-top: 4px;
-  color: var(--text-muted);
-  font-size: 11px;
-}
-.research-viewer-actions {
-  display: flex;
-  gap: 8px;
-}
-.research-viewer-actions button {
-  padding: 5px 10px;
-}
-.research-viewer-clarify {
-  margin-bottom: 16px;
-  padding: 14px;
-  border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--warn) 7%, transparent);
-}
-.research-viewer-clarify h3 {
-  margin: 0 0 6px;
-  font-size: 13px;
-}
-.research-viewer-hint {
-  margin-bottom: 10px;
-  color: var(--text-muted);
-  font-size: 11px;
-}
-.research-viewer-clarify-row {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin-bottom: 10px;
-  font-size: 12px;
-}
-.research-viewer-clarify-row input {
-  font-size: 12px;
-}
-.research-viewer-clarify-actions {
-  display: flex;
-  gap: 8px;
-}
-.research-viewer-clarify-actions button {
-  padding: 5px 14px;
-  border-radius: 6px;
-}
-.research-viewer-clarify-actions button:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-.research-viewer-outline ol,
-.research-viewer-sources ol {
-  padding-left: 20px;
-  font-size: 12px;
-}
-.research-viewer-sources a {
-  color: var(--link);
-}
-.research-viewer-section-status {
-  color: var(--text-muted);
-}
-.research-viewer-markdown-body {
-  max-height: 50vh;
-  overflow-y: auto;
-  padding: 12px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--code-bg);
-  font-size: 12px;
-  white-space: pre-wrap;
-}
-.research-viewer-empty,
-.research-viewer-loading {
-  color: var(--text-muted);
-  font-size: 12px;
-}
-.research-viewer-loading {
-  padding: 24px;
-}
-
-/* ── embedded (VS Code / Cursor) ──────────────────────────────────── */
-.app-shell.embedded .chat-header {
-  min-height: 40px;
-  padding: 5px 10px;
-}
-.app-shell.embedded .timeline-inner {
-  padding: 12px 12px 16px;
-}
-.app-shell.embedded .composer {
-  padding: 4px 8px 2px;
 }
 
 @media (max-width: 760px) {

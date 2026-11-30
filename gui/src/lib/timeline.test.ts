@@ -24,16 +24,14 @@ describe("voice transcripts and auto routing", () => {
     expect(audioRefsFromAttachments([{ attachment_id: "a_1", transcript: "привет" }])[0]?.transcript).toBe("привет");
   });
 
-  it("adds live transcript rows and the router's reason", () => {
-    let items = appendStreamRow([], { type: "transcript", text: "Найди погоду", engine: "qwen3-asr" });
-    items = appendStreamRow(items, {
+  it("keeps the router's reason", () => {
+    const items = appendStreamRow([], {
       type: "model_info",
       model: "gemma4:31b",
       auto: true,
       reason: "general question: «погоду»",
     });
     expect(items).toMatchObject([
-      { kind: "transcript", text: "Найди погоду", engine: "qwen3-asr" },
       { kind: "model", model: "gemma4:31b", auto: true, reason: "general question: «погоду»" },
     ]);
     const [plain] = appendStreamRow([], { type: "model_info", model: "m" });

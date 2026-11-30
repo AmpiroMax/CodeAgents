@@ -35,7 +35,6 @@ from codeagents.core.loop.tool_calls import assistant_message
 from codeagents.core.model_confirmation import ASK_USER_REASON
 from codeagents.core.conversation.tool_images import TOOL_IMAGE
 from codeagents.core.routing import (
-    RESEARCH_STAGE_BY_TOOL,
     ConfirmationDecision,
     _PENDING_DECISIONS,
     close_decision,
@@ -45,7 +44,6 @@ from codeagents.core.routing import (
 from codeagents.core.stream_events import (
     AgentStreamEvent,
     StreamNoticeEvent,
-    StreamResearchProgressEvent,
     StreamToolPendingEvent,
     StreamToolAuthorizedEvent,
     StreamToolResultEvent,
@@ -282,7 +280,6 @@ def _finish_call(
         images = [message for message in state.messages if TOOL_IMAGE in message]
         for old in images[:-MAX_LIVE_IMAGES]:
             del old[TOOL_IMAGE]
-    yield from _research_progress(state, name, result_value)
     return False
 
 
@@ -450,31 +447,3 @@ def _run_child_with_approval(
         summary = text
     yield StreamToolResultEvent(name=name, result=summary, tool_call_id=tc["_id"], parent_tool_call_id=parent_id)
     return cap_tool_text(text, CHILD_TOOL_RESULT_MAX_CHARS)
-
-
-def _research_progress(
-    state: RunState, name: str, result_value: Any
-) -> Generator[AgentStreamEvent, None, None]:
-    # Phase 2.B.3: surface research progress to the GUI without
-    # making it parse tool result JSON.
-    stage = RESEARCH_STAGE_BY_TOOL.get(name)
-    if stage and isinstance(result_value, dict):
-        if "error" not in result_value:
-            try:
-                yield StreamResearchProgressEvent(
-                    chat_id=state.agent.workspace.chat_id or "",
-                    report_id=str(result_value.get("report_id", "")),
-                    stage=stage,
-                    section_idx=(
-                        int(result_value["section_idx"])
-                        if isinstance(result_value.get("section_idx"), int)
-                        else None
-                    ),
-                    detail={
-                        k: v
-                        for k, v in result_value.items()
-                        if k in {"status", "title", "count", "sections", "sources"}
-                    },
-                )
-            except Exception:
-                pass

@@ -1,7 +1,5 @@
 """Shared text normalization and extraction."""
 
-import unicodedata
-
 _CYRILLIC = dict(
     zip(
         "абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
@@ -12,12 +10,6 @@ _CYRILLIC = dict(
 
 def transliterate(text: str) -> str:
     return "".join(_CYRILLIC.get(ch, ch) for ch in text.lower())
-
-
-def fold(text: str) -> str:
-    """Lower-case approximation used for matching citation metadata."""
-    text = unicodedata.normalize("NFKD", text or "")
-    return transliterate("".join(ch for ch in text if not unicodedata.combining(ch)))
 
 
 def message_content_text(content: object) -> str:

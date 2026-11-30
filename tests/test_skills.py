@@ -96,9 +96,9 @@ def test_no_frontmatter_returns_whole_text_as_body() -> None:
 def test_builtin_skills_are_discovered(tmp_path: Path) -> None:
     names = {s.name: s for s in discover_skills(tmp_path)}
     assert {s.name for s in names.values() if s.source == "builtin"} == {
-        "browser-game", "desktop-game", "paper-review", "python-project",
+        "browser-game", "desktop-game", "python-project",
     }
-    for builtin in ("browser-game", "desktop-game", "paper-review", "python-project"):
+    for builtin in ("browser-game", "desktop-game", "python-project"):
         assert builtin in names
         assert names[builtin].source == "builtin"
         assert names[builtin].description

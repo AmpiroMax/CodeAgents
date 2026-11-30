@@ -61,19 +61,41 @@ def _text_counts(text: str, role: str, counts: Counter[str]) -> None:
 class PromptPart:
     fingerprint: bytes
     counts: Counter[str]
+    schemas: tuple[bytes, ...] = ()
+
+
+def _without_cache_markers(value: Any) -> Any:
+    # Cache markers can move without changing the prompt seen by the model.
+    if isinstance(value, dict):
+        return {key: _without_cache_markers(part) for key, part in value.items() if key not in _IGNORED_WIRE_KEYS}
+    if isinstance(value, list):
+        return [_without_cache_markers(part) for part in value]
+    return value
+
+
+def _stamp_encoded(value: str) -> bytes:
+    return hashlib.blake2b(value.encode(), digest_size=16).digest()
 
 
 def _stamp(value: Any) -> bytes:
-    # Some APIs move cache_control markers on each request. These do not
-    # represent a change to the body of the prompt seen by the model.
-    def clean(item: Any) -> Any:
-        if isinstance(item, dict):
-            return {key: clean(part) for key, part in item.items() if key not in _IGNORED_WIRE_KEYS}
-        if isinstance(item, list):
-            return [clean(part) for part in item]
-        return item
+    return _stamp_encoded(_encoded(_without_cache_markers(value)))
 
-    return hashlib.blake2b(_encoded(clean(value)).encode(), digest_size=16).digest()
+
+def _schema_part(tools: Any) -> PromptPart:
+    if not isinstance(tools, list) or not tools:
+        return PromptPart(_stamp(tools), Counter(tool_schemas=_tool_tokens(tools)))
+    encoded = [_encoded(schema) for schema in tools]
+    # Canonical JSON for a list is its canonical entries joined by commas.
+    # Only schemas carrying a cache marker need a second serialization.
+    clean = [
+        _encoded(_without_cache_markers(schema)) if '"cache_control":' in text else text
+        for schema, text in zip(tools, encoded)
+    ]
+    return PromptPart(
+        _stamp_encoded("[" + ",".join(clean) + "]"),
+        Counter(tool_schemas=_tokens("[" + ",".join(encoded) + "]")),
+        tuple(map(_stamp_encoded, clean)),
+    )
 
 
 def _message_part(message: dict[str, Any]) -> PromptPart:
@@ -124,7 +146,7 @@ def prompt_prepared(payload: dict[str, Any], endpoint: str) -> dict[str, Any]:
     if isinstance(options, dict) and "num_ctx" in options:
         settings["num_ctx"] = options["num_ctx"]
     scope = _stamp((endpoint, settings))
-    parts = [PromptPart(_stamp(tools), Counter(tool_schemas=_tool_tokens(tools)))]
+    parts = [_schema_part(tools)]
     if system := payload.get("system"):
         parts.append(_message_part({"role": "system", "content": system}))
     parts.extend(_message_part(msg) for msg in payload.get("messages", []) if isinstance(msg, dict))
@@ -150,11 +172,34 @@ def describe_prompt(
         total.update(part.counts)
     if previous is None:
         return dict(+total), {}
+
+    changes: dict[str, int] = {}
     common = 0
-    for now, before in zip(current, previous):
-        if now.fingerprint != before.fingerprint:
-            break
-        common += sum(now.counts.values())
+    if current and previous:
+        now, before = iter(current), iter(previous)
+        first, old_first = next(now), next(before)
+        schemas_match = first.fingerprint == old_first.fingerprint
+        if schemas_match:
+            common = sum(first.counts.values())
+        else:
+            changes["first_changed_tool_schema_index"] = next(
+                (i for i, (a, b) in enumerate(zip(first.schemas, old_first.schemas)) if a != b),
+                min(len(first.schemas), len(old_first.schemas)),
+            )
+        # Part zero is the schema list. The optional provider system prompt
+        # occupies the first message position.
+        for i, (part, old_part) in enumerate(zip(now, before)):
+            if part.fingerprint != old_part.fingerprint:
+                changes["first_changed_message_index"] = i
+                break
+            if schemas_match:
+                common += sum(part.counts.values())
+        else:
+            if len(current) < len(previous):
+                changes["first_changed_message_index"] = len(current) - 1
+    elif previous:
+        changes["first_changed_message_index"] = 0
+
     old_tokens = sum(sum(part.counts.values()) for part in previous)
     available = Counter(part.fingerprint for part in previous)
     added: Counter[str] = Counter()
@@ -167,5 +212,6 @@ def describe_prompt(
         "previous_tokens": old_tokens,
         "common_prefix_tokens": common,
         "new_tokens": sum(added.values()),
+        **changes,
         **{f"new_{key}": value for key, value in (+added).items()},
     }

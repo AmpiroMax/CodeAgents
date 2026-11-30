@@ -160,3 +160,26 @@ def test_agent_start_schemas_are_compact_and_search_uses_filtered_catalog():
     assert discovery.schemas()[-1]["function"]["name"] == "read_pdf"
     assert "web_fetch" not in discovery.discover({"query": "web_fetch"})["matches"]
     assert "web_fetch" not in discovery.allowed_names()
+
+
+def test_restore_stops_after_filling_the_visible_tool_list(monkeypatch):
+    from codeagents.core.loop.discovery import DISCOVER, ToolDiscovery
+    from codeagents.core.schemas import FunctionContent, FunctionMessage
+
+    names = [f"tool_{i}" for i in range(8)]
+    specs = [FunctionSpec(name=name) for name in ["bash", *names]]
+    history = ["unreachable", names[:4], [names[4], names[4], "bash", "removed"], names[5:]]
+    chat = Chat(messages=[
+        FunctionMessage(name=DISCOVER.name, content=[FunctionContent(function=json.dumps({"matches": group}))])
+        for group in history
+    ])
+    original = FunctionMessage.text
+
+    def read(message):
+        assert message is not chat.messages[0], "Earlier searches can no longer affect the list"
+        return original(message)
+
+    monkeypatch.setattr(FunctionMessage, "text", read)
+    discovery = ToolDiscovery(lambda: specs, maintenance=False, supplied=None)
+    discovery.restore(chat)
+    assert [schema["function"]["name"] for schema in discovery.schemas()] == ["bash", DISCOVER.name, *names]

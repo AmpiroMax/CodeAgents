@@ -1,6 +1,6 @@
 """Stage 1 — prepare the request.
 
-Once per run (:func:`prepare_run`): speech-to-text, model routing, the
+Once per run (:func:`prepare_run`): model routing, the
 mode's toolbox, the system prompt, recall, the environment note and the
 compaction state. Before every request (:func:`fit_turn_context`): keep the
 prompt inside the context window (elision, spill, LLM summary, saved
@@ -43,16 +43,8 @@ if TYPE_CHECKING:
 def prepare_run(
     agent: AgentCore, chat: Chat, *, task: str | None, runtime_lease: ExitStack | None = None,
 ) -> Generator[AgentStreamEvent, None, RunState]:
-    """Route the chat and build the first request; yields the transcript
-    (voice) and model_info events."""
-    from codeagents.core.stt import transcribe_turn
-
-    # Voice messages become text first, so "auto" routing and the model
-    # see the transcript; an explicit model choice always wins.
+    """Route the chat and build the first request."""
     agent.router.runtime = agent.runtime
-    yield from transcribe_turn(
-        chat, task=task, config=agent.config, runtime=agent.runtime, router=agent.router
-    )
     route = agent.router.route(task, chat=chat)
     model = route.profile
     model_name = model.name
@@ -61,7 +53,7 @@ def prepare_run(
     # future per-chat side-effects) write into <chats_dir>/<chat_id>/plans/
     # without forcing the model to thread chat_id through every call.
     agent.workspace.chat_id = chat.id or ""
-    agent.workspace.chat_model = model  # research sub-calls reuse it
+    agent.workspace.chat_model = model
     agent._restore_cwd(chat)
     meta = merge_chat_meta(chat.meta)
     mode = meta.mode

@@ -37,7 +37,7 @@ ERROR_STOP = 3
 # Read-only by permission but with side effects (plans, KG, mail, sub-agents):
 # their output is never replaced, even when it repeats.
 STATEFUL_READ_ONLY_TOOLS = frozenset(
-    {"task", "create_plan", "patch_plan", "mark_step", "kg_add", "send_to_session", "view_image", "show_image"}
+    {"task", "create_plan", "patch_plan", "mark_step", "send_to_session", "view_image", "show_image"}
 )
 # Tools whose identical repeats are expected (polling a background process
 # until it changes); add names here instead of special-casing call sites.

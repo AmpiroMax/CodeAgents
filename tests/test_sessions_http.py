@@ -653,6 +653,26 @@ def test_unknown_mode_rejected_before_public_writes(harness):
     assert len(harness.store.list()) == 1
 
 
+def test_research_routes_are_retired_without_removing_saved_reports(harness: Harness) -> None:
+    chat = harness.store.create(title="Legacy report")
+    report_dir = harness.store.root / chat.id / "research" / "report-1"
+    report_dir.mkdir(parents=True)
+    saved_files = {
+        report_dir / "report.json": b'{"status": "drafted"}',
+        report_dir / "report.md": b"# Saved report\n",
+    }
+    for path, body in saved_files.items():
+        path.write_bytes(body)
+
+    collection = f"/research/{chat.id}"
+    detail = f"{collection}/report-1"
+    for method, path in [("GET", collection), ("GET", detail), ("POST", f"{detail}/cancel")]:
+        assert harness.request(method, path)[0] == 404
+
+    assert harness.request("GET", f"/chats/{chat.id}")[0] == 200
+    assert {path: path.read_bytes() for path in saved_files} == saved_files
+
+
 def test_public_catalog_and_server_tool_permissions(harness):
     from codeagents.core.orchestrator import AgentCore
 
@@ -663,10 +683,10 @@ def test_public_catalog_and_server_tool_permissions(harness):
     inventory = harness.request("GET", "/tools")[1]["modes"]
     assert set(inventory) == {"ask", "agent", "plan"}
     names = {mode: {tool["name"] for tool in tools} for mode, tools in inventory.items()}
-    assert {"web_search", "web_fetch", "paper_search", "read_pdf", "read_file"} <= names["ask"]
-    forbidden = {"bash", "write_file", "edit_file", "news_watch", "send_to_session"}
+    assert {"web_search", "web_fetch", "read_file"} <= names["ask"]
+    forbidden = {"bash", "write_file", "edit_file", "send_to_session"}
     assert not names["ask"] & forbidden
-    assert forbidden | {"expand_query", "save_report"} <= names["agent"]
+    assert forbidden <= names["agent"]
     assert {"create_plan", "patch_plan", "list_plans", "mark_step", "write_file", "edit_file", "bash"} <= names["plan"]
     for tool in forbidden:
         assert harness.request("POST", "/tool", {"mode": "research", "name": tool})[0] == 403
@@ -856,12 +876,15 @@ def test_full_access_followup_interrupts_default_approval(harness, monkeypatch):
             "permission_level": "full_access",
         })
         assert status == 202 and queued["queued"]
-        end = [json.loads(line) for line in response][-1]
+        live_tail = [json.loads(line) for line in response]
+        end = live_tail[-1]
         assert end["type"] == "run_end" and end["status"] == "cancelled"
     finally:
         conn.close()
 
     assert harness.runs.wait_idle(chat.id, timeout=5)
+    assert harness.events(chat.id, after=pending["seq"]) == live_tail
+    assert [e["type"] for e in live_tail].count("run_end") == 1
     events = harness.events(chat.id, after=end["seq"])
     assert events[0]["run_id"] == queued["run_id"]
     assert events[0]["permission_level"] == "full_access"

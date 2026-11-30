@@ -19,7 +19,6 @@ from codeagents.core.runtime.activation_capture import read_activation_capture
 from codeagents.core.runtime.reasoning import request_profile
 from codeagents.core.runtime.providers.base import OUTPUT_LIMIT_MESSAGE
 from codeagents.observability.inference_progress import DecodeProgress, publish_inference_progress
-from codeagents.observability.prompt_metrics import describe_prompt
 from codeagents.core.stream_events import (
     AgentStreamEvent,
     StreamContextUsageEvent,
@@ -85,6 +84,7 @@ def stream_turn(state: RunState) -> Generator[AgentStreamEvent, None, TurnOutput
         agent.config.provider_for(state.model).kind == "llama_activations"
     ):
         limits["activation_capture"] = read_capture() if read_capture is not None else state.activation_capture
+    agent._context.mark_dispatched(state.messages)
     request_started_at = time.monotonic()
     for event in agent.runtime.chat_stream(
         model=request_profile(state.model),
@@ -94,11 +94,9 @@ def stream_turn(state: RunState) -> Generator[AgentStreamEvent, None, TurnOutput
     ):
         etype = event.get("type")
         if etype == "prompt_prepared" and telemetry:
-            scope = (agent.workspace.chat_id, event["scope"])
-            parts = event["parts"]
-            previous = agent.last_prompt_snapshot
-            breakdown, change = describe_prompt(parts, previous[2] if previous and previous[:2] == scope else None)
-            agent.last_prompt_snapshot = (*scope, parts)
+            breakdown, change = agent._context.record_provider_prompt(
+                agent.workspace.chat_id, event["scope"], event["parts"],
+            )
             attribution = {"prompt_breakdown": breakdown, "prompt_change": change}
             progress_fields.update(attribution)
             yield StreamInferenceProgressEvent(

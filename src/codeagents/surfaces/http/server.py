@@ -20,13 +20,7 @@ from urllib.parse import parse_qs, urlsplit
 from codeagents.core.workspace import Workspace
 from codeagents.core.modes import normalize_mode
 from codeagents.core.orchestrator import AgentCore
-from codeagents.core.audio import (
-    ModelCannotListenError,
-    NoAudioModelError,
-    audio_profiles,
-    decode_base64_payload,
-    transcribe_bytes,
-)
+from codeagents.core.audio import audio_profiles
 from codeagents.core.chat_attachments import (
     AttachmentNotFoundError,
     attachment_file,
@@ -40,7 +34,6 @@ from codeagents.core.sessions import ChatBusyError, set_session_host, unread_inb
 from codeagents.stores.chat import ChatNotFoundError, ChatStore, validate_chat_id
 from codeagents.jobs.manage import JobError
 from codeagents.stores.projects import ProjectNotFoundError, ProjectStore
-from codeagents.stores.research import ResearchStore
 from codeagents.surfaces.http.persistence import (
     BOUNDARY_TYPES,
     FLUSH_INTERVAL,
@@ -63,8 +56,7 @@ from codeagents.stores.plan import (
     PlanNotFoundError,
     PlanStore,
 )
-from codeagents.core.config import SttConfig, load_app_config
-from codeagents.core.stt import SttError, describe as describe_stt, transcribe_file as stt_transcribe_file
+from codeagents.core.config import load_app_config
 from codeagents.rag.workspace_index import WorkspaceIndexer
 from codeagents.observability.inference_log import InferenceLogger
 from codeagents.core.runtime.llama_server import ModelPortConflict
@@ -121,11 +113,7 @@ _LAZY_LOCK = threading.RLock()
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 # Bind addresses that are not a name clients can use in ``Host``.
 _WILDCARD_HOSTS = frozenset({"0.0.0.0", "::", "[::]"})
-# Who may frame the web UI (``/ui/``): the GUI itself and VS Code webviews
-# (desktop: vscode-webview:// inside vscode-file://; web: *.vscode-cdn.net).
-GUI_FRAME_ANCESTORS = (
-    "frame-ancestors 'self' vscode-webview: vscode-file: https://*.vscode-cdn.net"
-)
+GUI_FRAME_ANCESTORS = "frame-ancestors 'self'"
 _SIMPLE_BODY_TYPES = frozenset(
     {"text/plain", "application/x-www-form-urlencoded", "multipart/form-data"}
 )
@@ -147,7 +135,7 @@ def cors_origins_from_env() -> frozenset[str]:
     """Origins allowed for browser clients (Vite dev server, etc.).
 
     Set ``CODEAGENTS_CORS_ORIGINS`` to a comma-separated list. Empty string
-    disables CORS reflection (CLI/TUI clients do not send ``Origin``).
+    disables CORS reflection (CLI clients do not send ``Origin``).
     """
     raw = os.environ.get(
         "CODEAGENTS_CORS_ORIGINS",
@@ -635,28 +623,6 @@ class AgentRequestHandler(
             }
         )
 
-    def _get_research(self) -> None:
-        # ``GET /research/<chat_id>`` -> list of reports.
-        # ``GET /research/<chat_id>/<rid>`` -> a specific report + markdown.
-        tail = self.path.removeprefix("/research/").strip("/").split("/")
-        if not (1 <= len(tail) <= 2 and tail[0]):
-            self._respond_error(HTTPStatus.NOT_FOUND, "not_found")
-            return
-        chat_id = validate_chat_id(tail[0])
-        rstore = ResearchStore(self.chat_store.root)
-        if len(tail) == 1:
-            items = [r.to_dict() for r in rstore.list(chat_id)]
-            self._respond({"chat_id": chat_id, "reports": items})
-            return
-        report_id = tail[1]
-        try:
-            rep = rstore.load(chat_id, report_id)
-        except FileNotFoundError:
-            self.send_error(HTTPStatus.NOT_FOUND, "report not found")
-            return
-        markdown = rstore.read_markdown(chat_id, report_id)
-        self._respond({"report": rep.to_dict(), "markdown": markdown})
-
     def _get_chats_list(self) -> None:
         # ``?project_id=<id>`` filters to one project, ``?project_id=none``
         # to chats without one. Items keep the legacy fields (path,
@@ -859,7 +825,7 @@ class AgentRequestHandler(
         )
         self._respond(started, status=HTTPStatus.ACCEPTED)
 
-    # ── audio: attachments, transcription, capabilities ───────────────
+    # ── audio: attachments and capabilities ───────────────
 
     def _post_chat_attachments(self, chat_id: str) -> None:
         # First, so the 400/404 below don't log the whole recording.
@@ -937,61 +903,6 @@ class AgentRequestHandler(
             ("X-Content-Type-Options", "nosniff"),
         ))
 
-    def _post_audio_transcribe(self) -> None:
-        payload = self._payload
-        data, data_mime = decode_base64_payload(_take_base64(payload))
-        fields = {key: self._optional_string(key) for key in ("model", "language", "filename", "mime")}
-        common = {"filename": fields["filename"], "mime": fields["mime"] or data_mime}
-        try:
-            if fields["model"]:
-                agent = self.agent
-                result = transcribe_bytes(
-                    data, runtime=agent.runtime, router=agent.router, config=agent.config, **common,
-                    model=fields["model"], language=fields["language"] or None,
-                )
-                result["engine"] = "native"
-            else:
-                result = self._stt_transcribe(data, **common, language=fields["language"] or "")
-        except NoAudioModelError as exc:
-            self._respond_coded(HTTPStatus.SERVICE_UNAVAILABLE, "no_audio_model", str(exc))
-            return
-        except ModelCannotListenError as exc:
-            self._respond_coded(HTTPStatus.BAD_REQUEST, "model_cannot_listen", str(exc))
-            return
-        except SttError as exc:
-            self._respond_coded(HTTPStatus.SERVICE_UNAVAILABLE, "stt_failed", str(exc))
-            return
-        self._respond(result)
-
-    def _stt_transcribe(
-        self, data: bytes, *, filename: str | None, mime: str | None, language: str
-    ) -> dict[str, Any]:
-        """Dictation through the ``[stt]`` engines (``core/stt.py``)."""
-        import tempfile
-
-        from codeagents.core.audio import audio_extension, normalize_audio
-
-        agent = self.agent
-        stt_config = getattr(agent.config, "stt", None) or SttConfig()
-        with tempfile.TemporaryDirectory(prefix="codeagents-dictation-") as tmp:
-            source = Path(tmp) / f"upload{audio_extension(filename, mime)}"
-            source.write_bytes(data)
-            normalized = normalize_audio(source, Path(tmp) / "input.wav")
-            transcript = stt_transcribe_file(
-                normalized.path,
-                stt=stt_config,
-                language=language,
-                runtime=agent.runtime,
-                router=agent.router,
-                config=agent.config,
-            )
-        return {
-            "text": transcript.text,
-            "model": transcript.model,
-            "duration_s": round(normalized.duration_s, 2),
-            "engine": transcript.engine,
-        }
-
     def _get_audio_models(self) -> None:
         # Which models can listen (``?model=<name or key>`` for one). Probes
         # Ollama ``/api/show`` / llama-server ``/props``; never loads a model.
@@ -1013,13 +924,7 @@ class AgentRequestHandler(
                     **caps,
                 }
             )
-        transcriber = next((row["name"] for row in rows if row["can_listen"]), None)
-        # Speech-to-text front end: voice messages reach every model as text.
-        stt = describe_stt(getattr(agent.config, "stt", None) or SttConfig())
-        body: dict[str, Any] = {"models": rows, "transcribe_model": transcriber or (stt or {}).get("model")}
-        if stt is not None:
-            body["stt"] = stt
-        self._respond(body)
+        self._respond({"models": rows})
 
     def _respond_coded(self, status: HTTPStatus, error: str, message: str) -> None:
         self._respond({"error": error, "message": message}, status, error=error)
@@ -1121,20 +1026,6 @@ class AgentRequestHandler(
             self._respond_error(HTTPStatus.NOT_FOUND, "unknown_provider")
             return
         self._respond(result)
-
-    def _post_research_cancel(self) -> None:
-        parts = self.path[len("/research/"):-len("/cancel")].strip("/").split("/")
-        if len(parts) != 2 or not all(parts):
-            self._respond_error(HTTPStatus.NOT_FOUND, "not_found")
-            return
-        chat_id, report_id = parts
-        store = ResearchStore(self.chat_store.root)
-        try:
-            report = store.set_status(validate_chat_id(chat_id), report_id, "cancelled")
-        except FileNotFoundError:
-            self.send_error(HTTPStatus.NOT_FOUND, "report not found")
-            return
-        self._respond({"report": report.to_dict()})
 
     def _post_plan_reject(self) -> None:
         plan_id = self.path[len("/plans/"):-len("/reject")].strip("/")
@@ -1677,7 +1568,7 @@ def serve(
 
     Handler.agent = agent
     Handler.model_service = service
-    # Single global library — shared between TUI / GUI / SDK regardless of
+    # Single global library — shared between GUI and SDK regardless of
     # the agent's workspace. Override via ``CODEAGENTS_CHATS_DIR`` env var.
     Handler.chat_store = ChatStore.global_default()
     Handler.plan_store = PlanStore.global_default()

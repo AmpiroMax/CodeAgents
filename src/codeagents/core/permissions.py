@@ -60,7 +60,7 @@ class NetworkMode(StrEnum):
 
 @dataclass(frozen=True)
 class NetworkPolicy:
-    """What NETWORK tools (web_search, web_fetch, read_pdf URLs, ...) may do.
+    """What NETWORK tools such as web_search and web_fetch may do.
 
     ``mode`` decides for hosts outside ``allow_domains``: run (``always``),
     ask the user (``ask``) or refuse (``never``). Hosts in ``allow_domains``
@@ -82,7 +82,7 @@ class NetworkPolicy:
         """``"allow"``, ``"ask"`` or ``"deny"`` for a request to ``host``.
 
         ``host`` is None for tools whose endpoint the model does not pick
-        (web_search, paper_search); they follow ``mode`` alone.
+        (web_search); they follow ``mode`` alone.
         """
         if self.host_allowlisted(host):
             return "allow"
@@ -223,28 +223,13 @@ _URL_TOOLS = frozenset({"web_fetch"})
 def network_target(tool_name: str, arguments: dict[str, Any]) -> tuple[bool, str | None]:
     """``(goes_online, host)`` for a NETWORK tool call.
 
-    ``host`` is the server the model picked (web_fetch / read_pdf of a
-    URL); None for tools with fixed endpoints (web_search, paper_search).
-    ``read_pdf`` of a local path does not go online at all.
+    ``host`` is the server the model picked for web_fetch. Tools with fixed
+    endpoints, such as web_search, return None for the host.
     """
     if tool_name in _URL_TOOLS:
         url = arguments.get("url")
         host = urlparse(url.strip()).hostname if isinstance(url, str) else None
         return True, host
-    if tool_name == "read_pdf":
-        src = arguments.get("url") or arguments.get("path")
-        if not isinstance(src, str) or not src.strip():
-            return False, None
-        # Exactly read_pdf's own rule: arXiv ids/links become URLs, and a
-        # PMCID (bare or in a link) is read from Europe PMC's full-text API.
-        from codeagents.tools.pdf import EUROPEPMC_FULLTEXT_URL, normalize_pdf_source, pmcid_of
-
-        if pmcid_of(src):
-            return True, urlparse(EUROPEPMC_FULLTEXT_URL).hostname
-        parsed = urlparse(normalize_pdf_source(src))
-        if parsed.scheme in {"http", "https"}:
-            return True, parsed.hostname
-        return False, None
     return True, None
 
 

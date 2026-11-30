@@ -42,13 +42,13 @@ The first version focuses on:
 - Fast model swapping through OpenAI-compatible runtimes.
 - MCP-backed integrations for tools that are already standardized in the ecosystem.
 
-Speech and ASR are intentionally not implemented in the MVP.
+Voice messages and audio files are sent to audio-capable models as [native audio input](audio.md).
 
 ## High-Level Shape
 
 ```mermaid
 flowchart TD
-    User[User] --> CLI[CLI_TUI]
+    User[User] --> CLI[CLI]
     User --> ChatUI[Local_Chat_UI]
     CLI --> AgentAPI[Agent_API]
     ChatUI --> AgentAPI
@@ -110,14 +110,14 @@ src/codeagents/
 │   ├── lsp.py              5 narrow LSP lookup tools
 │   ├── code_context.py     umbrella LSP+RAG context tool
 │   ├── repo_map.py         ranked, token-budgeted repo outline (Aider-style)
-│   ├── pdf.py · research.py · kg.py · rag.py
+│   ├── pdf.py · news.py · rag.py
 ├── lsp/                    long-lived per-language LSP server pool
 │   └── manager.py · session.py · diagnostics.py · config.py
 ├── rag/                    workspace + chat embeddings, background indexers
 │   └── workspace_index.py · chat_embeddings.py
-│   └── background_worker.py · kg_indexer.py
-├── stores/                 chat / plan / research / KG / project persistence
-│   └── chat.py · plan.py · research.py · kg.py · projects.py
+│   └── background_worker.py
+├── stores/                 chat / plan / project persistence
+│   └── chat.py · plan.py · projects.py
 ├── observability/          audit + inference / runtime / request logs + metrics
 │   └── audit.py · inference_log.py · request_log.py · runtime_log.py
 │   └── metrics_sampler.py · resource_metrics.py · _jsonl.py
@@ -174,7 +174,7 @@ Single sources of truth:
 : MCP integration layer. It imports MCP server tools/resources as normal tool specs with JSON schemas, permission tags, and audit logging.
 
 `code-agent`
-: Repository assistant (agent mode): read, search, edit and write files; bash for builds, tests and git; web and paper search; repo Q&A.
+: Repository assistant (agent mode): read, search, edit and write files; bash for builds, tests and git; web search and fetch; repo Q&A.
 
 `chat-agent`
 : General assistant: local chat, memory, model profiles, optional RAG over selected local documents.
@@ -213,7 +213,7 @@ The stable internal abstraction is `ToolSpec`; MCP tools are adapted into that a
 ## Typed streaming and chat metadata
 
 - NDJSON events are modeled in Python by [`src/codeagents/core/stream_events.py`](../src/codeagents/core/stream_events.py) (`AgentStreamEvent` union). The HTTP layer serializes with `stream_event_to_json` before writing each line.
-- [`ChatMeta`](../src/codeagents/core/schemas.py) describes structured `Chat.meta` fields (`mode`: `agent` | `plan` | `ask` | `research`, LSP folders, terminal session stubs). Merging uses `merge_chat_meta`.
+- [`ChatMeta`](../src/codeagents/core/schemas.py) describes structured `Chat.meta` fields (`mode`: `agent` | `plan` | `ask`, LSP folders, terminal session stubs). Merging uses `merge_chat_meta`.
 - Session `mode` picks the tools the model sees: a per-mode whitelist plus a permission filter, both in [`core/modes/__init__.py`](../src/codeagents/core/modes/__init__.py).
 
 ## MCP client and CodeAgents MCP server
@@ -231,4 +231,4 @@ The stable internal abstraction is `ToolSpec`; MCP tools are adapted into that a
 
 ## Web GUI (browser)
 
-- SPA in [`gui/`](../gui/): same HTTP + NDJSON contract as the Rust TUI. Served in production at **`/ui/`** when `codeagents serve --gui-dir …` is used (bundled inside **`CodeAgents.app`**). Architecture and CORS: [`docs/gui-architecture.md`](gui-architecture.md). Optional env: `CODEAGENTS_CORS_ORIGINS` (comma-separated); empty disables CORS reflection. Launcher: [`docs/services_manager.md`](services_manager.md).
+- The SPA in [`gui/`](../gui/) uses the Sessions HTTP and NDJSON API. Served in production at **`/ui/`** when `codeagents serve --gui-dir …` is used (bundled inside **`CodeAgents.app`**). Architecture and CORS: [`docs/gui-architecture.md`](gui-architecture.md). Optional env: `CODEAGENTS_CORS_ORIGINS` (comma-separated); empty disables CORS reflection. Launcher: [`docs/services_manager.md`](services_manager.md).

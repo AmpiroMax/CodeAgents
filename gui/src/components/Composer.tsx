@@ -34,7 +34,6 @@ export function Composer({
   mode: rawMode,
   disabled,
   inputRef,
-  compact,
   voice,
   voiceNote,
   onInputChange,
@@ -58,7 +57,6 @@ export function Composer({
   mode: string;
   disabled?: boolean;
   inputRef: RefObject<HTMLTextAreaElement | null>;
-  compact?: boolean;
   /** Microphone controls; ``null`` hides the mic. */
   voice: VoiceControls | null;
   /** Shown above the bar (e.g. "this model can't listen …"). */
@@ -204,11 +202,9 @@ export function Composer({
             {MODE_LABELS[mode]}
           </span>
           <span className="composer-spacer" />
-          {compact ? null : (
-            <span className="composer-hint">
-              <Kbd>Enter</Kbd> {running ? "interrupt and send" : "send"} · <Kbd>⇧Enter</Kbd> newline · <Kbd>⌘K</Kbd> commands
-            </span>
-          )}
+          <span className="composer-hint">
+            <Kbd>Enter</Kbd> {running ? "interrupt and send" : "send"} · <Kbd>⇧Enter</Kbd> newline · <Kbd>⌘K</Kbd> commands
+          </span>
           {running && canSend && (
             <button
               className="ca-button"
