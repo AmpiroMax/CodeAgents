@@ -11,7 +11,7 @@ of raising, so the agent can fall back to ``read_file`` / ``search_code``.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections import defaultdict
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -42,11 +42,6 @@ def _resolve_path(workspace: Workspace, raw: Any) -> Path | dict[str, Any]:
         return {"error": "bad_path", "message": str(exc)}
 
 
-def _to_zero_based(line: int, character: int) -> tuple[int, int]:
-    """Inputs are 1-based for the model; LSP wants 0-based."""
-    return max(0, line - 1), max(0, character - 1)
-
-
 def _uri_to_relative(workspace: Workspace, uri: str) -> str:
     """Convert ``file://`` URI back to a workspace-relative path string."""
     if not uri:
@@ -61,27 +56,26 @@ def _uri_to_relative(workspace: Workspace, uri: str) -> str:
         return str(abs_path)
 
 
-def _snippet(path: Path, line_zero: int, span: int = 5) -> str:
-    """Read up to ``span`` lines starting at ``line_zero`` (0-based)."""
+def _snippet_lines(path: Path, starts: set[int], span: int) -> dict[int, str]:
+    """Read all requested locations in one pass, retaining only their lines."""
+    wanted = {n for start in starts for n in range(start, start + span)}
+    lines: dict[int, str] = {}
     try:
-        with path.open("r", encoding="utf-8") as fh:
-            lines = fh.readlines()
+        with path.open(encoding="utf-8") as stream:
+            for n, line in enumerate(stream):
+                if n in wanted:
+                    lines[n] = line
+                    if span == 1 and len(lines) == len(wanted):
+                        break
     except (OSError, UnicodeDecodeError):
-        return ""
-    start = max(0, line_zero)
-    end = min(len(lines), start + span)
-    return "".join(lines[start:end]).rstrip("\n")
-
-
-def _one_line(path: Path, line_zero: int) -> str:
-    try:
-        with path.open("r", encoding="utf-8") as fh:
-            for idx, line in enumerate(fh):
-                if idx == line_zero:
-                    return line.rstrip("\n")
-    except (OSError, UnicodeDecodeError):
-        return ""
-    return ""
+        # Definitions use whole-file UTF-8 validation. References before an
+        # unreadable block remain available, just as with individual lookups.
+        if span > 1:
+            return {}
+    return {
+        start: "".join(lines.get(n, "") for n in range(start, start + span)).rstrip("\n")
+        for start in starts
+    }
 
 
 def _normalize_locations(raw: Any) -> list[dict[str, Any]]:
@@ -127,74 +121,75 @@ def _no_server(path: Path) -> dict[str, Any]:
 def lsp_definition(
     workspace: Workspace, lsp: LspManager, args: dict[str, Any]
 ) -> dict[str, Any]:
-    path_or_err = _resolve_path(workspace, args.get("path"))
-    if isinstance(path_or_err, dict):
-        return path_or_err
-    path = path_or_err
-    line = _coerce_int(args.get("line"), 0)
-    if line < 1:
-        return {"error": "line_required", "message": "line must be a 1-based integer >= 1"}
-    character = _coerce_int(args.get("character"), 1)
-    handle = lsp.for_path(path)
-    if handle is None:
-        return _no_server(path)
-    try:
-        lsp.ensure_open(handle, path)
-        line_z, char_z = _to_zero_based(line, character)
-        raw = handle.session.definition(path, line_z, char_z)
-    except Exception as exc:
-        return {"error": "lsp_failed", "message": str(exc)}
-    return {"locations": _format_locations(workspace, raw, 10, partial(_snippet, span=5))}
-
-
-def _format_locations(
-    workspace: Workspace, raw: Any, limit: int, snippet: Callable[[Path, int], str]
-) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    for loc in _normalize_locations(raw)[:limit]:
-        rel = _uri_to_relative(workspace, loc["uri"])
-        target_path = Path(rel)
-        if not target_path.is_absolute():
-            try:
-                target_path = workspace.resolve_inside(rel)
-            except Exception:
-                pass
-        out.append(
-            {
-                "file": rel,
-                "line": loc["line"] + 1,
-                "character": loc["character"] + 1,
-                "snippet": snippet(target_path, loc["line"]),
-            }
-        )
-    return out
+    return _position_lookup(workspace, lsp, args, "definition")
 
 
 def lsp_references(
     workspace: Workspace, lsp: LspManager, args: dict[str, Any]
 ) -> dict[str, Any]:
-    path_or_err = _resolve_path(workspace, args.get("path"))
-    if isinstance(path_or_err, dict):
-        return path_or_err
-    path = path_or_err
+    return _position_lookup(workspace, lsp, args, "references")
+
+
+def lsp_hover(
+    workspace: Workspace, lsp: LspManager, args: dict[str, Any]
+) -> dict[str, Any]:
+    return _position_lookup(workspace, lsp, args, "hover")
+
+
+def _position_lookup(
+    workspace: Workspace, lsp: LspManager, args: dict[str, Any], method: str,
+) -> dict[str, Any]:
+    path = _resolve_path(workspace, args.get("path"))
+    if isinstance(path, dict):
+        return path
     line = _coerce_int(args.get("line"), 0)
     if line < 1:
-        return {"error": "line_required"}
-    character = _coerce_int(args.get("character"), 1)
-    include_decl = bool(args.get("include_declaration"))
-    limit = max(1, min(_coerce_int(args.get("limit"), 50), 200))
+        error = {"error": "line_required"}
+        if method == "definition":
+            error["message"] = "line must be a 1-based integer >= 1"
+        return error
+    column = max(0, _coerce_int(args.get("character"), 1) - 1)
+    limit = max(1, min(_coerce_int(args.get("limit"), 50), 200)) if method == "references" else 10
     handle = lsp.for_path(path)
     if handle is None:
         return _no_server(path)
     try:
         lsp.ensure_open(handle, path)
-        line_z, char_z = _to_zero_based(line, character)
-        raw = handle.session.references(
-            path, line_z, char_z, include_declaration=include_decl
-        )
+        if method == "references":
+            raw = handle.session.references(
+                path, line - 1, column, include_declaration=bool(args.get("include_declaration"))
+            )
+        else:
+            raw = getattr(handle.session, method)(path, line - 1, column)
     except Exception as exc:
         return {"error": "lsp_failed", "message": str(exc)}
-    return {"references": _format_locations(workspace, raw, limit, _one_line)}
+    if method == "hover":
+        return {"hover": _hover_text(raw)}
+    if method == "definition":
+        return {"locations": _format_locations(workspace, raw, limit, span=5)}
+    return {"references": _format_locations(workspace, raw, limit, span=1)}
+
+
+def _format_locations(workspace: Workspace, raw: Any, limit: int, *, span: int) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    by_file: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for loc in _normalize_locations(raw)[:limit]:
+        rel = _uri_to_relative(workspace, loc["uri"])
+        row = {"file": rel, "line": loc["line"] + 1, "character": loc["character"] + 1}
+        rows.append(row)
+        by_file[rel].append(row)
+    for rel, group in by_file.items():
+        path = Path(rel)
+        if not path.is_absolute():
+            try:
+                path = workspace.resolve_inside(rel)
+            except Exception:
+                pass
+        starts = [max(0, row["line"] - 1) if span > 1 else row["line"] - 1 for row in group]
+        snippets = _snippet_lines(path, set(starts), span)
+        for row, start in zip(group, starts):
+            row["snippet"] = snippets.get(start, "")
+    return rows
 
 
 def _hover_text(raw: Any) -> str:
@@ -217,29 +212,6 @@ def _hover_text(raw: Any) -> str:
                 parts.append(str(item.get("value", "")))
         return "\n\n".join(p for p in parts if p)
     return ""
-
-
-def lsp_hover(
-    workspace: Workspace, lsp: LspManager, args: dict[str, Any]
-) -> dict[str, Any]:
-    path_or_err = _resolve_path(workspace, args.get("path"))
-    if isinstance(path_or_err, dict):
-        return path_or_err
-    path = path_or_err
-    line = _coerce_int(args.get("line"), 0)
-    if line < 1:
-        return {"error": "line_required"}
-    character = _coerce_int(args.get("character"), 1)
-    handle = lsp.for_path(path)
-    if handle is None:
-        return _no_server(path)
-    try:
-        lsp.ensure_open(handle, path)
-        line_z, char_z = _to_zero_based(line, character)
-        raw = handle.session.hover(path, line_z, char_z)
-    except Exception as exc:
-        return {"error": "lsp_failed", "message": str(exc)}
-    return {"hover": _hover_text(raw)}
 
 
 _LSP_SYMBOL_KIND = {

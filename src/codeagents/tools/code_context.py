@@ -92,9 +92,8 @@ def _search_results(
         result = search_code(workspace, {"query": query, "k": limit})
 
         if isinstance(result, dict):
-            return (result.get("results") or [])
-        else:
-            return []
+            return result.get("results") or []
+        return []
     except Exception:
         return []
 
@@ -187,25 +186,17 @@ def code_context(
         hover_text = _safe(hov, "hover")
         if hover_text:
             payload["hover"] = _trim_snippet(str(hover_text))
-        # Diagnostics for the whole file.
-        diag = lsp_diagnostics(workspace, lsp, {"path": path})
-        diags = _safe(diag, "diagnostics")
-        if diags is not None:
-            payload["diagnostics"] = diags
-
-    elif parsed["kind"] == "file":
-        path = parsed["path"]
-        diag = lsp_diagnostics(workspace, lsp, {"path": path})
-        diags = _safe(diag, "diagnostics")
-        if diags is not None:
-            payload["diagnostics"] = diags
-
     elif parsed["kind"] == "symbol":
         sym_out = lsp_workspace_symbol(
             workspace, lsp, {"query": parsed["symbol"], "limit": 10}
         )
         symbols = _safe(sym_out, "symbols") or []
         payload["symbols"] = symbols[:10]
+
+    if parsed["kind"] in ("point", "file"):
+        diags = _safe(lsp_diagnostics(workspace, lsp, {"path": parsed["path"]}), "diagnostics")
+        if diags is not None:
+            payload["diagnostics"] = diags
 
     # RAG breadth — works for all target kinds.
     rag_query = parsed.get("symbol") or parsed.get("path") or target_raw

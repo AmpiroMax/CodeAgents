@@ -144,8 +144,16 @@ def test_lsp_definition_returns_snippet(workspace: Workspace) -> None:
     assert payload[1:] == (2, 0)
 
 
-def test_lsp_references_one_line_snippets(workspace: Workspace) -> None:
+def test_lsp_references_one_line_snippets(workspace: Workspace, monkeypatch) -> None:
     mgr = _FakeManager()
+    opened = []
+    original = Path.open
+
+    def track_open(path, *args, **kwargs):
+        opened.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", track_open)
     out = lsp_references(  # type: ignore[arg-type]
         workspace, mgr, {"path": "src/main.py", "line": 1, "character": 5, "limit": 5}
     )
@@ -153,6 +161,7 @@ def test_lsp_references_one_line_snippets(workspace: Workspace) -> None:
     assert len(out["references"]) == 2
     assert out["references"][0]["snippet"] == "def hello():"
     assert out["references"][1]["line"] == 3
+    assert opened == [workspace.root / "src/main.py"]
 
 
 def test_lsp_hover_extracts_value(workspace: Workspace) -> None:
