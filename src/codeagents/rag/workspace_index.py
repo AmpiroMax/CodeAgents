@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -10,7 +11,7 @@ import stat
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Protocol
+from typing import Any, Callable, Iterator, Protocol
 
 
 DEFAULT_EXCLUDES = {
@@ -36,11 +37,8 @@ INDEX_DB = "index.sqlite3"
 CHUNK_LINES = 20
 CHUNK_OVERLAP = 4
 
-# Try to load sqlite-vec at module import; fall back to JSON-vector cosine
-# similarity if the extension isn't available (e.g. on systems where the
-# wheel didn't ship a binary). When loaded, semantic search runs as
-# ``vec_chunks MATCH ?`` k-NN inside SQLite, ~10–100x faster than the
-# Python loop on workspaces with thousands of chunks.
+# sqlite-vec is an optional mirror populated during indexing. Search scores
+# the canonical JSON vectors, including on platforms without the extension.
 try:
     import sqlite_vec  # type: ignore
 
@@ -137,10 +135,12 @@ class WorkspaceIndexer:
         *,
         db_path: Path | None = None,
         max_file_bytes: int = 1_000_000,
+        on_embedding_error: Callable[[str], None] | None = None,
     ) -> None:
         self.root = root.resolve()
         self.db_path = db_path or self.root / INDEX_DIR / INDEX_DB
         self.max_file_bytes = max_file_bytes
+        self.on_embedding_error = on_embedding_error
         self.ignore_rules = IgnoreRules.from_workspace(self.root)
 
     def build(
@@ -157,11 +157,21 @@ class WorkspaceIndexer:
             records = self._refresh_files(conn)
             if embeddings and embedding_client is not None:
                 from codeagents.core.runtime.model_usage import BackgroundEmbeddingDeferred
+                from codeagents.core.runtime.providers.base import RuntimeErrorWithHint
 
+                # An optional vector failure rolls back only the embedding changes,
+                # including any partial batches and model switch. Keep the file scan.
+                conn.execute("savepoint vector_build")
                 try:
                     self._embed_missing(conn, embedding_client=embedding_client, model=embedding_model)
                 except BackgroundEmbeddingDeferred:
-                    pass
+                    pass  # A scheduled deferral preserves all completed batches.
+                except RuntimeErrorWithHint as exc:
+                    if self.on_embedding_error is None:
+                        raise
+                    conn.execute("rollback to vector_build")
+                    self.on_embedding_error(str(exc))
+                conn.execute("release vector_build")
             conn.commit()
         return WorkspaceIndex(root=str(self.root), files=records)
 
@@ -202,6 +212,7 @@ class WorkspaceIndexer:
         embedding_client: EmbeddingClient | None = None,
         embedding_model: str | None = None,
         limit: int = 10,
+        defer_if_busy: bool = False,
     ) -> list[SearchResult]:
         query = query.strip()
         if not query:
@@ -220,15 +231,20 @@ class WorkspaceIndexer:
             results = self._symbol_search(conn, query, limit=limit)
             results.extend(self._chunk_lexical_search(conn, query, limit=limit))
             if semantic and embedding_client is not None:
-                results.extend(
-                    self._semantic_search(
-                        conn,
-                        query,
-                        embedding_client=embedding_client,
-                        model=embedding_model,
-                        limit=limit,
-                    )
-                )
+                from codeagents.core.runtime.model_usage import BackgroundEmbeddingDeferred
+                from codeagents.core.runtime.providers.base import RuntimeErrorWithHint
+
+                try:
+                    results.extend(self._semantic_search(
+                        conn, query, embedding_client=embedding_client, model=embedding_model, limit=limit,
+                    ))
+                except BackgroundEmbeddingDeferred:
+                    if not defer_if_busy:
+                        raise
+                except RuntimeErrorWithHint as exc:
+                    if self.on_embedding_error is None:
+                        raise
+                    self.on_embedding_error(str(exc))
         return _dedupe_results(sorted(results, key=lambda item: item.score, reverse=True))[:limit]
 
     def _refresh_files(self, conn: sqlite3.Connection) -> list[FileRecord]:
@@ -447,39 +463,32 @@ class WorkspaceIndexer:
             """,
             (pattern, pattern, limit),
         )
-        results = [
-            SearchResult(
-                path=row["path"],
-                kind=row["kind"],
-                score=0.6,
-                start_line=row["start_line"],
-                end_line=row["end_line"],
-                preview=row["preview"],
-            )
-            for row in exact_rows
-        ]
+        results = [SearchResult(score=0.6, **row) for row in exact_rows]
+        remaining = limit - len(results)
         tokens = [token.lower() for token in query.split() if len(token) >= 3]
-        if len(results) >= limit or not tokens:
+        if remaining <= 0 or not tokens:
             return results
-        rows = conn.execute(
-            "select path, kind, start_line, end_line, preview, text from chunks order by path, start_line"
-        )
-        for row in rows:
-            haystack = f"{row['path']}\n{row['preview']}\n{row['text']}".lower()
-            matched = sum(1 for token in tokens if token in haystack)
-            if matched == 0:
-                continue
-            results.append(
-                SearchResult(
-                    path=row["path"],
-                    kind=row["kind"],
-                    score=0.35 + (matched / len(tokens)) * 0.2,
-                    start_line=row["start_line"],
-                    end_line=row["end_line"],
-                    preview=row["preview"],
-                )
-            )
-        return sorted(results, key=lambda item: item.score, reverse=True)[:limit]
+
+        def candidates() -> Iterator[tuple[int, sqlite3.Row]]:
+            complete = 0
+            for row in conn.execute(
+                "select path, kind, start_line, end_line, preview, text from chunks order by path, start_line"
+            ):
+                haystack = f"{row['path']}\n{row['preview']}\n{row['text']}".lower()
+                matched = sum(token in haystack for token in tokens)
+                if matched:
+                    yield matched, row
+                    if matched == len(tokens):
+                        complete += 1
+                        if complete == remaining:
+                            break  # Later ties lose to these earlier paths.
+
+        for matched, row in heapq.nlargest(remaining, candidates(), key=lambda pair: pair[0]):
+            results.append(SearchResult(
+                path=row["path"], kind=row["kind"], start_line=row["start_line"], end_line=row["end_line"],
+                preview=row["preview"], score=0.35 + (matched / len(tokens)) * 0.2,
+            ))
+        return results
 
     def _semantic_search(
         self,
@@ -529,6 +538,8 @@ class WorkspaceIndexer:
 
 
 class IgnoreRules:
+    FILENAMES = (".gitignore", ".cursorignore", ".codeagentsignore")
+
     def __init__(self, root: Path, patterns: list[str]) -> None:
         self.root = root
         self.patterns = patterns
@@ -538,7 +549,7 @@ class IgnoreRules:
         patterns: list[str] = []
         # ``.codeagentsignore`` is the project-specific override that takes
         # precedence over the user's ``.gitignore`` when listed last.
-        for name in (".gitignore", ".cursorignore", ".codeagentsignore"):
+        for name in cls.FILENAMES:
             path = root / name
             try:
                 target = path.resolve(strict=True)
@@ -565,13 +576,11 @@ class IgnoreRules:
 
     def ignores(self, path: Path) -> bool:
         rel = path.relative_to(self.root).as_posix()
-        ignored = False
-        for pattern in self.patterns:
-            negated = pattern.startswith("!")
-            clean = pattern[1:] if negated else pattern
-            if _matches_ignore(clean, rel):
-                ignored = not negated
-        return ignored
+        parts = rel.split("/")
+        for pattern in reversed(self.patterns):
+            if _matches_ignore(pattern.removeprefix("!"), rel, parts):
+                return not pattern.startswith("!")
+        return False
 
 
 def build_index(
@@ -847,7 +856,7 @@ def _language_for(path: Path) -> str:
     }.get(suffix, "text")
 
 
-def _matches_ignore(pattern: str, rel: str) -> bool:
+def _matches_ignore(pattern: str, rel: str, parts: list[str]) -> bool:
     import fnmatch
 
     pattern = pattern.strip("/")
@@ -855,7 +864,7 @@ def _matches_ignore(pattern: str, rel: str) -> bool:
         return False
     if "/" in pattern:
         return fnmatch.fnmatch(rel, pattern) or fnmatch.fnmatch(rel, f"{pattern}/**")
-    return any(fnmatch.fnmatch(part, pattern) for part in rel.split("/"))
+    return any(fnmatch.fnmatch(part, pattern) for part in parts)
 
 
 def _line_chunks(

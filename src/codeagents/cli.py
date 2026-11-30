@@ -6,7 +6,7 @@ import sys
 import tempfile
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable
 
 from codeagents.bench.nightly import add_nightly_arguments, run_from_args as run_nightly_from_args
 from codeagents.core.config import PROJECT_ROOT, load_app_config
@@ -418,11 +418,13 @@ def call_tool(name: str, arguments_json: str, *, workspace: Path) -> None:
 
 def index_workspace(path: Path, *, print_json: bool, embeddings: bool = False) -> None:
     from codeagents.observability.audit import AuditLog
-    from codeagents.rag.workspace_index import build_index, index_summary
+    from codeagents.rag.workspace_index import WorkspaceIndexer
 
-    index = _with_embeddings(
-        build_index, path, option="embeddings", enabled=embeddings,
-        warning="Embedding index skipped",
+    config = load_app_config()
+    indexer = WorkspaceIndexer(path, on_embedding_error=lambda error: print(f"Embedding index skipped: {error}"))
+    index = indexer.build(
+        embeddings=embeddings, embedding_client=embedding_runtime(config) if embeddings else None,
+        embedding_model=config.runtime.embedding_model if embeddings else None,
     )
     AuditLog(Path(index.root) / ".codeagents" / "audit.jsonl").record(
         tool_name="index",
@@ -434,7 +436,7 @@ def index_workspace(path: Path, *, print_json: bool, embeddings: bool = False) -
     if print_json:
         print(index.to_json())
     else:
-        summary = index_summary(Path(index.root))
+        summary = indexer.summary()
         languages = summary.get("languages", {})
         print(f"Indexed {len(index.files)} files under {index.root}")
         for language, count in sorted(languages.items()):
@@ -451,11 +453,13 @@ def search_workspace(
     limit: int,
     print_json: bool,
 ) -> None:
-    from codeagents.rag.workspace_index import search_index
+    from codeagents.rag.workspace_index import WorkspaceIndexer
 
-    results = _with_embeddings(
-        search_index, workspace, query, option="semantic", enabled=semantic,
-        warning="Semantic search unavailable", limit=limit,
+    config = load_app_config()
+    indexer = WorkspaceIndexer(workspace, on_embedding_error=lambda error: print(f"Semantic search unavailable: {error}"))
+    results = indexer.search(
+        query, semantic=semantic, limit=limit, embedding_client=embedding_runtime(config) if semantic else None,
+        embedding_model=config.runtime.embedding_model if semantic else None,
     )
     if print_json:
         _print_json([result.__dict__ for result in results])
@@ -466,28 +470,6 @@ def search_workspace(
         print(f"{location} [{result.kind}{label}] score={result.score:.3f}")
         if result.preview:
             print(f"  {result.preview}")
-
-
-_Result = TypeVar("_Result")
-
-
-def _with_embeddings(
-    operation: Callable[..., _Result], *args: object, option: str, enabled: bool,
-    warning: str, **kwargs: object,
-) -> _Result:
-    config = load_app_config()
-    runtime = embedding_runtime(config) if enabled else None
-    try:
-        return operation(
-            *args, **kwargs, **{option: enabled},
-            embedding_client=runtime,
-            embedding_model=config.runtime.embedding_model if enabled else None,
-        )
-    except RuntimeErrorWithHint as exc:
-        if not enabled:
-            raise
-        print(f"{warning}: {exc}")
-        return operation(*args, **kwargs)
 
 
 def infer(request_ref: str) -> None:

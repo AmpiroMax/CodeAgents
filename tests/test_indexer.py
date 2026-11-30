@@ -346,3 +346,73 @@ def test_touching_indexed_file_keeps_cached_vectors(tmp_path):
     source.write_text("def draw(): return 2\n")
     indexer.build()
     assert indexer.summary()["embedded_chunks"] == 0
+
+
+def test_optional_vector_failure_keeps_scan_and_previous_model(tmp_path, monkeypatch):
+    from codeagents.core.runtime.providers.base import RuntimeErrorWithHint
+
+    warnings = []
+    indexer = WorkspaceIndexer(tmp_path, on_embedding_error=warnings.append)
+    (tmp_path / "old.py").write_text("def existing(): pass\n")
+    indexer.build(embeddings=True, embedding_client=FakeEmbeddingClient(), embedding_model="old")
+    for n in range(40):
+        (tmp_path / f"new_{n}.py").write_text(f"def symbol_{n}(): pass\n")
+
+    class Unavailable:
+        batches = 0
+
+        def embed(self, texts, *, model):
+            self.batches += 1
+            if self.batches == 2:
+                raise RuntimeErrorWithHint("model offline")
+            return [[0.5] for _ in texts]
+
+    scans = []
+    original = indexer._refresh_files
+
+    def scan(conn):
+        scans.append(1)
+        return original(conn)
+
+    monkeypatch.setattr(indexer, "_refresh_files", scan)
+    result = indexer.build(embeddings=True, embedding_client=Unavailable(), embedding_model="new")
+    assert len(result.files) == 41 and len(scans) == 1
+    assert warnings == ["model offline"]
+    with sqlite3.connect(indexer.db_path) as conn:
+        assert conn.execute("select model, count(*) from embeddings group by model").fetchall() == [("old", 1)]
+    assert indexer.search("symbol_39")[0].name == "symbol_39"
+
+
+def test_optional_semantic_failure_reuses_lexical_results(tmp_path, monkeypatch):
+    from codeagents.core.runtime.model_usage import BackgroundEmbeddingDeferred
+    from codeagents.core.runtime.providers.base import RuntimeErrorWithHint
+
+    warnings = []
+    indexer = WorkspaceIndexer(tmp_path, on_embedding_error=warnings.append)
+    (tmp_path / "game.py").write_text("def draw(): pass\n")
+    expected = indexer.search("draw")
+
+    class Offline:
+        def embed(self, texts, *, model):
+            raise RuntimeErrorWithHint("model offline")
+
+    indexer.build(embeddings=True, embedding_client=FakeEmbeddingClient())
+    calls = []
+    original = indexer._chunk_lexical_search
+
+    def lexical(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(indexer, "_chunk_lexical_search", lexical)
+    assert indexer.search("draw", semantic=True, embedding_client=Offline()) == expected
+    assert len(calls) == 1 and warnings == ["model offline"]
+
+    class Busy:
+        def embed(self, texts, *, model):
+            raise BackgroundEmbeddingDeferred("in use")
+
+    assert indexer.search("draw", semantic=True, embedding_client=Busy(), defer_if_busy=True) == expected
+    assert len(calls) == 2 and warnings == ["model offline"]
+    with pytest.raises(BackgroundEmbeddingDeferred):
+        indexer.search("draw", semantic=True, embedding_client=Busy())

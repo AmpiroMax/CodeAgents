@@ -10,8 +10,7 @@ import time
 from pathlib import Path
 
 from codeagents.core.config import load_app_config
-from codeagents.rag.workspace_index import build_index
-from codeagents.core.runtime.providers.base import RuntimeErrorWithHint
+from codeagents.rag.workspace_index import WorkspaceIndexer
 from codeagents.core.runtime.providers.registry import warm_embedding_runtime
 
 
@@ -76,17 +75,11 @@ class WorkspaceIndexWorker:
                 embedder = warm_embedding_runtime(cfg)
             except Exception:
                 embedder = None
-            try:
-                build_index(
-                    self.workspace,
-                    embeddings=embedder is not None,
-                    embedding_client=embedder,
-                    embedding_model=cfg.runtime.embedding_model,
-                )
-            except RuntimeErrorWithHint:
-                # Re-run lexical-only when the embedder runs into a missing
-                # model — never let an offline embedder block plain indexing.
-                build_index(self.workspace)
+            index = WorkspaceIndexer(self.workspace, on_embedding_error=lambda _: None)
+            index.build(
+                embeddings=embedder is not None, embedding_client=embedder,
+                embedding_model=cfg.runtime.embedding_model,
+            )
             with self._lock:
                 self._last_run_ts = time.time()
                 self._last_error = None

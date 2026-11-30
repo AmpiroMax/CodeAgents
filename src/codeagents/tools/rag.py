@@ -17,8 +17,6 @@ def _require_str(args: dict[str, Any], key: str) -> str:
 def search_code(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     """Use vectors when available and fall back to text while a local chat is running."""
     from codeagents.core.config import load_app_config
-    from codeagents.core.runtime.model_usage import BackgroundEmbeddingDeferred
-    from codeagents.core.runtime.providers.base import RuntimeErrorWithHint
     from codeagents.core.runtime.providers.registry import warm_embedding_runtime
     from codeagents.rag.workspace_index import WorkspaceIndexer
 
@@ -28,26 +26,16 @@ def search_code(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     base_root = workspace.root
     cfg = load_app_config()
     embedding_model = cfg.runtime.embedding_model or None
-    indexer = WorkspaceIndexer(base_root)
-    embedder = None
-    embedding_error: str | None = None
+    warnings: list[str] = []
     try:
         embedder = warm_embedding_runtime(cfg)
     except Exception as exc:
-        embedding_error = f"runtime not available: {exc}"
-    try:
-        results = indexer.search(
-            query,
-            semantic=embedder is not None,
-            embedding_client=embedder,
-            embedding_model=embedding_model,
-            limit=k,
-        )
-    except BackgroundEmbeddingDeferred:
-        results = indexer.search(query, limit=k)
-    except RuntimeErrorWithHint as exc:
-        embedding_error = str(exc)
-        results = indexer.search(query, semantic=False, limit=k)
+        warnings.append(f"runtime not available: {exc}")
+        embedder = None
+    results = WorkspaceIndexer(base_root, on_embedding_error=warnings.append).search(
+        query, semantic=embedder is not None, embedding_client=embedder,
+        embedding_model=embedding_model, limit=k, defer_if_busy=True,
+    )
 
     if scope == "current_dir" and workspace.cwd and workspace.cwd != workspace.root:
         try:
@@ -73,8 +61,8 @@ def search_code(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
             for r in results
         ],
     }
-    if embedding_error:
-        payload["embedding_error"] = embedding_error
+    if warnings and warnings[0]:
+        payload["embedding_error"] = warnings[0]
     return payload
 
 

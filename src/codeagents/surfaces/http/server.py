@@ -64,7 +64,7 @@ from codeagents.stores.plan import (
 )
 from codeagents.core.config import SttConfig, load_app_config
 from codeagents.core.stt import SttError, describe as describe_stt, transcribe_file as stt_transcribe_file
-from codeagents.rag.workspace_index import build_index, index_summary, search_index
+from codeagents.rag.workspace_index import WorkspaceIndexer
 from codeagents.observability.inference_log import InferenceLogger
 from codeagents.core.runtime.llama_server import ModelPortConflict
 from codeagents.core.runtime.model_usage import RuntimeModelBusy
@@ -1399,23 +1399,16 @@ class AgentRequestHandler(
         path = Path(str(payload.get("path", self.agent.workspace.root)))
         embeddings = bool(payload.get("embeddings", False))
         config = load_app_config()
-        embedding_error = None
-        try:
-            index = build_index(
-                path,
-                embeddings=embeddings,
-                embedding_client=self.agent.runtime if embeddings else None,
-                embedding_model=config.runtime.embedding_model if embeddings else None,
-            )
-        except RuntimeErrorWithHint as exc:
-            if not embeddings:
-                raise
-            embedding_error = str(exc)
-            index = build_index(path)
+        warnings: list[str] = []
+        indexer = WorkspaceIndexer(path, on_embedding_error=warnings.append)
+        index = indexer.build(
+            embeddings=embeddings, embedding_client=self.agent.runtime if embeddings else None,
+            embedding_model=config.runtime.embedding_model if embeddings else None,
+        )
         response = index.to_dict()
-        response["summary"] = index_summary(Path(index.root))
-        if embedding_error:
-            response["embedding_error"] = embedding_error
+        response["summary"] = indexer.summary()
+        if warnings and warnings[0]:
+            response["embedding_error"] = warnings[0]
         self._respond(response)
 
     def _post_search(self) -> None:
@@ -1425,24 +1418,14 @@ class AgentRequestHandler(
         semantic = bool(payload.get("semantic", False))
         limit = int(payload.get("limit", 10))
         config = load_app_config()
-        semantic_error = None
-        try:
-            results = search_index(
-                workspace,
-                query,
-                semantic=semantic,
-                embedding_client=self.agent.runtime if semantic else None,
-                embedding_model=config.runtime.embedding_model if semantic else None,
-                limit=limit,
-            )
-        except RuntimeErrorWithHint as exc:
-            if not semantic:
-                raise
-            semantic_error = str(exc)
-            results = search_index(workspace, query, semantic=False, limit=limit)
+        warnings: list[str] = []
+        results = WorkspaceIndexer(workspace, on_embedding_error=warnings.append).search(
+            query, semantic=semantic, limit=limit, embedding_client=self.agent.runtime if semantic else None,
+            embedding_model=config.runtime.embedding_model if semantic else None,
+        )
         response = {"results": [result.__dict__ for result in results]}
-        if semantic_error:
-            response["semantic_error"] = semantic_error
+        if warnings and warnings[0]:
+            response["semantic_error"] = warnings[0]
         self._respond(response)
 
     def _patch_chats_legacy(self) -> None:

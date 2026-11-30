@@ -580,17 +580,18 @@ def _walk(root: Path, base: Path) -> tuple[list[tuple[str, Path, os.stat_result]
     def ignored(rules: list[IgnoreRules], path: Path) -> bool:
         return any(r.ignores(path) for r in rules)
 
-    rules_by_dir: dict[str, list[IgnoreRules]] = {}
-    rules = [IgnoreRules.from_workspace(root)]
-    current = root
-    for part in base.relative_to(root).parts:
-        current = current / part
-        rules = with_local(rules, current)
-    rules_by_dir[str(base)] = rules
+    rules: list[IgnoreRules] = []
+    for parent in reversed(base.parents):
+        if parent.is_relative_to(root):
+            rules = with_local(rules, parent)
+    rules_by_dir = {str(base): rules}
     found: list[tuple[str, Path, os.stat_result]] = []
     for dirpath, dirnames, filenames in os.walk(base):
         current = Path(dirpath)
-        rules = rules_by_dir.pop(dirpath, rules)
+        rules = rules_by_dir.pop(dirpath)
+        # Case-insensitive volumes can match .GitIgnore when opening .gitignore.
+        if any(n.startswith(".") and n.casefold() in IgnoreRules.FILENAMES for n in filenames):
+            rules = with_local(rules, current)
         dirnames[:] = sorted(
             d
             for d in dirnames
@@ -599,7 +600,7 @@ def _walk(root: Path, base: Path) -> tuple[list[tuple[str, Path, os.stat_result]
             and not ignored(rules, current / d)
         )
         for d in dirnames:
-            rules_by_dir[os.path.join(dirpath, d)] = with_local(rules, current / d)
+            rules_by_dir[os.path.join(dirpath, d)] = rules
         for fname in sorted(filenames):
             if fname.startswith(".") or fname.endswith(".min.js"):
                 continue
