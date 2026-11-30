@@ -1,3 +1,4 @@
+import { jsonRequest } from "./jsonRequest";
 /**
  * Typed client for the Sessions API v2 (see ``docs/api-sessions-v2.md``):
  * projects, server-owned runs, per-chat event replay and the global
@@ -329,7 +330,6 @@ async function apiErrorOf(r: Response): Promise<ApiError> {
   return new ApiError(r.status, code, message || code || `HTTP ${r.status}`);
 }
 
-const JSON_HEADERS = { "Content-Type": "application/json" };
 
 export function createHttpSessionsApi(base: string): SessionsApi {
   const b = base.trim().replace(/\/$/, "");
@@ -354,21 +354,13 @@ export function createHttpSessionsApi(base: string): SessionsApi {
     async createProject(root, name, purpose) {
       const body: Record<string, string | boolean> = root !== null ? { root } : purpose === "standalone-chat" ? { new_workspace: true } : {};
       if (name && name.trim()) body.name = name.trim();
-      const r = await fetch(`${b}/projects`, {
-        method: "POST",
-        headers: JSON_HEADERS,
-        body: JSON.stringify(body),
-      });
+      const r = await fetch(`${b}/projects`, jsonRequest("POST", body));
       const p = normalizeProject(await json<unknown>(r));
       if (!p) throw new Error("Malformed project response");
       return p;
     },
     async renameProject(id, name) {
-      const r = await fetch(`${b}/projects/${enc(id)}`, {
-        method: "PATCH",
-        headers: JSON_HEADERS,
-        body: JSON.stringify({ name }),
-      });
+      const r = await fetch(`${b}/projects/${enc(id)}`, jsonRequest("PATCH", { name }));
       const p = normalizeProject(await json<unknown>(r));
       if (!p) throw new Error("Malformed project response");
       return p;
@@ -384,11 +376,7 @@ export function createHttpSessionsApi(base: string): SessionsApi {
       return summaries(await json<unknown>(await fetch(`${b}/chats?project_id=none`)));
     },
     async createChat(projectId, opts = {}) {
-      const r = await fetch(`${b}/projects/${enc(projectId)}/chats`, {
-        method: "POST",
-        headers: JSON_HEADERS,
-        body: JSON.stringify(withCanonicalMode(opts)),
-      });
+      const r = await fetch(`${b}/projects/${enc(projectId)}/chats`, jsonRequest("POST", withCanonicalMode(opts)));
       const s = normalizeSummary(await json<unknown>(r));
       if (!s) throw new Error("Malformed chat response");
       return s;
@@ -405,11 +393,7 @@ export function createHttpSessionsApi(base: string): SessionsApi {
       const previous = savingReasoning.get(chatId);
       const save = (async () => {
         await previous?.catch(() => undefined);
-        const response = await fetch(`${b}/chats/${enc(chatId)}/reasoning`, {
-          method: "PATCH",
-          headers: JSON_HEADERS,
-          body: JSON.stringify({ model, reasoning_effort: effort }),
-        });
+        const response = await fetch(`${b}/chats/${enc(chatId)}/reasoning`, jsonRequest("PATCH", { model, reasoning_effort: effort }));
         await jsonOrApiError<unknown>(response);
       })();
       savingReasoning.set(chatId, save);
@@ -420,11 +404,7 @@ export function createHttpSessionsApi(base: string): SessionsApi {
       }
     },
     async renameChat(chatId, title) {
-      const r = await fetch(`${b}/chats/${enc(chatId)}`, {
-        method: "PATCH",
-        headers: JSON_HEADERS,
-        body: JSON.stringify({ title }),
-      });
+      const r = await fetch(`${b}/chats/${enc(chatId)}`, jsonRequest("PATCH", { title }));
       if (!r.ok) throw new Error(await errorText(r));
     },
     async deleteChat(chatId) {
@@ -434,32 +414,20 @@ export function createHttpSessionsApi(base: string): SessionsApi {
     async autoTitle(chatId, prompt, model) {
       const body: Record<string, string> = { prompt };
       if (model) body.model = model;
-      const r = await fetch(`${b}/chats/${enc(chatId)}/title`, {
-        method: "POST",
-        headers: JSON_HEADERS,
-        body: JSON.stringify(body),
-      });
+      const r = await fetch(`${b}/chats/${enc(chatId)}/title`, jsonRequest("POST", body));
       return (await json<{ title?: string }>(r)).title ?? "";
     },
     async sendMessage(chatId, message) {
       await savingReasoning.get(chatId);
       const body = withCanonicalMode(message);
-      const r = await fetch(`${b}/chats/${enc(chatId)}/messages`, {
-        method: "POST",
-        headers: JSON_HEADERS,
-        body: JSON.stringify(body),
-      });
+      const r = await fetch(`${b}/chats/${enc(chatId)}/messages`, jsonRequest("POST", body));
       if (r.status === 409) throw new BusyError();
       return json<SendMessageResult>(r);
     },
     async setTranscript(chatId, messageIndex, transcript, attachmentId) {
       const body: Record<string, string> = { transcript };
       if (attachmentId) body.attachment_id = attachmentId;
-      const r = await fetch(`${b}/chats/${enc(chatId)}/messages/${messageIndex}`, {
-        method: "PATCH",
-        headers: JSON_HEADERS,
-        body: JSON.stringify(body),
-      });
+      const r = await fetch(`${b}/chats/${enc(chatId)}/messages/${messageIndex}`, jsonRequest("PATCH", body));
       if (r.status === 409) throw new BusyError();
       await jsonOrApiError<unknown>(r);
     },
@@ -469,24 +437,15 @@ export function createHttpSessionsApi(base: string): SessionsApi {
       if (opts.mode !== undefined) body.mode = normalizeMode(opts.mode);
       if (opts.model) body.model = opts.model;
       if (opts.permission_level) body.permission_level = opts.permission_level;
-      const r = await fetch(`${b}/chats/${enc(chatId)}/messages/${messageIndex}/rerun`, {
-        method: "POST",
-        headers: JSON_HEADERS,
-        body: JSON.stringify(body),
-      });
+      const r = await fetch(`${b}/chats/${enc(chatId)}/messages/${messageIndex}/rerun`, jsonRequest("POST", body));
       if (r.status === 409) throw new BusyError();
       return jsonOrApiError<SendMessageResult>(r);
     },
     async setRunPermissions(chatId, runId, level) {
-      await jsonOrApiError(await fetch(`${b}/chats/${enc(chatId)}/runs/${enc(runId)}/permissions`, {
-        method: "PATCH", headers: JSON_HEADERS, body: JSON.stringify({ permission_level: level }),
-      }));
+      await jsonOrApiError(await fetch(`${b}/chats/${enc(chatId)}/runs/${enc(runId)}/permissions`, jsonRequest("PATCH", { permission_level: level })));
     },
     async cancelRun(chatId, runId) {
-      const r = await fetch(`${b}/chats/${enc(chatId)}/cancel`, {
-        method: "POST",
-        ...(runId ? { headers: JSON_HEADERS, body: JSON.stringify({ run_id: runId }) } : {}),
-      });
+      const r = await fetch(`${b}/chats/${enc(chatId)}/cancel`, runId ? jsonRequest("POST", { run_id: runId }) : { method: "POST" });
       return (await json<{ cancelled?: boolean }>(r)).cancelled === true;
     },
     confirmTool(decisionId, approved, remember = false, rememberPattern = null) {
@@ -514,19 +473,11 @@ export function createHttpSessionsApi(base: string): SessionsApi {
     },
     async uploadFile(chatId, filename, contentBase64, subdir) {
       const body = uploadRequestBody(filename, contentBase64, chatId);
-      const r = await fetch(`${b}/chat/upload`, {
-        method: "POST",
-        headers: JSON_HEADERS,
-        body: JSON.stringify(subdir ? { ...body, subdir } : body),
-      });
+      const r = await fetch(`${b}/chat/upload`, jsonRequest("POST", subdir ? { ...body, subdir } : body));
       return (await json<{ saved: string }>(r)).saved;
     },
     async uploadAttachment(chatId, body) {
-      const r = await fetch(`${b}/chats/${enc(chatId)}/attachments`, {
-        method: "POST",
-        headers: JSON_HEADERS,
-        body: JSON.stringify(body),
-      });
+      const r = await fetch(`${b}/chats/${enc(chatId)}/attachments`, jsonRequest("POST", body));
       const att = normalizeAttachment(await jsonOrApiError<unknown>(r));
       if (!att) throw new Error("Malformed attachment response");
       return att;
@@ -555,11 +506,7 @@ export function createHttpSessionsApi(base: string): SessionsApi {
       return response.blob();
     },
     async transcribe(body) {
-      const r = await fetch(`${b}/audio/transcribe`, {
-        method: "POST",
-        headers: JSON_HEADERS,
-        body: JSON.stringify(body),
-      });
+      const r = await fetch(`${b}/audio/transcribe`, jsonRequest("POST", body));
       const j = await jsonOrApiError<{ text?: unknown; model?: unknown; duration_s?: unknown }>(r);
       const duration = Number(j.duration_s);
       return {
@@ -577,20 +524,12 @@ export function createHttpSessionsApi(base: string): SessionsApi {
       return (j.models ?? []).map(normalizeModelInfo).filter((m): m is ModelInfo => m !== null);
     },
     async startLocalModel(model) {
-      const response = await fetch(`${b}/inference/start`, {
-        method: "POST",
-        headers: JSON_HEADERS,
-        body: JSON.stringify({ model }),
-      });
+      const response = await fetch(`${b}/inference/start`, jsonRequest("POST", { model }));
       const result = await jsonOrApiError<{ started: boolean; error?: string }>(response);
       if (!result.started) throw new Error(result.error || "Model failed to start.");
     },
     async stopLocalModel(model) {
-      const response = await fetch(`${b}/inference/stop`, {
-        method: "POST",
-        headers: JSON_HEADERS,
-        body: JSON.stringify({ model }),
-      });
+      const response = await fetch(`${b}/inference/stop`, jsonRequest("POST", { model }));
       const result = await jsonOrApiError<{ stopped: boolean; error?: string }>(response);
       if (!result.stopped) throw new Error(result.error || `Model ${model} was not stopped.`);
     },

@@ -49,6 +49,7 @@
   align-items: center;
   gap: 6px;
 }
+.transcript-editor-actions button,
 .stop-banner-actions button {
   padding: 3px 10px;
   border: 1px solid var(--border);
@@ -206,16 +207,6 @@
   margin-right: auto;
   color: var(--text-dim);
   font-size: 11px;
-}
-.transcript-editor-actions button {
-  padding: 3px 10px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--surface-2);
-  color: var(--text);
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
 }
 .transcript-editor-actions button.ghost {
   border-color: transparent;

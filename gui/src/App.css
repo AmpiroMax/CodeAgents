@@ -479,20 +479,30 @@ kbd {
   background: var(--surface-3);
   color: var(--text);
 }
+.chat-title,
+.palette-label,
+.model-option-detail,
+.model-picker-label,
+.model-option-label,
+.audio-chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-title,
+.palette-label,
+.model-option-detail {
+  flex: 1;
+}
+
 .chat-row.unseen .chat-title {
   color: var(--text);
   font-weight: 500;
 }
 .new-chat-row {
   color: var(--text-dim);
-}
-
-.chat-title {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .chat-time {
@@ -757,12 +767,6 @@ kbd {
   flex: none;
   color: var(--text-dim);
 }
-.model-picker-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .model-picker-menu {
   position: absolute;
   top: calc(100% + 4px);
@@ -838,21 +842,10 @@ kbd {
 .model-option.selected .model-option-label {
   font-weight: 600;
 }
-.model-option-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .model-option-detail {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
   color: var(--text-dim);
   font-family: var(--mono);
   font-size: 11px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .model-option-badges {
   display: inline-flex;
@@ -1474,12 +1467,6 @@ kbd {
   flex: none;
   color: var(--mode-accent, var(--info));
 }
-.audio-chip-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .audio-chip-duration {
   flex: none;
   color: var(--text-dim);
@@ -1997,13 +1984,6 @@ kbd {
   background: var(--surface-3);
 }
 
-.palette-label {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .palette-label.wrap {
   overflow: visible;
   text-overflow: clip;

@@ -1,3 +1,5 @@
+import { readNdjsonStream } from "./ndjson";
+import { jsonRequest } from "./jsonRequest";
 import type { MacTelemetry } from "./runtimeTelemetry";
 
 const DEFAULT_API = "http://127.0.0.1:8765";
@@ -72,14 +74,10 @@ export async function createChat(
   title: string,
   workspace: string,
 ): Promise<WireChat> {
-  const r = await fetch(`${base}/chats`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      title,
-      meta: { workspace, client: "codeagents-gui" },
-    }),
-  });
+  const r = await fetch(`${base}/chats`, jsonRequest("POST", {
+    title,
+    meta: { workspace, client: "codeagents-gui" },
+  }));
   if (!r.ok) {
     throw new Error(await r.text());
   }
@@ -110,11 +108,7 @@ export async function uploadBase64(
   contentBase64: string,
   chatId?: string,
 ): Promise<string> {
-  const r = await fetch(`${base}/chat/upload`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(uploadRequestBody(filename, contentBase64, chatId)),
-  });
+  const r = await fetch(`${base}/chat/upload`, jsonRequest("POST", uploadRequestBody(filename, contentBase64, chatId)));
   if (!r.ok) {
     throw new Error(await r.text());
   }
@@ -361,11 +355,7 @@ export async function renameChat(
   id: string,
   title: string,
 ): Promise<WireChat> {
-  const r = await fetch(`${base}/chats/${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ title }),
-  });
+  const r = await fetch(`${base}/chats/${encodeURIComponent(id)}`, jsonRequest("PATCH", { title }));
   if (!r.ok) {
     throw new Error(await r.text());
   }
@@ -383,11 +373,7 @@ export async function requestAutoTitle(
   if (model) {
     body.model = model;
   }
-  const r = await fetch(`${base}/chats/${encodeURIComponent(id)}/title`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  const r = await fetch(`${base}/chats/${encodeURIComponent(id)}/title`, jsonRequest("POST", body));
   if (!r.ok) {
     throw new Error(await r.text());
   }
@@ -418,16 +404,12 @@ export async function confirmTool(
   remember: boolean,
   rememberPattern?: string | null,
 ): Promise<void> {
-  const r = await fetch(`${base}/chat/confirm`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      decision_id: decisionId,
-      approved,
-      remember,
-      ...(remember && rememberPattern ? { remember_pattern: rememberPattern } : {}),
-    }),
-  });
+  const r = await fetch(`${base}/chat/confirm`, jsonRequest("POST", {
+    decision_id: decisionId,
+    approved,
+    remember,
+    ...(remember && rememberPattern ? { remember_pattern: rememberPattern } : {}),
+  }));
   if (!r.ok) {
     const text = await r.text().catch(() => "");
     let body: { error?: unknown; status?: unknown; message?: unknown } = {};
@@ -481,12 +463,7 @@ export async function postChatStream(
   body: Record<string, unknown>,
   signal?: AbortSignal,
 ): Promise<ReadableStream<Uint8Array> | null> {
-  const r = await fetch(`${base}/chat/stream`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    signal,
-  });
+  const r = await fetch(`${base}/chat/stream`, { ...jsonRequest("POST", body), signal });
   if (!r.ok) {
     const t = await r.text();
     throw new Error(t || r.statusText);
@@ -529,6 +506,14 @@ export async function fetchMetricsHistory(
   }
 }
 
+function parseMetricsSnapshot(line: string): MetricsSnapshot | undefined {
+  try {
+    return JSON.parse(line) as MetricsSnapshot;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Subscribe to ``GET /metrics/stream`` (NDJSON, one snapshot per line).
  *  Returns an ``unsubscribe`` callback. The connection auto-reconnects
  *  on transient failures with a small backoff. */
@@ -549,26 +534,16 @@ export function subscribeMetrics(
         if (!r.ok || !r.body) {
           throw new Error(`HTTP ${r.status}`);
         }
-        const reader = r.body.getReader();
-        const dec = new TextDecoder();
-        let buf = "";
         backoff = 500;
-        while (!stopped) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buf += dec.decode(value, { stream: true });
-          let idx = buf.indexOf("\n");
-          while (idx >= 0) {
-            const line = buf.slice(0, idx).trim();
-            buf = buf.slice(idx + 1);
-            if (line) {
-              try {
-                onSnapshot(JSON.parse(line) as MetricsSnapshot);
-              } catch {
-                // ignore malformed line
-              }
-            }
-            idx = buf.indexOf("\n");
+        for await (const snapshot of readNdjsonStream(r.body, {
+          parse: parseMetricsSnapshot,
+          completeLinesOnly: true,
+        })) {
+          if (stopped) return;
+          try {
+            onSnapshot(snapshot);
+          } catch {
+            // A consumer failure must not interrupt the subscription.
           }
         }
       } catch {

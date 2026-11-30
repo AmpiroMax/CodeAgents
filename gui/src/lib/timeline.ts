@@ -275,12 +275,10 @@ export function wireMessagesToTimeline(
       if (fnName) candidates.push(`name:${fnName}`);
       candidates.push(`ord:${syntheticToolOrdinal - 1}`);
       let slot: number | undefined;
-      let matchedKey: string | undefined;
       for (const k of candidates) {
         const v = pendingToolIndex.get(k);
         if (v !== undefined) {
           slot = v;
-          matchedKey = k;
           break;
         }
       }
@@ -295,10 +293,9 @@ export function wireMessagesToTimeline(
             ...(diff ? { diff } : {}),
           };
         }
-        if (matchedKey) pendingToolIndex.delete(matchedKey);
         // Also clear sibling keys pointing at the same slot so a later
         // function-role doesn't accidentally re-bind to the same call.
-        for (const [k, v] of Array.from(pendingToolIndex.entries())) {
+        for (const [k, v] of pendingToolIndex) {
           if (v === slot) pendingToolIndex.delete(k);
         }
       } else {
@@ -489,7 +486,7 @@ export function appendStreamRow(
             args: String(row.arguments ?? tool.args),
             callId: String(row._id ?? row.tool_call_id ?? "") || tool.callId,
           };
-      return [...items.slice(0, index), updated, ...items.slice(index + 1)];
+      return replaceItem(items, index, updated);
     }
     case "tool_result":
       return updateLastTool(items, row, (tool) => {
@@ -519,7 +516,7 @@ export function appendStreamRow(
             warning: String(row.warning ?? ""),
             ...rememberFields(row),
           };
-          return [...items.slice(0, index), merged, ...items.slice(index + 1)];
+          return replaceItem(items, index, merged);
         }
       }
       return [
@@ -826,6 +823,12 @@ function appendText(
   return [...items, { id: `${kind}-${items.length}`, kind, content }];
 }
 
+function replaceItem(items: TimelineItem[], index: number, item: TimelineItem): TimelineItem[] {
+  const next = items.slice();
+  next[index] = item;
+  return next;
+}
+
 function updateLastTool(
   items: TimelineItem[],
   row: StreamRow,
@@ -839,7 +842,7 @@ function updateLastTool(
   if (!tool || tool.kind !== "tool") {
     return items;
   }
-  return [...items.slice(0, index), update(tool), ...items.slice(index + 1)];
+  return replaceItem(items, index, update(tool));
 }
 
 function findToolIndex(items: TimelineItem[], row: StreamRow): number {

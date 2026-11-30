@@ -33,12 +33,17 @@ const defaultSchedule: Schedule = (fn) => {
   }
 };
 
+type ChatSlot = {
+  run?: ChatRunState;
+  chat?: WireChat;
+  error?: string;
+  connection?: ConnectionState;
+  issued: number;
+  applied: number;
+};
+
 export class RunStore {
-  private runs = new Map<string, ChatRunState>();
-  private chats = new Map<string, WireChat>();
-  private chatErrors = new Map<string, string>();
-  private loadTokens = new Map<string, { issued: number; applied: number }>();
-  private connections = new Map<string, ConnectionState>();
+  private slots = new Map<string, ChatSlot>();
   private listeners = new Set<() => void>();
   private version = 0;
   private scheduled = false;
@@ -48,38 +53,48 @@ export class RunStore {
     this.schedule = schedule;
   }
 
+  private slot(chatId: string): ChatSlot {
+    let slot = this.slots.get(chatId);
+    if (!slot) {
+      slot = { issued: 0, applied: 0 };
+      this.slots.set(chatId, slot);
+    }
+    return slot;
+  }
+
   // ── reads ──────────────────────────────────────────────────────────
   getRun(chatId: string): ChatRunState {
-    return this.runs.get(chatId) ?? initialRunState(chatId);
+    return this.slots.get(chatId)?.run ?? initialRunState(chatId);
   }
 
   hasRun(chatId: string): boolean {
-    return this.runs.has(chatId);
+    return this.slots.get(chatId)?.run !== undefined;
   }
 
   lastSeq(chatId: string): number {
-    return this.runs.get(chatId)?.lastSeq ?? 0;
+    return this.slots.get(chatId)?.run?.lastSeq ?? 0;
   }
 
   getChat(chatId: string): WireChat | null {
-    return this.chats.get(chatId) ?? null;
+    return this.slots.get(chatId)?.chat ?? null;
   }
 
   getChatError(chatId: string): string | null {
-    return this.chatErrors.get(chatId) ?? null;
+    return this.slots.get(chatId)?.error ?? null;
   }
 
   getConnection(chatId: string): ConnectionState {
-    return this.connections.get(chatId) ?? "idle";
+    return this.slots.get(chatId)?.connection ?? "idle";
   }
 
   // ── writes ─────────────────────────────────────────────────────────
   /** Apply one stream event to ``chatId``. Returns false for duplicates. */
   applyEvent(chatId: string, ev: RunEvent, now = Date.now()): boolean {
-    const prev = this.getRun(chatId);
+    const slot = this.slots.get(chatId);
+    const prev = slot?.run ?? initialRunState(chatId);
     const next = applyRunEvent(prev, ev, now);
     if (next === prev) return false;
-    this.runs.set(chatId, next);
+    (slot ?? this.slot(chatId)).run = next;
     this.emit();
     return true;
   }
@@ -87,28 +102,24 @@ export class RunStore {
   /** Reserve a token before ``GET /chats/{id}`` so an older response can
    *  never overwrite a newer one. */
   beginLoad(chatId: string): number {
-    const t = this.loadTokens.get(chatId) ?? { issued: 0, applied: 0 };
-    t.issued += 1;
-    this.loadTokens.set(chatId, t);
-    return t.issued;
+    return ++this.slot(chatId).issued;
   }
 
   /** Store a loaded chat; ignored when a newer load already landed. */
   setChat(chatId: string, chat: WireChat, token?: number): boolean {
-    const t = this.loadTokens.get(chatId) ?? { issued: 0, applied: 0 };
-    const tok = token ?? t.issued + 1;
-    if (tok < t.applied) return false;
-    t.applied = tok;
-    t.issued = Math.max(t.issued, tok);
-    this.loadTokens.set(chatId, t);
-    this.chats.set(chatId, chat);
-    this.chatErrors.delete(chatId);
+    const slot = this.slot(chatId);
+    const tok = token ?? slot.issued + 1;
+    if (tok < slot.applied) return false;
+    slot.applied = tok;
+    slot.issued = Math.max(slot.issued, tok);
+    slot.chat = chat;
+    slot.error = undefined;
     this.emit();
     return true;
   }
 
   setChatError(chatId: string, message: string): void {
-    this.chatErrors.set(chatId, message);
+    this.slot(chatId).error = message;
     this.emit();
   }
 
@@ -118,41 +129,37 @@ export class RunStore {
     // If a newer snapshot is already shown, setChat ignores this one; the
     // run is settled either way.
     if (chat) this.setChat(chatId, chat, token);
-    this.runs.set(chatId, settleRun(this.getRun(chatId)));
+    this.slot(chatId).run = settleRun(this.getRun(chatId));
     this.emit();
   }
 
   /** Drop the stream cursor: the next connect (``after=0``) asks for the
    *  current or most recent run instead of resuming where we were. */
   resetCursor(chatId: string): void {
-    const run = this.runs.get(chatId);
+    const run = this.slots.get(chatId)?.run;
     if (!run || run.lastSeq === 0) return;
-    this.runs.set(chatId, { ...run, lastSeq: 0 });
+    this.slot(chatId).run = { ...run, lastSeq: 0 };
     this.emit();
   }
 
   /** Optimistically close the permission prompt after the user answered. */
   resolvePending(chatId: string, decisionId: string, approved: boolean): void {
-    const run = this.runs.get(chatId);
+    const run = this.slots.get(chatId)?.run;
     if (!run) return;
     const items = resolvePendingItems(run.items, decisionId, approved);
     if (items === run.items) return;
-    this.runs.set(chatId, { ...run, items });
+    this.slot(chatId).run = { ...run, items };
     this.emit();
   }
 
   setConnection(chatId: string, state: ConnectionState): void {
-    if (this.connections.get(chatId) === state) return;
-    this.connections.set(chatId, state);
+    if (this.slots.get(chatId)?.connection === state) return;
+    this.slot(chatId).connection = state;
     this.emit();
   }
 
   forget(chatId: string): void {
-    this.runs.delete(chatId);
-    this.chats.delete(chatId);
-    this.chatErrors.delete(chatId);
-    this.loadTokens.delete(chatId);
-    this.connections.delete(chatId);
+    this.slots.delete(chatId);
     this.emit();
   }
 

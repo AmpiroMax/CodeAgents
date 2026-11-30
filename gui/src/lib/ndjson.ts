@@ -18,43 +18,42 @@ export function parseNdjsonLine(line: string): StreamRow | null {
  * Incrementally decode newline-delimited JSON from a fetch body.
  * Handles chunks that split mid-line.
  */
-export async function* readNdjsonStream(
+export function readNdjsonStream(body: ReadableStream<Uint8Array> | null): AsyncGenerator<StreamRow>;
+export function readNdjsonStream<T>(
   body: ReadableStream<Uint8Array> | null,
-): AsyncGenerator<StreamRow> {
-  if (!body) {
-    return;
-  }
+  options: { parse: (line: string) => T | undefined; completeLinesOnly?: boolean },
+): AsyncGenerator<T>;
+export async function* readNdjsonStream<T>(
+  body: ReadableStream<Uint8Array> | null,
+  options?: { parse: (line: string) => T | undefined; completeLinesOnly?: boolean },
+): AsyncGenerator<T | StreamRow> {
+  if (!body) return;
+
+  const parse = options?.parse ?? parseStreamRow;
   const decoder = new TextDecoder();
   const reader = body.getReader();
   let buffer = "";
   try {
     while (true) {
       const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
+      if (done) break;
       buffer += decoder.decode(value, { stream: true });
-      for (;;) {
-        const nl = buffer.indexOf("\n");
-        if (nl < 0) {
-          break;
-        }
-        const line = buffer.slice(0, nl);
-        buffer = buffer.slice(nl + 1);
-        const row = parseNdjsonLine(line);
-        if (row) {
-          yield row;
-        }
+      let newline: number;
+      while ((newline = buffer.indexOf("\n")) >= 0) {
+        const row = parse(buffer.slice(0, newline));
+        buffer = buffer.slice(newline + 1);
+        if (row !== undefined) yield row;
       }
     }
   } finally {
     reader.releaseLock();
   }
-  const tail = buffer.trim();
-  if (tail) {
-    const row = parseNdjsonLine(tail);
-    if (row) {
-      yield row;
-    }
+  if (!options?.completeLinesOnly && buffer) {
+    const row = parse(buffer);
+    if (row !== undefined) yield row;
   }
+}
+
+function parseStreamRow(line: string): StreamRow | undefined {
+  return parseNdjsonLine(line) || undefined;
 }

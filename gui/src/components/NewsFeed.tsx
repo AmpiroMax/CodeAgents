@@ -1,3 +1,4 @@
+import { OverlayPanel } from "./OverlayPanel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -96,7 +97,7 @@ function ClusterCard({ cluster }: { cluster: NewsCluster }) {
         {!open && lead?.snippet ? <span className="news-snippet">{lead.snippet}</span> : null}
       </button>
       {open ? (
-        <ul className="news-articles">
+        <ul className="overlay-panel-list news-articles">
           {cluster.articles.map((a) => (
             <li key={a.id}>
               <span className="news-publisher">{a.publisher}</span>
@@ -133,7 +134,7 @@ function StoriesTab({ base }: { base: string }) {
   const fetchRun = useBackgroundRun(base, "fetch", load);
 
   return (
-    <section className="news-section">
+    <section className="overlay-panel-section">
       <div className="news-toolbar">
         <Tabs active={range} onChange={(id) => setRange(id as FeedRange)} tabs={FEED_RANGES} />
         <span className="composer-spacer" />
@@ -154,7 +155,7 @@ function StoriesTab({ base }: { base: string }) {
         </div>
       ) : null}
       {data && data.clusters.length > 0 ? (
-        <ul className="news-clusters">
+        <ul className="overlay-panel-list">
           {data.clusters.map((c) => (
             <ClusterCard cluster={c} key={c.id} />
           ))}
@@ -185,7 +186,7 @@ function DigestTab({ base }: { base: string }) {
   const dates = available.filter((d) => d.period === period);
 
   return (
-    <section className="news-section">
+    <section className="overlay-panel-section">
       <div className="news-toolbar">
         <Tabs
           active={period}
@@ -288,7 +289,7 @@ function TopicsTab({ base }: { base: string }) {
   };
 
   return (
-    <section className="news-section">
+    <section className="overlay-panel-section">
       <p className="modal-hint">
         Новые статьи по этим темам поднимаются выше в ленте и дайджесте; с уведомлением приходит
         системное оповещение (и ntfy, если настроен). Совпадение — ключевое слово в тексте или
@@ -303,7 +304,7 @@ function TopicsTab({ base }: { base: string }) {
       {error ? <div className="modal-error">{error}</div> : null}
       {topics && topics.length === 0 ? <div className="modal-hint">Тем пока нет.</div> : null}
       {topics && topics.length > 0 ? (
-        <ul className="news-topics">
+        <ul className="overlay-panel-list">
           {topics.map((t) => (
             <li className="news-topic" key={t.name}>
               <button className="news-topic-name" onClick={() => edit(t)} type="button">
@@ -387,42 +388,25 @@ export function NewsFeed({
   onOpenSchedule?: () => void;
 }) {
   const [tab, setTab] = useState<Tab>("stories");
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onCloseRef.current();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
 
   return (
-    <div className="news-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div aria-label="Лента новостей" className="news-panel" role="dialog">
-        <header className="news-header">
-          <div className="news-heading">Лента</div>
-          <Tabs active={tab} onChange={(id) => setTab(id as Tab)} tabs={TABS} />
-          <span className="composer-spacer" />
-          {onOpenSchedule ? (
-            <Button onClick={onOpenSchedule} title="Сбор ленты и дайджесты по расписанию" variant="ghost">
-              Расписание…
-            </Button>
-          ) : null}
-          <button aria-label="Закрыть ленту" className="plan-viewer-close" onClick={onClose} type="button">
-            esc
-          </button>
-        </header>
-        <div className="news-body">
-          {tab === "stories" ? <StoriesTab base={base} /> : null}
-          {tab === "digest" ? <DigestTab base={base} /> : null}
-          {tab === "topics" ? <TopicsTab base={base} /> : null}
-        </div>
-      </div>
-    </div>
+    <OverlayPanel
+      label="Лента новостей"
+      heading="Лента"
+      closeLabel="Закрыть ленту"
+      width="min(940px, 100%)"
+      height="min(86vh, 900px)"
+      onClose={onClose}
+      toolbar={<Tabs active={tab} onChange={(id) => setTab(id as Tab)} tabs={TABS} />}
+      actions={onOpenSchedule ? (
+        <Button onClick={onOpenSchedule} title="Сбор ленты и дайджесты по расписанию" variant="ghost">
+          Расписание…
+        </Button>
+      ) : null}
+    >
+      {tab === "stories" ? <StoriesTab base={base} /> : null}
+      {tab === "digest" ? <DigestTab base={base} /> : null}
+      {tab === "topics" ? <TopicsTab base={base} /> : null}
+    </OverlayPanel>
   );
 }

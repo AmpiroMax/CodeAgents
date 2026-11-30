@@ -1,3 +1,4 @@
+import { jsonRequest } from "./jsonRequest";
 /** «Фоновые задачи»: scheduled jobs and agent background processes.
  *
  *  Backend: src/codeagents/surfaces/http/background_api.py (``/jobs*``,
@@ -111,11 +112,7 @@ async function json<T>(r: Response): Promise<T> {
 }
 
 function send(base: string, method: string, path: string, body?: unknown): Promise<Response> {
-  return fetch(`${base}${path}`, {
-    method,
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body ?? {}),
-  });
+  return fetch(`${base}${path}`, jsonRequest(method, body ?? {}));
 }
 
 const enc = encodeURIComponent;

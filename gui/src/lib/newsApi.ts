@@ -1,3 +1,4 @@
+import { jsonRequest } from "./jsonRequest";
 /** Client for the news feed («Лента») endpoints (jobs: backgroundApi.ts).
  *
  *  Backend: src/codeagents/surfaces/http/news_routes.py. Pure helpers
@@ -173,11 +174,7 @@ export async function fetchDigest(
 }
 
 function post(base: string, path: string, body: unknown): Promise<Response> {
-  return fetch(`${base}${path}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  return fetch(`${base}${path}`, jsonRequest("POST", body));
 }
 
 export async function startFetch(base: string): Promise<{ started: boolean; running: boolean }> {

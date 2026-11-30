@@ -1,3 +1,4 @@
+import { OverlayPanel } from "./OverlayPanel";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Button, Tabs } from "../design-system/primitives";
 import {
@@ -212,6 +213,36 @@ export function schedulePreview(form: JobForm): string {
 }
 
 /** The new / edit job form (controlled; errors come from the parent). */
+function JobTextField({
+  label, value, error, onChange, help, wide, inputClass = "", ...input
+}: {
+  label: string;
+  value: string;
+  error?: string;
+  onChange: (value: string) => void;
+  help?: string;
+  wide?: boolean;
+  inputClass?: string;
+  disabled?: boolean;
+  placeholder: string;
+  spellCheck?: boolean;
+}) {
+  return (
+    <label className={wide ? "field bg-span" : "field"}>
+      <span className="field-label">{label}</span>
+      <input
+        {...input}
+        aria-invalid={!!error}
+        className={inputClass ? `field-input ${inputClass}` : "field-input"}
+        onChange={(e) => onChange(e.target.value)}
+        value={value}
+      />
+      {help && <span className="field-help">{help}</span>}
+      <FieldError message={error} />
+    </label>
+  );
+}
+
 export function JobFormView({
   form,
   errors,
@@ -245,45 +276,34 @@ export function JobFormView({
     >
       <div className="bg-form-title">{editing ? `Изменить «${form.name}»` : "Новая задача"}</div>
       <div className="bg-form-grid">
-        <label className="field">
-          <span className="field-label">Имя</span>
-          <input
-            aria-invalid={!!errors.name}
-            className="field-input mono"
-            disabled={editing}
-            onChange={(e) => onChange({ name: e.target.value })}
-            placeholder="backup-notes"
-            spellCheck={false}
-            value={form.name}
-          />
-          <FieldError message={errors.name} />
-        </label>
-        <label className="field">
-          <span className="field-label">Описание</span>
-          <input
-            aria-invalid={!!errors.description}
-            className="field-input"
-            onChange={(e) => onChange({ description: e.target.value })}
-            placeholder="Что делает задача"
-            value={form.description}
-          />
-          <FieldError message={errors.description} />
-        </label>
-        <label className="field bg-span">
-          <span className="field-label">Команда</span>
-          <input
-            aria-invalid={!!errors.command}
-            className="field-input mono"
-            onChange={(e) => onChange({ command: e.target.value })}
-            placeholder="codeagents news fetch"
-            spellCheck={false}
-            value={form.command}
-          />
-          <span className="field-help">
-            Выполняется через /bin/sh в папке CodeAgents; «codeagents» в начале — из его окружения.
-          </span>
-          <FieldError message={errors.command} />
-        </label>
+        <JobTextField
+          label="Имя"
+          value={form.name}
+          error={errors.name}
+          onChange={(value) => onChange({ name: value })}
+          disabled={editing}
+          placeholder="backup-notes"
+          spellCheck={false}
+          inputClass="mono"
+        />
+        <JobTextField
+          label="Описание"
+          value={form.description}
+          error={errors.description}
+          onChange={(value) => onChange({ description: value })}
+          placeholder="Что делает задача"
+        />
+        <JobTextField
+          label="Команда"
+          value={form.command}
+          error={errors.command}
+          onChange={(value) => onChange({ command: value })}
+          placeholder="codeagents news fetch"
+          spellCheck={false}
+          inputClass="mono"
+          help="Выполняется через /bin/sh в папке CodeAgents; «codeagents» в начале — из его окружения."
+          wide
+        />
         <div className="field bg-span">
           <span className="field-label">Расписание</span>
           <div className="bg-schedule">
@@ -365,19 +385,16 @@ export function JobFormView({
           ) : null}
           <FieldError message={errors.schedule} />
         </div>
-        <label className="field">
-          <span className="field-label">Тайм-аут</span>
-          <input
-            aria-invalid={!!errors.timeout}
-            className="field-input mono bg-narrow"
-            onChange={(e) => onChange({ timeout: e.target.value })}
-            placeholder="1h"
-            spellCheck={false}
-            value={form.timeout}
-          />
-          <span className="field-help">например 20m или 2h; 0 — без ограничения</span>
-          <FieldError message={errors.timeout} />
-        </label>
+        <JobTextField
+          label="Тайм-аут"
+          value={form.timeout}
+          error={errors.timeout}
+          onChange={(value) => onChange({ timeout: value })}
+          placeholder="1h"
+          spellCheck={false}
+          inputClass="mono bg-narrow"
+          help="например 20m или 2h; 0 — без ограничения"
+        />
         <label className="bg-check">
           <input checked={form.enabled} onChange={(e) => onChange({ enabled: e.target.checked })} type="checkbox" />
           включена (запускать по расписанию)
@@ -555,9 +572,24 @@ export function JobRowView({
   );
 }
 
-function JobItem({ base, job, now, onChanged }: { base: string; job: Job; now: number; onChanged: () => void }) {
+function useBackgroundAction(onChanged: () => void) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const run = (action: () => Promise<unknown>) => {
+    setBusy(true);
+    setError(null);
+    void action()
+      .catch((e: unknown) => setError(actionErrorText(e)))
+      .finally(() => {
+        setBusy(false);
+        onChanged();
+      });
+  };
+  return { busy, error, run };
+}
+
+function JobItem({ base, job, now, onChanged }: { base: string; job: Job; now: number; onChanged: () => void }) {
+  const { busy, error, run } = useBackgroundAction(onChanged);
   const [confirming, setConfirming] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -576,20 +608,10 @@ function JobItem({ base, job, now, onChanged }: { base: string; job: Job; now: n
       </li>
     );
   }
-  const act = (action: JobAction) => {
-    setBusy(true);
-    setError(null);
-    void jobAction(base, action, job.name)
-      .then(() => {
-        if (action === "delete") setConfirming(false);
-        if (action === "run") setLogOpen(true);
-      })
-      .catch((e: unknown) => setError(actionErrorText(e)))
-      .finally(() => {
-        setBusy(false);
-        onChanged();
-      });
-  };
+  const act = (action: JobAction) => run(() => jobAction(base, action, job.name).then(() => {
+    if (action === "delete") setConfirming(false);
+    if (action === "run") setLogOpen(true);
+  }));
   return (
     <JobRowView
       busy={busy}
@@ -622,7 +644,7 @@ function JobsTab({
   const [creating, setCreating] = useState(false);
   const now = Date.now();
   return (
-    <section className="bg-section">
+    <section className="overlay-panel-section bg-section">
       {data ? <SchedulerBanner base={base} onChanged={refresh} state={data.launchd} /> : null}
       <div className="news-toolbar">
         <Button disabled={creating} onClick={() => setCreating(true)} variant="primary">
@@ -653,7 +675,7 @@ function JobsTab({
         <div className="modal-hint">Задач пока нет. Нажмите «Новая задача».</div>
       ) : null}
       {data && data.jobs.length > 0 ? (
-        <ul className="bg-list">
+        <ul className="overlay-panel-list">
           {data.jobs.map((job) => (
             <JobItem base={base} job={job} key={job.name} now={now} onChanged={refresh} />
           ))}
@@ -746,26 +768,15 @@ export function ProcessRowView({
 }
 
 function ProcessItem({ base, proc, now, onChanged }: { base: string; proc: AgentProcess; now: number; onChanged: () => void }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const { busy, error, run } = useBackgroundAction(onChanged);
   const [logOpen, setLogOpen] = useState(false);
-  const kill = () => {
-    setBusy(true);
-    setError(null);
-    void killProcess(base, proc.id)
-      .catch((e: unknown) => setError(actionErrorText(e)))
-      .finally(() => {
-        setBusy(false);
-        onChanged();
-      });
-  };
   return (
     <ProcessRowView
       busy={busy}
       error={error}
       logOpen={logOpen}
       now={now}
-      onKill={kill}
+      onKill={() => run(() => killProcess(base, proc.id))}
       onToggleLog={() => setLogOpen((v) => !v)}
       proc={proc}
     >
@@ -787,7 +798,7 @@ function ProcessesTab({
 }) {
   const now = Date.now();
   return (
-    <section className="bg-section">
+    <section className="overlay-panel-section bg-section">
       <p className="modal-hint">
         Процессы, которые агенты запустили в фоне (bash с background: true) — dev-серверы, watcher’ы.
         Они останавливаются сами, когда чат удаляют или сервер закрывается.
@@ -798,7 +809,7 @@ function ProcessesTab({
         <div className="modal-hint">Сейчас агенты не держат фоновых процессов.</div>
       ) : null}
       {data && data.processes.length > 0 ? (
-        <ul className="bg-list">
+        <ul className="overlay-panel-list">
           {data.processes.map((proc) => (
             <ProcessItem base={base} key={proc.id} now={now} onChanged={refresh} proc={proc} />
           ))}
@@ -824,47 +835,32 @@ export function BackgroundTasks({
   const [tab, setTab] = useState<Tab>(initialTab);
   const jobs = usePoll(() => fetchJobs(base), POLL_MS);
   const procs = usePoll(() => fetchProcesses(base), POLL_MS);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onCloseRef.current();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
 
   const count = (n: number | undefined) => (n ? ` · ${n}` : "");
   return (
-    <div className="bg-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div aria-label="Фоновые задачи" className="bg-panel" role="dialog">
-        <header className="bg-header">
-          <div className="bg-heading">Фоновые задачи</div>
-          <Tabs
-            active={tab}
-            onChange={(id) => setTab(id as Tab)}
-            tabs={[
-              { id: "jobs", label: `По расписанию${count(jobs.data?.running)}` },
-              { id: "processes", label: `Процессы агентов${count(procs.data?.running)}` },
-            ]}
-          />
-          <span className="composer-spacer" />
-          <button aria-label="Закрыть" className="plan-viewer-close" onClick={onClose} type="button">
-            esc
-          </button>
-        </header>
-        <div className="bg-body">
-          {tab === "jobs" ? (
-            <JobsTab base={base} data={jobs.data} error={jobs.error} refresh={() => void jobs.refresh()} />
-          ) : (
-            <ProcessesTab base={base} data={procs.data} error={procs.error} refresh={() => void procs.refresh()} />
-          )}
-        </div>
-      </div>
-    </div>
+    <OverlayPanel
+      label="Фоновые задачи"
+      heading="Фоновые задачи"
+      closeLabel="Закрыть"
+      width="min(1040px, 100%)"
+      height="min(88vh, 940px)"
+      onClose={onClose}
+      toolbar={
+        <Tabs
+          active={tab}
+          onChange={(id) => setTab(id as Tab)}
+          tabs={[
+            { id: "jobs", label: `По расписанию${count(jobs.data?.running)}` },
+            { id: "processes", label: `Процессы агентов${count(procs.data?.running)}` },
+          ]}
+        />
+      }
+    >
+      {tab === "jobs" ? (
+        <JobsTab base={base} data={jobs.data} error={jobs.error} refresh={() => void jobs.refresh()} />
+      ) : (
+        <ProcessesTab base={base} data={procs.data} error={procs.error} refresh={() => void procs.refresh()} />
+      )}
+    </OverlayPanel>
   );
 }
