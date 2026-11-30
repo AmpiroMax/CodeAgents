@@ -34,6 +34,7 @@ from typing import Any, Callable, Iterable
 
 from codeagents.core.permissions import Permission
 from codeagents.core.workspace import Workspace
+from codeagents.stores._files import iter_jsonl
 from codeagents.tools._registry import ParamSpec, ToolRegistry, WorkspaceTool
 from codeagents.tools.citations import (
     cited_keys,
@@ -43,6 +44,7 @@ from codeagents.tools.citations import (
     identity,
     is_metadata,
     lookup_error,
+    metadata_ref,
     normalize_doi,
     skipped_lookups_note,
     source_identities,
@@ -166,11 +168,9 @@ class EvidenceLedger:
         kind: str | None = None,
     ) -> str:
         """Register (or update) an opened source and return its key."""
-        idents = {identity(url) or f"file:{url}"}
-        if arxiv_id:
-            idents.add(f"arxiv:{arxiv_id.lower()}")
-        if doi:
-            idents.add(f"doi:{normalize_doi(doi)}")
+        idents = source_identities({"arxiv_id": arxiv_id, "doi": doi, "url": url})
+        if not url:
+            idents.add("file:")
         if not arxiv_id:
             arxiv_id = next((i[6:] for i in idents if i.startswith("arxiv:")), None)
         if not doi:
@@ -225,10 +225,7 @@ class EvidenceLedger:
 
     def _append_text(self, key: str, text: str) -> None:
         path = self._text_path(key)
-        try:
-            existing = path.read_text(encoding="utf-8")
-        except OSError:
-            existing = ""
+        existing = self.seen_text(key)
         chunk = text.strip()
         if chunk in existing or len(existing) >= MAX_SEEN_CHARS:
             return
@@ -266,19 +263,13 @@ class EvidenceLedger:
     # ── notes ─────────────────────────────────────────────────────────
 
     def notes(self, key: str | None = None) -> list[dict[str, Any]]:
-        rows: list[dict[str, Any]] = []
         try:
-            lines = self.evidence_path.read_text(encoding="utf-8").splitlines()
+            return [
+                row for row in iter_jsonl(self.evidence_path, legacy_line_breaks=True)
+                if isinstance(row, dict) and (key is None or row.get("source_id") == key)
+            ]
         except OSError:
-            return rows
-        for line in lines:
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(row, dict) and (key is None or row.get("source_id") == key):
-                rows.append(row)
-        return rows
+            return []
 
     def add_note(
         self, key: str, *, quote: str, claim: str = "", where: str = "", via: str = "note"
@@ -366,12 +357,9 @@ def ensure_metadata(
         src = sources.get(key)
         if not src or src.get("meta"):
             continue
-        if src.get("arxiv_id"):
-            wanted.append({"ref": key, "arxiv_id": src["arxiv_id"]})
-        elif src.get("doi"):
-            wanted.append({"ref": key, "doi": src["doi"]})
-        elif src.get("kind") == "pdf" and src.get("title"):
-            wanted.append({"ref": key, "title": src["title"]})
+        title = src.get("title") if src.get("kind") == "pdf" else None
+        if ref := metadata_ref(key, src, title):
+            wanted.append(ref)
     if wanted:
         try:
             found = dict(_lookup(wanted, workspace))
@@ -481,7 +469,9 @@ def read_notes(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         limit = max(1, min(int(args.get("limit") or 60), 200))
     except (TypeError, ValueError):
         return {"error": "limit must be an integer"}
-    rows = ledger.notes(only)
+    all_rows = ledger.notes()
+    rows = all_rows if only is None else [row for row in all_rows if row.get("source_id") == only]
+    matching_count = len(rows)
     terms = [t for t in re.findall(r"\w{3,}", str(args.get("query") or "").lower())]
     if terms:
         def score(row: dict[str, Any]) -> int:
@@ -493,8 +483,9 @@ def read_notes(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         rows = sorted((r for r in rows if score(r)), key=score, reverse=True)
     rows = rows[:limit]
     counts: dict[str, int] = {}
-    for row in ledger.notes():
-        counts[str(row.get("source_id"))] = counts.get(str(row.get("source_id")), 0) + 1
+    for row in all_rows:
+        key = str(row.get("source_id"))
+        counts[key] = counts.get(key, 0) + 1
     listed = [
         {
             "key": key,
@@ -527,7 +518,7 @@ def read_notes(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {
             "sources": listed,
             "notes": notes_view,
-            "total_notes": sum(counts.values()),
+            "total_notes": len(all_rows),
         }
         # Leave room for the hint added below.
         if len(json.dumps(out, ensure_ascii=False)) <= READ_NOTES_MAX_CHARS - 150 or not rows:
@@ -537,7 +528,7 @@ def read_notes(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         else:
             rows = rows[:-1]
             truncated = True
-    if truncated or (len(notes_view) < len(ledger.notes(only)) and not terms):
+    if truncated or (len(notes_view) < matching_count and not terms):
         out["hint"] = "Not all notes shown: pass source=S# or query=… to see the rest."
     return out
 

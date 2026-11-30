@@ -117,7 +117,10 @@ def normalize_pdf_source(value: str) -> str:
 
 def arxiv_id_of(value: str) -> str | None:
     """The arXiv id (with any version) behind an id or arxiv.org link, else None."""
-    url = normalize_pdf_source(value)
+    return _arxiv_id_from_pdf_url(normalize_pdf_source(value))
+
+
+def _arxiv_id_from_pdf_url(url: str) -> str | None:
     m = re.match(r"^https://arxiv\.org/pdf/(.+)$", url)
     return m.group(1) if m else None
 
@@ -754,12 +757,16 @@ def _is_heading_for(line: str, needle: str) -> bool:
     return len(words) <= 6 and all(w[:1].isupper() or w.lower() in _SMALL_WORDS for w in words)
 
 
+_MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+(.*)$")
+_MD_EMPHASIS_RE = re.compile(r"[*_`]+")
+
+
 def _md_heading(line: str) -> str | None:
     """Text of a Markdown heading line (``## **3 Results**`` → ``3 Results``)."""
-    m = re.match(r"^\s{0,3}#{1,6}\s+(.*)$", line)
+    m = _MD_HEADING_RE.match(line)
     if not m:
         return None
-    return re.sub(r"[*_`]+", "", m.group(1)).strip() or None
+    return _MD_EMPHASIS_RE.sub("", m.group(1)).strip() or None
 
 
 def _outline(pages: Iterable[tuple[int, str]], *, markdown: bool = False) -> list[str]:
@@ -807,24 +814,20 @@ def _assemble(
     for number, text in pages:
         block = f"--- {unit} {number} ---\n{text}\n"
         room = max_chars - size
-        if len(block) > room:
-            if room >= 200:  # worth returning a partial page
-                parts.append(block[:room])
-                first = number if first is None else first
-                last_read = number
-                has_text = has_text or bool(text.strip())
-                next_hint = (
-                    f"{noun} {number} was cut at max_chars; continue with page_start={number + 1} "
-                    f"or re-read {noun} {number} with a larger max_chars"
-                )
-            else:
-                next_hint = f"continue with page_start={number}"
+        if len(block) > room and room < 200:
+            next_hint = f"continue with page_start={number}"
             break
-        parts.append(block)
+        parts.append(block[:room])
         size += len(block)
         first = number if first is None else first
         last_read = number
         has_text = has_text or bool(text.strip())
+        if size > max_chars:
+            next_hint = (
+                f"{noun} {number} was cut at max_chars; continue with page_start={number + 1} "
+                f"or re-read {noun} {number} with a larger max_chars"
+            )
+            break
     return {
         "text": "".join(parts).rstrip(),
         "first": first,
@@ -842,35 +845,45 @@ def _needles(needle: str) -> list[str]:
     return [low, low[:-1]] if low.endswith("s") and len(low) > 4 else [low]
 
 
-def _find_position(
-    pages: Iterable[tuple[int, str]], needle: str, *, markdown: bool = False
-) -> tuple[int, int] | None:
-    """Return ``(page_number, line_start_offset)`` of the best match.
+def _heading_offset(
+    text: str, needles: list[str], *, markdown: bool, formatted: bool, strict: bool,
+) -> int | None:
+    offset = 0
+    for line in text.split("\n"):
+        heading = _md_heading(line) if markdown or formatted else None
+        if formatted:
+            candidate = heading or _MD_EMPHASIS_RE.sub("", line).strip()
+        else:
+            candidate = heading if markdown else line
+        if candidate and (
+            any(_is_heading_for(candidate, n) for n in needles)
+            if strict
+            else _heading_mentions(candidate, needles, markdown=heading is not None)
+        ):
+            return offset
+        offset += len(line) + 1
+    return None
 
-    Prefers a heading-like line (a ``#`` heading for Markdown sources);
-    falls back to the first plain occurrence.
-    """
+
+def _find_position(
+    pages: Iterable[tuple[int, str]], needle: str, *, markdown: bool = False,
+    formatted: bool = False,
+) -> tuple[int, int] | None:
+    """Prefer headings across the window, then fall back to the first mention."""
     needles = _needles(needle)
     if not needles:
         return None
     scanned: list[tuple[int, str]] = []
     for number, text in pages:
         scanned.append((number, text))
-        offset = 0
-        for line in text.split("\n"):
-            candidate = _md_heading(line) if markdown else line
-            if candidate and any(_is_heading_for(candidate, n) for n in needles):
-                return number, offset
-            offset += len(line) + 1
-    # "VI. EXPERIMENTAL RESULTS" / "## 4 Main Results": a heading that
-    # contains the word beats its first mention in the abstract.
+        offset = _heading_offset(text, needles, markdown=markdown, formatted=formatted, strict=True)
+        if offset is not None:
+            return number, offset
+    # "VI. EXPERIMENTAL RESULTS" beats a first mention in the abstract.
     for number, text in scanned:
-        offset = 0
-        for line in text.split("\n"):
-            candidate = _md_heading(line) if markdown else line
-            if candidate and _heading_mentions(candidate, needles, markdown=markdown):
-                return number, offset
-            offset += len(line) + 1
+        offset = _heading_offset(text, needles, markdown=markdown, formatted=formatted, strict=False)
+        if offset is not None:
+            return number, offset
     for n in needles:
         for number, text in scanned:
             idx = text.lower().find(n)
@@ -894,25 +907,8 @@ def _heading_mentions(line: str, needles: list[str], *, markdown: bool) -> bool:
 
 
 def _markdown_offset(text: str, needle: str) -> int:
-    """Where ``needle``'s heading (else first mention) starts in a Markdown page."""
-    needles = _needles(needle)
-    for strict in (True, False):
-        offset = 0
-        for line in text.split("\n"):
-            heading = _md_heading(line)
-            candidate = heading or re.sub(r"[*_`]+", "", line).strip()
-            if candidate and (
-                any(_is_heading_for(candidate, n) for n in needles)
-                if strict
-                else _heading_mentions(candidate, needles, markdown=heading is not None)
-            ):
-                return offset
-            offset += len(line) + 1
-    for n in needles:
-        idx = text.lower().find(n)
-        if idx >= 0:
-            return text.rfind("\n", 0, idx) + 1
-    return 0
+    hit = _find_position(((1, text),), needle, formatted=True)
+    return hit[1] if hit else 0
 
 
 # ── Tool handler ──────────────────────────────────────────────────────
@@ -937,7 +933,8 @@ def read_pdf(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
     tmp_to_cleanup: str | None = None
     try:
         doc: Any = None
-        arxiv_id = arxiv_id_of(src)
+        url = normalize_pdf_source(src)
+        arxiv_id = _arxiv_id_from_pdf_url(url)
         pmcid = pmcid_of(src)
         if arxiv_id:
             # LaTeXML HTML has real sections, tables and the author list.
@@ -955,7 +952,6 @@ def read_pdf(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
                 }
             display_source = f"https://europepmc.org/article/PMC/{pmcid}"
         if doc is None:
-            url = normalize_pdf_source(src)
             cache_pdf: Path | None = None
             if _is_url(url):
                 local_path, is_temp = _cached_download(workspace, url, timeout=timeout)
@@ -1058,6 +1054,7 @@ def _read(
     if page_start > last:
         return {**result, "error": f"page_start {page_start} is beyond the last page ({n_pages})"}
 
+    start, offset = page_start, 0
     if find:
         def plain_pages():
             return ((n, doc.plain(n)) for n in range(page_start, last + 1))
@@ -1070,20 +1067,16 @@ def _read(
                 "outline": _outline(plain_pages(), markdown=doc.markdown),
                 "hint": "Retry find with a heading from outline, or read by page_start/page_end.",
             }
-        hit_page, hit_offset = hit
-        result["match"] = {"find": find, "page": hit_page}
+        start, offset = hit
+        result["match"] = {"find": find, "page": start}
         if isinstance(doc, _MarkdownPageSource):
             # Found in the plain text; locate the same spot in the Markdown page.
-            hit_offset = _markdown_offset(doc.page(hit_page), find)
-        window = (
-            (n, doc.page(n)[hit_offset:] if n == hit_page else doc.page(n))
-            for n in range(hit_page, last + 1)
-        )
-        out = _assemble(window, max_chars, unit=doc.unit)
-    else:
-        out = _assemble(
-            ((n, doc.page(n)) for n in range(page_start, last + 1)), max_chars, unit=doc.unit
-        )
+            offset = _markdown_offset(doc.page(start), find)
+    window = (
+        (n, doc.page(n)[offset:] if n == start else doc.page(n))
+        for n in range(start, last + 1)
+    )
+    out = _assemble(window, max_chars, unit=doc.unit)
 
     first, last_read = out["first"], out["last"]
     if first is None:  # budget too small for even one page

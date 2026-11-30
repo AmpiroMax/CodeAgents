@@ -47,6 +47,7 @@ from codeagents.tools.citations import (
     arxiv_doi_suffix,
     atom_authors,
     atom_text,
+    format_authors,
     strip_doi_url,
 )
 
@@ -132,23 +133,25 @@ def _arxiv_search_query(query: str, *, year_from: int | None, any_term: bool = F
     return expr
 
 
+_ARXIV_VERSION_RE = re.compile(r"v\d+$")
+_ARXIV_ENTRY_RE = re.compile(r"arxiv\.org/abs/(.+)$")
+_ARXIV_LOCATION_RE = re.compile(r"arxiv\.org/abs/([\w.\-/]+)")
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
 def _strip_version(arxiv_id: str) -> str:
-    return re.sub(r"v\d+$", "", arxiv_id.strip())
+    return _ARXIV_VERSION_RE.sub("", arxiv_id.strip())
+
+
+_TITLE_SEPARATORS_RE = re.compile(r"[^a-z0-9]+")
 
 
 def _norm_title(title: str) -> str:
-    return " ".join(re.sub(r"[^a-z0-9]+", " ", title.lower()).split())
+    return " ".join(_TITLE_SEPARATORS_RE.sub(" ", title.lower()).split())
 
 
 def _clean_ws(text: str) -> str:
     return " ".join((text or "").split())
-
-
-def _authors_str(names: list[str]) -> str:
-    names = [n for n in names if n]
-    if len(names) > 3:
-        return ", ".join(names[:3]) + " et al."
-    return ", ".join(names)
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -219,6 +222,49 @@ def _http_json(url: str, *, headers: dict[str, str] | None = None, what: str) ->
         raise RuntimeError(f"{what} returned invalid JSON: {exc}") from exc
 
 
+_ARXIV_PDF_FALLBACK = {"arxiv", "semantic_scholar", "openalex", "hf_daily"}
+_MISSING = object()
+
+
+def _paper(
+    source: str, title: str, authors: list[str], *,
+    year: int | None, date: str, abstract: str,
+    venue: str | None = None, arxiv_id: str | None = None, doi: str | None = None,
+    pdf_url: str | None = None, url: str = "",
+    updated: Any = _MISSING, citations: Any = _MISSING,
+    upvotes: Any = _MISSING, pmcid: Any = _MISSING,
+) -> dict[str, Any]:
+    """Common provider record, including provider-specific fields in wire order."""
+    if not pdf_url and arxiv_id and source in _ARXIV_PDF_FALLBACK:
+        pdf_url = f"https://arxiv.org/pdf/{arxiv_id}"
+    paper = {"title": title, "authors": authors, "year": year, "date": date or None}
+    if updated is not _MISSING:
+        paper["updated"] = updated
+    paper["venue"] = venue
+    if citations is not _MISSING:
+        paper["citations"] = citations
+    if upvotes is not _MISSING:
+        paper["upvotes"] = upvotes
+    paper["abstract"] = abstract
+    paper["arxiv_id"] = arxiv_id
+    paper["doi"] = doi
+    if pmcid is not _MISSING:
+        paper["pmcid"] = pmcid
+    paper["pdf_url"] = pdf_url or None
+    paper["url"] = url
+    paper["source"] = source
+    return paper
+
+
+def _named_authors(rows: Any) -> list[str]:
+    return [_clean_ws(str(a.get("name") or "")) for a in rows or [] if isinstance(a, dict)]
+
+
+def _year_prefix(date: str) -> int | None:
+    year = date[:4]
+    return int(year) if year.isdigit() else None
+
+
 def _arxiv_fetch(query: str, *, n: int, year_from: int | None, sort: str) -> list[dict[str, Any]]:
     def _call(any_term: bool) -> list[dict[str, Any]]:
         params = {
@@ -254,32 +300,25 @@ def _parse_arxiv_atom(xml_text: str) -> list[dict[str, Any]]:
         if "/api/errors" in entry_id or (title == "Error" and "arxiv.org/api" in entry_id):
             summary = atom_text(entry, "summary")
             raise RuntimeError(f"arXiv API error: {summary or 'unknown'}")
-        m = re.search(r"arxiv\.org/abs/(.+)$", entry_id)
+        m = _ARXIV_ENTRY_RE.search(entry_id)
         arxiv_id = _strip_version(m.group(1)) if m else ""
         pdf_url = ""
         for link in entry.findall(f"{ATOM}link"):
             if link.get("title") == "pdf" or link.get("type") == "application/pdf":
                 pdf_url = link.get("href", "")
                 break
-        if not pdf_url and arxiv_id:
-            pdf_url = f"https://arxiv.org/pdf/{arxiv_id}"
         published = (entry.findtext(f"{ATOM}published") or "").strip()
         updated = (entry.findtext(f"{ATOM}updated") or "").strip()
-        authors = atom_authors(entry)
-        paper: dict[str, Any] = {
-            "title": title,
-            "authors": authors,
-            "year": int(published[:4]) if published[:4].isdigit() else None,
-            "date": published[:10] or None,
-            "updated": updated[:10] or None,
-            "venue": _clean_ws(entry.findtext(f"{_ARXIV}journal_ref") or "") or None,
-            "abstract": atom_text(entry, "summary"),
-            "arxiv_id": arxiv_id or None,
-            "doi": (entry.findtext(f"{_ARXIV}doi") or "").strip().lower() or None,
-            "pdf_url": pdf_url.replace("http://", "https://", 1) or None,
-            "url": f"https://arxiv.org/abs/{arxiv_id}" if arxiv_id else entry_id,
-            "source": "arxiv",
-        }
+        paper = _paper(
+            "arxiv", title, atom_authors(entry),
+            year=_year_prefix(published), date=published[:10], updated=updated[:10] or None,
+            venue=_clean_ws(entry.findtext(f"{_ARXIV}journal_ref") or "") or None,
+            abstract=atom_text(entry, "summary"),
+            arxiv_id=arxiv_id or None,
+            doi=(entry.findtext(f"{_ARXIV}doi") or "").strip().lower() or None,
+            pdf_url=pdf_url.replace("http://", "https://", 1),
+            url=f"https://arxiv.org/abs/{arxiv_id}" if arxiv_id else entry_id,
+        )
         if title:
             papers.append(paper)
     return papers
@@ -336,36 +375,22 @@ def _parse_s2_json(text: str) -> list[dict[str, Any]]:
         doi = str(ext.get("DOI") or "").strip().lower() or None
         oa = item.get("openAccessPdf") or {}
         pdf_url = str(oa.get("url") or "") if isinstance(oa, dict) else ""
-        if not pdf_url and arxiv_id:
-            pdf_url = f"https://arxiv.org/pdf/{arxiv_id}"
-        authors = [
-            _clean_ws(str(a.get("name") or ""))
-            for a in (item.get("authors") or [])
-            if isinstance(a, dict)
-        ]
         year = item.get("year")
-        papers.append(
-            {
-                "title": _clean_ws(str(item["title"])),
-                "authors": authors,
-                "year": int(year) if isinstance(year, int) else None,
-                "date": str(item.get("publicationDate") or "")[:10] or None,
-                "venue": _clean_ws(str(item.get("venue") or "")) or None,
-                "citations": item.get("citationCount"),
-                "abstract": _clean_ws(str(item.get("abstract") or "")),
-                "arxiv_id": arxiv_id,
-                "doi": doi,
-                "pdf_url": pdf_url or None,
-                "url": str(item.get("url") or "")
-                or (f"https://arxiv.org/abs/{arxiv_id}" if arxiv_id else ""),
-                "source": "semantic_scholar",
-            }
-        )
+        papers.append(_paper(
+            "semantic_scholar", _clean_ws(str(item["title"])), _named_authors(item.get("authors")),
+            year=int(year) if isinstance(year, int) else None,
+            date=str(item.get("publicationDate") or "")[:10],
+            venue=_clean_ws(str(item.get("venue") or "")) or None,
+            citations=item.get("citationCount"),
+            abstract=_clean_ws(str(item.get("abstract") or "")),
+            arxiv_id=arxiv_id, doi=doi, pdf_url=pdf_url,
+            url=str(item.get("url") or "") or (f"https://arxiv.org/abs/{arxiv_id}" if arxiv_id else ""),
+        ))
     return papers
 
 
 def _strip_tags(text: str) -> str:
-    return _clean_ws(re.sub(r"<[^>]+>", " ", text or ""))
+    return _clean_ws(_TAG_RE.sub(" ", text or ""))
 
 
 def _doi_of(value: Any) -> str | None:
@@ -412,32 +437,27 @@ def _openalex_work(item: Any) -> dict[str, Any] | None:
     arxiv_id = _arxiv_from_doi(doi)
     for loc in item.get("locations") or []:
         landing = str((loc or {}).get("landing_page_url") or "")
-        m = re.search(r"arxiv\.org/abs/([\w.\-/]+)", landing)
+        m = _ARXIV_LOCATION_RE.search(landing)
         if m and not arxiv_id:
             arxiv_id = _strip_version(m.group(1))
     best = item.get("best_oa_location") or {}
     pdf_url = str(best.get("pdf_url") or (item.get("open_access") or {}).get("oa_url") or "")
-    if not pdf_url and arxiv_id:
-        pdf_url = f"https://arxiv.org/pdf/{arxiv_id}"
     source = ((item.get("primary_location") or {}).get("source") or {})
     year = item.get("publication_year")
-    return {
-        "title": title,
-        "authors": [
-            _clean_ws(str(((a or {}).get("author") or {}).get("display_name") or ""))
-            for a in item.get("authorships") or []
-        ],
-        "year": int(year) if isinstance(year, int) else None,
-        "date": str(item.get("publication_date") or "")[:10] or None,
-        "venue": _clean_ws(str(source.get("display_name") or "")) or None,
-        "citations": item.get("cited_by_count"),
-        "abstract": _clean_ws(_openalex_abstract(item.get("abstract_inverted_index"))),
-        "arxiv_id": arxiv_id,
-        "doi": None if (doi or "").startswith("10.48550/") else doi,
-        "pdf_url": pdf_url or None,
-        "url": (f"https://doi.org/{doi}" if doi else str(item.get("id") or "")),
-        "source": "openalex",
-    }
+    authors = [
+        _clean_ws(str(((a or {}).get("author") or {}).get("display_name") or ""))
+        for a in item.get("authorships") or []
+    ]
+    return _paper(
+        "openalex", title, authors,
+        year=int(year) if isinstance(year, int) else None,
+        date=str(item.get("publication_date") or "")[:10],
+        venue=_clean_ws(str(source.get("display_name") or "")) or None,
+        citations=item.get("cited_by_count"),
+        abstract=_clean_ws(_openalex_abstract(item.get("abstract_inverted_index"))),
+        arxiv_id=arxiv_id, doi=None if (doi or "").startswith("10.48550/") else doi,
+        pdf_url=pdf_url, url=f"https://doi.org/{doi}" if doi else str(item.get("id") or ""),
+    )
 
 
 def _crossref_params() -> dict[str, str]:
@@ -464,7 +484,7 @@ def _crossref_work(item: Any) -> dict[str, Any] | None:
     if not isinstance(item, dict):
         return None
     titles = item.get("title") or []
-    title = _clean_ws(_strip_tags(str(titles[0] if titles else "")))
+    title = _strip_tags(str(titles[0] if titles else ""))
     if not title:
         return None
     parts = ((item.get("issued") or item.get("published") or {}).get("date-parts") or [[None]])[0]
@@ -482,20 +502,14 @@ def _crossref_work(item: Any) -> dict[str, Any] | None:
     )
     doi = _doi_of(item.get("DOI"))
     venue = item.get("container-title") or []
-    return {
-        "title": title,
-        "authors": authors,
-        "year": year,
-        "date": date or None,
-        "venue": _clean_ws(str(venue[0])) if venue else None,
-        "citations": item.get("is-referenced-by-count"),
-        "abstract": _strip_tags(str(item.get("abstract") or "")),
-        "arxiv_id": _arxiv_from_doi(doi),
-        "doi": doi,
-        "pdf_url": pdf_url or None,
-        "url": str(item.get("URL") or (f"https://doi.org/{doi}" if doi else "")),
-        "source": "crossref",
-    }
+    return _paper(
+        "crossref", title, authors, year=year, date=date,
+        venue=_clean_ws(str(venue[0])) if venue else None,
+        citations=item.get("is-referenced-by-count"),
+        abstract=_strip_tags(str(item.get("abstract") or "")),
+        arxiv_id=_arxiv_from_doi(doi), doi=doi, pdf_url=pdf_url,
+        url=str(item.get("URL") or (f"https://doi.org/{doi}" if doi else "")),
+    )
 
 
 def _europepmc_fetch(query: str, *, n: int, year_from: int | None, sort: str) -> list[dict[str, Any]]:
@@ -550,24 +564,20 @@ def _europepmc_work(item: Any) -> dict[str, Any] | None:
     journal = ((item.get("journalInfo") or {}).get("journal") or {}).get("title")
     year = str(item.get("pubYear") or "")
     pmid = str(item.get("pmid") or "")
-    return {
-        "title": title,
-        "authors": authors,
-        "year": int(year) if year.isdigit() else None,
-        "date": str(item.get("firstPublicationDate") or "")[:10] or None,
-        "venue": _clean_ws(str(journal or item.get("journalTitle") or "")) or None,
-        "citations": item.get("citedByCount"),
-        "abstract": _strip_tags(str(item.get("abstractText") or "")),
-        "arxiv_id": None,
-        "doi": _doi_of(item.get("doi")),
-        "pmcid": pmcid if pmcid and str(item.get("isOpenAccess")) == "Y" else None,
-        "pdf_url": pdf_url or None,
-        "url": (
+    return _paper(
+        "europepmc", title, authors,
+        year=int(year) if year.isdigit() else None,
+        date=str(item.get("firstPublicationDate") or "")[:10],
+        venue=_clean_ws(str(journal or item.get("journalTitle") or "")) or None,
+        citations=item.get("citedByCount"),
+        abstract=_strip_tags(str(item.get("abstractText") or "")), doi=_doi_of(item.get("doi")),
+        pmcid=pmcid if pmcid and str(item.get("isOpenAccess")) == "Y" else None,
+        pdf_url=pdf_url,
+        url=(
             f"https://europepmc.org/article/PMC/{pmcid}" if pmcid
             else f"https://europepmc.org/article/MED/{pmid}" if pmid else ""
         ),
-        "source": "europepmc",
-    }
+    )
 
 
 def _hf_daily_fetch(query: str, *, n: int, day: str | None) -> list[dict[str, Any]]:
@@ -604,22 +614,13 @@ def _hf_daily_item(item: Any) -> dict[str, Any] | None:
     if not title:
         return None
     published = str(paper.get("publishedAt") or item.get("publishedAt") or "")
-    return {
-        "title": title,
-        "authors": [
-            _clean_ws(str(a.get("name") or "")) for a in paper.get("authors") or [] if isinstance(a, dict)
-        ],
-        "year": int(published[:4]) if published[:4].isdigit() else None,
-        "date": published[:10] or None,
-        "venue": None,
-        "upvotes": paper.get("upvotes"),
-        "abstract": _clean_ws(str(paper.get("summary") or item.get("summary") or "")),
-        "arxiv_id": arxiv_id,
-        "doi": None,
-        "pdf_url": f"https://arxiv.org/pdf/{arxiv_id}" if arxiv_id else None,
-        "url": f"https://arxiv.org/abs/{arxiv_id}" if arxiv_id else "",
-        "source": "hf_daily",
-    }
+    return _paper(
+        "hf_daily", title, _named_authors(paper.get("authors")),
+        year=_year_prefix(published), date=published[:10], upvotes=paper.get("upvotes"),
+        abstract=_clean_ws(str(paper.get("summary") or item.get("summary") or "")),
+        arxiv_id=arxiv_id,
+        url=f"https://arxiv.org/abs/{arxiv_id}" if arxiv_id else "",
+    )
 
 
 # ── Metadata lookup (citation checks, bibliographies) ─────────────────
@@ -976,7 +977,7 @@ def merge_papers(*ranked_lists: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def _compact(paper: dict[str, Any], *, abstract_chars: int) -> dict[str, Any]:
     out: dict[str, Any] = {
         "title": paper.get("title", ""),
-        "authors": _authors_str(paper.get("authors") or []),
+        "authors": format_authors(paper.get("authors") or [], limit=3),
         "year": paper.get("year"),
     }
     if paper.get("date"):

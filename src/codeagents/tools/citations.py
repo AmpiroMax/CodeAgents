@@ -578,6 +578,9 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
     def occurrences(text: str, *, refs_list: bool = False) -> list[_Occurrence]:
         return _line_occurrences(text, known=known, id_context=refs_list)
 
+    def clean_field(value: str) -> str:
+        return _strip_md(_blank(value, occurrences(value)))
+
     # Context can promote bare IDs only; keep the first parse for other lines.
     occs = [
         occurrences(line, refs_list=in_refs[i]) if _ARXIV_BARE_RE.search(line) else initial[i]
@@ -599,27 +602,30 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
 
     out = ParsedReport()
 
-    # Tables: line -> (header cells, is header/separator row).
-    table_header: dict[int, list[str]] = {}
+    # Decode each header once and share it across the table's rows.
+    tables: dict[int, tuple[tuple[int | None, ...], list[list[str]]]] = {}
     table_meta_rows: set[int] = set()
     i = 0
-    while i < len(lines):
-        if lines[i].lstrip().startswith("|") and i + 1 < len(lines) and _TABLE_SEP_RE.match(lines[i + 1]):
-            header = _cells(lines[i])
-            table_meta_rows.update({i, i + 1})
-            j = i + 2
-            while j < len(lines) and lines[j].lstrip().startswith("|"):
-                table_header[j] = header
-                j += 1
-            i = j
+    while i + 1 < len(lines):
+        if not (lines[i].lstrip().startswith("|") and _TABLE_SEP_RE.match(lines[i + 1])):
+            i += 1
             continue
-        i += 1
+        header = _cells(lines[i])
+        table_meta_rows.update((i, i + 1))
+        i += 2
+        if i < len(lines) and lines[i].lstrip().startswith("|"):
+            columns = tuple(_col(header, names) for names in (_TITLE_COLS, _AUTHOR_COLS, _YEAR_COLS))
+            header_refs = [[canon(o.ident) for o in occurrences(h)] for h in header]
+            table = (columns, header_refs)
+            while i < len(lines) and lines[i].lstrip().startswith("|"):
+                tables[i] = table
+                i += 1
 
-    for number, line_occs in enumerate(occs, 1):
-        for o in line_occs:
-            positions = out.lines_of.setdefault(canon(o.ident), [])
-            if not positions or positions[-1] != number:
-                positions.append(number)
+    refs_by_line = [list(dict.fromkeys(canon(o.ident) for o in row)) for row in occs]
+    fields = [_FIELD_RE.match(line) for line in lines]
+    for number, refs in enumerate(refs_by_line, 1):
+        for ref in refs:
+            out.lines_of.setdefault(ref, []).append(number)
     out.refs = list(out.lines_of)
 
     # Paper cards: a section that cites exactly one source and has field
@@ -630,17 +636,17 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
         refs: set[str] = set()
         # The card's own id sits in the heading or a Link:/arXiv:/DOI: line;
         # other papers mentioned in its body do not make it ambiguous.
-        own: set[str] = {canon(o.ident) for o in occs[hline]}
+        own: set[str] = set(refs_by_line[hline])
         has_fields = False
         for j in range(hline, end):
-            if j in table_header or j in table_meta_rows:
+            if j in tables or j in table_meta_rows:
                 continue
-            refs.update(canon(o.ident) for o in occs[j])
-            fm = _FIELD_RE.match(lines[j]) if j > hline else None
+            refs.update(refs_by_line[j])
+            fm = fields[j] if j > hline else None
             if fm:
                 has_fields = True
                 if fm.group(1).lower() in _LINK_LABELS:
-                    own.update(canon(o.ident) for o in occs[j])
+                    own.update(refs_by_line[j])
         if in_refs[hline]:
             continue
         if len(own) == 1:
@@ -654,16 +660,16 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
         claim = Claim(ref=ref, line=hline + 1, where="section", title=title or None, year=year,
                       title_from_heading=bool(title))
         for j in range(hline + 1, end):
-            fm = _FIELD_RE.match(lines[j])
+            fm = fields[j]
             if not fm:
                 continue
             label, value = fm.group(1).lower(), fm.group(2)
-            value = _strip_md(_blank(value, occurrences(value)))
+            value = clean_field(value)
             if label in _AUTHOR_LABELS:
                 claim.authors = value
                 claim.authors_labelled = True
-            elif label in _YEAR_LABELS and _first_year(value):
-                claim.year = _first_year(value)
+            elif label in _YEAR_LABELS and (field_year := _first_year(value)):
+                claim.year = field_year
             elif label in {"title", "название"} and value:
                 claim.title = value
                 claim.title_from_heading = False
@@ -673,17 +679,15 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
 
     # Table rows and bibliography lines.
     for i, line in enumerate(lines):
-        line_refs = list(dict.fromkeys(canon(o.ident) for o in occs[i]))
-        if i in table_header and len(line_refs) == 1:
-            header = table_header[i]
+        line_refs = refs_by_line[i]
+        if i in tables and len(line_refs) == 1:
+            (tcol, acol, ycol), _ = tables[i]
             cells = _cells(line)
-            tcol, acol, ycol = _col(header, _TITLE_COLS), _col(header, _AUTHOR_COLS), _col(header, _YEAR_COLS)
 
             def cell(col: int | None) -> str | None:
                 if col is None or col >= len(cells):
                     return None
-                value = cells[col]
-                return _strip_md(_blank(value, occurrences(value))) or None
+                return clean_field(cells[col]) or None
 
             if tcol is not None or acol is not None:
                 year_text = cell(ycol)
@@ -698,7 +702,7 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
                         authors_labelled=acol is not None,
                     )
                 )
-        elif i not in table_header and i not in table_meta_rows and len(line_refs) == 1 and (
+        elif i not in tables and i not in table_meta_rows and len(line_refs) == 1 and (
             in_refs[i] or _BIB_LINE_RE.match(line)
         ) and not _HEADING_RE.match(line):
             title, authors, year = parse_reference_line(_blank(line, occs[i]))
@@ -712,29 +716,25 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
     for i, line in enumerate(lines):
         if in_refs[i] or i in table_meta_rows or _HEADING_RE.match(line):
             continue
-        fm = _FIELD_RE.match(line)
+        fm = fields[i]
         if fm and fm.group(1).lower() in (_AUTHOR_LABELS | _YEAR_LABELS | _LINK_LABELS):
             continue
-        refs = list(dict.fromkeys(canon(o.ident) for o in occs[i]))
-        text_no_ids = _blank(line, occs[i])
-        if i in table_header:
-            header = table_header[i]
-            header_refs = [
-                [canon(o.ident) for o in occurrences(h)] for h in header
-            ]
+        refs = refs_by_line[i]
+        if i in tables:
+            _, header_refs = tables[i]
             if any(header_refs):
                 # Comparison table with one source per column.
                 for col, value in enumerate(_cells(line)):
                     col_refs = header_refs[col] if col < len(header_refs) else []
                     if col_refs:
-                        out.units.append(_Unit(i + 1, value, col_refs))
+                        out.units.append(_Unit(i + 1, value, col_refs.copy()))
                 continue
         if not refs:
             sec = section_of[i]
             if sec is not None and sec in card_of_section:
                 refs = [card_of_section[sec]]
         if refs:
-            out.units.append(_Unit(i + 1, text_no_ids, refs))
+            out.units.append(_Unit(i + 1, _blank(line, occs[i]), refs))
     return out
 
 
@@ -1006,6 +1006,16 @@ def _short_authors(names: list[str], n: int = 4) -> str:
     return ", ".join(names)
 
 
+def metadata_ref(
+    ref: str, source: Mapping[str, Any], title: Any = None, *, use_ref_id: bool = False,
+) -> dict[str, Any] | None:
+    for field, prefix in (("arxiv_id", "arxiv:"), ("doi", "doi:")):
+        value = source.get(field) or (ref[len(prefix):] if use_ref_id and ref.startswith(prefix) else None)
+        if value:
+            return {"ref": ref, field: value}
+    return {"ref": ref, "title": title} if title else None
+
+
 def verify_report(
     text: str,
     *,
@@ -1033,8 +1043,9 @@ def verify_report(
     have_ledger = sources is not None
     sources = dict(sources or {})
     alias: dict[str, str] = {}
-    for key, src in sources.items():
-        for ident in source_identities(src):
+    identities = {key: source_identities(src) for key, src in sources.items()}
+    for key, idents in identities.items():
+        for ident in idents:
             alias.setdefault(ident, key)
     parsed = parse_report(text, canonical=lambda ident: alias.get(ident, ident))
 
@@ -1049,7 +1060,7 @@ def verify_report(
         for key, src in sources.items():
             if src.get("opened"):
                 opened_set.add(key)
-                opened_set.update(source_identities(src))
+                opened_set.update(identities[key])
 
     mismatches: list[Mismatch] = []
     seen: set[tuple[str, str]] = set()
@@ -1070,8 +1081,7 @@ def verify_report(
             add("unknown_key", ref, f"[{ref}] is not a source in the evidence ledger", first_line(ref))
             continue
         if opened_set is not None and ref not in opened_set:
-            src = sources.get(ref) or {}
-            if not (source_identities(src) & opened_set):
+            if not opened_set.intersection(identities.get(ref, ())):
                 add(
                     "not_opened",
                     ref,
@@ -1093,20 +1103,9 @@ def verify_report(
             if src.get("meta"):
                 metas[ref] = src["meta"]
                 continue
-            ids = {"ref": ref}
-            ident = ref if ":" in ref else None
-            arxiv = src.get("arxiv_id") or (ident[6:] if ident and ident.startswith("arxiv:") else None)
-            doi = src.get("doi") or (ident[4:] if ident and ident.startswith("doi:") else None)
-            if arxiv:
-                ids["arxiv_id"] = arxiv
-            elif doi:
-                ids["doi"] = doi
-            else:
-                titles = [c.title for c in claims_by_ref.get(ref, []) if c.title]
-                if not titles:
-                    continue
-                ids["title"] = titles[0]
-            wanted.append(ids)
+            title = next((c.title for c in claims_by_ref.get(ref, ()) if c.title), None)
+            if item := metadata_ref(ref, src, title, use_ref_id=True):
+                wanted.append(item)
         if wanted:
             try:
                 metas.update(lookup(wanted))
