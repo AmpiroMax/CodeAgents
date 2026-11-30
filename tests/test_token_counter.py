@@ -148,3 +148,23 @@ def test_repeated_content_reuses_only_successful_token_counts(monkeypatch) -> No
     assert budget._count_tokens(text) == budget._count_tokens(text) == 4
     assert budget._count_tokens(text[:-1] + "!") == 3
     assert encoder.encode_ordinary.call_count == 3
+
+
+def test_missing_vocab_retries_after_cooldown(monkeypatch) -> None:
+    from unittest.mock import Mock
+    from codeagents.core.budget import token_counter
+
+    clock = Mock(return_value=1.0)
+    encoder = Mock()
+    encoder.encode_ordinary.return_value = [0, 1]
+    library = Mock()
+    library.get_encoding.side_effect = [OSError("offline"), encoder]
+    monkeypatch.setattr(token_counter, "_tiktoken", library)
+    monkeypatch.setattr(token_counter, "monotonic", clock)
+    budget = TokenBudget()
+    messages = [{"role": "user", "content": "some input " * 80}] * 40
+    cold = budget.estimate_raw(messages=messages)
+    assert library.get_encoding.call_count == 1 and cold > 1000
+    clock.return_value += 31
+    assert budget.estimate_raw(messages=messages) == 40 * (token_counter.PER_MESSAGE_OVERHEAD + 2)
+    assert library.get_encoding.call_count == 2

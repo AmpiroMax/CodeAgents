@@ -28,6 +28,7 @@ import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from codeagents.core.audio import AUDIO_TOKENS_PER_SECOND, audio_ref_tokens
@@ -181,6 +182,7 @@ class TokenBudget:
     _calibrations: dict[str, _ModelCalibration] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _encoder: Any | None = None
+    _encoder_retry_at: float = field(default=0.0, init=False, repr=False, compare=False)
     _observed_ctx: dict[str, int] = field(default_factory=dict)
     # Only successful cl100k counts. Digests bound memory independently of tool output size.
     _counts: OrderedDict[bytes, int] = field(default_factory=OrderedDict, init=False, repr=False, compare=False)
@@ -327,10 +329,14 @@ class TokenBudget:
     def _count_tokens(self, text: str) -> int:
         if not text:
             return 0
-        if _tiktoken is not None:
+        if self._encoder is None and _tiktoken is not None and monotonic() >= self._encoder_retry_at:
             try:
-                if self._encoder is None:
-                    self._encoder = _tiktoken.get_encoding("cl100k_base")
+                self._encoder = _tiktoken.get_encoding("cl100k_base")
+            except Exception:
+                # A missing offline vocabulary must not trigger a download for every message.
+                self._encoder_retry_at = monotonic() + 30.0
+        if self._encoder is not None:
+            try:
                 if len(text) < 64:
                     return len(self._encoder.encode_ordinary(text))
                 key = hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).digest()
