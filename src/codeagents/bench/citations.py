@@ -24,14 +24,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
+from codeagents.tools.citations import ATOM, atom_authors, atom_text
+
 ARXIV_API = "https://export.arxiv.org/api/query"
-_ATOM = "{http://www.w3.org/2005/Atom}"
 ARXIV_ID_RE = re.compile(r"(?<![\d.])(\d{4}\.\d{4,5})(?:v\d+)?(?!\d)")
 TITLE_MATCH_MIN = 0.8
 AUTHOR_MATCH_MIN = 0.5
@@ -209,8 +211,7 @@ def _fold(text: str) -> str:
 
 def _name_parts(name: str) -> tuple[str, str, list[str]]:
     """(initial, surname, all folded tokens) of a name as written."""
-    tokens = [token for token in re.split(r"[\s.]+", name) if token]
-    folded = [_fold(token) for token in tokens if _fold(token)]
+    folded = list(filter(None, map(_fold, re.split(r"[\s.]+", name))))
     if not folded:
         return "", "", []
     # "Liu X." puts the initial last.
@@ -373,14 +374,11 @@ class ArxivCache:
             return {}
         now = time.time() if now is None else now
         try:
-            conn = self._connect()
-            try:
+            with closing(self._connect()) as conn:
                 marks = ",".join("?" * len(ids))
                 rows = conn.execute(
                     f"SELECT id, found, title, authors, fetched FROM arxiv WHERE id IN ({marks})", ids
                 ).fetchall()
-            finally:
-                conn.close()
         except (OSError, sqlite3.Error):
             return {}
         out: dict[str, ArxivRecord | None] = {}
@@ -405,16 +403,12 @@ class ArxivCache:
         if not rows:
             return
         try:
-            conn = self._connect()
-            try:
-                with conn:
-                    conn.executemany(
-                        "INSERT OR REPLACE INTO arxiv (id, found, title, authors, fetched) "
-                        "VALUES (?, ?, ?, ?, ?)",
-                        rows,
-                    )
-            finally:
-                conn.close()
+            with closing(self._connect()) as conn, conn:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO arxiv (id, found, title, authors, fetched) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    rows,
+                )
         except (OSError, sqlite3.Error):
             pass
 
@@ -551,17 +545,14 @@ def _lookup_one_by_one(ids: list[str], *, timeout: float, pause: float) -> dict[
 def parse_arxiv_feed(xml: bytes | str) -> dict[str, ArxivRecord]:
     root = ET.fromstring(xml)
     records: dict[str, ArxivRecord] = {}
-    for entry in root.iter(f"{_ATOM}entry"):
-        raw_id = entry.findtext(f"{_ATOM}id") or ""
+    for entry in root.iter(f"{ATOM}entry"):
+        raw_id = entry.findtext(f"{ATOM}id") or ""
         match = ARXIV_ID_RE.search(raw_id.rsplit("/", 1)[-1])
-        title = " ".join((entry.findtext(f"{_ATOM}title") or "").split())
+        title = atom_text(entry, "title")
         # The legacy API answers an unknown ID with an entry titled "Error".
         if match is None or title.lower() == "error":
             continue
-        authors = tuple(
-            " ".join((author.findtext(f"{_ATOM}name") or "").split())
-            for author in entry.findall(f"{_ATOM}author")
-        )
+        authors = tuple(atom_authors(entry))
         records[match.group(1)] = ArxivRecord(arxiv_id=match.group(1), title=title, authors=authors)
     return records
 

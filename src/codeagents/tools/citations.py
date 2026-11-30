@@ -31,6 +31,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Collection, Iterable, Mapping
 from urllib.parse import parse_qsl, urlencode, urlparse
+from xml.etree.ElementTree import Element
 
 from codeagents.core.text import fold
 
@@ -61,9 +62,35 @@ def normalize_arxiv_id(value: str) -> str | None:
     return m.group(1).lower() if m else None
 
 
+_DOI_LABEL = re.compile(r"^doi:\s*", re.I)
+_DOI_URL_PREFIX = re.compile(r"^https?://(?:dx\.)?doi\.org/", re.I)
+_ARXIV_DOI = re.compile(r"10\.48550/arxiv\.(.+)$", re.I)
+ATOM = "{http://www.w3.org/2005/Atom}"
+
+
+def strip_doi_url(value: str) -> str:
+    return _DOI_URL_PREFIX.sub("", value)
+
+
+def arxiv_doi_suffix(doi: str) -> str | None:
+    match = _ARXIV_DOI.match(doi)
+    return match.group(1) if match else None
+
+
 def normalize_doi(value: str) -> str:
-    doi = re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", value.strip(), flags=re.I)
+    value = value.strip()
+    label = _DOI_LABEL.match(value)
+    doi = value[label.end():] if label else strip_doi_url(value)
     return _trim_closing(doi).lower()
+
+
+def atom_text(entry: Element, field: str) -> str:
+    """Collapse whitespace in a human-readable arXiv Atom field."""
+    return " ".join((entry.findtext(f"{ATOM}{field}") or "").split())
+
+
+def atom_authors(entry: Element) -> list[str]:
+    return [atom_text(author, "name") for author in entry.findall(f"{ATOM}author")]
 
 
 def _trim_closing(text: str) -> str:
@@ -106,9 +133,9 @@ def identity(ref: str) -> str | None:
         return f"arxiv:{m.group(1).lower()}"
     if re.match(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*|10\.\d{4,9}/)", ref, re.I):
         doi = normalize_doi(ref)
-        arxiv_doi = re.match(r"10\.48550/arxiv\.(.+)$", doi)
-        if arxiv_doi and normalize_arxiv_id(arxiv_doi.group(1)):
-            return f"arxiv:{normalize_arxiv_id(arxiv_doi.group(1))}"
+        arxiv = normalize_arxiv_id(arxiv_doi_suffix(doi) or "")
+        if arxiv:
+            return f"arxiv:{arxiv}"
         return f"doi:{doi}"
     if re.match(r"^https?://", ref, re.I):
         return f"url:{normalize_url(ref)}"
@@ -529,34 +556,33 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
     """Find cited sources, the claims made about them and the numbered lines."""
     lines = text.splitlines()
 
-    # Headings and sections.
     headings: list[tuple[int, str]] = []
-    for i, line in enumerate(lines):
-        m = _HEADING_RE.match(line)
-        if m:
-            headings.append((i, m.group(2)))
     section_of: list[int | None] = []
+    in_refs: list[bool] = []
     current: int | None = None
-    hidx = 0
-    for i in range(len(lines)):
-        while hidx < len(headings) and headings[hidx][0] <= i:
-            current = headings[hidx][0]
-            hidx += 1
+    is_references = False
+    for i, line in enumerate(lines):
+        heading = _HEADING_RE.match(line)
+        if heading:
+            headings.append((i, heading.group(2)))
+            current = i
+            is_references = bool(_REFS_HEADING_RE.search(line))
         section_of.append(current)
-    in_refs = [
-        sec is not None and bool(_REFS_HEADING_RE.search(lines[sec])) for sec in section_of
-    ]
+        in_refs.append(is_references)
 
     # arXiv ids the report gives with a prefix, a URL or in an id position;
     # elsewhere the same bare number is that id too.
-    known = frozenset(
-        o.ident for line in lines for o in _line_occurrences(line) if o.ident.startswith("arxiv:")
-    )
+    initial = [_line_occurrences(line) for line in lines]
+    known = frozenset(o.ident for row in initial for o in row if o.ident.startswith("arxiv:"))
 
     def occurrences(text: str, *, refs_list: bool = False) -> list[_Occurrence]:
         return _line_occurrences(text, known=known, id_context=refs_list)
 
-    occs = [occurrences(line, refs_list=in_refs[i]) for i, line in enumerate(lines)]
+    # Context can promote bare IDs only; keep the first parse for other lines.
+    occs = [
+        occurrences(line, refs_list=in_refs[i]) if _ARXIV_BARE_RE.search(line) else initial[i]
+        for i, line in enumerate(lines)
+    ]
 
     # Aliases learned from bibliography lines that start with a key:
     # "[S1] … arXiv:2403.12421" makes arxiv:2403.12421 an alias of S1.
@@ -589,14 +615,12 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
             continue
         i += 1
 
-    for i, line_occs in enumerate(occs):
+    for number, line_occs in enumerate(occs, 1):
         for o in line_occs:
-            ref = canon(o.ident)
-            if ref not in out.lines_of:
-                out.refs.append(ref)
-                out.lines_of[ref] = []
-            if i + 1 not in out.lines_of[ref]:
-                out.lines_of[ref].append(i + 1)
+            positions = out.lines_of.setdefault(canon(o.ident), [])
+            if not positions or positions[-1] != number:
+                positions.append(number)
+    out.refs = list(out.lines_of)
 
     # Paper cards: a section that cites exactly one source and has field
     # lines (Authors:, Year:, Link:) or the id in its heading.
@@ -675,7 +699,7 @@ def parse_report(text: str, *, canonical: Callable[[str], str] = lambda s: s) ->
                     )
                 )
         elif i not in table_header and i not in table_meta_rows and len(line_refs) == 1 and (
-            in_refs[i] or re.match(r"^\s*(?:[-*+]\s+)?\[(?:S?\d+)\]", line)
+            in_refs[i] or _BIB_LINE_RE.match(line)
         ) and not _HEADING_RE.match(line):
             title, authors, year = parse_reference_line(_blank(line, occs[i]))
             if title or authors:
@@ -933,12 +957,13 @@ class VerifyResult:
         return out
 
     def to_dict(self, *, limit: int = 40) -> dict[str, Any]:
-        ordered = self.errors + self.warnings
+        errors, warnings = self.errors, self.warnings
+        ordered = errors + warnings
         return {
-            "ok": self.ok,
+            "ok": not errors,
             "cited": len(self.refs),
-            "errors": len(self.errors),
-            "warnings": len(self.warnings),
+            "errors": len(errors),
+            "warnings": len(warnings),
             "numbers_checked": self.numbers_checked,
             "mismatches": [m.to_dict() for m in ordered[:limit]],
             **({"omitted": len(ordered) - limit} if len(ordered) > limit else {}),
@@ -1114,9 +1139,9 @@ def verify_report(
     for ref in parsed.refs:
         meta = metas.get(ref)
         claims = claims_by_ref.get(ref, [])
+        actual_authors = [str(a) for a in (meta or {}).get("authors") or []]
         if meta:
             actual_title = str(meta.get("title") or "")
-            actual_authors = [str(a) for a in meta.get("authors") or []]
             for claim in claims:
                 if claim.title and actual_title:
                     res = compare_title(claim.title, actual_title)
@@ -1141,13 +1166,13 @@ def verify_report(
                 people, _ = parse_author_names(claim.authors)
                 if not people:
                     detail = "the authors line names no authors"
-                    if meta and meta.get("authors"):
-                        detail += f"; actual: {_short_authors([str(a) for a in meta['authors']])}"
+                    if actual_authors:
+                        detail += f"; actual: {_short_authors(actual_authors)}"
                     add("authors_missing", ref, detail, claim.line)
         if ref in parsed.cards_without_authors:
             detail = "the paper's entry has no authors line"
-            if meta and meta.get("authors"):
-                detail += f"; actual: {_short_authors([str(a) for a in meta['authors']])}"
+            if actual_authors:
+                detail += f"; actual: {_short_authors(actual_authors)}"
             add("authors_missing", ref, detail, parsed.cards_without_authors[ref])
 
     # Numbers.

@@ -40,7 +40,15 @@ from typing import Any, Callable
 
 from codeagents.core.workspace import Workspace
 from codeagents.tools import web as _web
-from codeagents.tools.citations import LOOKUP_ERROR, LOOKUP_SKIPPED
+from codeagents.tools.citations import (
+    ATOM,
+    LOOKUP_ERROR,
+    LOOKUP_SKIPPED,
+    arxiv_doi_suffix,
+    atom_authors,
+    atom_text,
+    strip_doi_url,
+)
 
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
 S2_SEARCH_URL = "https://api.semanticscholar.org/graph/v1/paper/search"
@@ -72,7 +80,6 @@ LOOKUP_WORKERS = 4
 # verify loop does not ask again.
 META_MISS_TTL_SECONDS = 3600
 
-_ATOM = "{http://www.w3.org/2005/Atom}"
 _ARXIV = "{http://arxiv.org/schemas/atom}"
 
 _PROVIDERS = ("semantic_scholar", "openalex", "arxiv", "crossref", "europepmc", "hf_daily")
@@ -221,8 +228,7 @@ def _arxiv_fetch(query: str, *, n: int, year_from: int | None, sort: str) -> lis
             "sortBy": "submittedDate" if sort == "date" else "relevance",
             "sortOrder": "descending",
         }
-        url = f"{ARXIV_API_URL}?{urllib.parse.urlencode(params)}"
-        return _parse_arxiv_atom(_http_get(url))
+        return _arxiv_query(params)
 
     papers = _call(any_term=False)
     if not papers and len(query.split()) > 1:
@@ -231,32 +237,35 @@ def _arxiv_fetch(query: str, *, n: int, year_from: int | None, sort: str) -> lis
     return papers
 
 
+def _arxiv_query(params: dict[str, str]) -> list[dict[str, Any]]:
+    url = f"{ARXIV_API_URL}?{urllib.parse.urlencode(params)}"
+    return _parse_arxiv_atom(_http_get(url))
+
+
 def _parse_arxiv_atom(xml_text: str) -> list[dict[str, Any]]:
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError as exc:
         raise RuntimeError(f"arXiv returned unparseable XML: {exc}") from exc
     papers: list[dict[str, Any]] = []
-    for entry in root.findall(f"{_ATOM}entry"):
-        entry_id = (entry.findtext(f"{_ATOM}id") or "").strip()
-        title = _clean_ws(entry.findtext(f"{_ATOM}title") or "")
+    for entry in root.findall(f"{ATOM}entry"):
+        entry_id = (entry.findtext(f"{ATOM}id") or "").strip()
+        title = atom_text(entry, "title")
         if "/api/errors" in entry_id or (title == "Error" and "arxiv.org/api" in entry_id):
-            summary = _clean_ws(entry.findtext(f"{_ATOM}summary") or "")
+            summary = atom_text(entry, "summary")
             raise RuntimeError(f"arXiv API error: {summary or 'unknown'}")
         m = re.search(r"arxiv\.org/abs/(.+)$", entry_id)
         arxiv_id = _strip_version(m.group(1)) if m else ""
         pdf_url = ""
-        for link in entry.findall(f"{_ATOM}link"):
+        for link in entry.findall(f"{ATOM}link"):
             if link.get("title") == "pdf" or link.get("type") == "application/pdf":
                 pdf_url = link.get("href", "")
                 break
         if not pdf_url and arxiv_id:
             pdf_url = f"https://arxiv.org/pdf/{arxiv_id}"
-        published = (entry.findtext(f"{_ATOM}published") or "").strip()
-        updated = (entry.findtext(f"{_ATOM}updated") or "").strip()
-        authors = [
-            _clean_ws(a.findtext(f"{_ATOM}name") or "") for a in entry.findall(f"{_ATOM}author")
-        ]
+        published = (entry.findtext(f"{ATOM}published") or "").strip()
+        updated = (entry.findtext(f"{ATOM}updated") or "").strip()
+        authors = atom_authors(entry)
         paper: dict[str, Any] = {
             "title": title,
             "authors": authors,
@@ -264,7 +273,7 @@ def _parse_arxiv_atom(xml_text: str) -> list[dict[str, Any]]:
             "date": published[:10] or None,
             "updated": updated[:10] or None,
             "venue": _clean_ws(entry.findtext(f"{_ARXIV}journal_ref") or "") or None,
-            "abstract": _clean_ws(entry.findtext(f"{_ATOM}summary") or ""),
+            "abstract": atom_text(entry, "summary"),
             "arxiv_id": arxiv_id or None,
             "doi": (entry.findtext(f"{_ARXIV}doi") or "").strip().lower() or None,
             "pdf_url": pdf_url.replace("http://", "https://", 1) or None,
@@ -360,13 +369,12 @@ def _strip_tags(text: str) -> str:
 
 
 def _doi_of(value: Any) -> str | None:
-    doi = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", str(value or "").strip(), flags=re.I)
-    return doi.lower() or None
+    return strip_doi_url(str(value or "").strip()).lower() or None
 
 
 def _arxiv_from_doi(doi: str | None) -> str | None:
-    m = re.match(r"10\.48550/arxiv\.(.+)$", doi or "", re.I)
-    return _strip_version(m.group(1)) if m else None
+    suffix = arxiv_doi_suffix(doi or "")
+    return _strip_version(suffix) if suffix is not None else None
 
 
 def _openalex_fetch(
@@ -437,15 +445,19 @@ def _crossref_params() -> dict[str, str]:
     return {"mailto": mailto} if mailto else {}
 
 
-def _crossref_fetch(query: str, *, n: int, year_from: int | None, sort: str) -> list[dict[str, Any]]:
+def _crossref_fetch(
+    query: str, *, n: int, year_from: int | None, sort: str, strict_response: bool = False
+) -> list[dict[str, Any]]:
     params: dict[str, str] = {"query.bibliographic": query, "rows": str(n), **_crossref_params()}
     if year_from:
         params["filter"] = f"from-pub-date:{year_from}"
     if sort == "date":
         params.update({"sort": "published", "order": "desc"})
     raw = _http_json(f"{CROSSREF_WORKS_URL}?{urllib.parse.urlencode(params)}", what="Crossref")
-    items = ((raw or {}).get("message") or {}).get("items") if isinstance(raw, dict) else None
-    return [p for p in (_crossref_work(item) for item in items or []) if p]
+    if not strict_response and not isinstance(raw, dict):
+        return []
+    items = ((raw or {}).get("message") or {}).get("items")
+    return [paper for paper in map(_crossref_work, items or []) if paper]
 
 
 def _crossref_work(item: Any) -> dict[str, Any] | None:
@@ -618,7 +630,7 @@ def _arxiv_by_ids(ids: list[str]) -> dict[str, dict[str, Any]]:
     for start in range(0, len(ids), 50):
         chunk = ids[start : start + 50]
         params = {"id_list": ",".join(chunk), "max_results": str(len(chunk))}
-        for paper in _parse_arxiv_atom(_http_get(f"{ARXIV_API_URL}?{urllib.parse.urlencode(params)}")):
+        for paper in _arxiv_query(params):
             if paper.get("arxiv_id"):
                 out[str(paper["arxiv_id"]).lower()] = paper
     return out
@@ -749,15 +761,13 @@ def _find_by_title(title: str, workspace: Workspace | None = None) -> dict[str, 
             "arXiv",
             ARXIV_API_URL,
             lambda: _best_title_match(
-                title, _parse_arxiv_atom(_http_get(f"{ARXIV_API_URL}?{urllib.parse.urlencode(params)}"))
+                title, _arxiv_query(params)
             ),
         ))
 
     def crossref() -> dict[str, Any] | None:
-        params = {"query.bibliographic": title, "rows": "5", **_crossref_params()}
-        raw = _http_json(f"{CROSSREF_WORKS_URL}?{urllib.parse.urlencode(params)}", what="Crossref")
-        items = ((raw or {}).get("message") or {}).get("items") or []
-        return _best_title_match(title, [p for p in map(_crossref_work, items) if p])
+        candidates = _crossref_fetch(title, n=5, year_from=None, sort="relevance", strict_response=True)
+        return _best_title_match(title, candidates)
 
     attempts.append(("Crossref", CROSSREF_WORKS_URL, crossref))
     return _try_providers(attempts, workspace)
@@ -890,25 +900,22 @@ def lookup_metadata(
         except BaseException as exc:  # noqa: BLE001 - reported per ref
             return None, _error_marker(exc)
 
-    if arxiv_names:
-        found, error = result_of("arxiv-batch")
-        for arxiv, names in arxiv_names.items():
-            if error is not None:
-                meta: dict[str, Any] | None = error
-            else:
-                meta = _meta_view(found[arxiv]) if arxiv in (found or {}) else None
-                cache_put(f"arxiv:{arxiv}", meta)
-            for name in names:
-                out[name] = meta
-    for key, names in other_names.items():
-        paper, error = result_of(key)
-        if error is not None:
-            meta = error
-        else:
-            meta = _meta_view(paper) if paper else None
+    def publish(key: str, names: list[str], paper: Any, error: dict[str, Any] | None) -> None:
+        meta = error
+        if error is None:
+            meta = _meta_view(paper) if paper is not None else None
             cache_put(key, meta)
         for name in names:
             out[name] = meta
+
+    if arxiv_names:
+        found, error = result_of("arxiv-batch")
+        for arxiv, names in arxiv_names.items():
+            paper = (found or {}).get(arxiv) if error is None else None
+            publish(f"arxiv:{arxiv}", names, paper, error)
+    for key, names in other_names.items():
+        paper, error = result_of(key)
+        publish(key, names, paper or None, error)
     return out
 
 
@@ -953,13 +960,15 @@ def merge_papers(*ranked_lists: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if i >= len(lst):
                 continue
             paper = lst[i]
-            existing = next((index[k] for k in _keys(paper) if k in index), None)
+            keys = _keys(paper)
+            existing = next((index[k] for k in keys if k in index), None)
             if existing is None:
                 existing = {**paper, "sources": [paper.get("source")]}
                 merged.append(existing)
             else:
                 _merge_into(existing, paper)
-            for k in _keys(existing):
+                keys = _keys(existing)
+            for k in keys:
                 index.setdefault(k, existing)
     return merged
 
@@ -992,15 +1001,17 @@ def _compact(paper: dict[str, Any], *, abstract_chars: int) -> dict[str, Any]:
 def _fit(papers: list[dict[str, Any]], envelope: dict[str, Any]) -> list[dict[str, Any]]:
     """Shrink abstracts (then drop tail results) until the JSON fits."""
     abstract_chars = ABSTRACT_CHARS
+    compact = [_compact(p, abstract_chars=abstract_chars) for p in papers]
     while True:
-        compact = [_compact(p, abstract_chars=abstract_chars) for p in papers]
         size = len(json.dumps({**envelope, "results": compact}, ensure_ascii=False))
         if size <= MAX_RESULT_CHARS:
             return compact
         if abstract_chars > 200:
             abstract_chars -= 100
-        elif len(papers) > 1:
-            papers = papers[:-1]
+            for paper, view in zip(papers, compact):
+                view["abstract"] = _truncate(paper.get("abstract") or "", abstract_chars)
+        elif len(compact) > 1:
+            compact.pop()
         else:
             return compact
 
@@ -1053,43 +1064,41 @@ def paper_search(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
         wanted = [source]
 
     fetch_n = min(limit + 4, 20) if len(wanted) > 1 else limit
-    params = {"query": query, "n": fetch_n, "year_from": year_from, "sort": sort}
-    fetchers: dict[str, Callable[[], list[dict[str, Any]]]] = {
-        "arxiv": lambda: _arxiv_fetch(query, n=fetch_n, year_from=year_from, sort=sort),
-        "semantic_scholar": lambda: _s2_fetch(query, n=fetch_n, year_from=year_from),
-        "openalex": lambda: _openalex_fetch(
-            query, n=fetch_n, year_from=year_from, sort=sort, api_key=str(openalex_key)
-        ),
-        "crossref": lambda: _crossref_fetch(query, n=fetch_n, year_from=year_from, sort=sort),
-        "europepmc": lambda: _europepmc_fetch(query, n=fetch_n, year_from=year_from, sort=sort),
-        "hf_daily": lambda: _hf_daily_fetch(query, n=fetch_n, day=day),
+    fetchers = {
+        "arxiv": _arxiv_fetch, "semantic_scholar": _s2_fetch, "openalex": _openalex_fetch,
+        "crossref": _crossref_fetch, "europepmc": _europepmc_fetch, "hf_daily": _hf_daily_fetch,
     }
 
     def run(name: str) -> list[dict[str, Any]]:
-        cache_params = dict(params)
-        if name == "semantic_scholar":
-            cache_params.pop("sort")
+        params: dict[str, Any] = {"query": query, "n": fetch_n}
         if name == "hf_daily":
-            cache_params = {"query": query, "n": fetch_n, "date": day or time.strftime("%Y-%m-%d")}
-        return _cached_provider(workspace, name, cache_params, fetchers[name])
+            cache_params = {**params, "date": day or time.strftime("%Y-%m-%d")}
+            params["day"] = day
+        else:
+            params["year_from"] = year_from
+            if name != "semantic_scholar":
+                params["sort"] = sort
+            cache_params = params.copy()
+            if name == "openalex":
+                params["api_key"] = str(openalex_key)
+        return _cached_provider(workspace, name, cache_params, lambda: fetchers[name](**params))
 
     found: dict[str, list[dict[str, Any]]] = {}
     with ThreadPoolExecutor(max_workers=max(len(wanted), 1)) as pool:
         futures = {name: pool.submit(run, name) for name in wanted}
+        fallback = None
         for name in wanted:
             try:
                 found[name] = futures[name].result()
-            except RateLimitedError as exc:
-                errors.append(f"{name}: {exc}")
-                if "arxiv" not in futures:  # fall back to arXiv only
-                    futures["arxiv"] = pool.submit(run, "arxiv")
             except Exception as exc:
-                errors.append(f"{name}: {_error_text(exc)}")
-        if "arxiv" in futures and "arxiv" not in wanted:
-            try:
-                found["arxiv"] = futures["arxiv"].result()
-            except Exception as exc:
-                errors.append(f"arxiv: {_error_text(exc)}")
+                if isinstance(exc, RateLimitedError) and name != fallback:
+                    errors.append(f"{name}: {exc}")
+                    if "arxiv" not in futures:
+                        futures["arxiv"] = pool.submit(run, "arxiv")
+                        fallback = "arxiv"
+                        wanted.append(fallback)
+                else:
+                    errors.append(f"{name}: {_error_text(exc)}")
 
     order = [name for name in _PROVIDERS if name in found]
     merged = merge_papers(*(found[name] for name in order))
