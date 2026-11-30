@@ -34,7 +34,7 @@ from typing import Any, Callable, Iterable
 
 from codeagents.core.permissions import Permission
 from codeagents.core.workspace import Workspace
-from codeagents.tools import ParamSpec, ToolRegistry, ToolSpec
+from codeagents.tools._registry import ParamSpec, ToolRegistry, WorkspaceTool
 from codeagents.tools.citations import (
     cited_keys,
     extract_numbers,
@@ -677,15 +677,89 @@ def verify_report_file(
 # ── Registration ──────────────────────────────────────────────────────
 
 
+_EVIDENCE_TOOLS = (
+    WorkspaceTool(
+        "note", note,
+        permission=Permission.READ_ONLY,
+        description=(
+            "Save evidence to this chat's ledger right after reading: verbatim quotes from an "
+            "opened source (its cite_as key, e.g. S3), with where they are (section or page) "
+            "and your one-line claim. The report is written only from these notes, so note "
+            "every author list, number and result you will use. A quote must be copied "
+            "exactly; quotes not found in the text you read are flagged.\n\n"
+            'Example: note {"source": "S3", "facts": [{"quote": "Our policy reaches 87.9% '
+            'success on 5000+ unseen objects.", "claim": "87.9% grasp success on unseen '
+            'objects", "where": "Results, p.6"}]}'
+        ),
+        params=(
+            ParamSpec(name="source", description="cite_as key (S3) or the URL/arXiv id read"),
+            ParamSpec(
+                name="facts",
+                type="array",
+                description="[{quote, claim, where}] - several notes at once",
+                required=False,
+            ),
+            ParamSpec(name="quote", description="Exact words from the source (one note)", required=False),
+            ParamSpec(name="claim", description="Your one-line takeaway", required=False),
+            ParamSpec(name="where", description="Section or page, e.g. 'Results, p.6'", required=False),
+        ),
+    ),
+    WorkspaceTool(
+        "read_notes", read_notes,
+        permission=Permission.READ_ONLY,
+        description=(
+            "List the sources opened in this chat (key, title, url, number of notes) and the "
+            "noted quotes. Call it before writing: write the report only from these notes and "
+            "cite them as [S#].\n\n"
+            'Example: read_notes {}\nExample: read_notes {"source": "S2"}\n'
+            'Example: read_notes {"query": "success rate"}'
+        ),
+        params=(
+            ParamSpec(name="source", description="Only this source (S#)", required=False),
+            ParamSpec(name="query", description="Keywords to filter notes", required=False),
+            ParamSpec(name="limit", type="integer", description="Max notes (default 60)", required=False),
+        ),
+    ),
+    WorkspaceTool(
+        "bibliography", bibliography,
+        permission=Permission.READ_ONLY,
+        description=(
+            "Render the References section for [S#] keys from arXiv/Crossref/OpenAlex "
+            "metadata (authors, title, year, link). save_report already appends it to a report "
+            "that cites [S#] keys; use this to preview it.\n\n"
+            'Example: bibliography {"path": "reports/topic.md"}'
+        ),
+        params=(
+            ParamSpec(name="path", description="Report whose [S#] citations to render", required=False),
+            ParamSpec(name="keys", type="array", description="Keys such as ['S1','S3']", required=False),
+        ),
+    ),
+    WorkspaceTool(
+        "verify_citations", verify_citations,
+        permission=Permission.READ_ONLY,
+        description=(
+            "Check a report: every cited source must have been opened in this chat; "
+            "titles, authors and years must match arXiv/Crossref/OpenAlex; every number next "
+            "to a citation must appear in a noted quote of that source. Returns the "
+            "mismatches to fix. Run it after save_report (path) or on an answer you give in "
+            "chat (content), and fix every error before finishing.\n\n"
+            'Example: verify_citations {"path": "reports/topic.md"}\n'
+            'Example: verify_citations {"content": "DexUMI reaches 86% success [S2]."}'
+        ),
+        params=(
+            ParamSpec(name="path", description="Workspace path of the saved report", required=False),
+            ParamSpec(name="content", description="Answer text to check instead of a file", required=False),
+        ),
+    ),
+)
+
+
 def register_evidence_tools(registry: ToolRegistry, workspace: Workspace) -> None:
     """Ledger tools, plus provenance tracking on ``web_fetch``.
 
     Call after the web tools are registered: ``web_fetch`` is wrapped so
     every page it returns is recorded as opened in the chat's ledger.
     """
-
-    def _wrap(fn):
-        return lambda args: fn(workspace, args)
 
     try:
         fetch_spec, fetch_handler = registry.get("web_fetch"), registry.handler("web_fetch")
@@ -695,96 +769,8 @@ def register_evidence_tools(registry: ToolRegistry, workspace: Workspace) -> Non
         wrapped = _with_provenance(workspace, fetch_handler)
         wrapped._records_provenance = True  # type: ignore[attr-defined]
         registry.register(fetch_spec, handler=wrapped)
-
-    registry.register(
-        ToolSpec(
-            name="note",
-            kind="native",
-            permission=Permission.READ_ONLY,
-            description=(
-                "Save evidence to this chat's ledger right after reading: verbatim quotes from an "
-                "opened source (its cite_as key, e.g. S3), with where they are (section or page) "
-                "and your one-line claim. The report is written only from these notes, so note "
-                "every author list, number and result you will use. A quote must be copied "
-                "exactly; quotes not found in the text you read are flagged.\n\n"
-                'Example: note {"source": "S3", "facts": [{"quote": "Our policy reaches 87.9% '
-                'success on 5000+ unseen objects.", "claim": "87.9% grasp success on unseen '
-                'objects", "where": "Results, p.6"}]}'
-            ),
-            params=(
-                ParamSpec(name="source", description="cite_as key (S3) or the URL/arXiv id read"),
-                ParamSpec(
-                    name="facts",
-                    type="array",
-                    description="[{quote, claim, where}] - several notes at once",
-                    required=False,
-                ),
-                ParamSpec(name="quote", description="Exact words from the source (one note)", required=False),
-                ParamSpec(name="claim", description="Your one-line takeaway", required=False),
-                ParamSpec(name="where", description="Section or page, e.g. 'Results, p.6'", required=False),
-            ),
-        ),
-        handler=_wrap(note),
-    )
-    registry.register(
-        ToolSpec(
-            name="read_notes",
-            kind="native",
-            permission=Permission.READ_ONLY,
-            description=(
-                "List the sources opened in this chat (key, title, url, number of notes) and the "
-                "noted quotes. Call it before writing: write the report only from these notes and "
-                "cite them as [S#].\n\n"
-                'Example: read_notes {}\nExample: read_notes {"source": "S2"}\n'
-                'Example: read_notes {"query": "success rate"}'
-            ),
-            params=(
-                ParamSpec(name="source", description="Only this source (S#)", required=False),
-                ParamSpec(name="query", description="Keywords to filter notes", required=False),
-                ParamSpec(name="limit", type="integer", description="Max notes (default 60)", required=False),
-            ),
-        ),
-        handler=_wrap(read_notes),
-    )
-    registry.register(
-        ToolSpec(
-            name="bibliography",
-            kind="native",
-            permission=Permission.READ_ONLY,
-            description=(
-                "Render the References section for [S#] keys from arXiv/Crossref/OpenAlex "
-                "metadata (authors, title, year, link). save_report already appends it to a report "
-                "that cites [S#] keys; use this to preview it.\n\n"
-                'Example: bibliography {"path": "reports/topic.md"}'
-            ),
-            params=(
-                ParamSpec(name="path", description="Report whose [S#] citations to render", required=False),
-                ParamSpec(name="keys", type="array", description="Keys such as ['S1','S3']", required=False),
-            ),
-        ),
-        handler=_wrap(bibliography),
-    )
-    registry.register(
-        ToolSpec(
-            name="verify_citations",
-            kind="native",
-            permission=Permission.READ_ONLY,
-            description=(
-                "Check a report: every cited source must have been opened in this chat; "
-                "titles, authors and years must match arXiv/Crossref/OpenAlex; every number next "
-                "to a citation must appear in a noted quote of that source. Returns the "
-                "mismatches to fix. Run it after save_report (path) or on an answer you give in "
-                "chat (content), and fix every error before finishing.\n\n"
-                'Example: verify_citations {"path": "reports/topic.md"}\n'
-                'Example: verify_citations {"content": "DexUMI reaches 86% success [S2]."}'
-            ),
-            params=(
-                ParamSpec(name="path", description="Workspace path of the saved report", required=False),
-                ParamSpec(name="content", description="Answer text to check instead of a file", required=False),
-            ),
-        ),
-        handler=_wrap(verify_citations),
-    )
+    for tool in _EVIDENCE_TOOLS:
+        tool.bind(registry, workspace)
 
 
 __all__ = [

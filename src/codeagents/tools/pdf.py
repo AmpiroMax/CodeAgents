@@ -1101,77 +1101,77 @@ def _read(
     return result
 
 
-def register_pdf_tools(registry: ToolRegistry, workspace: Workspace) -> None:
-    registry.register(
-        ToolSpec(
-            name="read_pdf",
-            kind="native",
-            # A local path never goes online; the network policy only applies
-            # to URLs / arXiv ids (see permissions.network_target).
-            permission=Permission.NETWORK,
+_READ_PDF_SPEC = ToolSpec(
+    name="read_pdf",
+    kind="native",
+    # A local path never goes online; the network policy only applies
+    # to URLs / arXiv ids (see permissions.network_target).
+    permission=Permission.NETWORK,
+    description=(
+        "Read a paper: an arXiv id/link (e.g. 2401.12345; its HTML version is used "
+        "when available), a Europe PMC id (PMC1234567), a PDF URL or a local path. "
+        "Returns {title, authors?, n_pages, pages_read, text, truncated, cite_as}; text "
+        "is Markdown with '--- Page N ---' markers ('--- Part N ---' for HTML) capped "
+        "by max_chars (default 8000). cite_as is the source key for note and [S#] "
+        "citations. Read papers in pieces: find='Abstract'|'Method'|'Results'|"
+        "'Conclusion' jumps to that section (a miss returns the outline); "
+        "page_start/page_end select pages (parts). Downloads are cached, so repeated "
+        "calls are cheap. No OCR for scanned PDFs.\n\n"
+        'Example: read_pdf {"url": "2401.12345", "find": "Conclusion", "max_chars": 4000}\n'
+        'Example: read_pdf {"path": "papers/x.pdf", "page_start": 3, "page_end": 4}'
+    ),
+    params=(
+        ParamSpec(
+            name="url",
             description=(
-                "Read a paper: an arXiv id/link (e.g. 2401.12345; its HTML version is used "
-                "when available), a Europe PMC id (PMC1234567), a PDF URL or a local path. "
-                "Returns {title, authors?, n_pages, pages_read, text, truncated, cite_as}; text "
-                "is Markdown with '--- Page N ---' markers ('--- Part N ---' for HTML) capped "
-                "by max_chars (default 8000). cite_as is the source key for note and [S#] "
-                "citations. Read papers in pieces: find='Abstract'|'Method'|'Results'|"
-                "'Conclusion' jumps to that section (a miss returns the outline); "
-                "page_start/page_end select pages (parts). Downloads are cached, so repeated "
-                "calls are cheap. No OCR for scanned PDFs.\n\n"
-                'Example: read_pdf {"url": "2401.12345", "find": "Conclusion", "max_chars": 4000}\n'
-                'Example: read_pdf {"path": "papers/x.pdf", "page_start": 3, "page_end": 4}'
+                "arXiv id (2401.12345) or link, PMC id, or PDF URL. "
+                "Use this or path."
             ),
-            params=(
-                ParamSpec(
-                    name="url",
-                    description=(
-                        "arXiv id (2401.12345) or link, PMC id, or PDF URL. "
-                        "Use this or path."
-                    ),
-                    required=False,
-                ),
-                ParamSpec(
-                    name="path",
-                    description="Local PDF path (workspace-relative or absolute).",
-                    required=False,
-                ),
-                ParamSpec(
-                    name="find",
-                    description=(
-                        "Jump to the first heading (else first occurrence) matching this "
-                        "text, e.g. 'Abstract', 'Results', 'Conclusion'."
-                    ),
-                    required=False,
-                ),
-                ParamSpec(
-                    name="page_start",
-                    type="integer",
-                    description="1-based first page to read (default 1).",
-                    required=False,
-                ),
-                ParamSpec(
-                    name="page_end",
-                    type="integer",
-                    description="Inclusive last page (default: last page).",
-                    required=False,
-                ),
-                ParamSpec(
-                    name="max_chars",
-                    type="integer",
-                    description="Cap on returned text (default 8000; use 3000-6000 with find).",
-                    required=False,
-                ),
-                ParamSpec(
-                    name="timeout",
-                    type="integer",
-                    description="HTTP timeout in seconds (default 45).",
-                    required=False,
-                ),
-            ),
+            required=False,
         ),
-        handler=lambda args: read_pdf(workspace, args),
-    )
+        ParamSpec(
+            name="path",
+            description="Local PDF path (workspace-relative or absolute).",
+            required=False,
+        ),
+        ParamSpec(
+            name="find",
+            description=(
+                "Jump to the first heading (else first occurrence) matching this "
+                "text, e.g. 'Abstract', 'Results', 'Conclusion'."
+            ),
+            required=False,
+        ),
+        ParamSpec(
+            name="page_start",
+            type="integer",
+            description="1-based first page to read (default 1).",
+            required=False,
+        ),
+        ParamSpec(
+            name="page_end",
+            type="integer",
+            description="Inclusive last page (default: last page).",
+            required=False,
+        ),
+        ParamSpec(
+            name="max_chars",
+            type="integer",
+            description="Cap on returned text (default 8000; use 3000-6000 with find).",
+            required=False,
+        ),
+        ParamSpec(
+            name="timeout",
+            type="integer",
+            description="HTTP timeout in seconds (default 45).",
+            required=False,
+        ),
+    ),
+)
+
+
+def register_pdf_tools(registry: ToolRegistry, workspace: Workspace) -> None:
+    registry.register(_READ_PDF_SPEC, handler=lambda args: read_pdf(workspace, args))
 
 
 __all__ = ["arxiv_id_of", "normalize_pdf_source", "pmcid_of", "read_pdf", "register_pdf_tools", "split_parts"]

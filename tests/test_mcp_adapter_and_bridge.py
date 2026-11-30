@@ -491,3 +491,29 @@ def test_cold_named_tool_via_cli_and_http(tmp_path, mcp_host, monkeypatch, capsy
             worker.join(2)
     call_tool("mcp__demo__counter", "{}", workspace=tmp_path)
     assert json.loads(capsys.readouterr().out)["content"] == "2"
+
+
+def test_catalog_keeps_native_updates_and_remote_snapshots_independent(tmp_path, monkeypatch):
+    from codeagents.core.orchestrator import AgentCore
+    from codeagents.tools import ToolSpec
+
+    monkeypatch.setenv("CODEAGENTS_DISABLE_MCP", "1")
+    agent = AgentCore.from_workspace(tmp_path)
+    name = "mcp__sample__lookup"
+
+    def snapshot(description):
+        spec = ToolSpec(name, "mcp", Permission.READ_ONLY, description)
+        return {name: mcp_bridge.RemoteTool(spec, lambda _: {}, (), ("sample", "lookup"))}
+
+    try:
+        first = agent._agent_tools_as_specs(mcp_snapshot=snapshot("first"))
+        agent.tools.unregister("read_file")
+        second = agent._agent_tools_as_specs(mcp_snapshot=snapshot("second"))
+        native = agent._agent_tools_as_specs(mcp_snapshot={})
+        assert next(s.description for s in first if s.name == name) == "first"
+        assert next(s.description for s in second if s.name == name) == "second"
+        assert "read_file" in {s.name for s in first}
+        assert "read_file" not in {s.name for s in second}
+        assert {s.name for s in native} == {s.name for s in second} - {name}
+    finally:
+        agent.shutdown()

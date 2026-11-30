@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import time
 from collections import deque
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
 from concurrent.futures import CancelledError
 from datetime import date
 from pathlib import Path
@@ -44,9 +44,7 @@ from codeagents.core.runtime.reasoning import OLLAMA_PREVIOUS_REASONING, Reasoni
 from codeagents.core.schemas import (
     AssistantMessage,
     Chat,
-    FunctionParameter,
     FunctionSpec,
-    function_parameters_from_json_schema,
     latest_assistant_reasoning,
     SystemMessage,
     TextContent,
@@ -71,12 +69,10 @@ from codeagents.core.conversation.loop_guard import LoopGuard
 from codeagents.core.conversation.tool_repair import (
     REASK_MAX_CHARS,
     coerce_arguments,
-    example_call,
+    invalid_tool_arguments,
     parse_arguments,
     reask_messages,
-    schema_problems,
     tool_json_schema,
-    tool_parameters,
 )
 from codeagents.core.conversation.compaction import (
     FittedHistory,
@@ -396,7 +392,8 @@ class AgentCore:
         self.tools = MCPToolRegistry(PROJECT_ROOT / "registry" / "mcp.toml")
         register_native_specs(self.tools, NATIVE_TOOL_SPECS)
         register_all_native_tools(self.tools, workspace, lsp=self.lsp)
-        self._tool_specs_cache: dict[str | None, list[FunctionSpec]] = {}
+        self._tool_specs_cache: dict[tuple[str | None, frozenset[Permission] | None, bool, bool], list[FunctionSpec]] = {}
+        self._tool_specs_revision = self.tools.revision
         # Model-only text of recent user turns, keyed by their raw history prefix.
         self.user_prompt_cache: deque[tuple[str, str]] = deque(maxlen=16)
         self.token_budget = TokenBudget.for_workspace(workspace.root)
@@ -1502,80 +1499,43 @@ class AgentCore:
         mode: str | None = None,
         mcp_snapshot: Catalog | None = None,
     ) -> list[FunctionSpec]:
-        """Convert registered tools into FunctionSpec with proper JSON Schema parameters.
-
-        ``mode`` (Phase 2.A.2) further trims the visible toolbox via
-        ``mode_tools.filter_for_mode``. ``allowed_permissions`` is the
-        permission-level filter that already existed.
-        """
+        """Reuse the native catalog while respecting each request's remote snapshot."""
         if mode is not None:
             mode = normalize_mode(mode)
-        cache_key = (
-            "__all__"
-            if allowed_permissions is None
-            else ",".join(sorted(p.value for p in allowed_permissions))
-        )
-        if mode:
-            cache_key = f"{cache_key}|mode={mode}"
         include_reason = mode in {"agent", "plan"} and not self.workspace.full_access
-        if include_reason:
-            cache_key += "|ask_user_reason"
+        permissions = None if allowed_permissions is None else frozenset(allowed_permissions)
+        cache_key = mode, permissions, include_reason, self.lsp is not None
         remote = (
             self.tools.remote_tools(mode=mode, permissions=allowed_permissions)
             if mcp_snapshot is None else mcp_snapshot
         )
-        # Only native-only views are cached. A refresh or a recovered MCP
-        # server can change remote schemas between any two requests.
-        cached = None if remote else self._tool_specs_cache.get(cache_key)
-        if cached is not None:
-            return cached
+        if self._tool_specs_revision != self.tools.revision:
+            self._tool_specs_cache.clear()
+            self._tool_specs_revision = self.tools.revision
+        native = self._tool_specs_cache.get(cache_key)
+        if native is not None and not remote:
+            return native
 
-        specs: list[FunctionSpec] = []
-        inventory = self.tools.native_tools()
-        if mode:
-            inventory = filter_for_mode(mode, inventory)
-        if remote:
-            inventory.extend(
-                tool.spec for tool in remote.values()
-                if not mode or mcp_visible(mode, tool.modes, tool.spec.permission)
-            )
-            inventory.sort(key=lambda ts: ts.name)
-        for ts in inventory:
-            # Older SDK clients can still request durable image attachments directly.
-            # Models display workspace images through Markdown in their replies.
-            if ts.name == "show_image":
-                continue
-            if allowed_permissions is not None and ts.permission not in allowed_permissions:
-                continue
-            # Without a running language server these tools can only fail;
-            # don't spend prompt tokens advertising them.
-            if self.lsp is None and ts.name in _LSP_TOOL_NAMES:
-                continue
-            if ts.mcp_input_schema:
-                params = function_parameters_from_json_schema(ts.mcp_input_schema)
-            else:
-                params = []
-                for p in ts.params:
-                    params.append(
-                        FunctionParameter(
-                            name=p.name,
-                            schema=p.json_schema(),
-                            description=p.description,
-                            required=p.required,
-                        )
-                    )
-            if include_reason and ts.kind == "native":
-                params.append(reason_parameter())
-            specs.append(
-                FunctionSpec(
-                    name=ts.name,
-                    description=ts.description or "",
-                    parameters=params,
-                )
-            )
+        def project(tools: Iterable[ToolSpec]) -> list[FunctionSpec]:
+            return [
+                FunctionSpec.from_tool(tool, reason_parameter() if include_reason and tool.kind == "native" else None)
+                for tool in tools
+                if tool.name != "show_image"  # SDK clients may still invoke it directly.
+                and (permissions is None or tool.permission in permissions)
+                and (self.lsp is not None or tool.name not in _LSP_TOOL_NAMES)
+            ]
+
+        if native is None:
+            inventory = self.tools.native_tools()
+            native = project(filter_for_mode(mode, inventory) if mode else inventory)
+            self._tool_specs_cache[cache_key] = native
         if not remote:
-            self._tool_specs_cache[cache_key] = specs
-        return specs
+            return native
+        external = project(
+            tool.spec for tool in remote.values()
+            if not mode or mcp_visible(mode, tool.modes, tool.spec.permission)
+        )
+        return sorted([*native, *external], key=lambda tool: tool.name)
 
     def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> ToolCallResult:
         started = time.monotonic()
@@ -1624,74 +1584,7 @@ class AgentCore:
             confirmation_required=confirmation_required,
         )
 
-    def _invalid_tool_arguments(
-        self, tool_name: str, arguments: Any, spec: ToolSpec, *, strict: bool = False
-    ) -> dict[str, Any] | None:
-        """Error payload for arguments that do not fit the tool, else None.
-
-        Every error carries a correct ``example`` call. ``strict`` (the
-        agent loop) also rejects missing required parameters and wrong
-        types before the tool runs; other callers keep the handlers' own
-        defaults.
-        """
-        types, _required = tool_parameters(spec)
-        allowed = set(types)
-        example = example_call(spec, arguments)
-        if not isinstance(arguments, dict):
-            reason = (
-                "The arguments are not valid JSON."
-                if arguments is None
-                else "Tool arguments must be a JSON object."
-            )
-            return {
-                "error": "invalid_tool_arguments",
-                "status": "rejected_invalid_arguments",
-                "tool": tool_name,
-                "reason": reason,
-                "allowed_arguments": sorted(allowed),
-                "example": example,
-                "message_to_model": (
-                    f"{reason} Retry {tool_name} with one JSON object matching the tool "
-                    f"schema, for example: {example}"
-                ),
-            }
-        extra = sorted(key for key in arguments if key not in allowed)
-        if extra:
-            return {
-                "error": "invalid_tool_arguments",
-                "status": "rejected_invalid_arguments",
-                "tool": tool_name,
-                "reason": "The model passed unsupported extra arguments to the tool.",
-                "extra_arguments": extra,
-                "allowed_arguments": sorted(allowed),
-                "example": example,
-                "message_to_model": (
-                    f"Do not call {tool_name} with unsupported arguments: {', '.join(extra)}. "
-                    f"Allowed arguments are: {', '.join(sorted(allowed)) or '(none)'}. "
-                    f"Retry the tool call using only the declared schema fields, for "
-                    f"example: {example}"
-                ),
-            }
-        if not strict:
-            return None
-        missing, wrong = schema_problems(spec, arguments)
-        if not missing and not wrong:
-            return None
-        problems = [f"missing required: {', '.join(missing)}"] if missing else []
-        problems += wrong
-        return {
-            "error": "invalid_tool_arguments",
-            "status": "rejected_invalid_arguments",
-            "tool": tool_name,
-            "reason": "; ".join(problems),
-            "missing_arguments": missing,
-            "wrong_types": wrong,
-            "example": example,
-            "message_to_model": (
-                f"The {tool_name} call does not match its schema ({'; '.join(problems)}). "
-                f"Retry with all required arguments at the top level, for example: {example}"
-            ),
-        }
+    _invalid_tool_arguments = staticmethod(invalid_tool_arguments)
 
     def _repair_call_arguments(self, call: dict[str, Any]) -> str:
         """Repair a tool call's arguments in place (see tool_repair).

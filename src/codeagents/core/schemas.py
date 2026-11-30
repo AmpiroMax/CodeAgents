@@ -4,11 +4,15 @@ import hashlib
 import json
 import re
 from collections.abc import Callable
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import AliasChoices, BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
 from codeagents.core.modes import PublicMode, normalize_mode
+
+
+if TYPE_CHECKING:
+    from codeagents.tools import ToolSpec
 
 
 class ChatMeta(BaseModel):
@@ -75,6 +79,19 @@ class FunctionSpec(BaseModel):
     name: str
     description: str = ""
     parameters: list[FunctionParameter] = Field(default_factory=list)
+
+    @classmethod
+    def from_tool(cls, tool: ToolSpec, extra: FunctionParameter | None = None) -> FunctionSpec:
+        if tool.mcp_input_schema:
+            params = function_parameters_from_json_schema(tool.mcp_input_schema)
+        else:
+            params = [
+                FunctionParameter(name=p.name, schema=p.json_schema(), description=p.description, required=p.required)
+                for p in tool.params
+            ]
+        if extra is not None:
+            params.append(extra)
+        return cls(name=tool.name, description=tool.description or "", parameters=params)
 
     def to_json_schema(self) -> dict[str, Any]:
         properties: dict[str, Any] = {}

@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable
+from functools import partial
+from typing import TYPE_CHECKING, Any, Callable, Iterable
 
 from codeagents.core.permissions import Permission
+
+if TYPE_CHECKING:
+    from codeagents.core.workspace import Workspace
 
 ToolHandler = Callable[[dict[str, Any]], dict[str, Any]]
 
@@ -44,6 +48,7 @@ class ToolSpec:
 
 class ToolRegistry:
     def __init__(self) -> None:
+        self.revision = 0
         self._tools: dict[str, ToolSpec] = {}
         self._handlers: dict[str, ToolHandler] = {}
 
@@ -59,12 +64,15 @@ class ToolRegistry:
                 params=existing.params if not spec.params and existing.params else spec.params,
                 mcp_input_schema=spec.mcp_input_schema or existing.mcp_input_schema,
             )
+        if existing is not spec:
+            self.revision += 1
         self._tools[spec.name] = spec
         if handler is not None:
             self._handlers[spec.name] = handler
 
     def unregister(self, name: str) -> None:
-        self._tools.pop(name, None)
+        if self._tools.pop(name, None) is not None:
+            self.revision += 1
         self._handlers.pop(name, None)
 
     def list(self, *, include_disabled: bool = False) -> list[ToolSpec]:
@@ -84,6 +92,20 @@ class ToolRegistry:
             return self._handlers[name]
         except KeyError as exc:
             raise ValueError(f"Tool '{name}' has no local handler") from exc
+
+
+class WorkspaceTool:
+    """Static schema and implementation shared by all workspace registries."""
+
+    def __init__(
+        self, name: str, handler: Callable[[Workspace, dict[str, Any]], dict[str, Any]], *,
+        permission: Permission, description: str, params: tuple[ParamSpec, ...] = (),
+    ) -> None:
+        self.spec = ToolSpec(name=name, kind="native", permission=permission, description=description, params=params)
+        self.handler = handler
+
+    def bind(self, registry: ToolRegistry, workspace: Workspace) -> None:
+        registry.register(self.spec, handler=partial(self.handler, workspace))
 
 
 def register_native_specs(registry: ToolRegistry, specs: Iterable[ToolSpec]) -> None:

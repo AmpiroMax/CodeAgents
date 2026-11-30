@@ -26,7 +26,7 @@ from typing import Any
 
 from codeagents.stores.kg import Entity, KGStore, Relation
 from codeagents.core.permissions import Permission
-from codeagents.tools import ParamSpec, ToolRegistry, ToolSpec
+from codeagents.tools._registry import ParamSpec, ToolRegistry, WorkspaceTool
 from codeagents.core.workspace import Workspace
 
 
@@ -233,58 +233,49 @@ def kg_ingest_facts(
 # ── Registration ─────────────────────────────────────────────────────
 
 
-def register_kg_tools(registry: ToolRegistry, workspace: Workspace) -> None:
-    def _wrap(fn):
-        return lambda args: fn(workspace, args)
+_KG_TOOLS = (
+    WorkspaceTool(
+        "kg_add", kg_add,
+        permission=Permission.READ_ONLY,
+        description=(
+            "Add a claim with its entities and relations to the KG. "
+            "Params: claim, source_url, entities=[{label,type}], "
+            "relations=[{src,dst,rel,weight}]."
+        ),
+        params=(
+            ParamSpec(name="claim", description="The claim text", required=True),
+            ParamSpec(name="source_url", description="Source URL", required=False),
+            ParamSpec(name="entities", type="array", description="Entities", required=False),
+            ParamSpec(name="relations", type="array", description="Relations", required=False),
+        ),
+    ),
+    WorkspaceTool(
+        "kg_query", kg_query,
+        permission=Permission.READ_ONLY,
+        description=(
+            "Look up an entity in the KG. Returns its neighbours and the "
+            "cluster of related entities it belongs to. Params: entity (label), depth=1."
+        ),
+        params=(
+            ParamSpec(name="entity", description="Entity label", required=True),
+            ParamSpec(name="depth", type="integer", description="Hops 1-3", required=False),
+        ),
+    ),
+    WorkspaceTool(
+        "kg_resolve_conflicts", kg_resolve_conflicts,
+        permission=Permission.READ_ONLY,
+        description=(
+            "List relations that disagree on the same (src, dst) pair. "
+            "Use during assemble_report to surface a 'Conflicting claims' block."
+        ),
+        params=(),
+    ),
+)
 
-    registry.register(
-        ToolSpec(
-            name="kg_add",
-            kind="native",
-            permission=Permission.READ_ONLY,
-            description=(
-                "Add a claim with its entities and relations to the KG. "
-                "Params: claim, source_url, entities=[{label,type}], "
-                "relations=[{src,dst,rel,weight}]."
-            ),
-            params=(
-                ParamSpec(name="claim", description="The claim text", required=True),
-                ParamSpec(name="source_url", description="Source URL", required=False),
-                ParamSpec(name="entities", type="array", description="Entities", required=False),
-                ParamSpec(name="relations", type="array", description="Relations", required=False),
-            ),
-        ),
-        handler=_wrap(kg_add),
-    )
-    registry.register(
-        ToolSpec(
-            name="kg_query",
-            kind="native",
-            permission=Permission.READ_ONLY,
-            description=(
-                "Look up an entity in the KG. Returns its neighbours and the "
-                "cluster of related entities it belongs to. Params: entity (label), depth=1."
-            ),
-            params=(
-                ParamSpec(name="entity", description="Entity label", required=True),
-                ParamSpec(name="depth", type="integer", description="Hops 1-3", required=False),
-            ),
-        ),
-        handler=_wrap(kg_query),
-    )
-    registry.register(
-        ToolSpec(
-            name="kg_resolve_conflicts",
-            kind="native",
-            permission=Permission.READ_ONLY,
-            description=(
-                "List relations that disagree on the same (src, dst) pair. "
-                "Use during assemble_report to surface a 'Conflicting claims' block."
-            ),
-            params=(),
-        ),
-        handler=_wrap(kg_resolve_conflicts),
-    )
+
+def register_kg_tools(registry: ToolRegistry, workspace: Workspace) -> None:
+    for tool in _KG_TOOLS:
+        tool.bind(registry, workspace)
 
 
 __all__ = [

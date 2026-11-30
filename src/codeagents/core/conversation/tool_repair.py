@@ -195,7 +195,12 @@ _TYPE_CHECKS: dict[str, Any] = {
 
 def schema_problems(spec: ToolSpec, args: dict[str, Any]) -> tuple[list[str], list[str]]:
     """``(missing required parameters, "param: expected type" mismatches)``."""
-    types, required = tool_parameters(spec)
+    return _schema_problems(args, *tool_parameters(spec))
+
+
+def _schema_problems(
+    args: dict[str, Any], types: dict[str, Any], required: list[str]
+) -> tuple[list[str], list[str]]:
     # Absent only: "" can be meant (write_file of an empty __init__.py).
     missing = [name for name in required if args.get(name) is None]
     wrong = [
@@ -207,6 +212,44 @@ def schema_problems(spec: ToolSpec, args: dict[str, Any]) -> tuple[list[str], li
         and not _TYPE_CHECKS[types[key]](value)
     ]
     return missing, wrong
+
+
+def invalid_tool_arguments(
+    tool_name: str, arguments: Any, spec: ToolSpec, *, strict: bool = False,
+) -> dict[str, Any] | None:
+    """Validate a call before execution. Examples are generated only for rejected calls."""
+    types, required = tool_parameters(spec)
+    details: dict[str, Any]
+    if not isinstance(arguments, dict):
+        reason = "The arguments are not valid JSON." if arguments is None else "Tool arguments must be a JSON object."
+        details = {"allowed_arguments": sorted(types)}
+        advice = f"{reason} Retry {tool_name} with one JSON object matching the tool schema"
+    elif extra := sorted(arguments.keys() - types.keys()):
+        allowed = sorted(types)
+        reason = "The model passed unsupported extra arguments to the tool."
+        details = {"extra_arguments": extra, "allowed_arguments": allowed}
+        advice = (
+            f"Do not call {tool_name} with unsupported arguments: {', '.join(extra)}. "
+            f"Allowed arguments are: {', '.join(allowed) or '(none)'}. "
+            "Retry the tool call using only the declared schema fields"
+        )
+    elif strict:
+        missing, wrong = _schema_problems(arguments, types, required)
+        if not missing and not wrong:
+            return None
+        problems = [f"missing required: {', '.join(missing)}"] if missing else []
+        reason = "; ".join(problems + wrong)
+        details = {"missing_arguments": missing, "wrong_types": wrong}
+        advice = f"The {tool_name} call does not match its schema ({reason}). Retry with all required arguments at the top level"
+    else:
+        return None
+
+    example = example_call(spec, arguments)
+    return {
+        "error": "invalid_tool_arguments", "status": "rejected_invalid_arguments",
+        "tool": tool_name, "reason": reason, **details,
+        "example": example, "message_to_model": f"{advice}, for example: {example}",
+    }
 
 
 # ── examples ────────────────────────────────────────────────────────────

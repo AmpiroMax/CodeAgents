@@ -27,7 +27,7 @@ from typing import Any, Callable
 
 from codeagents.core.permissions import Permission
 from codeagents.stores.research import ResearchReport, ResearchSection, ResearchStore
-from codeagents.tools import ParamSpec, ToolRegistry, ToolSpec
+from codeagents.tools._registry import ParamSpec, ToolRegistry, WorkspaceTool
 from codeagents.tools.citations import cited_keys, replace_references
 from codeagents.core.workspace import Workspace
 
@@ -588,135 +588,113 @@ def save_report(workspace: Workspace, args: dict[str, Any]) -> dict[str, Any]:
 # ── Registration ─────────────────────────────────────────────────────
 
 
+_RESEARCH_TOOLS = (
+    WorkspaceTool(
+        "plan_research", plan_research,
+        permission=Permission.READ_ONLY,
+        description=(
+            "Build a 3-6 section outline for a deep-research report. "
+            "Pass either query=<full text> (creates a new report and "
+            "returns its report_id) or report_id=<existing id>. "
+            "ALWAYS ask the user 3-4 clarifying questions in chat first "
+            "and only call this tool after they reply."
+        ),
+        params=(
+            ParamSpec(
+                name="query",
+                description=(
+                    "Full research query, ideally including a 1-2 line "
+                    "synthesis of the user's clarifying answers."
+                ),
+                required=False,
+            ),
+            ParamSpec(name="report_id", description="Existing report id (optional)", required=False),
+        ),
+    ),
+    WorkspaceTool(
+        "expand_query", expand_query,
+        permission=Permission.READ_ONLY,
+        description=(
+            "Rewrite a research subgoal into N diverse web search queries. "
+            "Params: subgoal (required), n=3."
+        ),
+        params=(
+            ParamSpec(name="subgoal", description="Subgoal text", required=True),
+            ParamSpec(name="n", type="integer", description="Number of queries (1-6)", required=False),
+        ),
+    ),
+    WorkspaceTool(
+        "extract_facts", extract_facts,
+        permission=Permission.READ_ONLY,
+        description=(
+            "Extract atomic claims from a passage and append them to the "
+            "report (and to the evidence ledger when source_url was opened). "
+            "Params: text (required), source_url, report_id, section_idx."
+        ),
+        params=(
+            ParamSpec(name="text", description="Source passage", required=True),
+            ParamSpec(name="source_url", description="URL it came from", required=False),
+            ParamSpec(name="report_id", description="Report id", required=False),
+            ParamSpec(name="section_idx", type="integer", description="Section index", required=False),
+        ),
+    ),
+    WorkspaceTool(
+        "draft_section", draft_section,
+        permission=Permission.READ_ONLY,
+        description=(
+            "Write the markdown body of a section from the noted evidence "
+            "(read_notes) with [S#] citations. Params: report_id, section_idx."
+        ),
+        params=(
+            ParamSpec(name="report_id", description="Report id", required=True),
+            ParamSpec(name="section_idx", type="integer", description="Index in outline", required=True),
+        ),
+    ),
+    WorkspaceTool(
+        "assemble_report", assemble_report,
+        permission=Permission.READ_ONLY,
+        description=(
+            "Concatenate drafted sections into report.md and finalise the "
+            "report. Params: report_id."
+        ),
+        params=(ParamSpec(name="report_id", description="Report id", required=True),),
+    ),
+    WorkspaceTool(
+        "save_report", save_report,
+        permission=Permission.WORKSPACE_WRITE,
+        description=(
+            "Save a markdown report to a .md file in the workspace (no overwrite unless "
+            "overwrite=true). Use the file name the user asked for (\"report.md in the "
+            "current folder\" = path report.md); only without one use reports/<topic>.md. "
+            "Pass content=<full markdown>, or report_id after "
+            "assemble_report. When the report cites [S#] keys, its References section "
+            "is generated from paper metadata (do not write one yourself).\n\n"
+            'Example: save_report {"path": "report.md", '
+            '"content": "# Dexterous manipulation: recent papers\\n..."}'
+        ),
+        params=(
+            ParamSpec(name="path", description="Workspace-relative path ending in .md", required=True),
+            ParamSpec(name="content", description="Full markdown text of the report", required=False),
+            ParamSpec(
+                name="report_id",
+                description="Save the assembled report with this id instead of content",
+                required=False,
+            ),
+            ParamSpec(
+                name="overwrite",
+                type="boolean",
+                description="Replace an existing file (default false)",
+                required=False,
+            ),
+        ),
+    ),
+)
+
+
 def register_research_tools(registry: ToolRegistry, workspace: Workspace) -> None:
     """Register the research tools (visible only via mode=research)."""
-
-    def _wrap(fn):
-        return lambda args: fn(workspace, args)
-
-    registry.register(
-        ToolSpec(
-            name="plan_research",
-            kind="native",
-            permission=Permission.READ_ONLY,
-            description=(
-                "Build a 3-6 section outline for a deep-research report. "
-                "Pass either query=<full text> (creates a new report and "
-                "returns its report_id) or report_id=<existing id>. "
-                "ALWAYS ask the user 3-4 clarifying questions in chat first "
-                "and only call this tool after they reply."
-            ),
-            params=(
-                ParamSpec(
-                    name="query",
-                    description=(
-                        "Full research query, ideally including a 1-2 line "
-                        "synthesis of the user's clarifying answers."
-                    ),
-                    required=False,
-                ),
-                ParamSpec(name="report_id", description="Existing report id (optional)", required=False),
-            ),
-        ),
-        handler=_wrap(plan_research),
-    )
-    registry.register(
-        ToolSpec(
-            name="expand_query",
-            kind="native",
-            permission=Permission.READ_ONLY,
-            description=(
-                "Rewrite a research subgoal into N diverse web search queries. "
-                "Params: subgoal (required), n=3."
-            ),
-            params=(
-                ParamSpec(name="subgoal", description="Subgoal text", required=True),
-                ParamSpec(name="n", type="integer", description="Number of queries (1-6)", required=False),
-            ),
-        ),
-        handler=_wrap(expand_query),
-    )
-    registry.register(
-        ToolSpec(
-            name="extract_facts",
-            kind="native",
-            permission=Permission.READ_ONLY,
-            description=(
-                "Extract atomic claims from a passage and append them to the "
-                "report (and to the evidence ledger when source_url was opened). "
-                "Params: text (required), source_url, report_id, section_idx."
-            ),
-            params=(
-                ParamSpec(name="text", description="Source passage", required=True),
-                ParamSpec(name="source_url", description="URL it came from", required=False),
-                ParamSpec(name="report_id", description="Report id", required=False),
-                ParamSpec(name="section_idx", type="integer", description="Section index", required=False),
-            ),
-        ),
-        handler=_wrap(extract_facts),
-    )
-    registry.register(
-        ToolSpec(
-            name="draft_section",
-            kind="native",
-            permission=Permission.READ_ONLY,
-            description=(
-                "Write the markdown body of a section from the noted evidence "
-                "(read_notes) with [S#] citations. Params: report_id, section_idx."
-            ),
-            params=(
-                ParamSpec(name="report_id", description="Report id", required=True),
-                ParamSpec(name="section_idx", type="integer", description="Index in outline", required=True),
-            ),
-        ),
-        handler=_wrap(draft_section),
-    )
-    registry.register(
-        ToolSpec(
-            name="assemble_report",
-            kind="native",
-            permission=Permission.READ_ONLY,
-            description=(
-                "Concatenate drafted sections into report.md and finalise the "
-                "report. Params: report_id."
-            ),
-            params=(ParamSpec(name="report_id", description="Report id", required=True),),
-        ),
-        handler=_wrap(assemble_report),
-    )
-    registry.register(
-        ToolSpec(
-            name="save_report",
-            kind="native",
-            permission=Permission.WORKSPACE_WRITE,
-            description=(
-                "Save a markdown report to a .md file in the workspace (no overwrite unless "
-                "overwrite=true). Use the file name the user asked for (\"report.md in the "
-                "current folder\" = path report.md); only without one use reports/<topic>.md. "
-                "Pass content=<full markdown>, or report_id after "
-                "assemble_report. When the report cites [S#] keys, its References section "
-                "is generated from paper metadata (do not write one yourself).\n\n"
-                'Example: save_report {"path": "report.md", '
-                '"content": "# Dexterous manipulation: recent papers\\n..."}'
-            ),
-            params=(
-                ParamSpec(name="path", description="Workspace-relative path ending in .md", required=True),
-                ParamSpec(name="content", description="Full markdown text of the report", required=False),
-                ParamSpec(
-                    name="report_id",
-                    description="Save the assembled report with this id instead of content",
-                    required=False,
-                ),
-                ParamSpec(
-                    name="overwrite",
-                    type="boolean",
-                    description="Replace an existing file (default false)",
-                    required=False,
-                ),
-            ),
-        ),
-        handler=_wrap(save_report),
-    )
+    for tool in _RESEARCH_TOOLS:
+        tool.bind(registry, workspace)
 
 
 __all__ = [
