@@ -409,3 +409,20 @@ def test_pre_kind_working_steps_reopen_in_agent_with_same_history(store):
     store.patch(plan.id, steps=[{"title": "Check cards"}], kind="checklist")
     assert store.load(plan.id).steps[0].title == "Check cards"
     assert store.history(plan.id)[0]["message_index"] == 12
+
+
+def test_per_chat_lookup_keeps_exact_names_and_bucket_order(tmp_path):
+    store = PlanStore(chats_dir=tmp_path)
+    for chat_id in ("first", "second"):
+        bucket = tmp_path / chat_id / "plans"
+        bucket.mkdir(parents=True)
+        payload = {"id": "PlanA", "chat_id": chat_id, "title": chat_id}
+        (bucket / "PlanA.json").write_text(json.dumps(payload), encoding="utf-8")
+    first = next(tmp_path.iterdir()).name
+    assert store.load("PlanA").chat_id == first
+    with pytest.raises(PlanNotFoundError):
+        store.load("plana")
+
+    dotfile = tmp_path / first / "plans" / ".json"
+    dotfile.write_text('{"id": ".json", "title": "legacy"}', encoding="utf-8")
+    assert store.load(".json").title == "legacy"

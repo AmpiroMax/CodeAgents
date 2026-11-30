@@ -58,3 +58,27 @@ def test_legacy_workspace_constructor_still_works(tmp_path: Path) -> None:
     assert store.root == tmp_path.resolve() / ".codeagents" / "chats"
     chat = store.create(title="legacy")
     assert chat.meta["codeagents_version"] == __version__
+
+
+def test_legacy_migration_publishes_complete_bytes_after_cross_device_error(tmp_path, monkeypatch):
+    from errno import EXDEV
+
+    store = ChatStore(root=tmp_path)
+    legacy = tmp_path / "legacy.json"
+    body = b'{\r\n  "id": "legacy", "meta": {"mode": "chat"}, "messages": []\r\n}\r\n'
+    legacy.write_bytes(body)
+    target = tmp_path / "legacy" / "chat.json"
+    replace = Path.replace
+
+    def cross_device(path, destination):
+        if path == legacy:
+            raise OSError(EXDEV, "cross-device link")
+        assert not target.exists()
+        assert path.read_bytes() == body
+        return replace(path, destination)
+
+    monkeypatch.setattr(Path, "replace", cross_device)
+    assert store.load("legacy").id == "legacy"
+    assert target.read_bytes() == body
+    assert not legacy.exists()
+    assert list(target.parent.iterdir()) == [target]

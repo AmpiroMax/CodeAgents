@@ -25,9 +25,10 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 
 @dataclass
@@ -69,6 +70,24 @@ class Community:
     summary: str = ""
 
 
+_ENTITY_SELECT = "select id,label,type,embedding,sources_json from entities"
+_COMMUNITY_INSERT = """
+    insert into communities(id,level,member_ids_json,summary,dirty,updated_ts)
+    values (?,?,?,?,0,?)
+"""
+_META_UPSERT = """
+    insert into kg_meta(key,value) values(?, ?)
+    on conflict(key) do update set value = excluded.value
+"""
+
+
+def _community_row(community: Community, now: float) -> tuple[Any, ...]:
+    return (
+        community.id, community.level, json.dumps(community.member_ids, ensure_ascii=False),
+        community.summary, now,
+    )
+
+
 class KGStore:
     """File-backed KG. Safe for single-process append + many readers."""
 
@@ -76,8 +95,13 @@ class KGStore:
         self.chat_dir = Path(chat_dir)
         self.chat_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.chat_dir / "kg.sqlite3"
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             self._init(conn)
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            yield conn
 
     # ── Schema ────────────────────────────────────────────────────────
 
@@ -118,12 +142,11 @@ class KGStore:
             );
             """
         )
-        conn.commit()
 
     # ── Mutations ─────────────────────────────────────────────────────
 
     def add_entity(self, entity: Entity) -> None:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute(
                 """
                 insert into entities(id,label,type,embedding,sources_json,created_ts)
@@ -137,10 +160,9 @@ class KGStore:
                 entity.to_row(),
             )
             self._mark_dirty(conn)
-            conn.commit()
 
     def add_relation(self, rel: Relation) -> None:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute(
                 """
                 insert into relations(src_id,dst_id,rel,weight,sources_json,created_ts)
@@ -159,14 +181,11 @@ class KGStore:
                 ),
             )
             self._mark_dirty(conn)
-            conn.commit()
 
     def upsert_community(self, community: Community) -> None:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute(
-                """
-                insert into communities(id,level,member_ids_json,summary,dirty,updated_ts)
-                values (?,?,?,?,0,?)
+                _COMMUNITY_INSERT + """
                 on conflict(id) do update set
                     level = excluded.level,
                     member_ids_json = excluded.member_ids_json,
@@ -174,95 +193,59 @@ class KGStore:
                     dirty = 0,
                     updated_ts = excluded.updated_ts
                 """,
-                (
-                    community.id,
-                    community.level,
-                    json.dumps(community.member_ids, ensure_ascii=False),
-                    community.summary,
-                    time.time(),
-                ),
+                _community_row(community, time.time()),
             )
-            conn.commit()
 
     def replace_communities(self, communities: Iterable[Community]) -> None:
         """Swap the whole clustering in one transaction (no stale clusters)."""
         now = time.time()
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute("delete from communities")
             conn.executemany(
-                """
-                insert into communities(id,level,member_ids_json,summary,dirty,updated_ts)
-                values (?,?,?,?,0,?)
-                """,
-                [
-                    (c.id, c.level, json.dumps(c.member_ids, ensure_ascii=False), c.summary, now)
-                    for c in communities
-                ],
+                _COMMUNITY_INSERT,
+                [_community_row(community, now) for community in communities],
             )
-            conn.commit()
 
     def _mark_dirty(self, conn: sqlite3.Connection) -> None:
         # Nanoseconds: a fact added in the same second as the last reindex
         # must still mark the graph dirty.
-        conn.execute(
-            """
-            insert into kg_meta(key,value) values('graph_dirty', ?)
-            on conflict(key) do update set value = excluded.value
-            """,
-            (str(time.time_ns()),),
-        )
+        conn.execute(_META_UPSERT, ("graph_dirty", str(time.time_ns())))
 
     def is_dirty(self) -> bool:
-        with sqlite3.connect(self.db_path) as conn:
-            row = conn.execute(
-                "select value from kg_meta where key='graph_dirty'"
-            ).fetchone()
-            indexed = conn.execute(
-                "select value from kg_meta where key='last_indexed'"
-            ).fetchone()
-        if not row:
+        with self._connect() as conn:
+            timestamps = dict(conn.execute(
+                "select key,value from kg_meta where key in ('graph_dirty','last_indexed')"
+            ))
+        dirty = timestamps.get("graph_dirty")
+        if dirty is None:
             return False
-        if not indexed:
-            return True
         try:
-            return int(row[0]) > int(indexed[0])
-        except ValueError:
+            return int(dirty) > int(timestamps["last_indexed"])
+        except (KeyError, ValueError):
             return True
 
     def mark_indexed(self) -> None:
-        with sqlite3.connect(self.db_path) as conn:
-            conn.execute(
-                """
-                insert into kg_meta(key,value) values('last_indexed', ?)
-                on conflict(key) do update set value = excluded.value
-                """,
-                (str(time.time_ns()),),
-            )
-            conn.commit()
+        with self._connect() as conn:
+            conn.execute(_META_UPSERT, ("last_indexed", str(time.time_ns())))
 
     # ── Queries ───────────────────────────────────────────────────────
 
     def get_entity(self, entity_id: str) -> Entity | None:
-        with sqlite3.connect(self.db_path) as conn:
-            row = conn.execute(
-                "select id,label,type,embedding,sources_json from entities where id=?",
-                (entity_id,),
-            ).fetchone()
-        return _row_to_entity(row) if row else None
+        return self._find_entity("where id=?", entity_id)
 
     def find_entity_by_label(self, label: str) -> Entity | None:
-        with sqlite3.connect(self.db_path) as conn:
-            row = conn.execute(
-                "select id,label,type,embedding,sources_json from entities where label=? limit 1",
-                (label,),
-            ).fetchone()
+        return self._find_entity("where label=? limit 1", label)
+
+    def _find_entity(self, condition: str, value: str) -> Entity | None:
+        with self._connect() as conn:
+            row = conn.execute(f"{_ENTITY_SELECT} {condition}", (value,)).fetchone()
         return _row_to_entity(row) if row else None
 
     def neighbours(self, entity_id: str, *, depth: int = 1) -> list[dict[str, Any]]:
         seen: set[str] = {entity_id}
         frontier: list[str] = [entity_id]
         edges: list[dict[str, Any]] = []
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             for _ in range(max(0, depth)):
                 if not frontier:
                     break
@@ -285,16 +268,10 @@ class KGStore:
         return edges
 
     def list_communities(self, *, level: int | None = None) -> list[Community]:
-        with sqlite3.connect(self.db_path) as conn:
-            if level is None:
-                rows = conn.execute(
-                    "select id,level,member_ids_json,summary from communities"
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "select id,level,member_ids_json,summary from communities where level=?",
-                    (level,),
-                ).fetchall()
+        with self._connect() as conn:
+            sql = "select id,level,member_ids_json,summary from communities"
+            rows = conn.execute(sql if level is None else f"{sql} where level=?",
+                                () if level is None else (level,)).fetchall()
         return [
             Community(
                 id=row[0],
@@ -306,7 +283,7 @@ class KGStore:
         ]
 
     def all_relations(self) -> Iterable[Relation]:
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             for row in conn.execute(
                 "select src_id,dst_id,rel,weight,sources_json from relations"
             ):
@@ -319,10 +296,8 @@ class KGStore:
                 )
 
     def all_entities(self) -> list[Entity]:
-        with sqlite3.connect(self.db_path) as conn:
-            rows = conn.execute(
-                "select id,label,type,embedding,sources_json from entities"
-            ).fetchall()
+        with self._connect() as conn:
+            rows = conn.execute(_ENTITY_SELECT).fetchall()
         return [_row_to_entity(r) for r in rows]
 
     def detect_conflicts(self) -> list[dict[str, Any]]:
@@ -333,7 +308,7 @@ class KGStore:
         compute over a flat triplestore and matches the LightRAG
         "is/is-not" disambiguation use case.
         """
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             rows = conn.execute(
                 """
                 select a.src_id, a.dst_id, a.rel, b.rel,

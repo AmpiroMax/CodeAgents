@@ -39,6 +39,7 @@ from typing import Any, Iterable, Literal
 
 from codeagents import __version__ as CODEAGENTS_VERSION
 from codeagents.platform.filelock import wait_lock
+from codeagents.stores._files import document_fields, read_json
 
 PlanStatus = Literal["draft", "building", "completed", "rejected"]
 PlanKind = Literal["plan", "checklist"]
@@ -75,13 +76,7 @@ class PlanStep:
     note: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "n": self.n,
-            "title": self.title,
-            "detail": self.detail,
-            "status": self.status,
-            "note": self.note,
-        }
+        return document_fields(self, PlanStep)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "PlanStep":
@@ -121,19 +116,9 @@ class Plan:
         return self.total_steps > 0 and self.done_steps >= self.total_steps
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "title": self.title,
-            "summary": self.summary,
-            "steps": [s.to_dict() for s in self.steps],
-            "status": self.status,
-            "workspace": self.workspace,
-            "chat_id": self.chat_id,
-            "created_at": self.created_at,
-            "updated_at": self.updated_at,
-            "codeagents_version": self.codeagents_version,
-            "kind": self.kind,
-        }
+        data = document_fields(self, Plan)
+        data["steps"] = [step.to_dict() for step in self.steps]
+        return data
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> "Plan":
@@ -216,30 +201,10 @@ class PlanSummary:
 
     @classmethod
     def from_plan(cls, plan: Plan) -> "PlanSummary":
-        return cls(
-            id=plan.id,
-            title=plan.title,
-            status=plan.status,
-            total_steps=plan.total_steps,
-            done_steps=plan.done_steps,
-            workspace=plan.workspace,
-            chat_id=plan.chat_id,
-            updated_at=plan.updated_at,
-            kind=plan.kind,
-        )
+        return cls(**document_fields(plan, PlanSummary))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "id": self.id,
-            "title": self.title,
-            "status": self.status,
-            "total_steps": self.total_steps,
-            "done_steps": self.done_steps,
-            "workspace": self.workspace,
-            "chat_id": self.chat_id,
-            "updated_at": self.updated_at,
-            "kind": self.kind,
-        }
+        return document_fields(self, PlanSummary)
 
 
 class PlanLimitError(RuntimeError):
@@ -248,6 +213,13 @@ class PlanLimitError(RuntimeError):
 
 class PlanNotFoundError(KeyError):
     pass
+
+
+def _plan_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except FileNotFoundError:
+        return 0.0
 
 
 class PlanStore:
@@ -361,23 +333,20 @@ class PlanStore:
         return plan
 
     def load(self, plan_id: str) -> Plan:
-        path = self._find_path(plan_id)
-        if path is None:
-            raise PlanNotFoundError(plan_id)
-        return Plan.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        return Plan.from_dict(read_json(self._require_path(plan_id)))
 
     def list(self, *, chat_id: str | None = None) -> list[Plan]:
         out: list[Plan] = []
         for path in sorted(
             self._iter_plan_files(chat_id),
-            key=lambda p: p.stat().st_mtime,
+            key=_plan_mtime,
             reverse=True,
         ):
             try:
-                plan = Plan.from_dict(json.loads(path.read_text(encoding="utf-8")))
+                plan = Plan.from_dict(read_json(path))
                 if chat_id is None or plan.chat_id == chat_id:
                     out.append(plan)
-            except (json.JSONDecodeError, KeyError):
+            except (FileNotFoundError, json.JSONDecodeError, KeyError):
                 continue
         return out
 
@@ -492,12 +461,11 @@ class PlanStore:
             return self.flat_root
         assert self.chats_dir is not None
         bucket_id = chat_id.strip() or ORPHAN_BUCKET
-        bucket = self.chats_dir / bucket_id / "plans"
-        bucket.mkdir(parents=True, exist_ok=True)
-        return bucket
+        return self.chats_dir / bucket_id / "plans"
 
     def _path(self, plan: Plan) -> Path:
         bucket = self._bucket_for(plan.chat_id)
+        bucket.mkdir(parents=True, exist_ok=True)
         return bucket / f"{plan.id}.json"
 
     def _find_path(self, plan_id: str) -> Path | None:
@@ -507,37 +475,49 @@ class PlanStore:
         if self.flat_root is not None:
             candidate = self.flat_root / f"{plan_id}.json"
             return candidate if candidate.exists() else None
-        for path in self._iter_plan_files():
-            if path.stem == plan_id:
-                return path
+        if plan_id == ".json":
+            return next((path for path in self._iter_plan_files() if path.stem == plan_id), None)
+        filename = f"{plan_id}.json"
+        for bucket in self._plan_buckets():
+            candidate = bucket / filename
+            try:
+                # Match glob's treatment of symlinks, including dangling ones.
+                candidate.lstat()
+                # A case-insensitive filesystem can resolve a differently
+                # spelled id. The old glob matched the entry name exactly.
+                if filename in os.listdir(bucket):
+                    return candidate
+            except OSError:
+                continue
         return None
 
-    def _iter_plan_files(self, chat_id: str | None = None) -> Iterable[Path]:
-        if self.flat_root is not None:
-            yield from self.flat_root.glob("*.json")
-            return
-        assert self.chats_dir is not None
-        if chat_id is not None:
-            bucket = chat_id.strip() or ORPHAN_BUCKET
-            if bucket != ".." and Path(bucket).name == bucket:
-                yield from (self.chats_dir / bucket / "plans").glob("*.json")
-            return
-        if not self.chats_dir.exists():
-            return
-        for chat_dir in self.chats_dir.iterdir():
-            if not chat_dir.is_dir():
-                continue
-            plans_dir = chat_dir / "plans"
-            if not plans_dir.is_dir():
-                continue
-            yield from plans_dir.glob("*.json")
-
-    def history(self, plan_id: str) -> list[dict[str, Any]]:
+    def _require_path(self, plan_id: str) -> Path:
         path = self._find_path(plan_id)
         if path is None:
             raise PlanNotFoundError(plan_id)
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return self._versions(raw)
+        return path
+
+    def _plan_buckets(self, chat_id: str | None = None) -> Iterator[Path]:
+        if self.flat_root is not None:
+            yield self.flat_root
+        else:
+            assert self.chats_dir is not None
+            if chat_id is not None:
+                bucket = chat_id.strip() or ORPHAN_BUCKET
+                if bucket != ".." and Path(bucket).name == bucket:
+                    yield self._bucket_for(chat_id)
+            elif self.chats_dir.exists():
+                for chat_dir in self.chats_dir.iterdir():
+                    plans_dir = chat_dir / "plans"
+                    if plans_dir.is_dir():
+                        yield plans_dir
+
+    def _iter_plan_files(self, chat_id: str | None = None) -> Iterator[Path]:
+        for bucket in self._plan_buckets(chat_id):
+            yield from bucket.glob("*.json")
+
+    def history(self, plan_id: str) -> list[dict[str, Any]]:
+        return self._versions(read_json(self._require_path(plan_id)))
 
     @staticmethod
     def _versions(raw: dict[str, Any]) -> list[dict[str, Any]]:
@@ -548,12 +528,10 @@ class PlanStore:
 
     @contextmanager
     def _edit(self, plan_id: str, action: str, *, step_n: int | None = None) -> Iterator[Plan]:
-        path = self._find_path(plan_id)
-        if path is None:
-            raise PlanNotFoundError(plan_id)
+        path = self._require_path(plan_id)
         with wait_lock(path.parent / ".plans.lock"):
             try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
+                raw = read_json(path)
             except FileNotFoundError as exc:
                 raise PlanNotFoundError(plan_id) from exc
             plan = Plan.from_dict(raw)
@@ -572,12 +550,12 @@ class PlanStore:
 
     def _write(self, path: Path, plan: Plan, history: list[dict[str, Any]]) -> None:
         # The revision and the resumable current state commit together.
-        document = {**plan.to_dict(), "history": history}
+        document = {**history[-1]["snapshot"], "history": history}
         out = NamedTemporaryFile(dir=path.parent, delete=False, mode="w", encoding="utf-8")
         tmp = Path(out.name)
         try:
             with out:
-                json.dump(document, out, ensure_ascii=False)
+                json.dump(document, out.file, ensure_ascii=False)
                 out.flush()
                 os.fsync(out.fileno())
             tmp.replace(path)

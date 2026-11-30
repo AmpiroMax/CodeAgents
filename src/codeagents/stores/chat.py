@@ -4,6 +4,7 @@ import json
 import os
 import re
 import threading
+from tempfile import TemporaryDirectory
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,6 +16,7 @@ from codeagents import __version__ as CODEAGENTS_VERSION
 from codeagents.core.modes import normalize_mode
 from codeagents.core.schemas import AssistantMessage, Chat, TextContent
 from codeagents.platform.fileio import replace_text
+from codeagents.stores._files import iter_jsonl, path_locks, read_json
 
 _GLOBAL_DIR = Path.home() / ".codeagents"
 _GLOBAL_REGISTRY = _GLOBAL_DIR / "chat_registry.jsonl"
@@ -73,16 +75,7 @@ def validate_chat_id(chat_id: Any) -> str:
 # their own store over the same directory). Read-modify-write sequences —
 # run persistence, inbox delivery, renames — take it so none of them can
 # silently drop another's change.
-_CHAT_LOCKS: dict[str, threading.RLock] = {}
-_CHAT_LOCKS_GUARD = threading.Lock()
-
-
-def _lock_for(key: str) -> threading.RLock:
-    with _CHAT_LOCKS_GUARD:
-        lock = _CHAT_LOCKS.get(key)
-        if lock is None:
-            lock = _CHAT_LOCKS[key] = threading.RLock()
-        return lock
+_lock_for = path_locks(threading.RLock)
 
 
 def _stored_meta(raw: dict[str, Any]) -> dict[str, Any]:
@@ -144,12 +137,12 @@ class ChatStore:
             messages=[],
             meta=merged_meta,
         )
-        self.save(chat)
+        path = self.save(chat)
         _register_global(
             chat_id=chat.id,
             title=unique_title,
             workspace=str(self.workspace),
-            path=str(self._path(chat.id)),
+            path=str(path),
             message_count=0,
             event="created",
         )
@@ -176,9 +169,9 @@ class ChatStore:
         if isinstance(meta_payload, dict):
             meta_payload.setdefault("codeagents_version", CODEAGENTS_VERSION)
             meta_payload["last_codeagents_version"] = CODEAGENTS_VERSION
-        path = self._path(chat.id, create=True)
         body = json.dumps(payload, ensure_ascii=False, indent=2)
         with self.lock(chat.id):
+            path = self._path(chat.id, create=True)
             # Write-then-rename: chats are re-saved every ~1.5 s during a run
             # while other threads list/load them, so a reader must never see
             # a half-written file.
@@ -197,10 +190,9 @@ class ChatStore:
     def load(self, chat_id: str) -> Chat:
         path = self._path(chat_id)
         try:
-            text = path.read_text(encoding="utf-8")
+            raw = read_json(path)
         except FileNotFoundError as exc:
             raise ChatNotFoundError(chat_id) from exc
-        raw = json.loads(text)
         raw["meta"] = _stored_meta(raw)
         return Chat.model_validate(raw)
 
@@ -209,7 +201,7 @@ class ChatStore:
 
     def lock(self, chat_id: str) -> threading.RLock:
         """Process-wide lock guarding read-modify-write of one chat file."""
-        return _lock_for(str(self.root / validate_chat_id(chat_id)))
+        return _lock_for(self.root / validate_chat_id(chat_id))
 
     def mutate(self, chat_id: str, fn: Callable[[Chat], Chat | None]) -> Chat:
         """Atomically load ``chat_id``, apply ``fn`` and save the result.
@@ -237,7 +229,7 @@ class ChatStore:
 
         for path in sorted(self._iter_chat_files(), key=_mtime, reverse=True):
             try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
+                raw = read_json(path)
             except (json.JSONDecodeError, OSError):
                 continue
             meta = _stored_meta(raw)
@@ -286,23 +278,17 @@ class ChatStore:
         """
         import shutil
 
-        path = self._path(chat_id)
-        existed = False
         with self.lock(chat_id):
+            path = self._path(chat_id)
             if path.exists():
-                existed = True
                 path.unlink()
-                # Drop the now-empty (or near-empty) per-chat dir + its plans.
-                chat_dir = path.parent
-                if chat_dir != self.root and chat_dir.is_dir():
-                    shutil.rmtree(chat_dir, ignore_errors=True)
+                if path.parent != self.root and path.parent.is_dir():
+                    shutil.rmtree(path.parent, ignore_errors=True)
             else:
                 legacy = self.root / f"{chat_id}.json"
-                if legacy.exists():
-                    existed = True
-                    legacy.unlink(missing_ok=True)
-        if not existed:
-            return False
+                if not legacy.exists():
+                    return False
+                legacy.unlink(missing_ok=True)
         _register_global(
             chat_id=chat_id,
             title="",
@@ -378,13 +364,18 @@ class ChatStore:
         new_path = new_dir / self._INNER_FILENAME
         legacy_path = self.root / f"{chat_id}.json"
         if not new_path.exists() and legacy_path.exists():
-            new_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                legacy_path.replace(new_path)
-            except OSError:
-                # Fall back to copy if cross-device rename fails.
-                new_path.write_bytes(legacy_path.read_bytes())
-                legacy_path.unlink(missing_ok=True)
+            with self.lock(chat_id):
+                if not new_path.exists() and legacy_path.exists():
+                    new_dir.mkdir(parents=True, exist_ok=True)
+                    try:
+                        legacy_path.replace(new_path)
+                    except OSError:
+                        # Fall back to copy if cross-device rename fails.
+                        with TemporaryDirectory(dir=new_dir) as stage:
+                            staged = Path(stage) / self._INNER_FILENAME
+                            staged.write_bytes(legacy_path.read_bytes())
+                            staged.replace(new_path)
+                        legacy_path.unlink(missing_ok=True)
         if create:
             new_dir.mkdir(parents=True, exist_ok=True)
         return new_path
@@ -428,18 +419,7 @@ def _register_global(
 
 def list_global_chats() -> list[ChatSummary]:
     """Read the global registry and return the latest state of every chat."""
-    if not _GLOBAL_REGISTRY.exists():
-        return []
-    latest: dict[str, dict[str, Any]] = {}
-    for line in _GLOBAL_REGISTRY.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            entry = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        latest[entry["chat_id"]] = entry
+    latest = {entry["chat_id"]: entry for entry in iter_jsonl(_GLOBAL_REGISTRY, legacy_line_breaks=True)}
 
     summaries = []
     for entry in sorted(latest.values(), key=lambda e: e.get("timestamp", ""), reverse=True):

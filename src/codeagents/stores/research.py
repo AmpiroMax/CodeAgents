@@ -26,11 +26,13 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
-from codeagents.platform.fileio import replace_text
+from codeagents.platform.filelock import wait_lock
+from codeagents.stores._files import document_fields, iter_jsonl, read_json, write_json
 
 
 REPORT_VERSION = 1
@@ -45,13 +47,9 @@ class ResearchSection:
     status: str = "pending"  # pending | researching | drafted | done
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "title": self.title,
-            "questions": list(self.questions),
-            "facts": list(self.facts),
-            "draft": self.draft,
-            "status": self.status,
-        }
+        data = document_fields(self, ResearchSection)
+        data.update(questions=list(self.questions), facts=list(self.facts))
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "ResearchSection":
@@ -157,18 +155,19 @@ class ResearchStore:
             created_ts=now,
             updated_ts=now,
         )
-        self._save(report)
+        self.save(report)
         return report
 
     def save(self, report: ResearchReport) -> None:
-        self._save(report)
+        path = self._report_path(report.chat_id, report.id)
+        with wait_lock(path.parent / ".report.lock"):
+            write_json(path, report.to_dict())
 
     def load(self, chat_id: str, report_id: str) -> ResearchReport:
-        path = self._report_dir(chat_id, report_id) / "report.json"
-        if not path.exists():
-            raise FileNotFoundError(f"research report not found: {chat_id}/{report_id}")
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return ResearchReport.from_dict(data)
+        try:
+            return ResearchReport.from_dict(read_json(self._report_path(chat_id, report_id)))
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"research report not found: {chat_id}/{report_id}") from exc
 
     def list(self, chat_id: str) -> list[ResearchReport]:
         root = self._chat_research_dir(chat_id)
@@ -178,33 +177,26 @@ class ResearchStore:
         for child in sorted(root.iterdir()):
             if not child.is_dir():
                 continue
-            f = child / "report.json"
-            if not f.exists():
-                continue
             try:
-                out.append(ResearchReport.from_dict(json.loads(f.read_text(encoding="utf-8"))))
+                out.append(self.load(chat_id, child.name))
             except Exception:
                 continue
         out.sort(key=lambda r: r.created_ts, reverse=True)
         return out
 
     def set_status(self, chat_id: str, report_id: str, status: str) -> ResearchReport:
-        rep = self.load(chat_id, report_id)
-        rep.status = status
-        rep.touch()
-        self._save(rep)
-        return rep
+        with self._edit_report(chat_id, report_id) as report:
+            report.status = status
+        return report
 
     def save_section(
         self, chat_id: str, report_id: str, *, index: int, section: ResearchSection
     ) -> ResearchReport:
-        rep = self.load(chat_id, report_id)
-        if index < 0 or index >= len(rep.outline):
-            raise IndexError(f"section index {index} out of range")
-        rep.outline[index] = section
-        rep.touch()
-        self._save(rep)
-        return rep
+        with self._edit_report(chat_id, report_id) as report:
+            if index < 0 or index >= len(report.outline):
+                raise IndexError(f"section index {index} out of range")
+            report.outline[index] = section
+        return report
 
     def append_note(
         self,
@@ -218,10 +210,7 @@ class ResearchStore:
             fh.write(json.dumps(note, ensure_ascii=False) + "\n")
 
     def iter_notes(self, chat_id: str, report_id: str) -> Iterator[dict[str, Any]]:
-        path = self.notes_path(chat_id, report_id)
-        if not path.exists():
-            return iter(())
-        return _iter_jsonl(path)
+        return iter_jsonl(self.notes_path(chat_id, report_id))
 
     def write_markdown(self, chat_id: str, report_id: str, markdown: str) -> Path:
         path = self.report_md_path(chat_id, report_id)
@@ -237,24 +226,19 @@ class ResearchStore:
 
     # ── internals ─────────────────────────────────────────────────────
 
-    def _save(self, report: ResearchReport) -> None:
-        d = self._report_dir(report.chat_id, report.id)
-        d.mkdir(parents=True, exist_ok=True)
-        path = d / "report.json"
-        body = json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
-        replace_text(path, body)
+    def _report_path(self, chat_id: str, report_id: str) -> Path:
+        return self._report_dir(chat_id, report_id) / "report.json"
 
-
-def _iter_jsonl(path: Path) -> Iterator[dict[str, Any]]:
-    with path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                yield json.loads(line)
-            except json.JSONDecodeError:
-                continue
+    @contextmanager
+    def _edit_report(self, chat_id: str, report_id: str) -> Iterator[ResearchReport]:
+        path = self._report_path(chat_id, report_id)
+        if not path.exists():
+            raise FileNotFoundError(f"research report not found: {chat_id}/{report_id}")
+        with wait_lock(path.parent / ".report.lock"):
+            report = self.load(chat_id, report_id)
+            yield report
+            report.touch()
+            write_json(path, report.to_dict())
 
 
 __all__ = [

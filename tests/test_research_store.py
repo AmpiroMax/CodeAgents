@@ -95,3 +95,47 @@ def test_load_missing_raises(tmp_path: Path) -> None:
         pass
     else:  # pragma: no cover
         raise AssertionError("expected FileNotFoundError")
+
+
+def test_concurrent_status_and_section_edits_merge(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from codeagents.stores import research
+
+    store = ResearchStore(tmp_path)
+    other = ResearchStore(tmp_path)
+    report = ResearchReport("report", "chat", "query", outline=[ResearchSection("Old")])
+    store.save(report)
+    writing, proceed, attempting = Event(), Event(), Event()
+    write_json, wait_lock = research.write_json, research.wait_lock
+
+    def pause_status_write(path, document):
+        if document["status"] == "researching" and document["outline"][0]["title"] == "Old":
+            writing.set()
+            assert proceed.wait(timeout=5)
+        write_json(path, document)
+
+    def observe_lock(path):
+        if writing.is_set():
+            attempting.set()
+        return wait_lock(path)
+
+    monkeypatch.setattr(research, "write_json", pause_status_write)
+    monkeypatch.setattr(research, "wait_lock", observe_lock)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        status = pool.submit(store.set_status, "chat", "report", "researching")
+        try:
+            assert writing.wait(timeout=5)
+            section = pool.submit(
+                other.save_section, "chat", "report", index=0, section=ResearchSection("New")
+            )
+            assert attempting.wait(timeout=5)
+        finally:
+            proceed.set()
+        status.result(timeout=5)
+        section.result(timeout=5)
+
+    saved = store.load("chat", "report")
+    assert saved.status == "researching"
+    assert saved.outline[0].title == "New"

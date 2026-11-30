@@ -30,22 +30,12 @@ from typing import Any
 
 from codeagents.core.text import transliterate
 from codeagents.stores.chat import default_chats_dir
-from codeagents.platform.fileio import replace_text
+from codeagents.stores._files import path_locks, read_json, write_json
 
 _FILE_VERSION = 1
 _NAME_MAX = 120
 
-_LOCKS: dict[str, threading.Lock] = {}
-_LOCKS_GUARD = threading.Lock()
-
-
-def _lock_for(path: Path) -> threading.Lock:
-    key = str(path)
-    with _LOCKS_GUARD:
-        lock = _LOCKS.get(key)
-        if lock is None:
-            lock = _LOCKS[key] = threading.Lock()
-        return lock
+_lock_for = path_locks(threading.Lock)
 
 
 def default_projects_path() -> Path:
@@ -236,7 +226,7 @@ class ProjectStore:
 
     def _read(self) -> list[Project]:
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            raw = read_json(self.path)
         except FileNotFoundError:
             return []
         except (json.JSONDecodeError, UnicodeDecodeError):
@@ -261,12 +251,7 @@ class ProjectStore:
 
     def _write(self, projects: list[Project]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        body = json.dumps(
-            {"version": _FILE_VERSION, "projects": [p.to_dict() for p in projects]},
-            ensure_ascii=False,
-            indent=2,
-        )
-        replace_text(self.path, body)
+        write_json(self.path, {"version": _FILE_VERSION, "projects": [p.to_dict() for p in projects]})
 
 
 def _new_id(taken: set[str]) -> str:
