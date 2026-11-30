@@ -176,6 +176,31 @@ struct CheckError: Error, CustomStringConvertible {
             """) as? Bool == true else {
             throw CheckError("Missing trusted WKWebView pointer event sequence")
         }
+        // Resize while reading in the middle of a long chat. Earlier rows wrap
+        // differently at the new width, but the visible message should stay put.
+        let measureReader = """
+            (() => {
+              const view = document.querySelector('.timeline');
+              const row = view?.querySelectorAll('[data-message-id]')[125];
+              if (!row) return null;
+              return [row.getBoundingClientRect().top - view.getBoundingClientRect().top, view.clientWidth];
+            })()
+            """
+        _ = try await evaluate("""
+            const view = document.querySelector('.timeline');
+            const row = view.querySelectorAll('[data-message-id]')[125];
+            view.scrollTop += row.getBoundingClientRect().top - view.getBoundingClientRect().top + 4;
+            true
+            """)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let beforeResize = try await point(measureReader, "message before resize")
+        window.setContentSize(NSSize(width: 940, height: 740))
+        try await Task.sleep(nanoseconds: 400_000_000)
+        let afterResize = try await point(measureReader, "message after resize")
+        guard abs(beforeResize[0] + 4) <= 2, abs(afterResize[0] - beforeResize[0]) <= 2,
+              beforeResize[1] - afterResize[1] > 40 else {
+            throw CheckError("Reading position after window resize: \(beforeResize) → \(afterResize)")
+        }
         guard denied.isEmpty else { throw CheckError("Unexpected navigation: \(denied)") }
         print("Native WKWebView received trusted pointerdown, pointermove and pointerup. Chat moved below Plan and matched the preview rectangle.")
         window.orderOut(nil)

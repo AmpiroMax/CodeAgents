@@ -11,10 +11,6 @@
 .dock-resize,
 .dock-drop-preview {
   position: absolute;
-  left: var(--dock-x);
-  top: var(--dock-y);
-  width: var(--dock-width);
-  height: var(--dock-height);
 }
 
 .dock-chat,

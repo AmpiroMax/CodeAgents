@@ -12,6 +12,8 @@ const PLACEHOLDERS: Record<SessionMode, string> = {
   ask: "Ask a question about this project…",
 };
 
+const nativeTextareaSizing = typeof CSS !== "undefined" && CSS.supports("field-sizing", "content");
+
 function resizeTextarea(el: HTMLTextAreaElement) {
   const scrollTop = el.scrollTop;
   el.style.height = "";
@@ -78,11 +80,13 @@ export function Composer({
   const capturing = voice ? isCapturing(voice.state) : false;
 
   useLayoutEffect(() => {
+    if (nativeTextareaSizing) return;
     const el = inputRef.current;
     if (el) resizeTextarea(el);
   }, [input, inputRef]);
 
   useLayoutEffect(() => {
+    if (nativeTextareaSizing) return;
     const el = inputRef.current;
     if (!el) return;
     let width: number | undefined;

@@ -1323,7 +1323,14 @@ a.preview-action:hover,
   line-height: 1.5;
   resize: none;
 }
+@supports (field-sizing: content) {
+  .composer-box textarea {
+    field-sizing: content;
+    height: auto;
+  }
+}
 .composer-box textarea:placeholder-shown {
+  height: 2lh;
   overflow-y: hidden;
 }
 .composer-box textarea::placeholder {

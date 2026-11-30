@@ -1,3 +1,4 @@
+import { useTimelineResize } from "../hooks/useTimelineResize";
 import {
   createContext,
   memo,
@@ -181,7 +182,7 @@ export function ChatTimeline({
   const tailRef = useRef<HTMLDivElement | null>(null);
   const lastTurn = useRef({ id: null as string | null, count: 0 });
   const follow = useScrollFollow();
-
+  const resize = useTimelineResize(scrollRef, follow);
   useLayoutEffect(() => {
     const node = scrollRef.current;
     const tail = tailRef.current;
@@ -224,7 +225,7 @@ export function ChatTimeline({
       <AudioSrcContext.Provider value={srcFor}>
         <FetchImageContext.Provider value={fetchImage}>
         <WorkspaceImageContext.Provider value={imageContext}>
-        <div className="timeline" ref={scrollRef} onWheel={follow.onWheel} onScroll={follow.onScroll}>
+        <div className="timeline" ref={scrollRef} onWheel={resize.onWheel} onScroll={resize.onScroll}>
           <div className="timeline-inner">
             {items.length === 0
               ? (emptyState ?? (

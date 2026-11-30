@@ -48,13 +48,10 @@ function destinationLabel({ anchor, edge }: DockTarget) {
   return `${directions[edge].label} ${titles[anchor]}`;
 }
 
-function position({ x, y, width, height }: DockRect) {
-  return {
-    "--dock-x": `${x}px`,
-    "--dock-y": `${y}px`,
-    "--dock-width": `${width}px`,
-    "--dock-height": `${height}px`,
-  } as CSSProperties;
+function position({ x, y, width, height }: DockRect): CSSProperties {
+  // Geometry belongs to the pane. Inheriting it through a long chat makes WebKit
+  // recalculate descendant styles even when only the pane position changes.
+  return { left: x, top: y, width, height };
 }
 
 function DockMoveMenu({ pane, available, edges, onMove }: {
@@ -207,12 +204,11 @@ export function DockLayout({ children, panes, sidebarWidth, closePane }: Props) 
   useLayoutEffect(() => {
     const element = layout.current;
     if (!element) return;
-    const measure = () => {
-      const { width, height } = element.getBoundingClientRect();
+    const measure = ({ width, height }: DOMRectReadOnly) => {
       setSize((previous) => previous.width === width && previous.height === height ? previous : { width, height });
     };
-    measure();
-    const observer = new ResizeObserver(measure);
+    measure(element.getBoundingClientRect());
+    const observer = new ResizeObserver(([entry]) => measure(entry.contentRect));
     observer.observe(element);
     return () => observer.disconnect();
   }, []);

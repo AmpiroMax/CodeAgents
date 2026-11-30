@@ -269,7 +269,8 @@ python -c "import codeagents; print(codeagents.__version__)"
 # Smoke-check that the tool subsystems wire together.
 python -c "from codeagents.tools import native_code, web, shell, filesystem; print('ok')"
 
-# Verify the desktop release. Use ./set_version MAJOR MINOR PATCH to bump it.
+# For a bug fix or performance patch, increment PATCH with ./set_version MAJOR MINOR PATCH.
+# Verify that the desktop and package versions match.
 ./set_version --check
 
 # Rebuild the GUI after changing anything under gui/.
