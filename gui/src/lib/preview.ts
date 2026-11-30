@@ -4,7 +4,8 @@
  * workspace and a ``stamp`` (newest mtime in the page's folder); the panel
  * polls the stamp and reloads the frame when it moves.
  */
-import { FILE_WRITE_TOOLS, fileWriteResult, type TimelineItem } from "./timeline";
+import { FILE_WRITE_TOOLS, fileWriteResult } from "./toolPresentation";
+import type { TimelineItem } from "./timeline";
 
 export type PreviewInfo = {
   root: string;

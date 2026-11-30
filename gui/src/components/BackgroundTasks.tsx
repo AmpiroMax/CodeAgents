@@ -32,7 +32,6 @@ import {
   type JobsList,
   type LogTail,
   type SchedulerState,
-  type ScheduleKind,
 } from "../lib/backgroundApi";
 import "./BackgroundTasks.css";
 
@@ -181,6 +180,8 @@ export function schedulePreview(form: JobForm): string {
   }
 }
 
+const INTERVAL_UNITS = [{ id: "m", label: "мин" }, { id: "h", label: "ч" }] as const;
+
 type TextFieldKey = "name" | "description" | "command" | "timeout";
 type InputKey = TextFieldKey | "intervalValue" | "time" | "cron";
 type JobInputProps = Omit<InputHTMLAttributes<HTMLInputElement>, "value" | "onChange">;
@@ -222,11 +223,22 @@ export function JobFormView({
       <FieldError message={errors[key]} />
     </label>
   );
+  const select = <K extends "kind" | "intervalUnit",>(
+    key: K,
+    label: string,
+    options: ReadonlyArray<{ id: JobForm[K]; label: string }>,
+  ) => (
+    <select
+      aria-label={label}
+      className="news-select"
+      onChange={(e) => onChange({ [key]: e.target.value as JobForm[K] })}
+      value={form[key]}
+    >
+      {options.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+    </select>
+  );
   const preview = schedulePreview(form);
-  const toggleDay = (day: number) =>
-    onChange({
-      weekdays: form.weekdays.includes(day) ? form.weekdays.filter((d) => d !== day) : [...form.weekdays, day],
-    });
+
   return (
     <form
       aria-label={editing ? `Изменить задачу ${form.name}` : "Новая задача"}
@@ -252,48 +264,34 @@ export function JobFormView({
         <div className="field bg-span">
           <span className="field-label">Расписание</span>
           <div className="bg-schedule">
-            <select
-              aria-label="Тип расписания"
-              className="news-select"
-              onChange={(e) => onChange({ kind: e.target.value as ScheduleKind })}
-              value={form.kind}
-            >
-              {SCHEDULE_KINDS.map((k) => (
-                <option key={k.id} value={k.id}>
-                  {k.label}
-                </option>
-              ))}
-            </select>
+            {select("kind", "Тип расписания", SCHEDULE_KINDS)}
             {form.kind === "interval" ? (
               <>
                 <span className="news-hint">каждые</span>
                 {input("intervalValue", {
                   "aria-label": "Интервал", className: "field-input bg-narrow", min: "1", type: "number",
                 })}
-                <select
-                  aria-label="Единица интервала"
-                  className="news-select"
-                  onChange={(e) => onChange({ intervalUnit: e.target.value as "m" | "h" })}
-                  value={form.intervalUnit}
-                >
-                  <option value="m">мин</option>
-                  <option value="h">ч</option>
-                </select>
+                {select("intervalUnit", "Единица интервала", INTERVAL_UNITS)}
               </>
             ) : null}
             {form.kind === "weekly" ? (
               <span aria-label="Дни недели" className="bg-days" role="group">
-                {WEEK_ORDER.map((day) => (
-                  <button
-                    aria-pressed={form.weekdays.includes(day)}
-                    className={form.weekdays.includes(day) ? "active" : ""}
-                    key={day}
-                    onClick={() => toggleDay(day)}
-                    type="button"
-                  >
-                    {WEEKDAY_LABELS[day]}
-                  </button>
-                ))}
+                {WEEK_ORDER.map((day) => {
+                  const selected = form.weekdays.includes(day);
+                  return (
+                    <button
+                      aria-pressed={selected}
+                      className={selected ? "active" : ""}
+                      key={day}
+                      onClick={() => onChange({
+                        weekdays: selected ? form.weekdays.filter((d) => d !== day) : [...form.weekdays, day],
+                      })}
+                      type="button"
+                    >
+                      {WEEKDAY_LABELS[day]}
+                    </button>
+                  );
+                })}
               </span>
             ) : null}
             {form.kind === "daily" || form.kind === "weekly" ? (
@@ -586,20 +584,23 @@ function JobItem({ base, job, now, onChanged }: { base: string; job: Job; now: n
   );
 }
 
-function TaskList<T>({ items, error, loadError, empty, render }: {
+function TaskSection<T>({ items, error, loadError, empty, render, children }: {
   items?: T[];
   error: string | null;
   loadError: string;
   empty: string;
-  render: (item: T) => ReactNode;
+  render: (item: T, now: number) => ReactNode;
+  children: ReactNode;
 }) {
+  const now = Date.now();
   return (
-    <>
+    <section className="overlay-panel-section bg-section">
+      {children}
       {error ? <div className="modal-error">{loadError}: {error}</div> : null}
       {items === undefined && !error ? <div className="modal-hint">Загрузка…</div> : null}
       {items?.length === 0 ? <div className="modal-hint">{empty}</div> : null}
-      {items?.length ? <ul className="overlay-panel-list">{items.map(render)}</ul> : null}
-    </>
+      {items?.length ? <ul className="overlay-panel-list">{items.map((item) => render(item, now))}</ul> : null}
+    </section>
   );
 }
 
@@ -615,9 +616,14 @@ function JobsTab({
   refresh: () => void;
 }) {
   const [creating, setCreating] = useState(false);
-  const now = Date.now();
   return (
-    <section className="overlay-panel-section bg-section">
+    <TaskSection
+      items={data?.jobs}
+      error={error}
+      loadError="Не удалось загрузить задачи"
+      empty="Задач пока нет. Нажмите «Новая задача»."
+      render={(job, now) => <JobItem base={base} job={job} key={job.name} now={now} onChanged={refresh} />}
+    >
       {data ? <SchedulerBanner base={base} onChanged={refresh} state={data.launchd} /> : null}
       <div className="news-toolbar">
         <Button disabled={creating} onClick={() => setCreating(true)} variant="primary">
@@ -631,14 +637,7 @@ function JobsTab({
         ) : null}
       </div>
       {creating ? <JobFormPanel base={base} job={null} onClose={() => setCreating(false)} onSaved={refresh} /> : null}
-      <TaskList
-        items={data?.jobs}
-        error={error}
-        loadError="Не удалось загрузить задачи"
-        empty="Задач пока нет. Нажмите «Новая задача»."
-        render={(job) => <JobItem base={base} job={job} key={job.name} now={now} onChanged={refresh} />}
-      />
-    </section>
+    </TaskSection>
   );
 }
 
@@ -725,37 +724,6 @@ function ProcessItem({ base, proc, now, onChanged }: { base: string; proc: Agent
   );
 }
 
-function ProcessesTab({
-  base,
-  data,
-  error,
-  refresh,
-}: {
-  base: string;
-  data: { processes: AgentProcess[] } | null;
-  error: string | null;
-  refresh: () => void;
-}) {
-  const now = Date.now();
-  return (
-    <section className="overlay-panel-section bg-section">
-      <p className="modal-hint">
-        Процессы, которые агенты запустили в фоне (bash с background: true) — dev-серверы, watcher’ы.
-        Они останавливаются сами, когда чат удаляют или сервер закрывается.
-      </p>
-      <TaskList
-        items={data?.processes}
-        error={error}
-        loadError="Не удалось загрузить процессы"
-        empty="Сейчас агенты не держат фоновых процессов."
-        render={(proc) => <ProcessItem base={base} key={proc.id} now={now} onChanged={refresh} proc={proc} />}
-      />
-    </section>
-  );
-}
-
-// ── the panel ────────────────────────────────────────────────────────
-
 /** «Фоновые задачи»: scheduled jobs (create / edit / run / stop / delete)
  *  and the agents' background processes (log / stop). */
 export function BackgroundTasks({
@@ -770,6 +738,7 @@ export function BackgroundTasks({
   const [tab, setTab] = useState<Tab>(initialTab);
   const jobs = usePoll(() => fetchJobs(base), POLL_MS);
   const procs = usePoll(() => fetchProcesses(base), POLL_MS);
+  const refreshProcesses = () => void procs.refresh();
 
   const count = (n: number | undefined) => (n ? ` · ${n}` : "");
   return (
@@ -794,7 +763,18 @@ export function BackgroundTasks({
       {tab === "jobs" ? (
         <JobsTab base={base} data={jobs.data} error={jobs.error} refresh={() => void jobs.refresh()} />
       ) : (
-        <ProcessesTab base={base} data={procs.data} error={procs.error} refresh={() => void procs.refresh()} />
+        <TaskSection
+          items={procs.data?.processes}
+          error={procs.error}
+          loadError="Не удалось загрузить процессы"
+          empty="Сейчас агенты не держат фоновых процессов."
+          render={(proc, now) => <ProcessItem base={base} key={proc.id} now={now} onChanged={refreshProcesses} proc={proc} />}
+        >
+          <p className="modal-hint">
+            Процессы, которые агенты запустили в фоне (bash с background: true) — dev-серверы, watcher’ы.
+            Они останавливаются сами, когда чат удаляют или сервер закрывается.
+          </p>
+        </TaskSection>
       )}
     </OverlayPanel>
   );

@@ -1,5 +1,4 @@
-import type { UsageSample } from "./inferenceProgress";
-import { readContextUsage } from "./timeline";
+import { readContextUsage, type UsageSample } from "./inferenceProgress";
 
 // Match the retention limits in the server's chat persistence.
 export const INFERENCE_USAGE_LIMIT = 512;

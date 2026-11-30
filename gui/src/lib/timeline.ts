@@ -1,3 +1,8 @@
+import { extractDiffSummary, looksLikeToolError, parseToolObject, type DiffSummary } from "./toolPresentation";
+export { FILE_WRITE_TOOLS, extractDiffSummary, fileWriteResult, looksLikeToolError, summarizeToolArgs,
+  toolJsonDiff, type DiffSummary } from "./toolPresentation";
+export { TOOL_SCHEMA_NAME_LIMIT, contextUsageFromRow, firstToolTiming, readContextUsage, tokenCounts,
+  toolSchemaNames, usageFromMeta, type ContextUsageRow, type FirstToolTiming } from "./inferenceProgress";
 import type { WireContent, WireMessage } from "./api";
 import { normalizeMode } from "./sessionModes";
 import type { StreamRow } from "./ndjson";
@@ -75,35 +80,6 @@ export type TimelineItem =
   | { id: string; kind: "done"; model: string; stopReason: string }
   | { id: string; kind: "error"; message: string };
 
-export type DiffSummary = {
-  title: string;
-  added: number;
-  removed: number;
-  preview: string[];
-  /** ``pending_edit_id`` of an ``edit_file`` result: the card can be accepted/rejected. */
-  editId?: string;
-  /** The edited file, when the tool reported it. */
-  path?: string;
-};
-
-export const FILE_WRITE_TOOLS = new Set(["write_file", "edit_file", "create_file"]);
-
-export function fileWriteResult(name: string, output: string): { path?: string; needsTarget?: boolean } | null {
-  if (!FILE_WRITE_TOOLS.has(name) || !output.trim()) return null;
-  try {
-    const result = JSON.parse(output) as Record<string, unknown> | null;
-    if (result?.status === "target_selection_required") return { needsTarget: true };
-    if (typeof result?.resolved_path === "string") return { path: result.resolved_path };
-    if (typeof result?.path === "string" && ["created", "overwritten", "edited"].includes(String(result.status))) {
-      return { path: result.path };
-    }
-  } catch {
-    const diff = toolJsonDiff(output);
-    if (diff?.path) return { path: diff.path };
-  }
-  return null;
-}
-
 function finiteOrNull(value: unknown): number | null {
   if (value === null || value === undefined || value === "") return null;
   const n = Number(value);
@@ -164,16 +140,8 @@ export function blockPreview(block: WireContent): { text: string; attachment?: s
     // carry their content as inline text.
     return { text: audioRefFromBlock(block) ? "" : typeof block.audio === "string" ? block.audio : "" };
   }
-  if (
-    ty === "thinking" &&
-    typeof (block as { thinking?: string }).thinking === "string"
-  ) {
-    return { text: (block as { thinking: string }).thinking };
-  }
-  if (ty === "image" && typeof (block as { image?: string }).image === "string") {
-    const src = (block as { image: string }).image;
-    return { text: "", attachment: `image: ${src}` };
-  }
+  if (ty === "thinking" && typeof block.thinking === "string") return { text: block.thinking };
+  if (ty === "image" && typeof block.image === "string") return { text: "", attachment: `image: ${block.image}` };
   if (ty === "file") {
     const file = block.file as { path?: string; media_type?: string } | undefined;
     const suffix = file?.media_type ? ` (${file.media_type})` : "";
@@ -184,34 +152,26 @@ export function blockPreview(block: WireContent): { text: string; attachment?: s
   }
   if (ty === "function_call") {
     return {
-      text: JSON.stringify((block as { function_call?: unknown }).function_call ?? {}),
+      text: JSON.stringify(block.function_call ?? {}),
     };
   }
   return { text: `[${ty || "content"}]` };
 }
 
-type FunctionCallBlock = {
-  id?: string;
-  name?: string;
-  arguments?: unknown;
-};
+type ToolCard = Extract<TimelineItem, { kind: "tool" }>;
 
-function readFunctionCall(block: WireContent): FunctionCallBlock | null {
-  const fc = (block as { function_call?: unknown }).function_call;
-  if (!fc || typeof fc !== "object") {
-    return null;
-  }
-  const obj = fc as Record<string, unknown>;
-  const args = obj.arguments;
+function toolCard(id: string, name: string, status: ToolCard["status"], startedAt = 0): ToolCard {
+  return { id, kind: "tool", name, status, args: "", output: "", deltas: "", startedAt };
+}
+
+function readFunctionCall(block: WireContent) {
+  const raw = block.function_call;
+  if (!raw || typeof raw !== "object") return null;
+  const { id, name, arguments: args } = raw as Record<string, unknown>;
   return {
-    id: typeof obj.id === "string" ? obj.id : undefined,
-    name: typeof obj.name === "string" ? obj.name : undefined,
-    arguments:
-      typeof args === "string"
-        ? args
-        : args !== undefined
-          ? JSON.stringify(args)
-          : undefined,
+    id: typeof id === "string" ? id : undefined,
+    name: typeof name === "string" ? name : undefined,
+    args: typeof args === "string" ? args : JSON.stringify(args),
   };
 }
 
@@ -227,24 +187,11 @@ export function wireMessagesToTimeline(
   messages: WireMessage[],
   chatMeta: Record<string, unknown> | undefined = undefined,
 ): TimelineItem[] {
-  const messageModes =
-    chatMeta && typeof chatMeta === "object"
-      ? ((chatMeta as Record<string, unknown>).message_modes as
-          | Record<string, unknown>
-          | undefined)
-      : undefined;
-  const modeFor = (index: number): string | undefined => {
-    if (!messageModes) {
-      return undefined;
-    }
-    const raw = messageModes[String(index)];
-    return raw == null ? undefined : normalizeMode(raw);
-  };
-
+  const messageModes = chatMeta?.message_modes as Record<string, unknown> | undefined;
   const items: TimelineItem[] = [];
-  // Map from function_call id (or synthetic ordinal) → tool item index inside
-  // ``items``. Used to attach the function-role result later.
-  const pendingToolIndex = new Map<string, number>();
+  type PendingCall = { card: ToolCard; key: string };
+  const byId = new Map<string, PendingCall>();
+  const byName = new Map<string, Set<PendingCall>>();
   let syntheticToolOrdinal = 0;
 
   messages.forEach((message, i) => {
@@ -252,63 +199,28 @@ export function wireMessagesToTimeline(
 
     // function-role messages carry the raw tool result.
     if (message.role === "function") {
-      const fnName = (message as unknown as { name?: string }).name;
-      const callId = (message as unknown as { function_call_id?: string })
-        .function_call_id;
-      const text = message.content
-        .map((block) => {
-          const ty = typeof block.type === "string" ? block.type : "";
-          if (ty === "function") {
-            return String((block as { function?: string }).function ?? "");
-          }
-          return blockPreview(block).text;
-        })
-        .filter(Boolean)
-        .join("\n");
-      // Try every key we might have keyed the call under, in priority order.
-      // Real-world chats: providers often disagree on call-id schemes
-      // (assistant uses one, function-role result uses another like
-      // ``call_0_0``), so we always fall back to a name match and finally to
-      // the most recent un-paired tool of any name.
-      const candidates: string[] = [];
-      if (callId) candidates.push(callId);
-      if (fnName) candidates.push(`name:${fnName}`);
-      candidates.push(`ord:${syntheticToolOrdinal - 1}`);
-      let slot: number | undefined;
-      for (const k of candidates) {
-        const v = pendingToolIndex.get(k);
-        if (v !== undefined) {
-          slot = v;
-          break;
-        }
-      }
-      if (slot !== undefined) {
-        const tool = items[slot];
-        if (tool && tool.kind === "tool") {
-          const diff = extractDiffSummary(tool.name, text);
-          items[slot] = {
-            ...tool,
-            output: text,
-            status: looksLikeToolError(text) ? "error" : "done",
-            ...(diff ? { diff } : {}),
-          };
-        }
-        // Also clear sibling keys pointing at the same slot so a later
-        // function-role doesn't accidentally re-bind to the same call.
-        for (const [k, v] of pendingToolIndex) {
-          if (v === slot) pendingToolIndex.delete(k);
-        }
+      const { name, function_call_id: callId } = message;
+      const output = message.content.map((block) =>
+        block.type === "function" ? String(block.function ?? "") : blockPreview(block).text,
+      ).filter(Boolean).join("\n");
+      // Some providers return a different ID or only a name. Consume each call once.
+      const pending = (callId ? byId.get(callId) : undefined)
+        ?? (name ? byName.get(name)?.values().next().value : undefined)
+        ?? byId.get(`ord:${syntheticToolOrdinal - 1}`);
+      const parsed = parseToolObject(output);
+      const status = looksLikeToolError(output, parsed) ? "error" : "done";
+      if (pending) {
+        const { key, card } = pending;
+        if (byId.get(key) === pending) byId.delete(key);
+        const siblings = byName.get(card.name);
+        siblings?.delete(pending);
+        if (siblings?.size === 0) byName.delete(card.name);
+        card.output = output;
+        card.status = status;
+        const diff = extractDiffSummary(card.name, output, parsed);
+        if (diff) card.diff = diff;
       } else {
-        items.push({
-          id: `${baseId}-orphan`,
-          kind: "tool",
-          name: fnName ?? "tool",
-          status: looksLikeToolError(text) ? "error" : "done",
-          args: "",
-          output: text,
-          deltas: "",
-          startedAt: 0,
-        });
+        items.push({ ...toolCard(`${baseId}-orphan`, name ?? "tool", status), output });
       }
       return;
     }
@@ -332,7 +244,7 @@ export function wireMessagesToTimeline(
     message.content.forEach((block, blockIdx) => {
       const ty = typeof block.type === "string" ? block.type : "";
       if (ty === "thinking") {
-        const value = (block as { thinking?: string }).thinking;
+        const value = block.thinking;
         if (typeof value === "string") {
           thinkingBuffer += (thinkingBuffer ? "\n" : "") + value;
         }
@@ -342,31 +254,17 @@ export function wireMessagesToTimeline(
         flushThinking(String(blockIdx));
         const call = readFunctionCall(block);
         const name = call?.name ?? "tool";
-        const args =
-          typeof call?.arguments === "string" ? call.arguments : "";
+        // An interrupted historical call is settled even when it has no result.
+        const card = toolCard(`${baseId}-tool-${blockIdx}`, name, "done");
+        card.args = call?.args ?? "";
+        items.push(card);
         const key = call?.id ?? `ord:${syntheticToolOrdinal}`;
-        const id = `${baseId}-tool-${blockIdx}`;
-        // Persisted view starts from "done" — if a result actually exists in
-        // the chat we'll attach it below; if it doesn't (orphaned call from a
-        // previous interrupted run) we still show a settled card instead of a
-        // never-ending "running" indicator.
-        items.push({
-          id,
-          kind: "tool",
-          name,
-          status: "done",
-          args,
-          output: "",
-          deltas: "",
-          startedAt: 0,
-        });
-        pendingToolIndex.set(key, items.length - 1);
+        const pending = { card, key };
+        byId.set(key, pending);
         if (call?.name) {
-          // Also key by name to handle providers that drop the call id.
-          const nameKey = `name:${call.name}`;
-          if (!pendingToolIndex.has(nameKey)) {
-            pendingToolIndex.set(nameKey, items.length - 1);
-          }
+          const siblings = byName.get(name);
+          if (siblings) siblings.add(pending);
+          else byName.set(name, new Set([pending]));
         }
         syntheticToolOrdinal += 1;
         return;
@@ -403,10 +301,8 @@ export function wireMessagesToTimeline(
         item.audio = audio;
       }
       if (message.role === "user") {
-        const mode = modeFor(message.index);
-        if (mode) {
-          item.mode = mode;
-        }
+        const mode = messageModes?.[message.index];
+        if (mode != null) item.mode = normalizeMode(mode);
       }
       items.push(item);
     }
@@ -451,21 +347,11 @@ export function appendStreamRow(
       // a stale match would silently swallow the new card. Use the current
       // items.length as a strictly-monotonic id so every start spawns a card.
       const id = `tool-${items.length}-${String(row.tool_call_id ?? row.index ?? 0)}`;
-      return [
-        ...items,
-        {
-          id,
-          kind: "tool",
-          streamIndex: typeof row.index === "number" ? row.index : undefined,
-          callId: String(row._id ?? row.tool_call_id ?? "") || undefined,
-          name: String(row.name || "tool"),
-          status: "running",
-          args: "",
-          output: "",
-          deltas: "",
-          startedAt: now,
-        },
-      ];
+      return [...items, {
+        ...toolCard(id, String(row.name || "tool"), "running", now),
+        streamIndex: typeof row.index === "number" ? row.index : undefined,
+        callId: String(row._id ?? row.tool_call_id ?? "") || undefined,
+      }];
     }
     case "tool_call_delta":
     case "tool_call": {
@@ -488,54 +374,40 @@ export function appendStreamRow(
           };
       return replaceItem(items, index, updated);
     }
-    case "tool_result":
-      return updateLastTool(items, row, (tool) => {
-        const output = String(row.result ?? "");
-        return {
-          ...tool,
-          name: String(row.name || tool.name),
-          output,
-          diff: extractDiffSummary(tool.name, output),
-          status: looksLikeToolError(output) ? "error" : "done",
-          completedAt: now,
-        };
+    case "tool_result": {
+      const index = findToolIndex(items, row);
+      const tool = items[index];
+      if (tool?.kind !== "tool") return items;
+      const output = String(row.result ?? "");
+      const parsed = parseToolObject(output);
+      return replaceItem(items, index, {
+        ...tool,
+        name: String(row.name || tool.name),
+        output,
+        diff: extractDiffSummary(tool.name, output, parsed),
+        status: looksLikeToolError(output, parsed) ? "error" : "done",
+        completedAt: now,
       });
+    }
     case "tool_pending": {
       // The runtime announces the call (tool_call_start / tool_call) before
       // asking for permission, so turn that running card into the pending
       // one instead of rendering the same call twice.
       const index = findToolIndex(items, row);
-      if (index >= 0) {
-        const tool = items[index];
-        if (tool && tool.kind === "tool") {
-          const merged: TimelineItem = {
-            ...tool,
-            status: "pending",
-            args: String(row.arguments ?? "") || tool.args,
-            decisionId: String(row.decision_id ?? ""),
-            warning: String(row.warning ?? ""),
-            ...rememberFields(row),
-          };
-          return replaceItem(items, index, merged);
-        }
-      }
-      return [
-        ...items,
-        {
-          id: `pending-${String(row.decision_id ?? items.length)}`,
-          callId: String(row._id ?? row.tool_call_id ?? "") || undefined,
-          kind: "tool",
-          name: String(row.name ?? "tool"),
-          status: "pending",
-          args: String(row.arguments ?? ""),
-          output: "",
-          deltas: "",
-          startedAt: now,
-          decisionId: String(row.decision_id ?? ""),
-          warning: String(row.warning ?? ""),
-          ...rememberFields(row),
-        },
-      ];
+      const previous = items[index];
+      const card = previous?.kind === "tool" ? previous : {
+        ...toolCard(`pending-${String(row.decision_id ?? items.length)}`, String(row.name ?? "tool"), "pending", now),
+        callId: String(row._id ?? row.tool_call_id ?? "") || undefined,
+      };
+      const pending: ToolCard = {
+        ...card,
+        status: "pending",
+        args: String(row.arguments ?? "") || card.args,
+        decisionId: String(row.decision_id ?? ""),
+        warning: String(row.warning ?? ""),
+        ...rememberFields(row),
+      };
+      return index < 0 ? [...items, pending] : replaceItem(items, index, pending);
     }
     case "notice": {
       const notice: TimelineItem = {
@@ -581,111 +453,6 @@ export function appendStreamRow(
     default:
       return items;
   }
-}
-
-export type FirstToolTiming = {
-  first_tool_seconds?: number;
-  first_tool_event_only?: true;
-};
-
-export function firstToolTiming(row: Record<string, unknown>): FirstToolTiming {
-  const seconds = row.first_tool_seconds;
-  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return {};
-  return {
-    first_tool_seconds: seconds,
-    ...(row.first_tool_event_only === true && { first_tool_event_only: true as const }),
-  };
-}
-
-export type ContextUsageRow = FirstToolTiming & {
-  prompt_tokens: number;
-  completion_tokens: number;
-  total_tokens: number;
-  context_window: number;
-  estimated?: boolean;
-  /** Decode speed of the model call (tok/s), when known. */
-  tokens_per_second?: number;
-  first_token_seconds?: number;
-  /** Prompt prefill speed (tok/s), when the runtime reports it. */
-  prompt_tokens_per_second?: number;
-  prompt_processed_tokens?: number;
-  cached_prompt_tokens?: number;
-  prefill_seconds?: number;
-  model_load_seconds?: number;
-  first_text_seconds?: number;
-  request_seconds?: number;
-  context_fit_seconds?: number;
-  model_prepare_seconds?: number;
-  prompt_breakdown?: Record<string, number>;
-  prompt_change?: Record<string, number>;
-  tool_schema_names?: string[];
-};
-
-export const TOOL_SCHEMA_NAME_LIMIT = 32;
-
-export function toolSchemaNames(value: unknown): string[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const names = value.slice(0, TOOL_SCHEMA_NAME_LIMIT).filter((n): n is string =>
-    typeof n === "string" && n.length > 0 && n.length <= 128);
-  return names.length ? names : undefined;
-}
-
-function positiveOrNull(value: unknown): number | null {
-  if (value === null || value === undefined || value === "") return null;
-  const n = Number(value);
-  return Number.isFinite(n) && n > 0 ? n : null;
-}
-
-export function tokenCounts(value: unknown): Record<string, number> | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const counts: Record<string, number> = {};
-  for (const [key, raw] of Object.entries(value)) {
-    if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0) counts[key] = raw;
-  }
-  return counts;
-}
-
-/** Extract a ``context_usage`` row into a typed object, or ``null`` if it isn't one. */
-export function contextUsageFromRow(row: StreamRow): ContextUsageRow | null {
-  return row.type === "context_usage" ? readContextUsage(row) : null;
-}
-
-/** Persisted usage has the same fields as the stream, without the event type. */
-export function usageFromMeta(raw: unknown): ContextUsageRow | null {
-  return raw && typeof raw === "object" ? readContextUsage({ ...raw }) : null;
-}
-
-export function readContextUsage(row: Record<string, unknown>): ContextUsageRow {
-  const usage: ContextUsageRow = {
-    ...firstToolTiming(row),
-    prompt_tokens: Number(row.prompt_tokens ?? 0) || 0,
-    completion_tokens: Number(row.completion_tokens ?? 0) || 0,
-    total_tokens: Number(row.total_tokens ?? 0) || 0,
-    context_window: Number(row.context_window ?? 0) || 0,
-  };
-  if (row.estimated === true) usage.estimated = true;
-  const names = toolSchemaNames(row.tool_schema_names);
-  if (names) usage.tool_schema_names = names;
-  if (typeof row.first_token_seconds === "number" && row.first_token_seconds >= 0) {
-    usage.first_token_seconds = row.first_token_seconds;
-  }
-  const tps = positiveOrNull(row.tokens_per_second);
-  if (tps !== null) usage.tokens_per_second = tps;
-  const prefill = positiveOrNull(row.prompt_tokens_per_second);
-  if (prefill !== null) usage.prompt_tokens_per_second = prefill;
-  for (const field of [
-    "prompt_processed_tokens", "cached_prompt_tokens", "prefill_seconds",
-    "model_load_seconds", "first_text_seconds", "request_seconds",
-    "context_fit_seconds", "model_prepare_seconds",
-  ] as const) {
-    const value = row[field];
-    if (typeof value === "number" && Number.isFinite(value) && value >= 0) usage[field] = value;
-  }
-  for (const field of ["prompt_breakdown", "prompt_change"] as const) {
-    const counts = tokenCounts(row[field]);
-    if (counts) usage[field] = counts;
-  }
-  return usage;
 }
 
 /** Stream events that tell clients to discard what a cancelled request
@@ -821,10 +588,7 @@ function appendText(
   }
   const last = items.at(-1);
   if (last?.kind === kind) {
-    return [
-      ...items.slice(0, -1),
-      { ...last, content: last.content + content },
-    ] as TimelineItem[];
+    return replaceItem(items, items.length - 1, { ...last, content: last.content + content });
   }
   return [...items, { id: `${kind}-${items.length}`, kind, content }];
 }
@@ -835,22 +599,6 @@ function replaceItem(items: TimelineItem[], index: number, item: TimelineItem): 
   return next;
 }
 
-function updateLastTool(
-  items: TimelineItem[],
-  row: StreamRow,
-  update: (tool: Extract<TimelineItem, { kind: "tool" }>) => TimelineItem,
-): TimelineItem[] {
-  const index = findToolIndex(items, row);
-  if (index < 0) {
-    return items;
-  }
-  const tool = items[index];
-  if (!tool || tool.kind !== "tool") {
-    return items;
-  }
-  return replaceItem(items, index, update(tool));
-}
-
 function findToolIndex(items: TimelineItem[], row: StreamRow): number {
   const name = String(row.name ?? "");
   const callId = String(row._id ?? row.tool_call_id ?? "");
@@ -858,183 +606,21 @@ function findToolIndex(items: TimelineItem[], row: StreamRow): number {
     const exact = items.findIndex((item) => item.kind === "tool" && item.callId === callId);
     if (exact >= 0) return exact;
   }
-  if (row.type === "tool_call") {
-    // Finals without an index are emitted in call order.
-    return items.findIndex((item) => {
-      if (item.kind !== "tool" || item.status !== "running" || item.args) return false;
-      if (callId && item.callId && item.callId !== callId) return false;
-      if (row.index !== undefined && item.streamIndex !== undefined) return item.streamIndex === row.index;
-      return !name || item.name === name || item.name === "tool";
-    });
-  }
-  for (let i = items.length - 1; i >= 0; i -= 1) {
-    const item = items[i];
-    if (item?.kind === "tool" && item.status === "running") {
-      if (callId && item.callId) continue;
-      if (row.type === "tool_call_delta") {
-        if (item.args) continue;
-        if (row.index !== undefined && item.streamIndex !== undefined) {
-          // A stream index stays stable even while the name is arriving.
-          if (item.streamIndex === row.index) return i;
-          continue;
-        }
-      }
-      if (!name || item.name === name || item.name === "tool") {
-        return i;
-      }
+  const final = row.type === "tool_call";
+  const writing = final || row.type === "tool_call_delta";
+  function matches(item: TimelineItem): boolean {
+    if (item.kind !== "tool" || item.status !== "running" || (callId && item.callId)) return false;
+    if (writing) {
+      if (item.args) return false;
+      // The stream index remains stable while the tool name arrives in fragments.
+      if (row.index !== undefined && item.streamIndex !== undefined) return row.index === item.streamIndex;
     }
+    return !name || item.name === name || item.name === "tool";
+  }
+  // Finals without an index arrive in call order. Other events prefer the latest open card.
+  if (final) return items.findIndex(matches);
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (matches(items[i]!)) return i;
   }
   return -1;
-}
-
-/** Best-effort detection of failed tool results.
- *
- * Backends (and the agent's own argument validator) return errors as a JSON
- * blob with ``error`` / ``status: "rejected_*"`` / ``status: "error"`` keys.
- * Some shell tools instead surface a plain "exit_code: 7" line. We use a
- * permissive parse so the timeline can paint a red ✕ icon instead of a
- * misleading green ✓ when the call clearly didn't succeed. */
-export function looksLikeToolError(output: string): boolean {
-  const text = (output || "").trim();
-  if (!text) return false;
-  try {
-    const parsed = JSON.parse(text) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      const obj = parsed as Record<string, unknown>;
-      if (typeof obj.error === "string" && obj.error.length > 0) return true;
-      const status = typeof obj.status === "string" ? obj.status : "";
-      if (
-        status === "error" ||
-        status === "failed" ||
-        status.startsWith("rejected") ||
-        status.startsWith("error")
-      ) {
-        return true;
-      }
-    }
-  } catch {
-    // Not JSON — fall through to heuristic checks on the raw text.
-  }
-  return false;
-}
-
-/** Compact one-line argument summary for tool cards (OpenCode-style).
- *
- * Tries to JSON-parse ``args``; falls back to the first 80 chars of the raw
- * string. Picks a sensible field for common tool names (path/command/query).
- */
-export function summarizeToolArgs(name: string, args: string): string {
-  const raw = (args || "").trim();
-  if (!raw) {
-    return "";
-  }
-  let parsed: Record<string, unknown> | null = null;
-  try {
-    const value = JSON.parse(raw) as unknown;
-    if (value && typeof value === "object" && !Array.isArray(value)) {
-      parsed = value as Record<string, unknown>;
-    }
-  } catch {
-    parsed = null;
-  }
-  if (!parsed) {
-    return raw.replace(/\s+/g, " ").slice(0, 120);
-  }
-  const preferred = [
-    "command",
-    "cmd",
-    "path",
-    "file",
-    "filename",
-    "query",
-    "pattern",
-    "url",
-  ];
-  for (const key of preferred) {
-    const value = parsed[key];
-    if (typeof value === "string" && value.trim()) {
-      return value.trim().slice(0, 160);
-    }
-  }
-  const first = Object.entries(parsed)[0];
-  if (first) {
-    const [key, value] = first;
-    const text = typeof value === "string" ? value : JSON.stringify(value);
-    return `${key}: ${text}`.slice(0, 160);
-  }
-  return name;
-}
-
-/** A JSON string literal's body (possibly cut off by truncation) → text. */
-function decodeJsonStringBody(body: string): string {
-  // Drop a dangling escape left by a cut, e.g. ``…\`` or ``…\u12``.
-  const safe = body.replace(/\\(u[0-9a-fA-F]{0,3})?$/, "");
-  try {
-    return JSON.parse(`"${safe}"`) as string;
-  } catch {
-    return safe.replace(/\\n/g, "\n").replace(/\\"/g, '"').replace(/\\\\/g, "\\");
-  }
-}
-
-/**
- * ``edit_file`` results are JSON (``{"status", "path", "pending_edit_id",
- * "diff", …}``), so the diff's newlines are escaped. Read the fields out —
- * also from a result truncated in the middle (then not valid JSON).
- */
-export function toolJsonDiff(
-  output: string,
-): { diff: string; editId?: string; path?: string } | null {
-  const text = output.trimStart();
-  if (!text.startsWith("{") || !text.includes('"diff"')) return null;
-  try {
-    const parsed = JSON.parse(text) as Record<string, unknown>;
-    if (parsed && typeof parsed === "object" && typeof parsed.diff === "string") {
-      const path = typeof parsed.resolved_path === "string" ? parsed.resolved_path : parsed.path;
-      return {
-        diff: parsed.diff,
-        ...(typeof parsed.pending_edit_id === "string" ? { editId: parsed.pending_edit_id } : {}),
-        ...(typeof path === "string" ? { path } : {}),
-      };
-    }
-    return null;
-  } catch {
-    const diff = /"diff":\s*"((?:[^"\\]|\\.)*)/.exec(text);
-    if (!diff) return null;
-    const id = /"pending_edit_id":\s*"([0-9a-f]{8,32})"/.exec(text);
-    const head = text.slice(0, diff.index);
-    const path = /"resolved_path":\s*"((?:[^"\\]|\\.)*)"/.exec(head)
-      ?? /"path":\s*"((?:[^"\\]|\\.)*)"/.exec(head);
-    return {
-      diff: decodeJsonStringBody(diff[1] ?? ""),
-      ...(id ? { editId: id[1] } : {}),
-      ...(path ? { path: decodeJsonStringBody(path[1] ?? "") } : {}),
-    };
-  }
-}
-
-export function extractDiffSummary(name: string, output: string): DiffSummary | undefined {
-  const fromJson = toolJsonDiff(output);
-  const text = fromJson ? fromJson.diff : output;
-  const lower = `${name} ${text.slice(0, 200)}`.toLowerCase();
-  if (
-    !lower.includes("diff") &&
-    !lower.includes("patch") &&
-    !lower.includes("edit") &&
-    !/^\s*(---|\+\+\+|@@)/m.test(text)
-  ) {
-    return undefined;
-  }
-  const lines = text.split(/\r?\n/);
-  const diffLines = lines.filter((line) => /^(---|\+\+\+|@@|[-+][^-+])/.test(line));
-  if (diffLines.length === 0) {
-    return undefined;
-  }
-  return {
-    title: name,
-    added: diffLines.filter((line) => line.startsWith("+") && !line.startsWith("+++")).length,
-    removed: diffLines.filter((line) => line.startsWith("-") && !line.startsWith("---")).length,
-    preview: diffLines.slice(0, 80),
-    ...(fromJson?.editId ? { editId: fromJson.editId } : {}),
-    ...(fromJson?.path ? { path: fromJson.path } : {}),
-  };
 }

@@ -1,10 +1,9 @@
 import { useEffect, useState } from "react";
 import { slowNoticeText } from "../lib/runInsights";
-import { rollingSpeed, TOKEN_WINDOWS } from "../lib/inferenceProgress";
+import { rollingSpeed, TOKEN_WINDOWS, TOOL_SCHEMA_NAME_LIMIT, type ContextUsageRow } from "../lib/inferenceProgress";
 import type { ChatRunState } from "../lib/runState";
 import type { InferenceHistory } from "../lib/inferenceHistory";
 import type { BudgetPreview } from "../lib/api";
-import { TOOL_SCHEMA_NAME_LIMIT, type ContextUsageRow } from "../lib/timeline";
 import { RuntimeResources } from "./RuntimeResources";
 import "./InferencePanel.css";
 

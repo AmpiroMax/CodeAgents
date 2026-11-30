@@ -427,6 +427,19 @@ class _ChatState:
     def starting(self) -> bool:
         return self.preparing is not None or self.editing
 
+    @property
+    def busy(self) -> bool:
+        return self.active is not None or self.starting
+
+
+def _session_status(chat_id: str, project_id: str | None, status: str) -> dict[str, Any]:
+    return {
+        "type": "session_status",
+        "chat_id": chat_id,
+        "project_id": project_id,
+        "status": status,
+    }
+
 
 class RunManager:
     """Owns every server-side run of one server process."""
@@ -484,12 +497,7 @@ class RunManager:
         with self._states_lock:
             items = list(self._states.items())
         return [
-            {
-                "type": "session_status",
-                "chat_id": chat_id,
-                "project_id": state.project_id,
-                "status": state.status,
-            }
+            _session_status(chat_id, state.project_id, state.status)
             for chat_id, state in items
             if state.status != "idle"
         ]
@@ -499,7 +507,7 @@ class RunManager:
         if state is None:
             return False
         with state.cond:
-            return state.active is not None or state.starting
+            return state.busy
 
     def update_reasoning(self, chat_id: str, key: str, effort: str | None, *, default: str | None) -> None:
         state = self._state(validate_chat_id(chat_id))
@@ -541,10 +549,9 @@ class RunManager:
         with state.cond:
             chat = self.chat_store.mutate(chat_id, apply)
             preference = ActivationCapture.from_meta(chat.meta)
-            if state.preparing is not None:
-                state.preparing.activation_capture = preference
-            if state.active is not None:
-                state.active.activation_capture = preference
+            for target in (state.preparing, state.active):
+                if target is not None:
+                    target.activation_capture = preference
             self.publish_chat_updated(chat)
         return chat
 
@@ -727,9 +734,8 @@ class RunManager:
             state.runs = state.runs[-2:]
         run.start_event = self._append_locked(state, run, start_row)
         run.start_seq = run.start_event["seq"]
-        self._trim_locked(state)
         state.status = "running"
-        state.cond.notify_all()
+        self._trim_and_notify_locked(state)
         self._publish_status(run.chat_id, run.project_id, "running")
 
     def set_run_permissions(self, chat_id: str, run_id: str, level: PermissionLevel) -> None:
@@ -746,8 +752,7 @@ class RunManager:
             self._append_locked(state, run, {"type": "permissions_changed", "permission_level": level})
             if run.start_event:
                 run.start_event = {**run.start_event, "permission_level": level}
-            self._trim_locked(state)
-            state.cond.notify_all()
+            self._trim_and_notify_locked(state)
 
     def start_inbox_run(self, chat_id: str) -> dict[str, str]:
         """SessionHost: start a run whose only input is the unread inbox."""
@@ -781,7 +786,7 @@ class RunManager:
             raise ValueError("transcript must be a non-empty string")
         state = self._state(chat_id)
         with state.cond:
-            if state.active is not None or state.starting:
+            if state.busy:
                 raise ChatBusyError(chat_id)
             state.editing = True
         edited: dict[str, Any] = {}
@@ -870,7 +875,7 @@ class RunManager:
             return True
         deadline = time.monotonic() + timeout
         with state.cond:
-            while state.active is not None or state.starting:
+            while state.busy:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False
@@ -919,7 +924,7 @@ class RunManager:
             while True:
                 if cursor > state.seq:
                     # Stale cursor (server restarted since the client saw it).
-                    cursor = 0 if (state.active is not None or state.starting) else state.seq
+                    cursor = 0 if state.busy else state.seq
                 target = self._pick_run_locked(state, cursor)
                 caught_up = target is None or (target.end_seq is not None and cursor >= target.end_seq)
                 if not caught_up or not state.starting:
@@ -1222,8 +1227,7 @@ class RunManager:
         run.inference = RunInference(run.run_id, run.model)
         state.active = None
         state.status = "error" if status == "error" else "idle"
-        self._trim_locked(state)
-        state.cond.notify_all()
+        self._trim_and_notify_locked(state)
         self._publish_status(run.chat_id, run.project_id, state.status)
 
     def _finish(self, state: _ChatState, run: _Run, status: str, saved: Chat | None) -> None:
@@ -1312,8 +1316,7 @@ class RunManager:
                 state.status = "running"
                 run.pending_decisions.clear()
             current = state.status
-            self._trim_locked(state)
-            state.cond.notify_all()
+            self._trim_and_notify_locked(state)
         if reject:
             cancel_confirmation(reject)
         if current != previous:
@@ -1328,7 +1331,7 @@ class RunManager:
         state.events.append(event)
         return event
 
-    def _trim_locked(self, state: _ChatState) -> None:
+    def _trim_and_notify_locked(self, state: _ChatState) -> None:
         # Drop everything older than the oldest retained run…
         if state.runs and state.events:
             floor = state.runs[0].start_seq
@@ -1339,6 +1342,7 @@ class RunManager:
         if len(state.events) > self.max_events:
             excess = len(state.events) - self.max_events + max(1, self.max_events // 20)
             del state.events[:excess]
+        state.cond.notify_all()
 
     def _pick_run_locked(self, state: _ChatState, cursor: int) -> _Run | None:
         if not state.runs:
@@ -1369,14 +1373,7 @@ class RunManager:
     # ── internals: status bus ─────────────────────────────────────────
 
     def _publish_status(self, chat_id: str, project_id: str | None, status: str) -> None:
-        self.bus.publish(
-            {
-                "type": "session_status",
-                "chat_id": chat_id,
-                "project_id": project_id,
-                "status": status,
-            }
-        )
+        self.bus.publish(_session_status(chat_id, project_id, status))
 
     def publish_chat_updated(self, chat: Chat) -> None:
         meta = chat.meta or {}

@@ -1,5 +1,97 @@
 import type { StreamRow } from "./ndjson";
-import { firstToolTiming, tokenCounts, toolSchemaNames, type ContextUsageRow, type FirstToolTiming } from "./timeline";
+
+export type FirstToolTiming = {
+  first_tool_seconds?: number;
+  first_tool_event_only?: true;
+};
+
+export function firstToolTiming(row: Record<string, unknown>): FirstToolTiming {
+  const seconds = row.first_tool_seconds;
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return {};
+  return {
+    first_tool_seconds: seconds,
+    ...(row.first_tool_event_only === true && { first_tool_event_only: true as const }),
+  };
+}
+
+const NONNEGATIVE_USAGE_FIELDS = [
+  "prompt_processed_tokens", "cached_prompt_tokens", "prefill_seconds",
+  "model_load_seconds", "first_text_seconds", "request_seconds",
+  "context_fit_seconds", "model_prepare_seconds",
+] as const;
+
+export type ContextUsageRow = FirstToolTiming & Partial<Record<typeof NONNEGATIVE_USAGE_FIELDS[number], number>> & {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+  context_window: number;
+  estimated?: boolean;
+  /** Decode speed of the model call (tok/s), when known. */
+  tokens_per_second?: number;
+  first_token_seconds?: number;
+  /** Prompt prefill speed (tok/s), when the runtime reports it. */
+  prompt_tokens_per_second?: number;
+  prompt_breakdown?: Record<string, number>;
+  prompt_change?: Record<string, number>;
+  tool_schema_names?: string[];
+};
+
+export const TOOL_SCHEMA_NAME_LIMIT = 32;
+
+export function toolSchemaNames(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const names = value.slice(0, TOOL_SCHEMA_NAME_LIMIT).filter((n): n is string =>
+    typeof n === "string" && n.length > 0 && n.length <= 128);
+  return names.length ? names : undefined;
+}
+
+export function tokenCounts(value: unknown): Record<string, number> | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const counts: Record<string, number> = {};
+  for (const [key, raw] of Object.entries(value)) {
+    if (typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0) counts[key] = raw;
+  }
+  return counts;
+}
+
+/** Extract a ``context_usage`` row into a typed object, or ``null`` if it isn't one. */
+export function contextUsageFromRow(row: StreamRow): ContextUsageRow | null {
+  return row.type === "context_usage" ? readContextUsage(row) : null;
+}
+
+/** Persisted usage has the same fields as the stream, without the event type. */
+export function usageFromMeta(raw: unknown): ContextUsageRow | null {
+  return raw && typeof raw === "object" ? readContextUsage({ ...raw }) : null;
+}
+
+export function readContextUsage(row: Record<string, unknown>): ContextUsageRow {
+  const usage: ContextUsageRow = {
+    ...firstToolTiming(row),
+    prompt_tokens: Number(row.prompt_tokens ?? 0) || 0,
+    completion_tokens: Number(row.completion_tokens ?? 0) || 0,
+    total_tokens: Number(row.total_tokens ?? 0) || 0,
+    context_window: Number(row.context_window ?? 0) || 0,
+  };
+  if (row.estimated === true) usage.estimated = true;
+  const names = toolSchemaNames(row.tool_schema_names);
+  if (names) usage.tool_schema_names = names;
+  if (typeof row.first_token_seconds === "number" && row.first_token_seconds >= 0) {
+    usage.first_token_seconds = row.first_token_seconds;
+  }
+  for (const field of ["tokens_per_second", "prompt_tokens_per_second"] as const) {
+    const rate = Number(row[field]);
+    if (Number.isFinite(rate) && rate > 0) usage[field] = rate;
+  }
+  for (const field of NONNEGATIVE_USAGE_FIELDS) {
+    const value = row[field];
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) usage[field] = value;
+  }
+  for (const field of ["prompt_breakdown", "prompt_change"] as const) {
+    const counts = tokenCounts(row[field]);
+    if (counts) usage[field] = counts;
+  }
+  return usage;
+}
 
 export type InferenceProgress = FirstToolTiming & {
   model: string;

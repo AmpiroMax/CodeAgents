@@ -26,7 +26,9 @@ import {
   type InferenceNoticeRow,
   type UsageHistoryRow,
 } from "./inferenceHistory";
-import { inferenceProgress, isInferenceNotice, type InferenceProgress } from "./inferenceProgress";
+import {
+  contextUsageFromRow, inferenceProgress, isInferenceNotice, type ContextUsageRow, type InferenceProgress,
+} from "./inferenceProgress";
 import { normalizePermissionLevel, type PermissionLevel } from "./agentPermissions";
 import { normalizeMode } from "./sessionModes";
 import type { RunEvent } from "./sessionsApi";
@@ -36,12 +38,10 @@ import {
   audioRefsFromAttachments,
   blockPreview,
   applyRetract,
-  contextUsageFromRow,
   pendingToolFromItem,
   RETRACT_EVENT_TYPES,
   retractFromRow,
   type AudioRef,
-  type ContextUsageRow,
   type PendingTool,
   type TimelineItem,
 } from "./timeline";
@@ -70,6 +70,8 @@ export type ChatRunState = {
   model: string | null;
   permissionLevel?: PermissionLevel;
   items: TimelineItem[];
+  /** A pending event can open multiple approval cards; other timeline events settle them. */
+  mayHavePending?: boolean;
   usage: ContextUsageRow | null;
   progress?: InferenceProgress | null;
   inferenceModel?: string | null;
@@ -139,19 +141,15 @@ export function resolvePendingItems(
   decisionId?: string,
   approved = true,
 ): TimelineItem[] {
-  let changed = false;
-  const next = items.map((item) => {
-    if (
-      item.kind === "tool" &&
-      item.status === "pending" &&
-      (decisionId === undefined || item.decisionId === decisionId)
-    ) {
-      changed = true;
-      return { ...item, status: approved ? ("running" as const) : ("error" as const) };
-    }
-    return item;
-  });
-  return changed ? next : items;
+  let next = items;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
+    if (item.kind !== "tool" || item.status !== "pending") continue;
+    if (decisionId !== undefined && decisionId !== item.decisionId) continue;
+    if (next === items) next = items.slice();
+    next[i] = { ...item, status: approved ? "running" : "error" };
+  }
+  return next;
 }
 
 /** Apply one event. Returns the same object when the event was ignored. */
@@ -176,7 +174,7 @@ export function applyRunEvent(
       return state;
     }
   }
-  let next: ChatRunState = seq !== null ? { ...state, lastSeq: seq } : { ...state };
+  let next: ChatRunState = { ...state, lastSeq: seq ?? state.lastSeq };
 
   const sample = ev.type === "activation_sample" ? readActivationSample(ev) : null;
   next.sampleHistory = trackSampleHistory(state.sampleHistory, ev, runId ?? state.runId, seq, sample);
@@ -232,7 +230,7 @@ export function applyRunEvent(
         { id: `run-end-${seq ?? items.length}`, kind: "error", message: "Run failed" },
       ];
     }
-    return { ...next, phase: "ended", endStatus, items };
+    return { ...next, phase: "ended", endStatus, items, mayHavePending: false };
   }
 
   if (ev.type === "activation_sample") {
@@ -267,8 +265,11 @@ export function applyRunEvent(
     // The loop re-sends a stalled request: what it streamed is void.
     return { ...next, items: applyRetract(next.items, retractFromRow(ev)) };
   }
-  const items = ev.type === "tool_pending" ? next.items : resolvePendingItems(next.items);
-  return { ...next, items: appendStreamRow(items, ev, now) };
+  const pending = ev.type === "tool_pending";
+  const items = pending || next.mayHavePending === false ? next.items : resolvePendingItems(next.items);
+  next.items = appendStreamRow(items, ev, now);
+  next.mayHavePending = pending;
+  return next;
 }
 
 /** Mark the run as reconciled with the persisted history. */
@@ -292,7 +293,7 @@ export function isRunActive(state: ChatRunState | null | undefined): boolean {
 }
 
 export function pendingToolOf(state: ChatRunState | null | undefined): PendingTool | null {
-  if (!isLiveVisible(state) || !state) return null;
+  if (!state || !isLiveVisible(state) || state.mayHavePending === false) return null;
   for (let i = state.items.length - 1; i >= 0; i -= 1) {
     const pending = pendingToolFromItem(state.items[i]!);
     if (pending) return pending;

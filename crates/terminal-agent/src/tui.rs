@@ -2334,8 +2334,7 @@ fn render_markdown_table(
         return None;
     }
     let header = parse_table_row(lines[start])?;
-    let separator = parse_table_separator(lines[start + 1])?;
-    if header.len() < 2 || separator.len() != header.len() {
+    if !is_table_separator(lines[start + 1], header.len()) {
         return None;
     }
 
@@ -2356,61 +2355,58 @@ fn render_markdown_table(
     let mut widths = vec![3usize; cols];
     for row in &rows {
         for (idx, cell) in row.iter().enumerate() {
-            widths[idx] = widths[idx].max(UnicodeWidthStr::width(cell.as_str()));
+            widths[idx] = widths[idx].max(UnicodeWidthStr::width(*cell));
         }
     }
     fit_table_width(&mut widths, max_width);
 
-    let mut out: Vec<Vec<Span<'static>>> = Vec::new();
-    out.push(vec![Span::styled(
-        table_border_line("┌", "┬", "┐", &widths),
-        Style::default().fg(Color::DarkGray),
-    )]);
+    let border = |left, middle, right| {
+        vec![Span::styled(
+            table_border_line(left, middle, right, &widths),
+            Style::default().fg(Color::DarkGray),
+        )]
+    };
+    let mut out = Vec::with_capacity(rows.len() + 3);
+    out.push(border("┌", "┬", "┐"));
     out.push(table_row_line(&rows[0], &widths, true));
-    out.push(vec![Span::styled(
-        table_border_line("├", "┼", "┤", &widths),
-        Style::default().fg(Color::DarkGray),
-    )]);
+    out.push(border("├", "┼", "┤"));
     for row in rows.iter().skip(1) {
         out.push(table_row_line(row, &widths, false));
     }
-    out.push(vec![Span::styled(
-        table_border_line("└", "┴", "┘", &widths),
-        Style::default().fg(Color::DarkGray),
-    )]);
+    out.push(border("└", "┴", "┘"));
     Some((out, consumed))
 }
 
-fn parse_table_row(line: &str) -> Option<Vec<String>> {
+fn parse_table_row(line: &str) -> Option<Vec<&str>> {
     let trimmed = line.trim();
     if !trimmed.contains('|') || trimmed.starts_with("```") {
         return None;
     }
     let body = trimmed.trim_matches('|');
-    let cells: Vec<String> = body
-        .split('|')
-        .map(|cell| cell.trim().to_string())
-        .collect();
+    let cells: Vec<&str> = body.split('|').map(str::trim).collect();
     if cells.len() < 2 || cells.iter().all(|cell| cell.is_empty()) {
         return None;
     }
     Some(cells)
 }
 
-fn parse_table_separator(line: &str) -> Option<Vec<()>> {
-    let cells = parse_table_row(line)?;
-    let mut out = Vec::new();
-    for cell in cells {
-        let compact: String = cell.chars().filter(|c| !c.is_whitespace()).collect();
-        if compact.len() < 3 {
-            return None;
-        }
-        if !compact.chars().all(|c| c == '-' || c == ':') || !compact.contains('-') {
-            return None;
-        }
-        out.push(());
-    }
-    Some(out)
+fn is_table_separator(line: &str, columns: usize) -> bool {
+    let Some(cells) = parse_table_row(line) else {
+        return false;
+    };
+    cells.len() == columns
+        && cells.iter().all(|cell| {
+            let mut marks = 0;
+            let mut has_dash = false;
+            for ch in cell.chars().filter(|ch| !ch.is_whitespace()) {
+                if !matches!(ch, '-' | ':') {
+                    return false;
+                }
+                marks += 1;
+                has_dash |= ch == '-';
+            }
+            marks >= 3 && has_dash
+        })
 }
 
 fn fit_table_width(widths: &mut [usize], max_width: usize) {
@@ -2449,10 +2445,10 @@ fn table_border_line(left: &str, mid: &str, right: &str, widths: &[usize]) -> St
     s
 }
 
-fn table_row_line(row: &[String], widths: &[usize], header: bool) -> Vec<Span<'static>> {
+fn table_row_line(row: &[&str], widths: &[usize], header: bool) -> Vec<Span<'static>> {
     let mut spans = vec![Span::styled("│", Style::default().fg(Color::DarkGray))];
     for (idx, width) in widths.iter().enumerate() {
-        let cell = row.get(idx).map(String::as_str).unwrap_or("");
+        let cell = row.get(idx).copied().unwrap_or("");
         let fitted = fit_cell(cell, *width);
         let pad = width.saturating_sub(UnicodeWidthStr::width(fitted.as_str()));
         let style = if header {
@@ -2895,6 +2891,15 @@ mod tests {
         assert!(plain[2].starts_with("├"));
         assert!(plain[3].contains("Официальный сайт"));
         assert!(plain[5].starts_with("└"));
+    }
+
+    #[test]
+    fn markdown_table_separator_requires_matching_columns_and_valid_marks() {
+        assert!(is_table_separator("| : - : | -\u{2003}-- |", 2));
+        assert!(!is_table_separator("| --- | --- |", 3));
+        assert!(!is_table_separator("| ::: | --- |", 2));
+        assert!(!is_table_separator("| -- | --- |", 2));
+        assert!(!is_table_separator("| --x | --- |", 2));
     }
 
     #[test]

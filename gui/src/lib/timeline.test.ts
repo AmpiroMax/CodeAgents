@@ -188,6 +188,23 @@ describe("wireMessagesToTimeline", () => {
     });
   });
 
+  it("pairs repeated tool names in order after an out-of-order result with an exact ID", () => {
+    const ids = ["first", "second", "third"];
+    const messages: WireMessage[] = [{
+      role: "assistant", index: 0,
+      content: ids.map((id) => ({ type: "function_call", function_call: { name: "read_file", id } })),
+    }];
+    for (const [index, id] of ["second", "unknown", null].entries()) {
+      messages.push({
+        role: "function", name: "read_file", index: index + 1, function_call_id: id,
+        content: [{ type: "function", function: String(index) }],
+      });
+    }
+    expect(wireMessagesToTimeline(messages)).toMatchObject([
+      { kind: "tool", output: "1" }, { kind: "tool", output: "0" }, { kind: "tool", output: "2" },
+    ]);
+  });
+
   it("pairs by name when function_call_id is missing", () => {
     const messages: WireMessage[] = [
       {
