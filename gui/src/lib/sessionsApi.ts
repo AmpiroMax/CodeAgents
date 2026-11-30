@@ -1,4 +1,4 @@
-import { jsonRequest } from "./jsonRequest";
+import { createJsonClient, deleteResource, jsonRequest, type ResponseError } from "./jsonRequest";
 /**
  * Typed client for the Sessions API v2 (see ``docs/api-sessions-v2.md``):
  * projects, server-owned runs, per-chat event replay and the global
@@ -305,16 +305,9 @@ async function errorText(r: Response): Promise<string> {
   return text;
 }
 
-async function json<T>(r: Response): Promise<T> {
-  if (!r.ok) throw new Error(await errorText(r));
-  return (await r.json()) as T;
-}
-
-/** Like ``json`` but failures keep the status and error code. */
-async function jsonOrApiError<T>(r: Response): Promise<T> {
-  if (r.ok) return (await r.json()) as T;
-  throw await apiErrorOf(r);
-}
+const sessionError: ResponseError = async (response) => new Error(await errorText(response));
+const busyError = (errorOf: ResponseError): ResponseError =>
+  (response) => response.status === 409 ? Promise.resolve(new BusyError()) : errorOf(response);
 
 async function apiErrorOf(r: Response): Promise<ApiError> {
   const text = await r.text().catch(() => "");
@@ -330,13 +323,30 @@ async function apiErrorOf(r: Response): Promise<ApiError> {
   return new ApiError(r.status, code, message || code || `HTTP ${r.status}`);
 }
 
+const request = createJsonClient(sessionError);
+const requestTyped = createJsonClient(apiErrorOf);
+const requestSend = createJsonClient(busyError(sessionError));
+const requestEdit = createJsonClient(busyError(apiErrorOf));
 
 export function createHttpSessionsApi(base: string): SessionsApi {
   const b = base.trim().replace(/\/$/, "");
   const enc = encodeURIComponent;
+  const projectPath = (id: string) => `${b}/projects/${enc(id)}`;
+  const chatPath = (id: string) => `${b}/chats/${enc(id)}`;
   const attachmentPath = (chatId: string, attachmentId: string) =>
-    `${b}/chats/${enc(chatId)}/attachments/${enc(attachmentId)}`;
+    `${chatPath(chatId)}/attachments/${enc(attachmentId)}`;
+  const fetchBlob = async (url: string, init: RequestInit) => {
+    const response = await fetch(url, { ...init, redirect: "error" });
+    if (!response.ok) throw await apiErrorOf(response);
+    return response.blob();
+  };
   const savingReasoning = new Map<string, Promise<void>>();
+
+  const writeProject = async (url: string, method: "POST" | "PATCH", body: unknown): Promise<Project> => {
+    const project = normalizeProject(await request<unknown>(url, jsonRequest(method, body)));
+    if (!project) throw new Error("Malformed project response");
+    return project;
+  };
 
   const summaries = (raw: unknown): SessionSummary[] => {
     const list = (raw as { chats?: unknown[] } | null)?.chats ?? [];
@@ -346,7 +356,7 @@ export function createHttpSessionsApi(base: string): SessionsApi {
   return {
     isMock: false,
     async listProjects() {
-      const j = await json<{ projects?: unknown[] }>(await fetch(`${b}/projects`));
+      const j = await request<{ projects?: unknown[] }>(`${b}/projects`);
       return (j.projects ?? [])
         .map(normalizeProject)
         .filter((p): p is Project => p !== null);
@@ -354,47 +364,39 @@ export function createHttpSessionsApi(base: string): SessionsApi {
     async createProject(root, name, purpose) {
       const body: Record<string, string | boolean> = root !== null ? { root } : purpose === "standalone-chat" ? { new_workspace: true } : {};
       if (name && name.trim()) body.name = name.trim();
-      const r = await fetch(`${b}/projects`, jsonRequest("POST", body));
-      const p = normalizeProject(await json<unknown>(r));
-      if (!p) throw new Error("Malformed project response");
-      return p;
+      return writeProject(`${b}/projects`, "POST", body);
     },
     async renameProject(id, name) {
-      const r = await fetch(`${b}/projects/${enc(id)}`, jsonRequest("PATCH", { name }));
-      const p = normalizeProject(await json<unknown>(r));
-      if (!p) throw new Error("Malformed project response");
-      return p;
+      return writeProject(projectPath(id), "PATCH", { name });
     },
     async deleteProject(id) {
-      const r = await fetch(`${b}/projects/${enc(id)}`, { method: "DELETE" });
-      if (!r.ok && r.status !== 404) throw new Error(await errorText(r));
+      return deleteResource(projectPath(id), sessionError);
     },
     async listProjectChats(projectId) {
-      return summaries(await json<unknown>(await fetch(`${b}/projects/${enc(projectId)}/chats`)));
+      return summaries(await request<unknown>(`${projectPath(projectId)}/chats`));
     },
     async listUnassignedChats() {
-      return summaries(await json<unknown>(await fetch(`${b}/chats?project_id=none`)));
+      return summaries(await request<unknown>(`${b}/chats?project_id=none`));
     },
     async createChat(projectId, opts = {}) {
-      const r = await fetch(`${b}/projects/${enc(projectId)}/chats`, jsonRequest("POST", withCanonicalMode(opts)));
-      const s = normalizeSummary(await json<unknown>(r));
+      const body = withCanonicalMode(opts);
+      const s = normalizeSummary(await request<unknown>(`${projectPath(projectId)}/chats`, jsonRequest("POST", body)));
       if (!s) throw new Error("Malformed chat response");
       return s;
     },
     async loadChat(chatId) {
       // ApiError keeps the status: a 404 means the chat was deleted elsewhere.
-      const j = await jsonOrApiError<{ chat: WireChat }>(await fetch(`${b}/chats/${enc(chatId)}`));
+      const j = await requestTyped<{ chat: WireChat }>(chatPath(chatId));
       return j.chat;
     },
     async reasoningOptions(model, signal) {
-      return jsonOrApiError<ReasoningOptions>(await fetch(`${b}/models/reasoning?model=${enc(model)}`, { signal }));
+      return requestTyped<ReasoningOptions>(`${b}/models/reasoning?model=${enc(model)}`, { signal });
     },
     async setReasoningEffort(chatId, model, effort) {
       const previous = savingReasoning.get(chatId);
       const save = (async () => {
         await previous?.catch(() => undefined);
-        const response = await fetch(`${b}/chats/${enc(chatId)}/reasoning`, jsonRequest("PATCH", { model, reasoning_effort: effort }));
-        await jsonOrApiError<unknown>(response);
+        await requestTyped(`${chatPath(chatId)}/reasoning`, jsonRequest("PATCH", { model, reasoning_effort: effort }));
       })();
       savingReasoning.set(chatId, save);
       try {
@@ -404,32 +406,26 @@ export function createHttpSessionsApi(base: string): SessionsApi {
       }
     },
     async renameChat(chatId, title) {
-      const r = await fetch(`${b}/chats/${enc(chatId)}`, jsonRequest("PATCH", { title }));
+      const r = await fetch(chatPath(chatId), jsonRequest("PATCH", { title }));
       if (!r.ok) throw new Error(await errorText(r));
     },
     async deleteChat(chatId) {
-      const r = await fetch(`${b}/chats/${enc(chatId)}`, { method: "DELETE" });
-      if (!r.ok && r.status !== 404) throw new Error(await errorText(r));
+      return deleteResource(chatPath(chatId), sessionError);
     },
     async autoTitle(chatId, prompt, model) {
       const body: Record<string, string> = { prompt };
       if (model) body.model = model;
-      const r = await fetch(`${b}/chats/${enc(chatId)}/title`, jsonRequest("POST", body));
-      return (await json<{ title?: string }>(r)).title ?? "";
+      return (await request<{ title?: string }>(`${chatPath(chatId)}/title`, jsonRequest("POST", body))).title ?? "";
     },
     async sendMessage(chatId, message) {
       await savingReasoning.get(chatId);
       const body = withCanonicalMode(message);
-      const r = await fetch(`${b}/chats/${enc(chatId)}/messages`, jsonRequest("POST", body));
-      if (r.status === 409) throw new BusyError();
-      return json<SendMessageResult>(r);
+      return requestSend<SendMessageResult>(`${chatPath(chatId)}/messages`, jsonRequest("POST", body));
     },
     async setTranscript(chatId, messageIndex, transcript, attachmentId) {
       const body: Record<string, string> = { transcript };
       if (attachmentId) body.attachment_id = attachmentId;
-      const r = await fetch(`${b}/chats/${enc(chatId)}/messages/${messageIndex}`, jsonRequest("PATCH", body));
-      if (r.status === 409) throw new BusyError();
-      await jsonOrApiError<unknown>(r);
+      await requestEdit<unknown>(`${chatPath(chatId)}/messages/${messageIndex}`, jsonRequest("PATCH", body));
     },
     async rerunMessage(chatId, messageIndex, opts = {}) {
       await savingReasoning.get(chatId);
@@ -437,22 +433,21 @@ export function createHttpSessionsApi(base: string): SessionsApi {
       if (opts.mode !== undefined) body.mode = normalizeMode(opts.mode);
       if (opts.model) body.model = opts.model;
       if (opts.permission_level) body.permission_level = opts.permission_level;
-      const r = await fetch(`${b}/chats/${enc(chatId)}/messages/${messageIndex}/rerun`, jsonRequest("POST", body));
-      if (r.status === 409) throw new BusyError();
-      return jsonOrApiError<SendMessageResult>(r);
+      return requestEdit<SendMessageResult>(`${chatPath(chatId)}/messages/${messageIndex}/rerun`, jsonRequest("POST", body));
     },
     async setRunPermissions(chatId, runId, level) {
-      await jsonOrApiError(await fetch(`${b}/chats/${enc(chatId)}/runs/${enc(runId)}/permissions`, jsonRequest("PATCH", { permission_level: level })));
+      await requestTyped(`${chatPath(chatId)}/runs/${enc(runId)}/permissions`, jsonRequest("PATCH", { permission_level: level }));
     },
     async cancelRun(chatId, runId) {
-      const r = await fetch(`${b}/chats/${enc(chatId)}/cancel`, runId ? jsonRequest("POST", { run_id: runId }) : { method: "POST" });
-      return (await json<{ cancelled?: boolean }>(r)).cancelled === true;
+      const init = runId ? jsonRequest("POST", { run_id: runId }) : { method: "POST" };
+      const result = await request<{ cancelled?: boolean }>(`${chatPath(chatId)}/cancel`, init);
+      return result.cancelled === true;
     },
     confirmTool(decisionId, approved, remember = false, rememberPattern = null) {
       return confirmToolHttp(b, decisionId, approved, remember, rememberPattern);
     },
     async *events(chatId, after, signal) {
-      const r = await fetch(`${b}/chats/${enc(chatId)}/events?after=${Math.max(0, after)}`, {
+      const r = await fetch(`${chatPath(chatId)}/events?after=${Math.max(0, after)}`, {
         signal,
       });
       if (!r.ok) throw await apiErrorOf(r);
@@ -473,12 +468,10 @@ export function createHttpSessionsApi(base: string): SessionsApi {
     },
     async uploadFile(chatId, filename, contentBase64, subdir) {
       const body = uploadRequestBody(filename, contentBase64, chatId);
-      const r = await fetch(`${b}/chat/upload`, jsonRequest("POST", subdir ? { ...body, subdir } : body));
-      return (await json<{ saved: string }>(r)).saved;
+      return (await request<{ saved: string }>(`${b}/chat/upload`, jsonRequest("POST", subdir ? { ...body, subdir } : body))).saved;
     },
     async uploadAttachment(chatId, body) {
-      const r = await fetch(`${b}/chats/${enc(chatId)}/attachments`, jsonRequest("POST", body));
-      const att = normalizeAttachment(await jsonOrApiError<unknown>(r));
+      const att = normalizeAttachment(await requestTyped<unknown>(`${chatPath(chatId)}/attachments`, jsonRequest("POST", body)));
       if (!att) throw new Error("Malformed attachment response");
       return att;
     },
@@ -489,25 +482,13 @@ export function createHttpSessionsApi(base: string): SessionsApi {
     },
     async fetchWorkspaceImage(chatId, path, signal) {
       const query = new URLSearchParams({ path });
-      const response = await fetch(`${b}/chats/${enc(chatId)}/workspace-image?${query}`, {
-        method: "GET",
-        signal,
-        redirect: "error",
-      });
-      if (!response.ok) throw await apiErrorOf(response);
-      return response.blob();
+      return fetchBlob(`${chatPath(chatId)}/workspace-image?${query}`, { method: "GET", signal });
     },
     async fetchAttachment(chatId, attachmentId, signal) {
-      const response = await fetch(attachmentPath(chatId, attachmentId), {
-        signal,
-        redirect: "error",
-      });
-      if (!response.ok) throw await apiErrorOf(response);
-      return response.blob();
+      return fetchBlob(attachmentPath(chatId, attachmentId), { signal });
     },
     async transcribe(body) {
-      const r = await fetch(`${b}/audio/transcribe`, jsonRequest("POST", body));
-      const j = await jsonOrApiError<{ text?: unknown; model?: unknown; duration_s?: unknown }>(r);
+      const j = await requestTyped<{ text?: unknown; model?: unknown; duration_s?: unknown }>(`${b}/audio/transcribe`, jsonRequest("POST", body));
       const duration = Number(j.duration_s);
       return {
         text: typeof j.text === "string" ? j.text : "",
@@ -517,26 +498,22 @@ export function createHttpSessionsApi(base: string): SessionsApi {
     },
     async audioModels(model) {
       const q = model ? `?model=${enc(model)}` : "";
-      return normalizeAudioModels(await jsonOrApiError<unknown>(await fetch(`${b}/audio/models${q}`)));
+      return normalizeAudioModels(await requestTyped<unknown>(`${b}/audio/models${q}`));
     },
     async listModels() {
-      const j = await jsonOrApiError<{ models?: unknown[] }>(await fetch(`${b}/models`));
+      const j = await requestTyped<{ models?: unknown[] }>(`${b}/models`);
       return (j.models ?? []).map(normalizeModelInfo).filter((m): m is ModelInfo => m !== null);
     },
     async startLocalModel(model) {
-      const response = await fetch(`${b}/inference/start`, jsonRequest("POST", { model }));
-      const result = await jsonOrApiError<{ started: boolean; error?: string }>(response);
+      const result = await requestTyped<{ started: boolean; error?: string }>(`${b}/inference/start`, jsonRequest("POST", { model }));
       if (!result.started) throw new Error(result.error || "Model failed to start.");
     },
     async stopLocalModel(model) {
-      const response = await fetch(`${b}/inference/stop`, jsonRequest("POST", { model }));
-      const result = await jsonOrApiError<{ stopped: boolean; error?: string }>(response);
+      const result = await requestTyped<{ stopped: boolean; error?: string }>(`${b}/inference/stop`, jsonRequest("POST", { model }));
       if (!result.stopped) throw new Error(result.error || `Model ${model} was not stopped.`);
     },
     async listProviders(health = false) {
-      const j = await jsonOrApiError<{ providers?: unknown[] }>(
-        await fetch(`${b}/providers${health ? "?health=1" : ""}`),
-      );
+      const j = await requestTyped<{ providers?: unknown[] }>(`${b}/providers${health ? "?health=1" : ""}`);
       return (j.providers ?? [])
         .map(normalizeProviderInfo)
         .filter((p): p is ProviderInfo => p !== null);

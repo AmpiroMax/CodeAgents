@@ -33,7 +33,7 @@ import {
 
 /** Demo catalog for ``?mock=1``: a local default runtime, a llama-server
  *  with an omni model and a cloud provider. */
-const MOCK_PROVIDERS: ProviderInfo[] = [
+const MOCK_PROVIDERS: Omit<ProviderInfo, "models">[] = [
   {
     id: "default",
     kind: "openai_compat",
@@ -44,7 +44,6 @@ const MOCK_PROVIDERS: ProviderInfo[] = [
     has_key: false,
     default: true,
     embeddings: true,
-    models: ["general", "code", "listen"],
   },
   {
     id: "llamacpp",
@@ -56,7 +55,6 @@ const MOCK_PROVIDERS: ProviderInfo[] = [
     has_key: false,
     default: false,
     embeddings: false,
-    models: ["omni", "gemma4_llamacpp", "gpt_oss_llamacpp"],
   },
   {
     id: "openrouter",
@@ -68,11 +66,10 @@ const MOCK_PROVIDERS: ProviderInfo[] = [
     has_key: true,
     default: false,
     embeddings: false,
-    models: ["muse"],
   },
 ];
 
-const MOCK_MODELS: ModelInfo[] = [
+const MOCK_MODELS: (ModelInfo & { provider: string })[] = [
   { key: "general", name: "gemma4:31b", role: "general", context_tokens: 32768, provider: "default", locality: "local" },
   { key: "code", name: "qwen3.6:27b-coding-nvfp4", role: "coding", context_tokens: 32768, provider: "default", locality: "local" },
   { key: "listen", name: "gemma4:e4b", role: "general", context_tokens: 32768, provider: "default", locality: "local" },
@@ -82,13 +79,22 @@ const MOCK_MODELS: ModelInfo[] = [
   { key: "muse", name: "meta/muse-spark-1.3", role: "general", context_tokens: 131072, provider: "openrouter", locality: "cloud" },
 ];
 
-const MOCK_AUDIO: AudioModelRow[] = [
-  { key: "general", name: "gemma4:31b", provider: "default", can_listen: false, max_clip_s: null, source: "family" },
-  { key: "code", name: "qwen3.6:27b-coding-nvfp4", provider: "default", can_listen: false, max_clip_s: null, source: "default" },
-  { key: "listen", name: "gemma4:e4b", provider: "default", can_listen: true, max_clip_s: 30, source: "ollama /api/show" },
-  { key: "omni", name: "qwen3-omni-30b-a3b-instruct", provider: "llamacpp", can_listen: true, max_clip_s: null, source: "llama.cpp /props" },
-  { key: "muse", name: "meta/muse-spark-1.3", provider: "openrouter", can_listen: false, max_clip_s: null, source: "default" },
-];
+const audioCapabilities: Record<string, Pick<AudioModelRow, "can_listen" | "max_clip_s" | "source">> = {
+  general: { can_listen: false, max_clip_s: null, source: "family" },
+  code: { can_listen: false, max_clip_s: null, source: "default" },
+  listen: { can_listen: true, max_clip_s: 30, source: "ollama /api/show" },
+  omni: { can_listen: true, max_clip_s: null, source: "llama.cpp /props" },
+  muse: { can_listen: false, max_clip_s: null, source: "default" },
+};
+
+const MOCK_AUDIO: AudioModelRow[] = MOCK_MODELS.flatMap(({ key, name, provider }) => {
+  const capabilities = audioCapabilities[key];
+  return capabilities ? [{ key, name, provider, ...capabilities }] : [];
+});
+const mockProviders: ProviderInfo[] = MOCK_PROVIDERS.map((provider) => ({
+  ...provider,
+  models: MOCK_MODELS.filter((model) => model.provider === provider.id).map((model) => model.key),
+}));
 
 type StoredAttachment = { attachment: Attachment; dataUrl: string };
 
@@ -139,20 +145,41 @@ function abortError(): Error {
   return e;
 }
 
+function subscribe<T>(
+  queue: T[],
+  signal: AbortSignal,
+  subscribers?: Set<Subscriber<T>>,
+  isLast?: (item: T) => boolean,
+): AsyncGenerator<T> {
+  const sub: Subscriber<T> = { queue, wake: null, error: null, closed: !subscribers };
+  subscribers?.add(sub);
+  return drain(sub, signal, isLast, () => subscribers?.delete(sub));
+}
+
 async function* drain<T>(
   sub: Subscriber<T>,
   signal: AbortSignal,
-  isLast: (item: T) => boolean,
+  isLast: ((item: T) => boolean) | undefined,
   unsubscribe: () => void,
 ): AsyncGenerator<T> {
+  let head = 0;
   try {
     for (;;) {
       if (signal.aborted) throw abortError();
       if (sub.error) throw sub.error;
-      const item = sub.queue.shift();
-      if (item !== undefined) {
+      if (head < sub.queue.length) {
+        const item = sub.queue[head++];
+        // Compact only after a batch, so replay is linear and live queues
+        // release consumed rows even when the producer stays ahead.
+        if (head === sub.queue.length) {
+          sub.queue.length = 0;
+          head = 0;
+        } else if (head >= 1024 && head * 2 >= sub.queue.length) {
+          sub.queue = sub.queue.slice(head);
+          head = 0;
+        }
         yield item;
-        if (isLast(item)) return;
+        if (isLast?.(item)) return;
         continue;
       }
       if (sub.closed) return;
@@ -312,9 +339,16 @@ export class MockSessionsApi implements SessionsApi {
     const reply = assistantText ?? this.partialReply(rec);
     if (reply) this.appendMessage(rec, "assistant", reply);
     // Like the server: how the run ended, for the stop banner after a reload.
-    const done = [...rec.runEvents].reverse().find((e) => e.type === "done");
-    const usage = [...rec.runEvents].reverse().find((e) => e.type === "context_usage");
-    const model = [...rec.runEvents].reverse().find((e) => e.type === "model_info");
+    let done: RunEvent | undefined;
+    let usage: RunEvent | undefined;
+    let model: RunEvent | undefined;
+    for (let i = rec.runEvents.length - 1; i >= 0; i--) {
+      const event = rec.runEvents[i];
+      if (event.type === "done") done ??= event;
+      if (event.type === "context_usage") usage ??= event;
+      if (event.type === "model_info") model ??= event;
+      if (done && usage && model) break;
+    }
     rec.chat = {
       ...rec.chat,
       meta: {
@@ -346,13 +380,16 @@ export class MockSessionsApi implements SessionsApi {
     if (next) this.startMessage(rec, next.body, next.files, next.runId);
   }
 
-  /** Break every open ``events`` stream of ``chatId`` (simulated drop). */
-  dropStreams(chatId: string): void {
-    const rec = this.record(chatId);
+  private failStreams(rec: ChatRecord, message: string): void {
     for (const sub of rec.subscribers) {
-      sub.error = new Error("connection dropped");
+      sub.error = new Error(message);
       sub.wake?.();
     }
+  }
+
+  /** Break every open ``events`` stream of ``chatId`` (simulated drop). */
+  dropStreams(chatId: string): void {
+    this.failStreams(this.record(chatId), "connection dropped");
   }
 
   /** Make the next ``n`` ``events`` connects fail immediately. */
@@ -365,10 +402,7 @@ export class MockSessionsApi implements SessionsApi {
   restart(): void {
     this.activeLlamaModel = null;
     for (const rec of this.chats.values()) {
-      for (const sub of rec.subscribers) {
-        sub.error = new Error("server restarted");
-        sub.wake?.();
-      }
+      this.failStreams(rec, "server restarted");
       rec.subscribers.clear();
       rec.cancel?.();
       rec.queued = [];
@@ -872,7 +906,7 @@ export class MockSessionsApi implements SessionsApi {
 
   async listProviders(health = false): Promise<ProviderInfo[]> {
     if (health) await new Promise((r) => setTimeout(r, this.opts.stepMs * 4));
-    return MOCK_PROVIDERS.map((p) => {
+    return mockProviders.map((p) => {
       const row = { ...p, models: [...p.models] };
       if (p.id === "llamacpp" && this.opts.managedLlama) {
         row.canStartLocal = true;
@@ -941,38 +975,19 @@ export class MockSessionsApi implements SessionsApi {
     const insidePrevious = previous.length > 0 && cursor >= (previous[0]?.seq ?? 0)
       && cursor < (previous.at(-1)?.seq ?? 0);
     const events = insidePrevious ? previous : rec.runEvents;
-    const replay = events.filter((e) => (e.seq ?? 0) > from);
-    const sub: Subscriber<RunEvent> = {
-      queue: [],
-      wake: null,
-      error: null,
-      closed: false,
-    };
-    if (!rec.runEvents.some((e) => (e.seq ?? 0) > cursor) && !rec.running) {
-      sub.queue.push({ type: "idle", seq: rec.seq });
-      sub.closed = true;
-    } else {
-      sub.queue.push(...replay);
-      if (rec.running && !insidePrevious) rec.subscribers.add(sub);
-      else sub.closed = true;
+    if (!rec.running && !rec.runEvents.some((e) => (e.seq ?? 0) > cursor)) {
+      return subscribe<RunEvent>([{ type: "idle", seq: rec.seq }], signal);
     }
-    return drain(
-      sub,
+    return subscribe(
+      events.filter((e) => (e.seq ?? 0) > from),
       signal,
+      rec.running && !insidePrevious ? rec.subscribers : undefined,
       (e) => e.type === "run_end" || e.type === "idle",
-      () => rec.subscribers.delete(sub),
     );
   }
 
   sessionsStream(signal: AbortSignal): AsyncIterable<SessionsEvent> {
-    const sub: Subscriber<SessionsEvent> = {
-      queue: [{ type: "ping" }],
-      wake: null,
-      error: null,
-      closed: false,
-    };
-    this.globalSubs.add(sub);
-    return drain(sub, signal, () => false, () => this.globalSubs.delete(sub));
+    return subscribe([{ type: "ping" }], signal, this.globalSubs);
   }
 
   // ── scripted fake agent (dev) ──────────────────────────────────────

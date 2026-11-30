@@ -1,6 +1,19 @@
 import { readNdjsonStream } from "./ndjson";
-import { jsonRequest } from "./jsonRequest";
+import { createJsonClient, deleteResource, jsonRequest } from "./jsonRequest";
 import type { MacTelemetry } from "./runtimeTelemetry";
+
+const request = createJsonClient();
+const enc = encodeURIComponent;
+
+async function optionalJson<T>(url: string): Promise<T | null> {
+  try {
+    const response = await fetch(url);
+    if (response.ok) return await response.json() as T;
+  } catch {
+    // Optional data is unavailable on network or decoding errors.
+  }
+  return null;
+}
 
 const DEFAULT_API = "http://127.0.0.1:8765";
 
@@ -52,20 +65,12 @@ export async function fetchHealth(base: string): Promise<HealthInfo> {
 }
 
 export async function listChats(base: string): Promise<ChatSummary[]> {
-  const r = await fetch(`${base}/chats`);
-  if (!r.ok) {
-    throw new Error(await r.text());
-  }
-  const j = (await r.json()) as { chats: ChatSummary[] };
+  const j = await request<{ chats: ChatSummary[] }>(`${base}/chats`);
   return j.chats ?? [];
 }
 
 export async function loadChat(base: string, id: string): Promise<WireChat> {
-  const r = await fetch(`${base}/chats/${encodeURIComponent(id)}`);
-  if (!r.ok) {
-    throw new Error(await r.text());
-  }
-  const j = (await r.json()) as { chat: WireChat };
+  const j = await request<{ chat: WireChat }>(`${base}/chats/${enc(id)}`);
   return j.chat;
 }
 
@@ -74,14 +79,10 @@ export async function createChat(
   title: string,
   workspace: string,
 ): Promise<WireChat> {
-  const r = await fetch(`${base}/chats`, jsonRequest("POST", {
+  const j = await request<{ chat: WireChat }>(`${base}/chats`, jsonRequest("POST", {
     title,
     meta: { workspace, client: "codeagents-gui" },
   }));
-  if (!r.ok) {
-    throw new Error(await r.text());
-  }
-  const j = (await r.json()) as { chat: WireChat };
   return j.chat;
 }
 
@@ -108,11 +109,7 @@ export async function uploadBase64(
   contentBase64: string,
   chatId?: string,
 ): Promise<string> {
-  const r = await fetch(`${base}/chat/upload`, jsonRequest("POST", uploadRequestBody(filename, contentBase64, chatId)));
-  if (!r.ok) {
-    throw new Error(await r.text());
-  }
-  const j = (await r.json()) as { saved: string };
+  const j = await request<{ saved: string }>(`${base}/chat/upload`, jsonRequest("POST", uploadRequestBody(filename, contentBase64, chatId)));
   return j.saved;
 }
 
@@ -127,11 +124,7 @@ export type InferenceModel = {
 };
 
 export async function listInferenceModels(base: string): Promise<InferenceModel[]> {
-  const r = await fetch(`${base}/inference/models`);
-  if (!r.ok) {
-    throw new Error(await r.text());
-  }
-  const j = (await r.json()) as { models: InferenceModel[] };
+  const j = await request<{ models: InferenceModel[] }>(`${base}/inference/models`);
   return j.models ?? [];
 }
 
@@ -187,7 +180,7 @@ export async function listResearchReports(
   base: string,
   chatId: string,
 ): Promise<ResearchReport[]> {
-  const r = await fetch(`${base}/research/${encodeURIComponent(chatId)}`);
+  const r = await fetch(`${base}/research/${enc(chatId)}`);
   if (!r.ok) return [];
   const j = (await r.json()) as { reports?: ResearchReport[] };
   return j.reports ?? [];
@@ -199,7 +192,7 @@ export async function loadResearchReport(
   reportId: string,
 ): Promise<{ report: ResearchReport; markdown: string } | null> {
   const r = await fetch(
-    `${base}/research/${encodeURIComponent(chatId)}/${encodeURIComponent(reportId)}`,
+    `${base}/research/${enc(chatId)}/${enc(reportId)}`,
   );
   if (!r.ok) return null;
   return (await r.json()) as { report: ResearchReport; markdown: string };
@@ -211,20 +204,14 @@ export async function cancelResearchReport(
   reportId: string,
 ): Promise<boolean> {
   const r = await fetch(
-    `${base}/research/${encodeURIComponent(chatId)}/${encodeURIComponent(reportId)}/cancel`,
+    `${base}/research/${enc(chatId)}/${enc(reportId)}/cancel`,
     { method: "POST" },
   );
   return r.ok;
 }
 
 export async function fetchBudgetPreview(base: string): Promise<BudgetPreview | null> {
-  try {
-    const r = await fetch(`${base}/budget/preview`);
-    if (!r.ok) return null;
-    return (await r.json()) as BudgetPreview;
-  } catch {
-    return null;
-  }
+  return optionalJson<BudgetPreview>(`${base}/budget/preview`);
 }
 
 export type ToolParam = {
@@ -246,13 +233,7 @@ export type ToolInfo = {
 export type ToolsByMode = { modes: Record<string, ToolInfo[]> };
 
 export async function fetchTools(base: string): Promise<ToolsByMode | null> {
-  try {
-    const r = await fetch(`${base}/tools`);
-    if (!r.ok) return null;
-    return (await r.json()) as ToolsByMode;
-  } catch {
-    return null;
-  }
+  return optionalJson<ToolsByMode>(`${base}/tools`);
 }
 
 export type ModeDescriptor = {
@@ -265,13 +246,7 @@ export type ModeDescriptor = {
 export type ModesPayload = { modes: ModeDescriptor[] };
 
 export async function fetchModes(base: string): Promise<ModesPayload | null> {
-  try {
-    const r = await fetch(`${base}/modes`);
-    if (!r.ok) return null;
-    return (await r.json()) as ModesPayload;
-  } catch {
-    return null;
-  }
+  return optionalJson<ModesPayload>(`${base}/modes`);
 }
 
 export type PlanStepStatus = "pending" | "in_progress" | "done" | "skipped";
@@ -306,9 +281,7 @@ export async function listPlans(
   if (opts.status) qs.set("status", opts.status);
   if (opts.chatId) qs.set("chat_id", opts.chatId);
   const url = `${base}/plans${qs.toString() ? `?${qs}` : ""}`;
-  const r = await fetch(url);
-  if (!r.ok) throw new Error(await r.text());
-  const j = (await r.json()) as { plans: Plan[] };
+  const j = await request<{ plans: Plan[] }>(url);
   return j.plans ?? [];
 }
 
@@ -320,34 +293,23 @@ export type PlanVersion = {
 };
 
 export async function loadPlanHistory(base: string, id: string, signal?: AbortSignal): Promise<PlanVersion[]> {
-  const r = await fetch(`${base}/plans/${encodeURIComponent(id)}/history`, { signal });
-  if (!r.ok) throw new Error(await r.text());
-  return (await r.json()).versions;
+  const { versions } = await request<{ versions: PlanVersion[] }>(`${base}/plans/${enc(id)}/history`, { signal });
+  return versions;
 }
 
 export async function rejectPlan(base: string, id: string): Promise<Plan> {
-  const r = await fetch(`${base}/plans/${encodeURIComponent(id)}/reject`, {
+  const j = await request<{ plan: Plan }>(`${base}/plans/${enc(id)}/reject`, {
     method: "POST",
   });
-  if (!r.ok) throw new Error(await r.text());
-  const j = (await r.json()) as { plan: Plan };
   return j.plan;
 }
 
 export async function deletePlan(base: string, id: string): Promise<void> {
-  const r = await fetch(`${base}/plans/${encodeURIComponent(id)}`, {
-    method: "DELETE",
-  });
-  if (!r.ok && r.status !== 404) throw new Error(await r.text());
+  return deleteResource(`${base}/plans/${enc(id)}`);
 }
 
 export async function deleteChat(base: string, id: string): Promise<void> {
-  const r = await fetch(`${base}/chats/${encodeURIComponent(id)}`, {
-    method: "DELETE",
-  });
-  if (!r.ok && r.status !== 404) {
-    throw new Error(await r.text());
-  }
+  return deleteResource(`${base}/chats/${enc(id)}`);
 }
 
 export async function renameChat(
@@ -355,11 +317,7 @@ export async function renameChat(
   id: string,
   title: string,
 ): Promise<WireChat> {
-  const r = await fetch(`${base}/chats/${encodeURIComponent(id)}`, jsonRequest("PATCH", { title }));
-  if (!r.ok) {
-    throw new Error(await r.text());
-  }
-  const j = (await r.json()) as { chat: WireChat };
+  const j = await request<{ chat: WireChat }>(`${base}/chats/${enc(id)}`, jsonRequest("PATCH", { title }));
   return j.chat;
 }
 
@@ -373,11 +331,7 @@ export async function requestAutoTitle(
   if (model) {
     body.model = model;
   }
-  const r = await fetch(`${base}/chats/${encodeURIComponent(id)}/title`, jsonRequest("POST", body));
-  if (!r.ok) {
-    throw new Error(await r.text());
-  }
-  const j = (await r.json()) as { title: string };
+  const j = await request<{ title: string }>(`${base}/chats/${enc(id)}/title`, jsonRequest("POST", body));
   return j.title;
 }
 
@@ -496,14 +450,8 @@ export type MetricsSnapshot = {
 export async function fetchMetricsHistory(
   base: string,
 ): Promise<MetricsSnapshot[]> {
-  try {
-    const r = await fetch(`${base}/metrics/history`);
-    if (!r.ok) return [];
-    const j = (await r.json()) as { samples?: MetricsSnapshot[] };
-    return j.samples ?? [];
-  } catch {
-    return [];
-  }
+  const j = await optionalJson<{ samples?: MetricsSnapshot[] }>(`${base}/metrics/history`);
+  return j?.samples ?? [];
 }
 
 function parseMetricsSnapshot(line: string): MetricsSnapshot | undefined {

@@ -1,4 +1,4 @@
-import { jsonRequest } from "./jsonRequest";
+import { createJsonClient, jsonRequest } from "./jsonRequest";
 /** «Фоновые задачи»: scheduled jobs and agent background processes.
  *
  *  Backend: src/codeagents/surfaces/http/background_api.py (``/jobs*``,
@@ -93,72 +93,67 @@ export class BackgroundApiError extends Error {
 
 // ── requests ─────────────────────────────────────────────────────────
 
-async function json<T>(r: Response): Promise<T> {
-  if (!r.ok) {
-    let code = `http_${r.status}`;
-    let message = `HTTP ${r.status}`;
-    let field: string | null = null;
-    try {
-      const body = (await r.json()) as { error?: string; message?: string; field?: string };
-      if (body.error) code = body.error;
-      message = body.message || body.error || message;
-      field = body.field ?? null;
-    } catch {
-      // keep the status code
-    }
-    throw new BackgroundApiError(r.status, code, message, field);
+const request = createJsonClient(async (r) => {
+  let code = `http_${r.status}`;
+  let message = `HTTP ${r.status}`;
+  let field: string | null = null;
+  try {
+    const body = (await r.json()) as { error?: string; message?: string; field?: string };
+    if (body.error) code = body.error;
+    message = body.message || body.error || message;
+    field = body.field ?? null;
+  } catch {
+    // keep the status code
   }
-  return (await r.json()) as T;
-}
-
-function send(base: string, method: string, path: string, body?: unknown): Promise<Response> {
-  return fetch(`${base}${path}`, jsonRequest(method, body ?? {}));
-}
+  return new BackgroundApiError(r.status, code, message, field);
+});
 
 const enc = encodeURIComponent;
+const jobPath = (base: string, name: string) => `${base}/jobs/${enc(name)}`;
+const processPath = (base: string, id: string) => `${base}/processes/${enc(id)}`;
 
 export async function fetchJobs(base: string): Promise<JobsList> {
-  return json(await fetch(`${base}/jobs`));
+  return request(`${base}/jobs`);
 }
 
 export async function createJob(base: string, payload: JobPayload): Promise<Job> {
-  return (await json<{ job: Job }>(await send(base, "POST", "/jobs", payload))).job;
+  return (await request<{ job: Job }>(`${base}/jobs`, jsonRequest("POST", payload ?? {}))).job;
 }
 
 export async function updateJob(base: string, name: string, patch: Partial<JobPayload>): Promise<Job> {
-  return (await json<{ job: Job }>(await send(base, "PATCH", `/jobs/${enc(name)}`, patch))).job;
+  return (await request<{ job: Job }>(jobPath(base, name), jsonRequest("PATCH", patch ?? {}))).job;
 }
 
 export async function deleteJob(base: string, name: string): Promise<void> {
-  await json(await fetch(`${base}/jobs/${enc(name)}`, { method: "DELETE" }));
+  await request(jobPath(base, name), { method: "DELETE" });
 }
 
 export async function runJob(base: string, name: string): Promise<Job> {
-  return (await json<{ job: Job }>(await send(base, "POST", `/jobs/${enc(name)}/run`))).job;
+  return (await request<{ job: Job }>(`${jobPath(base, name)}/run`, jsonRequest("POST", {}))).job;
 }
 
 export async function stopJob(base: string, name: string): Promise<Job> {
-  return (await json<{ job: Job }>(await send(base, "POST", `/jobs/${enc(name)}/stop`))).job;
+  return (await request<{ job: Job }>(`${jobPath(base, name)}/stop`, jsonRequest("POST", {}))).job;
 }
 
 export async function fetchJobLog(base: string, name: string, lines = 200): Promise<LogTail> {
-  return json(await fetch(`${base}/jobs/${enc(name)}/log?lines=${lines}`));
+  return request(`${jobPath(base, name)}/log?lines=${lines}`);
 }
 
 export async function setScheduler(base: string, installed: boolean): Promise<SchedulerState> {
-  return json(await send(base, "POST", "/jobs/scheduler", { installed }));
+  return request(`${base}/jobs/scheduler`, jsonRequest("POST", { installed }));
 }
 
 export async function fetchProcesses(base: string): Promise<{ processes: AgentProcess[]; running: number }> {
-  return json(await fetch(`${base}/processes`));
+  return request(`${base}/processes`);
 }
 
 export async function fetchProcessLog(base: string, id: string, lines = 200): Promise<LogTail> {
-  return json(await fetch(`${base}/processes/${enc(id)}/log?lines=${lines}`));
+  return request(`${processPath(base, id)}/log?lines=${lines}`);
 }
 
 export async function killProcess(base: string, id: string): Promise<AgentProcess> {
-  return (await json<{ process: AgentProcess }>(await send(base, "POST", `/processes/${enc(id)}/kill`))).process;
+  return (await request<{ process: AgentProcess }>(`${processPath(base, id)}/kill`, jsonRequest("POST", {}))).process;
 }
 
 /** Running jobs + running agent processes (the header indicator). A side

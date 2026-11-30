@@ -1,4 +1,4 @@
-import { jsonRequest } from "./jsonRequest";
+import { createJsonClient, jsonRequest } from "./jsonRequest";
 /** Client for the news feed («Лента») endpoints (jobs: backgroundApi.ts).
  *
  *  Backend: src/codeagents/surfaces/http/news_routes.py. Pure helpers
@@ -141,26 +141,23 @@ export function plural(n: number, one: string, few: string, many: string): strin
   return many;
 }
 
-async function json<T>(r: Response): Promise<T> {
-  if (!r.ok) {
-    let message = `${r.status}`;
-    try {
-      const body = (await r.json()) as { error?: string };
-      if (body.error) message = body.error;
-    } catch {
-      // keep the status code
-    }
-    throw new Error(message);
+const request = createJsonClient(async (r) => {
+  let message = `${r.status}`;
+  try {
+    const body = (await r.json()) as { error?: string };
+    if (body.error) message = body.error;
+  } catch {
+    // keep the status code
   }
-  return (await r.json()) as T;
-}
+  return new Error(message);
+});
 
 export async function fetchClusters(base: string, range: FeedRange): Promise<ClustersPayload> {
-  return json(await fetch(`${base}/news/clusters?${clustersQuery(range)}`));
+  return request(`${base}/news/clusters?${clustersQuery(range)}`);
 }
 
 export async function fetchNewsStatus(base: string): Promise<NewsStatus> {
-  return json(await fetch(`${base}/news/status`));
+  return request(`${base}/news/status`);
 }
 
 export async function fetchDigest(
@@ -170,22 +167,18 @@ export async function fetchDigest(
 ): Promise<{ digest: DigestInfo | null; available: DigestListItem[] }> {
   const params = new URLSearchParams({ period });
   if (date) params.set("date", date);
-  return json(await fetch(`${base}/news/digest?${params.toString()}`));
-}
-
-function post(base: string, path: string, body: unknown): Promise<Response> {
-  return fetch(`${base}${path}`, jsonRequest("POST", body));
+  return request(`${base}/news/digest?${params.toString()}`);
 }
 
 export async function startFetch(base: string): Promise<{ started: boolean; running: boolean }> {
-  return json(await post(base, "/news/fetch", {}));
+  return request(`${base}/news/fetch`, jsonRequest("POST", {}));
 }
 
 export async function startDigest(
   base: string,
   period: "day" | "week",
 ): Promise<{ started: boolean; running: boolean }> {
-  return json(await post(base, "/news/digest", { period }));
+  return request(`${base}/news/digest`, jsonRequest("POST", { period }));
 }
 
 /** The user's watchlist and the file it lives in (``.codeagents/news/watchlists.toml``,
@@ -193,8 +186,8 @@ export async function startDigest(
 export async function fetchWatchlist(
   base: string,
 ): Promise<{ topics: WatchTopic[]; file: string | null }> {
-  const body = await json<{ topics?: WatchTopic[]; file?: string }>(
-    await fetch(`${base}/news/watchlists`),
+  const body = await request<{ topics?: WatchTopic[]; file?: string }>(
+    `${base}/news/watchlists`,
   );
   return { topics: body.topics ?? [], file: body.file ?? null };
 }
@@ -203,12 +196,10 @@ export async function saveWatch(
   base: string,
   topic: { name: string; keywords: string[]; threshold?: number; notify?: boolean },
 ): Promise<WatchTopic> {
-  const body = await json<{ topic: WatchTopic }>(await post(base, "/news/watchlists", topic));
+  const body = await request<{ topic: WatchTopic }>(`${base}/news/watchlists`, jsonRequest("POST", topic));
   return body.topic;
 }
 
 export async function deleteWatch(base: string, name: string): Promise<void> {
-  await json(
-    await fetch(`${base}/news/watchlists/${encodeURIComponent(name)}`, { method: "DELETE" }),
-  );
+  await request(`${base}/news/watchlists/${encodeURIComponent(name)}`, { method: "DELETE" });
 }
