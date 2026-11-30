@@ -21,7 +21,7 @@
 
 1. Пользователь отправляет сообщение из [GUI](../gui/src/lib/sendMessage.ts). Клиент вызывает `POST /chats/{id}/messages`. HTTP-обработчик передаёт запрос в `RunManager.start_run` и возвращает `202` с `chat_id` и `run_id`.
 2. Запуск вызывает `AgentCore.complete_chat_stream`. [Цикл агента](../src/codeagents/core/loop/driver.py) готовит представление истории, подгоняет контекст под бюджет и обращается к [модели](../src/codeagents/core/loop/model_call.py). Если модель запрашивает инструмент, его результат может попасть в следующий запрос к модели.
-3. [GUI подписывается](../gui/src/hooks/useSessionStream.ts) на `GET /chats/{id}/events?after=<seq>` и восстанавливает подписку по номеру события. HTTP сохраняет транскрипт и аналитику по мере работы. При повторном открытии чата сохранённые данные доступны через `GET /chats/{id}`. Форматы описаны в [API сессий](api-sessions-v2.md).
+3. [GUI подписывается](../gui/src/hooks/useSessionStream.ts) на `GET /chats/{id}/events?after=<seq>` и восстанавливает подписку по номеру события. [TurnTranscript](../src/codeagents/core/conversation/transcript.py) собирает из потока сообщения и результаты вызовов. Во время генерации снимок включает текст незавершённого ответа. [RunInference](../src/codeagents/observability/inference_history.py) отдельно собирает замеры запросов. HTTP сохраняет оба результата по мере работы. При повторном открытии чата сохранённые данные доступны через `GET /chats/{id}`. Форматы описаны в [API сессий](api-sessions-v2.md).
 
 ### Что происходит с индексом во время диалога
 

@@ -10,6 +10,7 @@ import socket
 import threading
 import time
 from collections.abc import Iterable
+from contextlib import suppress
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -44,7 +45,6 @@ from codeagents.surfaces.http.persistence import (
     BOUNDARY_TYPES,
     FLUSH_INTERVAL,
     IN_FLIGHT_RUN_KEY,
-    append_compact,
     persist_client_chat,
 )
 from codeagents.surfaces.http import auth as api_auth
@@ -73,6 +73,7 @@ from codeagents.core.runtime.service import LocalModelService, RegisteredModel
 from codeagents.observability.request_log import ServiceRequestLogger, ServiceRequestLogEntry
 from codeagents.observability.resource_metrics import collect_resource_snapshot
 from codeagents.core.runtime.openai_client import RuntimeErrorWithHint
+from codeagents.core.conversation.transcript import TurnTranscript
 from codeagents.core.stream_events import StreamErrorEvent, stream_event_to_json
 from codeagents.core.schemas import BatchInferenceRequest, Chat, InferenceRequest
 from codeagents.core.conversation.compaction import delete_spill_dir, prune_spill_dirs
@@ -1524,19 +1525,13 @@ class AgentRequestHandler(
 
     def _stream_ndjson(self, agent: AgentCore, chat: Chat, task: str) -> None:
         self._begin_ndjson(no_store=False, close=False)
-        # Persist the chat incrementally during long agent turns so users
-        # don't lose work if the client disconnects, the daemon crashes, or
-        # the agent times out: after every "boundary" event (tool_result,
-        # tool_call, notice, done, error) and every FLUSH_INTERVAL seconds
-        # while tokens stream. ``log`` folds token runs so each flush is
-        # cheap even on very long generations.
-        log: list[dict[str, Any]] = []
+        transcript = TurnTranscript(len(chat.messages))
         last_flush = time.monotonic()
 
         def _try_persist(*, final: bool = False) -> None:
             try:
                 saved, new_messages = persist_client_chat(
-                    self.chat_store, chat, log, agent=agent
+                    self.chat_store, chat, transcript, agent=agent
                 )
             except Exception:
                 # Persistence must never break the live stream.
@@ -1544,7 +1539,8 @@ class AgentRequestHandler(
             if final and saved is not None:
                 indexer = self._runs().indexer
                 if indexer is not None:
-                    indexer(saved, new_messages)
+                    with suppress(Exception):  # Indexing is best-effort on both HTTP APIs.
+                        indexer(saved, new_messages)
                 self._publish_chat_updated(saved)
 
         def current_capture() -> ActivationCapture:
@@ -1556,19 +1552,19 @@ class AgentRequestHandler(
             return ActivationCapture.from_meta(chat.meta)
 
         capture = read_activation_capture.set(current_capture)
-        stream = agent.complete_chat_stream(chat, task=task)
+        stream = None
         try:
+            stream = agent.complete_chat_stream(chat, task=task)
             for event in stream:
                 row = stream_event_to_json(event)
-                append_compact(log, row)
+                transcript.append(row)
                 try:
                     self._write_ndjson_row(row)
                 except (BrokenPipeError, ConnectionResetError):
                     # Client went away — persist what we have. (Clients that
                     # need turns to outlive the connection use the v2
                     # ``POST /chats/{id}/messages`` runs instead.)
-                    _try_persist(final=True)
-                    return
+                    break
 
                 etype = row.get("type")
                 now = time.monotonic()
@@ -1577,17 +1573,14 @@ class AgentRequestHandler(
                     last_flush = now
         except Exception as exc:
             row = stream_event_to_json(StreamErrorEvent(message=str(exc)))
-            try:
+            with suppress(Exception):
                 self._write_ndjson_row(row)
-            except Exception:
-                pass
         finally:
             # A client that went away mid-run leaves the agent suspended at
             # its last event (maybe an approval prompt): end it now.
-            try:
-                stream.close()
-            except Exception:
-                pass
+            if stream is not None:
+                with suppress(Exception):
+                    stream.close()
             read_activation_capture.reset(capture)
         _try_persist(final=True)
 

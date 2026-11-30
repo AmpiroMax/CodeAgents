@@ -1053,3 +1053,23 @@ def test_default_indexer_writes_to_run_managers_chat_library(harness, monkeypatc
         assert observed["messages"] == [(0, "user", "test")]
     finally:
         runs.shutdown()
+
+
+def test_partial_inference_event_cannot_leave_failed_chat_busy(harness: Harness) -> None:
+    def fail_after_schema(agent, chat, task):
+        yield {"type": "inference_progress", "model": "fake-model", "phase": "waiting",
+               "tool_schema_names": ["read_file"]}
+        raise RuntimeError("scripted provider failure")
+
+    harness.factory.script = fail_after_schema
+    chat = harness.store.create(title="early failure")
+    send = f"/chats/{chat.id}/messages"
+    assert harness.request("POST", send, {"text": "first"})[0] == 202
+    assert harness.runs.wait_idle(chat.id, timeout=3)
+    last_run = harness.store.load(chat.id).meta["last_run"]
+    assert last_run["status"] == "error"
+    assert last_run["usage"]["tool_schema_names"] == ["read_file"]
+    harness.factory.script = say("recovered")
+    assert harness.request("POST", send, {"text": "second"})[0] == 202
+    assert harness.runs.wait_idle(chat.id, timeout=3)
+    assert harness.store.load(chat.id).messages[-1].text() == "recovered"

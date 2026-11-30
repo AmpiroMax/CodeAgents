@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, Field
+from pydantic_core import to_json
 
 from codeagents import __version__ as CODEAGENTS_VERSION
 from codeagents.core.modes import normalize_mode
@@ -161,16 +162,12 @@ class ChatStore:
 
     def save(self, chat: Chat) -> Path:
         payload = chat.model_dump(mode="json", exclude_none=True)
-        now = datetime.now(UTC).isoformat()
-        payload["updated_at"] = now
-        # Always stamp the build that last touched this chat so old clients
-        # don't silently mishandle new fields and so users can see in the file
-        # which version produced/updated it.
-        meta_payload = payload.setdefault("meta", {})
-        if isinstance(meta_payload, dict):
-            meta_payload.setdefault("codeagents_version", CODEAGENTS_VERSION)
-            meta_payload["last_codeagents_version"] = CODEAGENTS_VERSION
-        body = json.dumps(payload, ensure_ascii=False, indent=2)
+        payload["updated_at"] = datetime.now(UTC).isoformat()
+        meta = payload.setdefault("meta", {})
+        if isinstance(meta, dict):
+            meta.setdefault("codeagents_version", CODEAGENTS_VERSION)
+            meta["last_codeagents_version"] = CODEAGENTS_VERSION
+        body = to_json(payload, indent=2).decode("utf-8")
         with self.lock(chat.id):
             path = self._path(chat.id, create=True)
             # Write-then-rename: chats are re-saved every ~1.5 s during a run

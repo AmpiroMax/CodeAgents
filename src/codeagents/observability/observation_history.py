@@ -83,3 +83,16 @@ class ObservationHistory:
             return
         self.thinking = False
         self.rows.append({**row, "run_id": event["run_id"], "seq": event["seq"]})
+
+
+def merge_observations(meta: dict[str, Any], rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        return
+    saved = meta.get(OBSERVATION_HISTORY_KEY)
+    previous = saved[-OBSERVATION_LIMIT:] if isinstance(saved, list) else []
+    # The current run contributes its entire retained window at each flush.
+    # Sequence numbers may restart in another process. Run IDs remain distinct.
+    run_id = rows[0]["run_id"]
+    keep = [r for r in previous if isinstance(r, dict) and r.get("run_id") != run_id]
+    current = {r["seq"]: r for r in rows}
+    meta[OBSERVATION_HISTORY_KEY] = (keep + list(current.values()))[-OBSERVATION_LIMIT:]

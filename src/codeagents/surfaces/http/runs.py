@@ -60,6 +60,7 @@ from codeagents.core.runtime.reasoning import CHAT_REASONING_KEY, live_reasoning
 from codeagents.core.runtime.router import AUTO_ALIASES
 from codeagents.core.modes import PUBLIC_MODES, normalize_mode
 from codeagents.observability.inference_progress import publish_inference_progress
+from codeagents.observability.inference_history import RunInference
 from codeagents.observability.observation_history import ObservationHistory
 from codeagents.core.conversation.written_plan import save_written_plan
 from codeagents.tools.plans import PLAN_MUTATIONS
@@ -70,25 +71,17 @@ from codeagents.core.sessions import (
     format_inbox_message,
     take_unread_inbox,
 )
+from codeagents.core.conversation.transcript import TurnTranscript
 from codeagents.core.stream_events import stream_event_to_json
 from codeagents.platform.filelock import LockBusyError, try_lock
 from codeagents.core.workspace import Workspace
 from codeagents.stores.chat import ChatNotFoundError, ChatStore, validate_chat_id
 from codeagents.surfaces.http.followups import fork_chat
 from codeagents.surfaces.http.persistence import (
-    drop_previous_schema_names,
-    messages_from_events,
     BOUNDARY_TYPES,
     FLUSH_INTERVAL,
     IN_FLIGHT_RUN_KEY,
-    INFERENCE_NOTICE_LIMIT,
-    INFERENCE_USAGE_LIMIT,
-    append_compact,
-    estimated_usage,
-    first_tool_timing,
     index_new_messages_async,
-    inference_notice,
-    inference_usage,
     mark_interrupted_thinking,
     persist_run,
 )
@@ -303,70 +296,6 @@ def _public_recording(directory: Path, content: AudioContent) -> dict[str, Any]:
     return row
 
 
-def _remember_usage(run: _Run, seq: int, usage: dict[str, Any]) -> None:
-    run.outcome["usage"] = usage
-    model = run.inference_model or run.model
-    drop_previous_schema_names(run.inference_usage)
-    run.inference_usage.append({
-        "run_id": run.run_id, "seq": seq,
-        "model": model[:512] if isinstance(model, str) else None,
-        "usage": usage,
-    })
-
-
-def _note_outcome(run: _Run, row: dict[str, Any]) -> None:
-    """Collect the run outcome and bounded inference events for the next save."""
-    outcome = run.outcome
-    etype = row.get("type")
-    if etype == "model_info" and row.get("model"):
-        outcome["model"] = row["model"]
-        run.inference_model = row["model"]
-    elif etype == "inference_progress" and row.get("model"):
-        previous = run.inference_pending
-        phase = row.get("phase")
-        if phase in ("waiting", "preparing"):
-            run.inference_tool_sample_seq = None
-        run.inference_model = row["model"]
-        started = row.get("request_started_epoch_ms")
-        if (phase == "decoding" and started is not None and previous
-                and previous.get("request_started_epoch_ms") == started and previous.get("model") == row["model"]
-                and previous.get("tool_schema_names")):
-            row = {**row, "tool_schema_names": previous["tool_schema_names"]}
-        timing = first_tool_timing(row)
-        if phase == "decoding" and timing and run.inference_tool_sample_seq is None:
-            # Save the observed timing before arguments or usage arrive.
-            # Provider usage will replace this sample for the same request.
-            prompt = row.get("estimated_prompt_tokens", 0)
-            run.inference_tool_sample_seq = row["seq"]
-            _remember_usage(run, row["seq"], inference_usage(estimated_usage(row, prompt, timing)))
-        run.inference_pending = row if (
-            phase in ("waiting", "decoding")
-            and (row.get("estimated_prompt_tokens") or row.get("tool_schema_names") or timing)
-        ) else None
-    elif etype == "error" and row.get("message"):
-        outcome["error_message"] = str(row["message"])[:2000]
-    elif etype == "context_usage":
-        if run.inference_pending and (names := run.inference_pending.get("tool_schema_names")):
-            row = {**row, "tool_schema_names": names}
-        run.inference_pending = None
-        usage = inference_usage(row)
-        if usage:
-            if run.inference_tool_sample_seq is not None:
-                run.inference_usage.pop()
-                run.inference_tool_sample_seq = None
-            _remember_usage(run, row["seq"], usage)
-    elif etype == "notice":
-        message = inference_notice(row)
-        if message:
-            run.inference_notices.append({
-                "run_id": run.run_id, "seq": row["seq"], "message": message,
-            })
-    elif etype == "done":
-        outcome["stop_reason"] = row.get("stop_reason") or "completed"
-        if row.get("model"):
-            outcome.setdefault("model", row["model"])
-
-
 def _in_flight(
     run_id: str, output_start: int, permission_level: str, model: str | None = None
 ) -> dict[str, Any]:
@@ -399,16 +328,16 @@ def _last_run(run: _Run, status: str) -> dict[str, Any]:
         "output_start": run.output_start,
         "ended_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
-    if status == "error" and run.outcome.get("error_message"):
-        out["error_message"] = run.outcome["error_message"]
-    stop_reason = run.outcome.get("stop_reason")
+    if status == "error" and run.inference.outcome.get("error_message"):
+        out["error_message"] = run.inference.outcome["error_message"]
+    stop_reason = run.inference.outcome.get("stop_reason")
     if stop_reason:
         out["stop_reason"] = stop_reason
-    model = run.outcome.get("model") or run.model
+    model = run.inference.outcome.get("model") or run.model
     if model:
         out["model"] = model
-    if run.outcome.get("usage"):
-        out["usage"] = run.outcome["usage"]
+    if run.inference.outcome.get("usage"):
+        out["usage"] = run.inference.outcome["usage"]
     return out
 
 
@@ -447,24 +376,19 @@ class _Run:
     inbox: list[dict[str, Any]] = field(default_factory=list)
     start_event: dict[str, Any] | None = None
     history: Chat | None = None
-    log: list[dict[str, Any]] = field(default_factory=list)
+    transcript: TurnTranscript = field(init=False)
+    plan_updated: bool = False
     start_seq: int = 0
     end_seq: int | None = None
     status: str | None = None  # completed | cancelled | error, once ended
     cancel: threading.Event = field(default_factory=threading.Event)
     pending_decisions: set[str] = field(default_factory=set)
-    # How the run went (model, stop_reason, last usage) → ``meta.last_run``.
-    outcome: dict[str, Any] = field(default_factory=dict)
     observations: ObservationHistory = field(default_factory=ObservationHistory)
-    inference_model: str | None = None
-    inference_pending: dict[str, Any] | None = None
-    inference_tool_sample_seq: int | None = None
-    inference_usage: deque[dict[str, Any]] = field(
-        default_factory=lambda: deque(maxlen=INFERENCE_USAGE_LIMIT)
-    )
-    inference_notices: deque[dict[str, Any]] = field(
-        default_factory=lambda: deque(maxlen=INFERENCE_NOTICE_LIMIT)
-    )
+    inference: RunInference = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.transcript = TurnTranscript(self.output_start)
+        self.inference = RunInference(self.run_id, self.model)
 
     @property
     def ended(self) -> bool:
@@ -707,7 +631,7 @@ class RunManager:
                     self.cancel(chat_id, current.run_id)
                 return {"run_id": message.run_id, "chat_id": chat_id, "queued": True}
             elif when_busy == "parallel" and active and active.history and rerun_index is None:
-                snapshot = active.history, list(active.log)
+                snapshot = active.history, active.transcript.snapshot()[0]
             else:
                 raise ChatBusyError(chat_id)
         if snapshot is None:
@@ -722,8 +646,7 @@ class RunManager:
                 raise
             return {"run_id": message.run_id, "chat_id": chat_id}
 
-        base, rows = snapshot
-        partial, _ = messages_from_events(rows, start_index=len(base.messages))
+        base, partial = snapshot
         source = base.model_copy(update={"messages": [*base.messages, *partial]})
         child = fork_chat(self.chat_store, source, text or "", message.attachments)
         try:
@@ -1210,7 +1133,7 @@ class RunManager:
                     if (
                         etype in BOUNDARY_TYPES
                         or etype in ("context_usage", "model_info")
-                        or (etype == "inference_progress" and run.inference_tool_sample_seq == state.seq)
+                        or (etype == "inference_progress" and run.inference.tool_sample_seq == state.seq)
                         or now - last_flush >= self.flush_interval
                     ):
                         self._persist(run, chat, agent)
@@ -1229,16 +1152,8 @@ class RunManager:
                     pass
             if run.cancel.is_set():
                 status = "cancelled"
-            if status != "completed" and (pending := run.inference_pending) is not None:
-                prompt = pending["estimated_prompt_tokens"]
-                started_ms = pending.get("request_started_epoch_ms")
-                self._emit(state, run, {
-                    "type": "context_usage",
-                    **estimated_usage(pending, prompt, first_tool_timing(pending)),
-                    "request_seconds": max(0, (time.time() * 1000 - started_ms) / 1000) if started_ms else None,
-                    "prompt_breakdown": pending.get("prompt_breakdown"),
-                    "prompt_change": pending.get("prompt_change"),
-                })
+            if status != "completed" and (usage := run.inference.interrupted_usage()) is not None:
+                self._emit(state, run, usage)
             if isinstance(getattr(agent, "workspace", None), Workspace):
                 agent.workspace.live_permissions = None
             handoff_after_step.reset(handoff)
@@ -1270,23 +1185,19 @@ class RunManager:
             extra["last_run"] = _last_run(run, status)
         try:
             saved, new_messages = persist_run(
-                self.chat_store, chat, run.log, agent=agent, extra_meta=extra,
+                self.chat_store, chat, run.transcript, agent=agent, extra_meta=extra,
                 in_flight=_in_flight(
-                    run.run_id, run.output_start, run.permissions.level, run.outcome.get("model")
+                    run.run_id, run.output_start, run.permissions.level, run.inference.outcome.get("model")
                 ),
                 observation_rows=list(run.observations.rows),
-                inference_history={
-                    "usage": list(run.inference_usage),
-                    "notices": list(run.inference_notices),
-                },
+                inference_history=run.inference,
             )
         except Exception:
             # Persistence must never kill a run; the next flush retries.
             return None
         if (status == "completed" and saved is not None and run.mode == "agent"
                 and new_messages and isinstance(new_messages[-1], AssistantMessage)
-                and not any(e.get("type") == "tool_call" and e.get("name") in PLAN_MUTATIONS
-                            for e in run.log)):
+                and not run.plan_updated):
             try:
                 flat = default_plans_dir()
                 store = PlanStore(root=flat) if flat else PlanStore(chats_dir=self.chat_store.root)
@@ -1306,10 +1217,9 @@ class RunManager:
         run.end_seq = event["seq"]
         run.pending_decisions.clear()
         run.history = None
-        run.log.clear()
+        run.transcript = TurnTranscript(run.output_start)
         run.observations.rows.clear()
-        run.inference_usage.clear()
-        run.inference_notices.clear()
+        run.inference = RunInference(run.run_id, run.model)
         state.active = None
         state.status = "error" if status == "error" else "idle"
         self._trim_locked(state)
@@ -1381,10 +1291,11 @@ class RunManager:
         etype = row.get("type")
         reject = ""
         with state.cond:
-            if etype not in ("inference_progress", "context_usage", "activation_sample"):
-                append_compact(run.log, row)
+            run.transcript.append(row)
+            if etype == "tool_call" and row.get("name") in PLAN_MUTATIONS:
+                run.plan_updated = True
             event = self._append_locked(state, run, row)
-            _note_outcome(run, event)
+            run.inference.observe(event)
             previous = state.status
             if etype == "tool_pending":
                 state.status = "awaiting_approval"

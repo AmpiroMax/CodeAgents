@@ -371,3 +371,22 @@ def test_approved_call_is_validated_once_and_runs(tmp_path, monkeypatch) -> None
     assert checks == [True]  # the strict check before the prompt, nothing after
     assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "x"
     assert run["events"][-1]["stop_reason"] == "completed"
+
+
+def test_partial_transcript_snapshots_survive_retract_and_cancellation():
+    from codeagents.core.conversation.transcript import TurnTranscript
+    from codeagents.surfaces.http.persistence import mark_interrupted_thinking
+
+    transcript = TurnTranscript(start_index=8)
+    transcript.append({"type": "thinking", "content": "draft A"})
+    transcript.append({"type": "delta", "content": "reply A"})
+    earlier, _ = transcript.snapshot()
+    transcript.append({"type": "retract", "text": " A", "thinking": " A"})
+    later, _ = transcript.snapshot()
+    mark_interrupted_thinking(later)
+
+    assert earlier[0].index == later[0].index == 8
+    assert _blocks(earlier) == [("thinking", "draft A"), ("text", "reply A")]
+    assert _blocks(later) == [("thinking", "draft"), ("text", "reply")]
+    assert later[0].content[0].meta == {"interrupted": True}
+    assert transcript.snapshot()[0][0].content[0].meta is None
