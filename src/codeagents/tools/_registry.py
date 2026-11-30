@@ -1,15 +1,4 @@
-"""Tool registry primitives.
-
-This module owns the data classes that describe tools and the in-memory
-registry that maps names to handlers. Native tool *specifications* (with full
-descriptions and parameter schemas) live in :mod:`codeagents.tools._native_specs`,
-which is the single source of truth — see :func:`register_native_specs`.
-
-This is the Stage-2 home of what used to live in ``codeagents.tools`` (a
-flat module). The flat module is gone; ``from codeagents.tools import
-ToolRegistry`` keeps working because :mod:`codeagents.tools` re-exports
-these names.
-"""
+"""Tool schemas and their in-memory mapping to handlers."""
 
 from __future__ import annotations
 
@@ -98,13 +87,7 @@ class ToolRegistry:
 
 
 def register_native_specs(registry: ToolRegistry, specs: Iterable[ToolSpec]) -> None:
-    """Seed the registry with native tool specifications.
-
-    This is intentionally separate from per-handler registration: handlers
-    still call ``registry.register(ToolSpec(name=..., description="", ...),
-    handler=...)`` and the merge in :py:meth:`ToolRegistry.register` keeps
-    the rich description/params from the seeded spec.
-    """
+    """Make core schemas available before workspace handlers are attached."""
     for spec in specs:
         registry.register(spec)
 
