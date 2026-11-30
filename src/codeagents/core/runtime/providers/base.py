@@ -65,6 +65,8 @@ from codeagents.core.audio import (
 )
 from codeagents.core.config import ModelProfile, ProviderConfig, provider_reasoning_values
 from codeagents.core.cancellation import run_cancelled as stream_cancelled
+from codeagents.core.runtime.model_usage import model_identity
+from codeagents.core.runtime.providers.activity import local_ollama_probe
 from codeagents.core.runtime.reasoning import ReasoningOptions, map_think_level
 from codeagents.core.schemas import (
     AssistantMessage,
@@ -73,6 +75,8 @@ from codeagents.core.schemas import (
     InferenceResponse,
     TextContent,
 )
+from codeagents.observability.inference_progress import publish_inference_progress
+from codeagents.observability.prompt_metrics import prompt_prepared
 from codeagents.observability.runtime_log import RuntimeRequestLogEntry, RuntimeRequestLogger
 
 
@@ -341,6 +345,22 @@ def parse_embedding_response(raw: dict[str, Any]) -> list[list[float]]:
     if isinstance(embeddings, list):
         return [[float(value) for value in vector] for vector in embeddings if isinstance(vector, list)]
     raise RuntimeErrorWithHint(f"Unexpected embedding response: {raw}")
+
+
+def embedding_vectors(raw: dict[str, Any], input_count: int) -> list[list[float]]:
+    vectors = parse_embedding_response(raw)
+    if len(vectors) != input_count:
+        raise RuntimeErrorWithHint(
+            f"Embedding runtime returned {len(vectors)} vectors for {input_count} inputs."
+        )
+    return vectors
+
+
+def llama_context_size(props: Any) -> Any:
+    if not isinstance(props, dict):
+        return None
+    settings = props.get("default_generation_settings")
+    return (settings.get("n_ctx") if isinstance(settings, dict) else None) or props.get("n_ctx")
 
 
 def tool_arguments_to_json(arguments: Any) -> str:
@@ -702,6 +722,14 @@ class WatchedStream:
             else:
                 yield str(value).strip()
 
+    def stall(self, *, parsed_event: bool | None = None) -> dict[str, Any]:
+        # Anthropic measures the phase by parsed events and reports the configured limit.
+        received = self.received if parsed_event is None else parsed_event
+        limit = (self.timeouts.idle if received else None) or self.timeouts.first_byte
+        if parsed_event is not None:
+            return stall_event(limit, before_first_token=not received)
+        return stall_event(self.silent_for or limit, before_first_token=not received, capped=self.capped)
+
     def close(self) -> None:
         self._abort.set()
         self._shutdown()
@@ -849,9 +877,86 @@ class BaseProvider:
         computing this request? None: cannot tell (silence = stall)."""
         return None
 
-    def _get_json(self, url: str, *, timeout: float = 10) -> Any:
-        with self.opener.open(self._request(url), timeout=timeout) as response:
+    def _ollama_activity_probe(self, root: str, model_name: str) -> Callable[[], bool | None] | None:
+        if self.quirks.get("activity_probe") is False:
+            return None
+        return local_ollama_probe(root, model_name, show=lambda: self._ollama_show(root, model_name))
+
+    def _open_stream(
+        self, url: str, payload: dict[str, Any], *, activity_model: str | None = None,
+    ) -> Generator[dict[str, Any], None, tuple[WatchedStream, float] | None]:
+        """Open a stream, leaving HTTP status handling to the wire adapter."""
+        if publish_inference_progress.get():
+            yield prompt_prepared(payload, self.config.base_url)
+        request = self._request(url, payload)
+        timeouts = stream_timeouts(self.config, request.data)
+        started = time.perf_counter()
+        watched = activity_model is not None
+        stream = WatchedStream(
+            self.opener, request, timeouts,
+            busy=self._activity_probe(activity_model) if activity_model is not None else None,
+            hard_limit=float(self.config.timeout or 0) if watched else None,
+            progress_every=PROGRESS_EVERY if watched else None,
+        )
+        try:
+            yield from stream.opening()
+        except urllib.error.HTTPError:
+            stream.close()
+            raise
+        except urllib.error.URLError as exc:
+            stream.close()
+            if isinstance(exc.reason, TimeoutError) and timeouts.idle is not None:
+                yield stall_event(timeouts.first_byte, before_first_token=True)
+            else:
+                subject = f"Runtime unavailable ({self.id})" if watched else f"Provider '{self.id}' unavailable"
+                yield {"type": "error", "message": f"{subject}: {exc}"}
+        except TimeoutError:
+            stream.close()
+            yield stream.stall(parsed_event=None if watched else False)
+        except BaseException:
+            stream.close()
+            raise
+        else:
+            return stream, started
+        return None
+
+    def _read_json(self, request: urllib.request.Request, *, timeout: float) -> Any:
+        with self.opener.open(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8"))
+
+    def _get_json(self, url: str, *, timeout: float = 10) -> Any:
+        return self._read_json(self._request(url), timeout=timeout)
+
+    def _ollama_models(
+        self, root: str, endpoint: str, *, timeout: float,
+    ) -> list[dict[str, Any]] | None:
+        raw = self._get_json(f"{root}/api/{endpoint}", timeout=timeout)
+        models = raw.get("models") if isinstance(raw, dict) else None
+        return [row for row in models if isinstance(row, dict)] if isinstance(models, list) else None
+
+    def _ollama_loaded_context(self, root: str, model_name: str) -> int | None:
+        try:
+            models = self._ollama_models(root, "ps", timeout=2)
+        except Exception:
+            return None
+        key = model_identity("ollama", model_name)
+        for item in models or []:
+            name = item.get("name") or item.get("model")
+            if isinstance(name, str) and model_identity("ollama", name) == key:
+                n = item.get("context_length")
+                return int(n) if isinstance(n, int) and n > 0 else None
+        return None
+
+    def _log_stream(
+        self, model: ModelProfile, payload: dict[str, Any], started: float,
+        content_length: int, **details: Any,
+    ) -> None:
+        self._log(
+            model=model.name,
+            payload={k: v for k, v in payload.items() if k != "stream"},
+            started=started,
+            response={"streamed": True, "content_length": content_length, **details},
+        )
 
     def _log(
         self,
@@ -1101,8 +1206,7 @@ class BaseProvider:
         raw: Any = None
         try:
             request = self._request(f"{root}/api/show", {"model": model_name})
-            with self.opener.open(request, timeout=timeout) as response:
-                raw = json.loads(response.read().decode("utf-8"))
+            raw = self._read_json(request, timeout=timeout)
         except Exception:
             raw = None
         if not isinstance(raw, dict) or raw.get("error"):

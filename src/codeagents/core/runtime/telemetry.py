@@ -27,7 +27,7 @@ from codeagents.core.runtime.model_usage import (
     RequestModel, RuntimeModelBusy, active_requests, model_identity, model_unload,
 )
 from codeagents.core.runtime.providers.activity import is_local_url
-from codeagents.core.runtime.providers.base import BaseProvider
+from codeagents.core.runtime.providers.base import BaseProvider, llama_context_size
 from codeagents.core.runtime.providers.llama_activations import LlamaActivationProvider
 from codeagents.core.runtime.providers.ollama import OllamaNativeProvider
 from codeagents.core.runtime.providers.openai_compat import OpenAICompatProvider, can_start_local
@@ -65,6 +65,12 @@ def _name(row: dict[str, Any]) -> str:
     return name if isinstance(name, str) else ""
 
 
+def _find_model(
+    rows: list[dict[str, Any]], backend: str, identity: str,
+) -> dict[str, Any] | None:
+    return next((row for row in rows if model_identity(backend, _name(row)) == identity), None)
+
+
 def _backend(provider: BaseProvider) -> str:
     return provider.server if isinstance(provider, OpenAICompatProvider) else provider.kind
 
@@ -97,6 +103,13 @@ def _context_request_limit(
 def _get(provider: BaseProvider, url: str) -> Any:
     try:
         return provider._get_json(url, timeout=1.0)
+    except Exception:
+        return None
+
+
+def _ollama_rows(provider: BaseProvider, endpoint: str) -> list[dict[str, Any]] | None:
+    try:
+        return provider._ollama_models(provider._root, endpoint, timeout=1.0)
     except Exception:
         return None
 
@@ -156,7 +169,7 @@ class RuntimeTelemetry:
         if provider.config.locality != "local":
             return None
         if _backend(provider) == "ollama":
-            return _rows(_map(_get(provider, f"{provider._root}/api/ps")).get("models"))
+            return _ollama_rows(provider, "ps")
         if _backend(provider) == "llama.cpp":
             data = _rows(_map(_get(provider, f"{provider._base}/models")).get("data"))
             if not data:
@@ -166,8 +179,7 @@ class RuntimeTelemetry:
                 row = data[0]
                 if props.get("is_sleeping") is True:
                     return []
-                settings = _map(props.get("default_generation_settings"))
-                return [{**row, "context_length": settings.get("n_ctx") or props.get("n_ctx")}]
+                return [{**row, "context_length": llama_context_size(props)}]
             # Router-mode model listings include cold and loaded entries.
             return [row for row in data if _map(row.get("status")).get("value") == "loaded"] or None
         return None
@@ -187,10 +199,10 @@ class RuntimeTelemetry:
             now = time.monotonic()
             until, rows = self._tags.get(provider.id, (0, []))
             if now >= until:
-                rows = _rows(_map(_get(provider, f"{provider._root}/api/tags")).get("models")) or []
+                rows = _ollama_rows(provider, "tags") or []
                 self._tags[provider.id] = (now + _TAG_SECONDS, rows)
         identity = model_identity("ollama", model)
-        return next((row for row in rows if model_identity("ollama", _name(row)) == identity), {})
+        return _find_model(rows, "ollama", identity) or {}
 
     def _row(
         self, target: RequestModel, provider: BaseProvider, *, profile: ModelProfile | None,
@@ -322,7 +334,7 @@ class RuntimeTelemetry:
 
         def row(target: RequestModel, provider: BaseProvider, profile: ModelProfile | None) -> dict[str, Any]:
             records = polls.get(provider.id)
-            observation = next((r for r in records or [] if model_identity(target.backend, _name(r)) == target.identity), None)
+            observation = _find_model(records or [], target.backend, target.identity)
             owner = owned.get((provider.id, provider.config.base_url))
             managed = bool(profile and owner == profile.key)
             loaded = observation is not None if records is not None else None
@@ -404,7 +416,7 @@ class RuntimeTelemetry:
                 rows = self._poll(provider)
                 if rows is None:
                     raise ModelManagerError("Ollama did not report its loaded models.")
-                loaded = next((row for row in rows if model_identity(backend, _name(row)) == target.identity), None)
+                loaded = _find_model(rows, backend, target.identity)
                 if loaded is not None:
                     try:
                         request = provider._request(f"{provider._root}/api/generate", {"model": _name(loaded), "keep_alive": 0})
@@ -418,7 +430,7 @@ class RuntimeTelemetry:
                         remaining = self._poll(provider)
                         if remaining is None:
                             raise ModelManagerError("Ollama did not confirm that the model left memory.")
-                        if not any(model_identity(backend, _name(row)) == target.identity for row in remaining):
+                        if _find_model(remaining, backend, target.identity) is None:
                             break
                         if attempt < 2:
                             time.sleep(0.1)

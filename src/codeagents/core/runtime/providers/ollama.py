@@ -32,12 +32,10 @@ import urllib.error
 from collections.abc import Generator
 from typing import Any
 
-from codeagents.observability.inference_progress import publish_inference_progress
-from codeagents.observability.prompt_metrics import prompt_prepared
 from codeagents.core.budget.context_overrides import ContextPreferences, context_preferences
 from codeagents.core.budget.params import context_window_for, load_params
 from codeagents.core.config import ModelProfile, ProviderConfig, REASONING_EFFORTS
-from codeagents.core.runtime.model_usage import model_identity, track_model_call
+from codeagents.core.runtime.model_usage import track_model_call
 from codeagents.core.runtime.reasoning import (
     OFF, OLLAMA_PREVIOUS_REASONING, ON, ReasoningOptions, ReasoningReplay, effort_name,
 )
@@ -48,22 +46,17 @@ from codeagents.core.runtime.providers.base import (
     emit_tool_calls,
     humanize_runtime_error,
     map_think_level,
-    parse_embedding_response,
+    embedding_vectors,
     per_second,
     pop_reasoning,
     resolve_messages,
     single_system_prompt,
     resolve_tool_schemas,
-    stall_event,
-    stream_timeouts,
     tool_arguments_to_json,
     tool_arguments_to_object,
-    PROGRESS_EVERY,
-    WatchedStream,
     busy_wait_notice,
 )
 from codeagents.core.runtime.providers.ollama_tool_preview import OllamaToolPreview
-from codeagents.core.runtime.providers.activity import local_ollama_probe
 from codeagents.core.runtime.providers.tool_quirks import adapt_tool_schemas
 from codeagents.core.schemas import Chat, FunctionSpec
 
@@ -117,12 +110,7 @@ class OllamaNativeProvider(BaseProvider):
     # Payload ───────────────────────────────────────────────────────────
 
     def _activity_probe(self, model_name: str) -> Any:
-        if self.quirks.get("activity_probe") is False:
-            return None
-        root = self._root
-        return local_ollama_probe(
-            root, model_name, show=lambda: self._ollama_show(root, model_name)
-        )
+        return self._ollama_activity_probe(self._root, model_name)
 
     def cap_context_window(self, num_ctx: int) -> int:
         cap = self.quirks.get("max_num_ctx")
@@ -352,26 +340,9 @@ class OllamaNativeProvider(BaseProvider):
     def _stream_payload(
         self, model: ModelProfile, payload: dict[str, Any], *, preview: bool,
     ) -> Generator[dict[str, Any], None, None]:
-        if publish_inference_progress.get():
-            yield prompt_prepared(payload, self.config.base_url)
-        request = self._request(f"{self._root}/api/chat", payload)
-        timeouts = stream_timeouts(self.config, request.data)
-        started = time.perf_counter()
-        # Ollama sends a tool call only once it is complete: ask the local
-        # runner whether it still computes before calling silence a stall.
-        stream = WatchedStream(
-            self.opener,
-            request,
-            timeouts,
-            busy=self._activity_probe(model.name),
-            hard_limit=float(self.config.timeout or 0),
-            progress_every=PROGRESS_EVERY,
-        )
         try:
-            # Progress notices while a busy runtime sends nothing yet.
-            yield from stream.opening()
+            opened = yield from self._open_stream(f"{self._root}/api/chat", payload, activity_model=model.name)
         except urllib.error.HTTPError as exc:
-            stream.close()
             detail = exc.read().decode("utf-8", errors="replace")
             if preview and exc.code in {400, 422, 500, 501} and "logprob" in detail.lower():
                 self._no_sampled_tokens.add(model.name)
@@ -380,26 +351,9 @@ class OllamaNativeProvider(BaseProvider):
                 return
             yield {"type": "error", "message": humanize_runtime_error(exc.code, detail)}
             return
-        except urllib.error.URLError as exc:
-            stream.close()
-            if isinstance(exc.reason, TimeoutError) and timeouts.idle is not None:
-                yield stall_event(timeouts.first_byte, before_first_token=True)
-            else:
-                yield {"type": "error", "message": f"Runtime unavailable ({self.id}): {exc}"}
+        if opened is None:
             return
-        except TimeoutError:
-            stream.close()
-            yield stall_event(
-                stream.silent_for or timeouts.first_byte,
-                before_first_token=True,
-                capped=stream.capped,
-            )
-            return
-        except BaseException:
-            # GeneratorExit: the caller stopped reading during a progress
-            # notice; end the request too.
-            stream.close()
-            raise
+        stream, started = opened
 
         content_len = 0
         emitted_calls = 0
@@ -417,26 +371,15 @@ class OllamaNativeProvider(BaseProvider):
                 emitted_calls += 1
                 yield call
         except TimeoutError:
-            silent_for = stream.silent_for or (
-                timeouts.idle if stream.received and timeouts.idle else timeouts.first_byte
-            )
-            yield stall_event(
-                silent_for, before_first_token=not stream.received, capped=stream.capped
-            )
+            yield stream.stall()
         except OSError as exc:
             yield {"type": "error", "message": f"Runtime stream interrupted: {exc}"}
         finally:
             stream.close()
-            self._log(
-                model=model.name,
-                payload={k: v for k, v in payload.items() if k != "stream"},
-                started=started,
-                response={
-                    "streamed": True, "content_length": content_len,
-                    "received_done": final is not None,
-                    "done_reason": final.get("done_reason") if final is not None else None,
-                    "emitted_tool_calls": emitted_calls,
-                },
+            self._log_stream(
+                model, payload, started, content_len, received_done=final is not None,
+                done_reason=final.get("done_reason") if final is not None else None,
+                emitted_tool_calls=emitted_calls,
             )
         if stream.waited_busy >= 1:
             yield busy_wait_notice(stream)
@@ -502,8 +445,7 @@ class OllamaNativeProvider(BaseProvider):
         try:
             request = self._request(f"{self._root}/api/chat", payload)
             timeout = float(self.quirks.get("request_timeout", 120))
-            with self.opener.open(request, timeout=timeout) as response:
-                raw = json.loads(response.read().decode("utf-8"))
+            raw = self._read_json(request, timeout=timeout)
         except Exception as exc:
             self._log(model=model.name, payload=payload, started=started, error=str(exc))
             return None
@@ -527,8 +469,7 @@ class OllamaNativeProvider(BaseProvider):
         payload: dict[str, Any] = {"model": selected, "input": texts}
         started = time.perf_counter()
         try:
-            with self.opener.open(self._request(f"{self._root}/api/embed", payload), timeout=120) as resp:
-                raw = json.loads(resp.read().decode("utf-8"))
+            raw = self._read_json(self._request(f"{self._root}/api/embed", payload), timeout=120)
         except urllib.error.HTTPError as exc:
             message = self._http_error_message(exc)
             self._log(model=selected, payload={**payload, "input": f"{len(texts)} texts"},
@@ -538,38 +479,22 @@ class OllamaNativeProvider(BaseProvider):
             raise RuntimeErrorWithHint(
                 f"Embedding runtime is unavailable at {self.config.base_url}."
             ) from exc
-        vectors = parse_embedding_response(raw)
-        if len(vectors) != len(texts):
-            raise RuntimeErrorWithHint(
-                f"Embedding runtime returned {len(vectors)} vectors for {len(texts)} inputs."
-            )
-        return vectors
+        return embedding_vectors(raw, len(texts))
 
     def list_models(self) -> list[str]:
         try:
-            raw = self._get_json(f"{self._root}/api/tags", timeout=10)
+            models = self._ollama_models(self._root, "tags", timeout=10)
         except urllib.error.HTTPError as exc:
             raise RuntimeErrorWithHint(
                 f"Ollama returned {self._http_error_message(exc)} at {self.config.base_url}"
             ) from exc
         except (urllib.error.URLError, OSError, ValueError) as exc:
             raise RuntimeErrorWithHint(f"Ollama is unavailable at {self.config.base_url}.") from exc
-        models = raw.get("models", []) if isinstance(raw, dict) else []
-        names = [m.get("name") or m.get("model") for m in models if isinstance(m, dict)]
+        names = [m.get("name") or m.get("model") for m in models or []]
         return sorted(n for n in names if n)
 
     def loaded_context_length(self, model_name: str) -> int | None:
-        try:
-            raw = self._get_json(f"{self._root}/api/ps", timeout=2)
-        except Exception:
-            return None
-        key = model_identity("ollama", model_name)
-        for item in (raw.get("models") or []) if isinstance(raw, dict) else []:
-            name = (item.get("name") or item.get("model")) if isinstance(item, dict) else None
-            if isinstance(name, str) and model_identity("ollama", name) == key:
-                n = item.get("context_length")
-                return int(n) if isinstance(n, int) and n > 0 else None
-        return None
+        return self._ollama_loaded_context(self._root, model_name)
 
     def reported_audio(self, model_name: str) -> bool | None:
         flag = super().reported_audio(model_name)

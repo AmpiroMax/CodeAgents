@@ -26,15 +26,12 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
-import time
 import urllib.error
 from collections import OrderedDict
 from collections.abc import Generator
 from typing import Any
 from urllib.parse import urlparse
 
-from codeagents.observability.inference_progress import publish_inference_progress
-from codeagents.observability.prompt_metrics import prompt_prepared
 from codeagents.core.audio import AudioCaps
 from codeagents.core.budget.params import load_params
 from codeagents.core.config import ModelProfile
@@ -46,12 +43,9 @@ from codeagents.core.runtime.providers.base import (
     auth_headers,
     emit_tool_calls,
     humanize_runtime_error,
-    WatchedStream,
     pop_reasoning,
     resolve_messages,
     resolve_tool_schemas,
-    stall_event,
-    stream_timeouts,
     tool_arguments_to_object,
 )
 from codeagents.core.schemas import Chat, FunctionSpec
@@ -239,33 +233,15 @@ class AnthropicProvider(BaseProvider):
             tool_schemas=resolve_tool_schemas(tools, tool_schemas),
         )
         yield from self._audio_notice(model, audio)
-        if publish_inference_progress.get():
-            yield prompt_prepared(payload, self.config.base_url)
-        request = self._request(f"{self._api_root}/messages", payload)
-        timeouts = stream_timeouts(self.config, request.data)
-        started = time.perf_counter()
-        stream = WatchedStream(self.opener, request, timeouts)
         try:
-            stream.open()
+            opened = yield from self._open_stream(f"{self._api_root}/messages", payload)
         except urllib.error.HTTPError as exc:
-            stream.close()
             detail = exc.read().decode("utf-8", errors="replace")
             yield {"type": "error", "message": humanize_runtime_error(exc.code, detail)}
             return
-        except urllib.error.URLError as exc:
-            stream.close()
-            if isinstance(exc.reason, TimeoutError) and timeouts.idle is not None:
-                yield stall_event(timeouts.first_byte, before_first_token=True)
-            else:
-                yield {"type": "error", "message": f"Provider '{self.id}' unavailable: {exc}"}
+        if opened is None:
             return
-        except TimeoutError:
-            stream.close()
-            yield stall_event(timeouts.first_byte, before_first_token=True)
-            return
-        except BaseException:
-            stream.close()
-            raise
+        stream, started = opened
 
         state = AnthropicStreamState()
         content_len = 0
@@ -282,22 +258,12 @@ class AnthropicProvider(BaseProvider):
             if state.tools:
                 yield from emit_tool_calls(state.tools)
         except TimeoutError:
-            silent_for = timeouts.idle if received and timeouts.idle else timeouts.first_byte
-            yield stall_event(silent_for, before_first_token=not received)
+            yield stream.stall(parsed_event=received)
         except OSError as exc:
             yield {"type": "error", "message": f"Provider stream interrupted: {exc}"}
         finally:
             stream.close()
-            self._log(
-                model=model.name,
-                payload={k: v for k, v in payload.items() if k != "stream"},
-                started=started,
-                response={
-                    "streamed": True,
-                    "content_length": content_len,
-                    "stop_reason": state.stop_reason,
-                },
-            )
+            self._log_stream(model, payload, started, content_len, stop_reason=state.stop_reason)
 
         if state.usage:
             prompt_tokens = state.prompt_tokens
