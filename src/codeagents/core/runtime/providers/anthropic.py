@@ -40,8 +40,11 @@ from codeagents.core.runtime.model_usage import track_model_call
 from codeagents.core.runtime.providers.base import (
     BaseProvider,
     RuntimeErrorWithHint,
-    auth_headers,
     emit_tool_calls,
+    image_reference,
+    tool_call_delta,
+    stream_chunks,
+    openai_model_ids,
     humanize_runtime_error,
     pop_reasoning,
     resolve_messages,
@@ -49,6 +52,7 @@ from codeagents.core.runtime.providers.base import (
     tool_arguments_to_object,
 )
 from codeagents.core.schemas import Chat, FunctionSpec
+from codeagents.core.text import message_content_text
 
 ANTHROPIC_VERSION = "2023-06-01"
 _EPHEMERAL = {"type": "ephemeral"}
@@ -70,13 +74,8 @@ class AnthropicProvider(BaseProvider):
         return base if base.endswith("/v1") else f"{base}/v1"
 
     def _headers(self) -> dict[str, str]:
-        headers = {
-            "Content-Type": "application/json",
-            "anthropic-version": str(self.quirks.get("anthropic_version") or ANTHROPIC_VERSION),
-        }
-        headers.update(auth_headers(self.config.auth_scheme, self.config.resolve_api_key()))
-        headers.update(self.config.headers)
-        return headers
+        version = str(self.quirks.get("anthropic_version") or ANTHROPIC_VERSION)
+        return {"Content-Type": "application/json", "anthropic-version": version, **super()._headers()}
 
     def _prompt_cache_enabled(self) -> bool:
         flag = self.quirks.get("prompt_cache")
@@ -95,7 +94,7 @@ class AnthropicProvider(BaseProvider):
         mode = self._thinking_mode(values)
         if mode not in {"adaptive", "enabled"}:
             return ReasoningOptions()
-        if values is None and mode in {"adaptive", "enabled"}:
+        if values is None:
             values = (False, True)
         if mode != "adaptive":
             values = tuple(v for v in values or () if effort_name(v) in {OFF, ON})
@@ -253,9 +252,10 @@ class AnthropicProvider(BaseProvider):
                 if event.get("type") == "delta":
                     content_len += len(event.get("content", ""))
                 yield event
-            tool_calls = [dict(v) for _, v in sorted(state.tools.items())]
-            self._remember_thinking(tool_calls, state.thinking_blocks())
             if state.tools:
+                self._remember_thinking(
+                    [tool for _, tool in sorted(state.tools.items())], state.thinking_blocks()
+                )
                 yield from emit_tool_calls(state.tools)
         except TimeoutError:
             yield stream.stall(parsed_event=received)
@@ -288,8 +288,7 @@ class AnthropicProvider(BaseProvider):
             raise RuntimeErrorWithHint(
                 f"Provider '{self.id}' is unreachable at {self.config.base_url}."
             ) from exc
-        data = raw.get("data", []) if isinstance(raw, dict) else []
-        return sorted(item["id"] for item in data if isinstance(item, dict) and item.get("id"))
+        return openai_model_ids(raw)
 
 
 # ── wire-format helpers (pure; unit-tested) ─────────────────────────────
@@ -332,22 +331,8 @@ def parse_anthropic_stream(
     ``input_json_delta``; the complete calls stay in ``state.tools`` for the
     caller to flush once the message ends.
     """
-    event_name = ""
-    for line in lines:
-        if not line:
-            continue
-        if line.startswith("event:"):
-            event_name = line[6:].strip()
-            continue
-        if not line.startswith("data:"):
-            continue
-        try:
-            data = json.loads(line[5:].strip())
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(data, dict):
-            continue
-        etype = data.get("type") or event_name
+    for _, data in stream_chunks(lines, wire="sse"):
+        etype = data.get("type")
         if etype == "message_start":
             usage = (data.get("message") or {}).get("usage")
             if isinstance(usage, dict):
@@ -406,12 +391,7 @@ def parse_anthropic_stream(
                         tool["arguments"] = ""
                     tool["_streamed"] = True
                     tool["arguments"] += piece
-                    yield {
-                        "type": "tool_call_delta",
-                        "index": block["tool_index"],
-                        "delta": piece,
-                        "name": tool["name"],
-                    }
+                    yield tool_call_delta(block["tool_index"], tool["name"], piece)
         elif etype == "message_delta":
             usage = data.get("usage")
             if isinstance(usage, dict):
@@ -554,10 +534,6 @@ def _close_open_tools(out: list[dict[str, Any]], open_ids: list[str]) -> None:
 
 
 def _content_blocks(content: Any) -> list[dict[str, Any]]:
-    if content is None:
-        return []
-    if isinstance(content, str):
-        return [{"type": "text", "text": content}] if content.strip() else []
     blocks: list[dict[str, Any]] = []
     for part in content if isinstance(content, list) else [content]:
         if isinstance(part, str):
@@ -571,8 +547,7 @@ def _content_blocks(content: Any) -> list[dict[str, Any]]:
             if text.strip():
                 blocks.append({"type": "text", "text": text})
         elif part.get("type") == "image_url":
-            ref = part.get("image_url")
-            url = ref.get("url") if isinstance(ref, dict) else ref
+            url = image_reference(part)
             if not isinstance(url, str):
                 continue
             if url.startswith("data:") and "," in url:
@@ -591,17 +566,7 @@ def _content_blocks(content: Any) -> list[dict[str, Any]]:
 
 
 def _text_of(content: Any) -> str:
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    parts: list[str] = []
-    for part in content if isinstance(content, list) else [content]:
-        if isinstance(part, str):
-            parts.append(part)
-        elif isinstance(part, dict) and isinstance(part.get("text"), str):
-            parts.append(part["text"])
-    return "\n".join(parts)
+    return message_content_text([content] if isinstance(content, dict) else content)
 
 
 def _safe_tool_id(raw: Any) -> str:

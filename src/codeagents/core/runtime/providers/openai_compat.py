@@ -51,6 +51,9 @@ from codeagents.core.runtime.providers.base import (
     single_system_prompt,
     resolve_tool_schemas,
     busy_wait_notice,
+    stream_chunks,
+    openai_model_ids,
+    runtime_usage,
 )
 from codeagents.core.runtime.providers.tool_quirks import adapt_tool_schemas
 from codeagents.core.schemas import Chat, FunctionSpec
@@ -63,6 +66,10 @@ _OVERFLOW_MESSAGE = re.compile(
     r"|maximum context length is \d+ tokens|context length exceeded|prompt (?:is )?too long)\b",
     re.IGNORECASE,
 )
+
+
+def _message_content(reply: Any) -> Any:
+    return reply["choices"][0]["message"]["content"]
 
 
 def _context_error_event(error: Any, detail: str) -> dict[str, Any]:
@@ -150,8 +157,7 @@ class OpenAICompatProvider(BaseProvider):
     @property
     def _root(self) -> str:
         """Server root without the ``/v1`` suffix (native endpoints live there)."""
-        root = self._base
-        return root[: -len("/v1")] if root.endswith("/v1") else root
+        return self._base.removesuffix("/v1")
 
     def _ollama_metadata(self, model_name: str) -> dict[str, Any] | None:
         if self.is_ollama:
@@ -356,7 +362,7 @@ class OpenAICompatProvider(BaseProvider):
         self._log(model=model.name, payload=payload, started=started, response=raw)
 
         try:
-            content = raw["choices"][0]["message"]["content"]
+            content = _message_content(raw)
         except (KeyError, IndexError, TypeError) as exc:
             raise RuntimeErrorWithHint(f"Unexpected runtime response: {raw}") from exc
         return ChatResult(content=content or "", elapsed_seconds=elapsed, raw=raw)
@@ -406,28 +412,20 @@ class OpenAICompatProvider(BaseProvider):
         reasoning_field = self.quirks.get("reasoning_field")
         accumulated_tool_calls: dict[int, dict[str, Any]] = {}
         last_finish: str | None = None
-        full_content = ""
+        content_length = 0
         usage_block: dict[str, Any] | None = None
         timings: dict[str, Any] = {}  # llama-server reports generation speed
 
         try:
-            for line in stream.lines():
-                if isinstance(line, dict):  # a progress notice of a busy silence
-                    yield line
-                    continue
-                if not line or line == "data: [DONE]":
-                    continue
-                if line.startswith("data:"):
-                    line = line[5:].strip()
-                try:
-                    chunk = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(chunk, dict):
+            for is_progress, chunk in stream_chunks(stream.lines(), wire="compatible"):
+                if is_progress:
+                    yield chunk
                     continue
                 if isinstance(chunk.get("error"), (dict, str)):
                     err = chunk["error"]
-                    msg = err.get("message", json.dumps(err)) if isinstance(err, dict) else err
+                    msg = err
+                    if isinstance(err, dict):
+                        msg = err["message"] if "message" in err else json.dumps(err)
                     failure = _context_error_event(err, str(msg))
                     yield failure
                     if failure.get("code") == "context_overflow":
@@ -456,7 +454,9 @@ class OpenAICompatProvider(BaseProvider):
 
                 content = delta.get("content") or ""
                 if content:
-                    full_content += content
+                    if not isinstance(content, str):
+                        raise TypeError(f'can only concatenate str (not "{type(content).__name__}") to str')
+                    content_length += len(content)
                     yield {"type": "delta", "content": content}
 
                 if tool_deltas := delta.get("tool_calls"):
@@ -475,20 +475,19 @@ class OpenAICompatProvider(BaseProvider):
             yield {"type": "error", "message": f"Runtime stream interrupted: {exc}"}
         finally:
             stream.close()
-            self._log_stream(model, payload, started, len(full_content))
+            self._log_stream(model, payload, started, content_length)
         if stream.waited_busy >= 1:
             yield busy_wait_notice(stream)
 
         if usage_block is not None:
             runtime_window = self.loaded_context_length(model.name)
-            usage_event: dict[str, Any] = {
-                "type": "context_usage",
-                "prompt_tokens": int(usage_block.get("prompt_tokens", 0) or 0),
-                "completion_tokens": int(usage_block.get("completion_tokens", 0) or 0),
-                "total_tokens": int(usage_block.get("total_tokens", 0) or 0),
-                "runtime_context_window": runtime_window,
-                "context_window": runtime_window or self.context_window_hint(model) or int(getattr(params, "num_ctx", 0) or 0),
-            }
+            usage_event = runtime_usage(
+                int(usage_block.get("prompt_tokens", 0) or 0),
+                int(usage_block.get("completion_tokens", 0) or 0),
+                int(usage_block.get("total_tokens", 0) or 0),
+                runtime_window,
+                runtime_window or self.context_window_hint(model) or int(getattr(params, "num_ctx", 0) or 0),
+            )
             for key, timing in (
                 ("tokens_per_second", "predicted_per_second"),
                 ("prompt_tokens_per_second", "prompt_per_second"),
@@ -544,16 +543,9 @@ class OpenAICompatProvider(BaseProvider):
             "type": "json_schema",
             "json_schema": {"name": "tool_arguments", "schema": schema, "strict": False},
         }
-        started = time.perf_counter()
-        try:
-            request = self._request(f"{self._base}/chat/completions", payload)
-            timeout = float(self.quirks.get("request_timeout", 120))
-            raw = self._read_json(request, timeout=timeout)
-            content = raw["choices"][0]["message"]["content"]
-        except Exception as exc:
-            self._log(model=model.name, payload=payload, started=started, error=str(exc))
-            return None
-        self._log(model=model.name, payload=payload, started=started, response=raw)
+        content = self._structured_reply(
+            lambda: f"{self._base}/chat/completions", model, payload, extract=_message_content,
+        )
         return content if isinstance(content, str) and content.strip() else None
 
     # Embeddings / discovery ────────────────────────────────────────────
@@ -612,9 +604,7 @@ class OpenAICompatProvider(BaseProvider):
                 f"Runtime is unavailable at {self.config.base_url}."
             ) from exc
 
-        models = raw.get("data", []) if isinstance(raw, dict) else []
-        names = [item.get("id") for item in models if isinstance(item, dict) and item.get("id")]
-        return sorted(names)
+        return openai_model_ids(raw)
 
     def context_window_hint(self, model: ModelProfile) -> int | None:
         hint = super().context_window_hint(model)

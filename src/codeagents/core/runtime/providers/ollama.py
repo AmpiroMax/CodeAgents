@@ -25,7 +25,6 @@ ollama#16584).
 
 from __future__ import annotations
 
-import json
 import re
 import time
 import urllib.error
@@ -55,6 +54,10 @@ from codeagents.core.runtime.providers.base import (
     tool_arguments_to_json,
     tool_arguments_to_object,
     busy_wait_notice,
+    stream_chunks,
+    runtime_usage,
+    image_reference,
+    tool_call_delta,
 )
 from codeagents.core.runtime.providers.ollama_tool_preview import OllamaToolPreview
 from codeagents.core.runtime.providers.tool_quirks import adapt_tool_schemas
@@ -90,11 +93,7 @@ class OllamaNativeProvider(BaseProvider):
 
     @property
     def _root(self) -> str:
-        root = self.config.base_url.rstrip("/")
-        for suffix in ("/v1", "/api"):
-            if root.endswith(suffix):
-                root = root[: -len(suffix)]
-        return root
+        return self.config.base_url.rstrip("/").removesuffix("/v1").removesuffix("/api")
 
     def _ollama_metadata(self, model_name: str) -> dict[str, Any]:
         return self._ollama_show(self._root, model_name, timeout=0.5) or {}
@@ -209,10 +208,10 @@ class OllamaNativeProvider(BaseProvider):
         out: list[dict[str, Any]] = []
         for i, message in enumerate(prepared):
             role = message.get("role")
+            text, images = _split_content(message.get("content"))
             if role == "assistant":
                 is_latest = message is latest
                 message, reasoning = pop_reasoning(message)
-                text, images = _split_content(message.get("content"))
                 converted: dict[str, Any] = {"role": "assistant", "content": text}
                 if reasoning:
                     form = message.get(OLLAMA_PREVIOUS_REASONING)
@@ -245,13 +244,11 @@ class OllamaNativeProvider(BaseProvider):
                 if calls:
                     converted["tool_calls"] = calls
             elif role in {"tool", "function"}:
-                text, _ = _split_content(message.get("content"))
                 converted = {"role": "tool", "content": text}
                 name = names_by_id.get(str(message.get("tool_call_id") or "")) or message.get("name")
                 if name:
                     converted["tool_name"] = name
             else:
-                text, images = _split_content(message.get("content"))
                 converted = {"role": role or "user", "content": text}
                 if images:
                     converted["images"] = images
@@ -388,14 +385,10 @@ class OllamaNativeProvider(BaseProvider):
             prompt_tokens = int(final.get("prompt_eval_count", 0) or 0)
             completion_tokens = int(final.get("eval_count", 0) or 0)
             runtime_window = self.loaded_context_length(model.name)
-            usage: dict[str, Any] = {
-                "type": "context_usage",
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens,
-                "runtime_context_window": runtime_window,
-                "context_window": runtime_window or int(payload["options"].get("num_ctx", 0) or 0),
-            }
+            usage = runtime_usage(
+                prompt_tokens, completion_tokens, prompt_tokens + completion_tokens,
+                runtime_window, runtime_window or int(payload["options"].get("num_ctx", 0) or 0),
+            )
             cached = final.get("prompt_eval_cached_count")
             evaluated = prompt_tokens
             if type(cached) is int and 0 <= cached <= prompt_tokens:
@@ -441,15 +434,7 @@ class OllamaNativeProvider(BaseProvider):
         )
         payload["stream"] = False
         payload["format"] = schema
-        started = time.perf_counter()
-        try:
-            request = self._request(f"{self._root}/api/chat", payload)
-            timeout = float(self.quirks.get("request_timeout", 120))
-            raw = self._read_json(request, timeout=timeout)
-        except Exception as exc:
-            self._log(model=model.name, payload=payload, started=started, error=str(exc))
-            return None
-        self._log(model=model.name, payload=payload, started=started, response=raw)
+        raw = self._structured_reply(lambda: f"{self._root}/api/chat", model, payload)
         content = (raw.get("message") or {}).get("content") if isinstance(raw, dict) else None
         return content if isinstance(content, str) and content.strip() else None
 
@@ -525,17 +510,9 @@ def parse_ollama_stream(
     """
     next_index = len(accumulated)
     preview = OllamaToolPreview()
-    for line in lines:
-        if isinstance(line, dict):
-            yield line
-            continue
-        if not line:
-            continue
-        try:
-            chunk = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(chunk, dict):
+    for is_progress, chunk in stream_chunks(lines):
+        if is_progress:
+            yield chunk
             continue
         if chunk.get("error"):
             err = chunk["error"]
@@ -567,7 +544,7 @@ def parse_ollama_stream(
                 # Announced from the complete call in this chunk, with no
                 # earlier observation of its generation.
                 yield {"type": "tool_call_start", "index": index, "name": name, "_whole_tool_call": True}
-                yield {"type": "tool_call_delta", "index": index, "delta": arguments, "name": name}
+                yield tool_call_delta(index, name, arguments)
             preview = OllamaToolPreview()
         if chunk.get("done"):
             yield {"type": "_final", "chunk": chunk}
@@ -590,8 +567,7 @@ def _split_content(content: Any) -> tuple[str, list[str]]:
         if part.get("type") == "text" and isinstance(part.get("text"), str):
             texts.append(part["text"])
         elif part.get("type") == "image_url":
-            ref = part.get("image_url")
-            url = ref.get("url") if isinstance(ref, dict) else ref
+            url = image_reference(part)
             if isinstance(url, str) and url.startswith("data:") and "," in url:
                 images.append(url.split(",", 1)[1])
             elif isinstance(url, str):

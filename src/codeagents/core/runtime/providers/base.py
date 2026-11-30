@@ -49,10 +49,10 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterable
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
 from codeagents.core.audio import (
@@ -225,6 +225,15 @@ def output_limit_event(prompt: int, completion: int, window: int) -> dict[str, s
     return {"type": "error", "code": "output_limit", "message": OUTPUT_LIMIT_MESSAGE}
 
 
+def tool_call_delta(index: int, name: str, delta: str) -> dict[str, Any]:
+    return {"type": "tool_call_delta", "index": index, "delta": delta, "name": name}
+
+
+def image_reference(part: dict[str, Any]) -> Any:
+    ref = part.get("image_url")
+    return ref.get("url") if isinstance(ref, dict) else ref
+
+
 def collect_tool_call_deltas(
     chunks: list[dict[str, Any]], accumulated: dict[int, dict[str, Any]],
 ) -> Generator[dict[str, Any], None, None]:
@@ -251,12 +260,7 @@ def collect_tool_call_deltas(
                 "name": accumulated[i]["name"],
             }
         if arg_chunk:
-            yield {
-                "type": "tool_call_delta",
-                "index": i,
-                "delta": arg_chunk,
-                "name": accumulated[i]["name"],
-            }
+            yield tool_call_delta(i, accumulated[i]["name"], arg_chunk)
 
 
 def emit_tool_calls(
@@ -347,6 +351,11 @@ def parse_embedding_response(raw: dict[str, Any]) -> list[list[float]]:
     raise RuntimeErrorWithHint(f"Unexpected embedding response: {raw}")
 
 
+def openai_model_ids(raw: Any) -> list[str]:
+    rows = raw.get("data", []) if isinstance(raw, dict) else []
+    return sorted(row["id"] for row in rows if isinstance(row, dict) and row.get("id"))
+
+
 def embedding_vectors(raw: dict[str, Any], input_count: int) -> list[list[float]]:
     vectors = parse_embedding_response(raw)
     if len(vectors) != input_count:
@@ -403,25 +412,61 @@ def pop_reasoning(message: dict[str, Any]) -> tuple[dict[str, Any], str]:
     return {k: v for k, v in message.items() if k not in REASONING_KEYS}, reasoning_text(message)
 
 
-def iter_lines(
-    response: Any, *, idle_timeout: float | None = None
-) -> Generator[str, None, None]:
-    """Decoded, stripped lines of a streaming HTTP response.
+_decode_stream_frame = json.JSONDecoder().decode
 
-    With ``idle_timeout`` the socket's read timeout switches to it once the
-    first line has arrived (until then the longer first-byte timeout the
-    request was opened with applies: prompt prefill is silent).
-    """
-    switched = idle_timeout is None
-    for raw_line in response:
-        if not switched:
+
+def stream_chunks(
+    lines: Iterable[str | dict[str, Any]], *, wire: Literal["ndjson", "compatible", "sse"] = "ndjson"
+) -> Generator[tuple[bool, dict[str, Any]], None, None]:
+    """Yield (is_progress, payload) for local progress and provider data frames."""
+    decode = _decode_stream_frame
+    event = ""
+    sse = wire != "ndjson"
+    named = wire == "sse"
+    for line in lines:
+        if not named and isinstance(line, dict):
+            yield True, line
+            continue
+        if not line:
+            continue
+        if sse:
+            if line.startswith("data:"):
+                line = line[5:].strip()
+                if line == "[DONE]":
+                    continue
+            elif named:
+                if line.startswith("event:"):
+                    event = line[6:].strip()
+                continue
+        try:
+            chunk = decode(line) if isinstance(line, str) else json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(chunk, dict):
+            if named and not chunk.get("type"):
+                chunk["type"] = event
+            yield False, chunk
+
+
+def _response_lines(
+    response: Any, idle_timeout: float | None, abort: threading.Event | None = None
+) -> Generator[Any, None, None]:
+    for line in response:
+        if abort is not None and abort.is_set():
+            return
+        if idle_timeout is not None:
             set_read_timeout(response, idle_timeout)
-            switched = True
-        if isinstance(raw_line, bytes):
-            line = raw_line.decode("utf-8", errors="replace")
-        else:
-            line = str(raw_line)
-        yield line.strip()
+            idle_timeout = None
+        yield line
+
+
+def _decode_line(line: Any) -> str:
+    return (line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line)).strip()
+
+
+def iter_lines(response: Any, *, idle_timeout: float | None = None) -> Generator[str, None, None]:
+    """Decode lines, switching to the idle timeout after the first arrives."""
+    yield from map(_decode_line, _response_lines(response, idle_timeout))
 
 
 # ── stall watchdog ──────────────────────────────────────────────────────
@@ -610,20 +655,15 @@ class WatchedStream:
             self._shutdown()
             return
         self._queue.put((_OPENED, response))
-        switched = self._idle_socket_timeout is None
         try:
-            for raw in response:
-                if self._abort.is_set():
-                    return
-                if not switched:
-                    set_read_timeout(response, self._idle_socket_timeout)
-                    switched = True
+            for raw in _response_lines(response, self._idle_socket_timeout, self._abort):
                 self._queue.put((_LINE, raw))
         except BaseException as exc:
             if not self._abort.is_set():
                 self._queue.put((_FAILED, exc))
             return
-        self._queue.put((_ENDED, None))
+        if not self._abort.is_set():
+            self._queue.put((_ENDED, None))
 
     # Caller ────────────────────────────────────────────────────────────
 
@@ -719,10 +759,7 @@ class WatchedStream:
             if kind != _LINE:
                 continue
             self.received = True
-            if isinstance(value, bytes):
-                yield value.decode("utf-8", errors="replace").strip()
-            else:
-                yield str(value).strip()
+            yield _decode_line(value)
 
     def stall(self, *, parsed_event: bool | None = None) -> dict[str, Any]:
         # Anthropic measures the phase by parsed events and reports the configured limit.
@@ -816,6 +853,15 @@ def stall_event(
     return {"type": "error", "stalled": True, "message": message}
 
 
+def runtime_usage(
+    prompt: int, completion: int, total: int, allocated: int | None, window: int
+) -> dict[str, Any]:
+    return {
+        "type": "context_usage", "prompt_tokens": prompt, "completion_tokens": completion,
+        "total_tokens": total, "runtime_context_window": allocated, "context_window": window,
+    }
+
+
 def per_second(count: Any, seconds: Any) -> float | None:
     """``count / seconds`` rounded for events; None when either is unusable."""
     try:
@@ -902,22 +948,20 @@ class BaseProvider:
         )
         try:
             yield from stream.opening()
-        except urllib.error.HTTPError:
+        except BaseException as exc:
             stream.close()
-            raise
-        except urllib.error.URLError as exc:
-            stream.close()
-            if isinstance(exc.reason, TimeoutError) and timeouts.idle is not None:
-                yield stall_event(timeouts.first_byte, before_first_token=True)
+            if isinstance(exc, urllib.error.HTTPError):
+                raise
+            if isinstance(exc, urllib.error.URLError):
+                if isinstance(exc.reason, TimeoutError) and timeouts.idle is not None:
+                    yield stall_event(timeouts.first_byte, before_first_token=True)
+                else:
+                    subject = f"Runtime unavailable ({self.id})" if watched else f"Provider '{self.id}' unavailable"
+                    yield {"type": "error", "message": f"{subject}: {exc}"}
+            elif isinstance(exc, TimeoutError):
+                yield stream.stall(parsed_event=None if watched else False)
             else:
-                subject = f"Runtime unavailable ({self.id})" if watched else f"Provider '{self.id}' unavailable"
-                yield {"type": "error", "message": f"{subject}: {exc}"}
-        except TimeoutError:
-            stream.close()
-            yield stream.stall(parsed_event=None if watched else False)
-        except BaseException:
-            stream.close()
-            raise
+                raise
         else:
             return stream, started
         return None
@@ -928,6 +972,26 @@ class BaseProvider:
 
     def _get_json(self, url: str, *, timeout: float = 10) -> Any:
         return self._read_json(self._request(url), timeout=timeout)
+
+    def _structured_reply(
+        self,
+        url: Callable[[], str],
+        model: ModelProfile,
+        payload: dict[str, Any],
+        *,
+        extract: Callable[[Any], Any] | None = None,
+    ) -> Any:
+        """POST a constrained completion and record the adapter's reply or failure."""
+        started = time.perf_counter()
+        try:
+            request = self._request(url(), payload)
+            raw = self._read_json(request, timeout=float(self.quirks.get("request_timeout", 120)))
+            result = extract(raw) if extract is not None else raw
+        except Exception as exc:
+            self._log(model=model.name, payload=payload, started=started, error=str(exc))
+            return None
+        self._log(model=model.name, payload=payload, started=started, response=raw)
+        return result
 
     def _ollama_models(
         self, root: str, endpoint: str, *, timeout: float,
