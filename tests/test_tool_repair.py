@@ -18,6 +18,7 @@ from codeagents.core.conversation.tool_repair import (
     tool_json_schema,
 )
 from codeagents.core.orchestrator import AgentCore
+from codeagents.core.permissions import Permission
 from codeagents.core.runtime.providers import ollama as ollama_mod
 from codeagents.core.runtime.providers import openai_compat as openai_mod
 from codeagents.core.runtime.providers.ollama import OllamaNativeProvider
@@ -25,7 +26,7 @@ from codeagents.core.runtime.providers.openai_compat import OpenAICompatProvider
 from codeagents.core.schemas import Chat, TextContent, UserMessage
 from codeagents.core.stream_events import stream_event_to_json
 from codeagents.core.workspace import Workspace
-from codeagents.tools import build_native_registry
+from codeagents.tools import ToolSpec, build_native_registry
 
 
 @pytest.fixture(scope="module")
@@ -61,6 +62,14 @@ def test_parse_arguments_never_completes_a_cut_off_object() -> None:
 
 
 # ── near misses ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("value", ["3", 3, None])
+def test_repair_preserves_values_for_union_schema(value) -> None:
+    spec = ToolSpec("lookup", "mcp", Permission.READ_ONLY, "", mcp_input_schema={
+        "properties": {"key": {"type": ["string", "integer", "null"]}},
+    })
+    assert coerce_arguments(spec, {"key": value}) == ({"key": value}, [])
 
 
 def test_aliases_types_and_empty_extras_are_fixed(tools) -> None:

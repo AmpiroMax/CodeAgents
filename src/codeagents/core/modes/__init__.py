@@ -1,17 +1,4 @@
-"""Agent mode registry.
-
-Each mode (``agent``, ``plan``, ``ask``) has:
-
-* a tool whitelist (which tools the model sees);
-* a permission filter (which permission levels are allowed);
-* a UI accent color (consumed by the GUI via ``GET /modes``);
-* a system prompt resolver (default + per-model overrides) backed by
-  ``registry/prompts/modes/<mode>.json``.
-
-Single source of truth for everything mode-related. Adding a new mode
-means appending one entry to :data:`MODE_REGISTRY` and creating a
-``registry/prompts/modes/<name>.json`` file.
-"""
+"""Public modes, their tool and permission policies, and presentation metadata."""
 
 from __future__ import annotations
 
@@ -42,18 +29,8 @@ _READ_TOOLS = (
     "lsp_definition", "lsp_references", "lsp_hover", "lsp_workspace_symbol",
     "lsp_diagnostics", "code_context", "repo_map", "use_skill", "list_sessions", "read_session", "view_image",
 )
-_MODE_TOOLS = {
-    "ask": _READ_TOOLS,
-    "agent": (),
-    "plan": (*_READ_TOOLS, "create_plan", "patch_plan", "mark_step", "list_plans",
-             "cd", "edit_file", "write_file", "bash", "rm", "process", "send_to_session"),
-}
-_MODE_PERMISSIONS = {
-    "ask": frozenset({Permission.READ_ONLY, Permission.NETWORK}),
-    "agent": frozenset(Permission),
-    "plan": frozenset(Permission),
-}
-_MODE_COLORS = {"ask": "#66d685", "agent": "#4ea1ff", "plan": "#ff9b3d"}
+_PLAN_TOOLS = (*_READ_TOOLS, "create_plan", "patch_plan", "mark_step", "list_plans",
+               "cd", "edit_file", "write_file", "bash", "rm", "process", "send_to_session")
 
 
 @dataclass(frozen=True)
@@ -79,23 +56,18 @@ class ModeSpec:
         return not self.tool_whitelist
 
 
-MODE_REGISTRY: dict[str, ModeSpec] = {
-    name: ModeSpec(
-        name=name,
-        tool_whitelist=_MODE_TOOLS[name],
-        allowed_permissions=_MODE_PERMISSIONS[name],
-        ui_color=_MODE_COLORS[name],
-    )
-    for name in PUBLIC_MODES
-}
+MODE_REGISTRY = {spec.name: spec for spec in (
+    ModeSpec("ask", _READ_TOOLS, frozenset({Permission.READ_ONLY, Permission.NETWORK}), "#66d685"),
+    ModeSpec("agent", (), frozenset(Permission), "#4ea1ff"),
+    ModeSpec("plan", _PLAN_TOOLS, frozenset(Permission), "#ff9b3d"),
+)}
+MODE_TOOLS = {name: spec.tool_whitelist for name, spec in MODE_REGISTRY.items()}
 
 
 def whitelist_for(mode: str) -> set[str] | None:
     """Return the visible tool names for ``mode`` (``None`` if unrestricted)."""
     spec = MODE_REGISTRY[normalize_mode(mode)]
-    if spec.is_open:
-        return None
-    return set(spec.tool_whitelist)
+    return None if spec.is_open else set(spec.tool_whitelist)
 
 
 # Tools registered at runtime outside the static whitelists (MCP servers):
@@ -111,57 +83,49 @@ def allow_tool_in_modes(name: str, modes: Iterable[str]) -> None:
 def mcp_visible(mode: str, declared: Iterable[str], permission: Permission) -> bool:
     """Agent sees every connected server. Ask admits only declared read-only MCP."""
     mode = normalize_mode(mode)
-    return mode == "agent" or (
-        mode in declared and (mode != "ask" or permission == Permission.READ_ONLY)
-    )
+    return mode == "agent" or _declared_in(mode, declared, permission)
+
+
+def _declared_in(mode: str, declared: Iterable[str], permission: Permission) -> bool:
+    return mode in declared and (mode != "ask" or permission == Permission.READ_ONLY)
 
 
 def filter_for_mode(mode: str, specs: Iterable[Any]) -> list[Any]:
     """Drop specs whose ``.name`` is not in the whitelist for ``mode``."""
-    wl = whitelist_for(mode)
-    out = list(specs)
-    if wl is None:
-        return out
     mode = normalize_mode(mode)
+    whitelist = MODE_REGISTRY[mode].tool_whitelist
+    if not whitelist:
+        return list(specs)
+    wl = set(whitelist)
     return [
         s
-        for s in out
+        for s in specs
         if getattr(s, "name", None) in wl
-        or mcp_visible(mode, _RUNTIME_TOOL_MODES.get(s.name, ()), getattr(s, "permission", Permission.READ_ONLY))
+        or _declared_in(mode, _RUNTIME_TOOL_MODES.get(s.name, ()), getattr(s, "permission", Permission.READ_ONLY))
     ]
 
 
 def allowed_permissions_for(mode: str) -> set[Permission] | None:
     """Return the permission set allowed in ``mode`` (``None`` = unrestricted)."""
     spec = MODE_REGISTRY[normalize_mode(mode)]
-    if spec.allowed_permissions is None:
-        return None
-    return set(spec.allowed_permissions)
+    return None if spec.allowed_permissions is None else set(spec.allowed_permissions)
 
 
 def list_modes() -> list[dict[str, Any]]:
     """Serialisable mode descriptors for the HTTP ``GET /modes`` endpoint."""
-    out: list[dict[str, Any]] = []
-    for spec in MODE_REGISTRY.values():
-        out.append(
-            {
-                "name": spec.name,
-                "tool_whitelist": list(spec.tool_whitelist),
-                "allowed_permissions": (
-                    sorted(p.value for p in spec.allowed_permissions)
-                    if spec.allowed_permissions is not None
-                    else None
-                ),
-                "ui_color": spec.ui_color,
-            }
-        )
-    return out
+    return [
+        {
+            "name": spec.name,
+            "tool_whitelist": list(spec.tool_whitelist),
+            "allowed_permissions": (sorted(p.value for p in spec.allowed_permissions)
+                                    if spec.allowed_permissions is not None else None),
+            "ui_color": spec.ui_color,
+        }
+        for spec in MODE_REGISTRY.values()
+    ]
 
 
 from codeagents.core.modes.prompts import resolve_prompt  # noqa: E402
-
-# Public name for the whitelists.
-MODE_TOOLS = _MODE_TOOLS
 
 __all__ = [
     "PUBLIC_MODES",

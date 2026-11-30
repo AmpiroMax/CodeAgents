@@ -144,7 +144,7 @@ def coerce_arguments(spec: ToolSpec, args: dict[str, Any]) -> tuple[dict[str, An
         if out[key] in ("", None, [], {}):
             del out[key]
             fixes.append(f"dropped empty {key}")
-    for key, value in list(out.items()):
+    for key, value in out.items():
         fixed = _coerce(value, types.get(key))
         if fixed is not _UNCHANGED:
             out[key] = fixed
@@ -173,7 +173,7 @@ def _coerce(value: Any, typ: Any) -> Any:
     elif typ == "string":
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return str(value)
-    elif typ in {"array", "object"} and isinstance(value, str):
+    elif isinstance(value, str) and typ in ("array", "object"):
         try:
             parsed = json.loads(value)
         except (ValueError, TypeError):
