@@ -148,10 +148,13 @@ export class SessionsModel implements vscode.Disposable {
     }
 
     counts(): SessionCounts {
-        return countSessions(
-            this.statusByChat.values(),
-            this.allChats().map((r) => r.chat.inbox_unread)
-        );
+        const counts = countSessions(this.statusByChat.values());
+        for (const group of this.groups) {
+            for (const chat of group.chats) {
+                counts.unread += chat.inbox_unread;
+            }
+        }
+        return counts;
     }
 
     // ── loading ──

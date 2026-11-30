@@ -3,7 +3,7 @@
  * each action needs and the message it sends. Pure: no vscode.
  */
 import type { ChatMode } from "./api";
-import { fenceFor, fenceLanguage, lineRange } from "./format";
+import { fencedCode, lineRange } from "./format";
 
 export type SelectionActionId = "explain" | "fix" | "tests";
 
@@ -145,13 +145,11 @@ export interface SelectionPromptInput {
  */
 export function formatSelectionActionPrompt(input: SelectionPromptInput): string {
     const action = SELECTION_ACTIONS[input.action];
-    const code = input.code.replace(/\s+$/, "");
-    const fence = fenceFor(code);
     const lines = input.startLine === input.endLine ? "line" : "lines";
     const parts = [
         action.instruction,
         `File: \`${input.displayPath}\`, ${lines} ${lineRange(input.startLine, input.endLine)} (${input.languageId || "plaintext"})\n` +
-            `${fence}${fenceLanguage(input.languageId)}\n${code}\n${fence}`,
+            fencedCode(input.code, input.languageId),
     ];
     if (input.action === "fix") {
         const problems = input.diagnostics ?? [];

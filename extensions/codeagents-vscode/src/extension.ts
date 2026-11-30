@@ -138,9 +138,7 @@ export function activate(context: vscode.ExtensionContext): void {
                 .showInformationMessage(`CodeAgents: «${ref.chat.title}» is waiting for your approval.`, "Open Session")
                 .then((pick) => {
                     if (pick) {
-                        void panels.open(ref.chat, {
-                            column: panels.has(ref.chat.id) ? undefined : vscode.ViewColumn.Beside,
-                        });
+                        void panels.openInPlaceOrBeside(ref.chat);
                     }
                 });
         })

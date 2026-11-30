@@ -117,9 +117,11 @@ export class BackendMonitor implements vscode.Disposable {
     }
 
     /** Poll until healthy or the deadline passes. */
-    async waitUntilUp(timeoutMs: number, token?: vscode.CancellationToken, intervalMs = 500): Promise<boolean> {
+    async waitUntilUp(
+        timeoutMs: number, token?: vscode.CancellationToken, intervalMs = 500, stopped?: () => boolean
+    ): Promise<boolean> {
         const deadline = Date.now() + timeoutMs;
-        while (Date.now() < deadline && !token?.isCancellationRequested) {
+        while (Date.now() < deadline && !token?.isCancellationRequested && !stopped?.()) {
             if (await this.check()) {
                 return true;
             }
@@ -315,27 +317,19 @@ export class BackendManager implements vscode.Disposable {
     private async spawnBackend(initial: Settings): Promise<boolean> {
         let settings = initial;
         const workspaceFolder = pickWorkspaceFolder();
-        let result = buildLaunchSpec({
-            backendCommand: settings.backendCommand,
-            repoPath: settings.repoPath,
-            serverUrl: settings.serverUrl,
+        const launchSpec = () => buildLaunchSpec({
+            ...settings,
             workspaceFolder,
             platform: process.platform,
             exists: (p) => fs.existsSync(p),
         });
+        let result = launchSpec();
         if (!result.ok && result.reason === "not-configured") {
             if (!(await this.configure())) {
                 return false;
             }
             settings = readSettings();
-            result = buildLaunchSpec({
-                backendCommand: settings.backendCommand,
-                repoPath: settings.repoPath,
-                serverUrl: settings.serverUrl,
-                workspaceFolder,
-                platform: process.platform,
-                exists: (p) => fs.existsSync(p),
-            });
+            result = launchSpec();
         }
         if (!result.ok) {
             const pick = await vscode.window.showErrorMessage(`CodeAgents: ${result.message}`, "Configure Backend…", "Open Settings");
@@ -405,19 +399,7 @@ export class BackendManager implements vscode.Disposable {
                 title: "Starting CodeAgents backend…",
                 cancellable: true,
             },
-            async (_progress, token) => {
-                const deadline = Date.now() + 90_000;
-                while (Date.now() < deadline && !token.isCancellationRequested) {
-                    if (spawnError || exited) {
-                        return false;
-                    }
-                    if (await this.monitor.check()) {
-                        return true;
-                    }
-                    await new Promise((r) => setTimeout(r, 600));
-                }
-                return false;
-            }
+            (_progress, token) => this.monitor.waitUntilUp(90_000, token, 600, () => !!(spawnError || exited))
         );
         if (ok) {
             vscode.window.setStatusBarMessage(`$(check) CodeAgents backend is running at ${settings.serverUrl}`, 5000);
@@ -498,50 +480,37 @@ export class BackendManager implements vscode.Disposable {
         const config = vscode.workspace.getConfiguration("codeagents");
         const target = vscode.ConfigurationTarget.Global;
         switch (pick.id) {
-            case "repo": {
+            case "repo":
+            case "exe": {
+                const forRepo = pick.id === "repo";
                 const uris = await vscode.window.showOpenDialog({
-                    canSelectFolders: true,
-                    canSelectFiles: false,
+                    canSelectFolders: forRepo,
+                    canSelectFiles: !forRepo,
                     canSelectMany: false,
-                    openLabel: "Use this CodeAgents repository",
-                    defaultUri: vscode.Uri.file(os.homedir()),
+                    openLabel: forRepo ? "Use this CodeAgents repository" : "Use this executable",
+                    ...(forRepo ? { defaultUri: vscode.Uri.file(os.homedir()) } : {}),
                 });
-                const repo = uris?.[0]?.fsPath;
-                if (!repo) {
+                const selected = uris?.[0]?.fsPath;
+                if (!selected) {
                     return false;
                 }
-                if (!fs.existsSync(path.join(repo, "pyproject.toml")) && !fs.existsSync(path.join(repo, ".venv"))) {
+                if (forRepo && !fs.existsSync(path.join(selected, "pyproject.toml")) && !fs.existsSync(path.join(selected, ".venv"))) {
                     const go = await vscode.window.showWarningMessage(
-                        `${repo} does not look like a CodeAgents checkout (no pyproject.toml or .venv). Use it anyway?`,
+                        `${selected} does not look like a CodeAgents checkout (no pyproject.toml or .venv). Use it anyway?`,
                         "Use Anyway"
                     );
                     if (go !== "Use Anyway") {
                         return false;
                     }
                 }
-                await config.update("repoPath", repo, target);
-                await config.update("backendCommand", undefined, target);
-                return true;
-            }
-            case "exe": {
-                const uris = await vscode.window.showOpenDialog({
-                    canSelectFiles: true,
-                    canSelectFolders: false,
-                    canSelectMany: false,
-                    openLabel: "Use this executable",
-                });
-                const exe = uris?.[0]?.fsPath;
-                if (!exe) {
-                    return false;
-                }
-                const repo = inferRepoFromExecutable(exe, process.platform);
+                const repo = forRepo ? selected : inferRepoFromExecutable(selected, process.platform);
                 if (repo) {
                     await config.update("repoPath", repo, target);
                     await config.update("backendCommand", undefined, target);
                 } else {
                     await config.update(
                         "backendCommand",
-                        `"${exe}" serve --host \${host} --port \${port} --workspace "\${workspaceFolder}"`,
+                        `"${selected}" serve --host \${host} --port \${port} --workspace "\${workspaceFolder}"`,
                         target
                     );
                     void vscode.window.showInformationMessage(

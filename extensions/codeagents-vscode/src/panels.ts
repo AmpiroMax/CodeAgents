@@ -118,6 +118,10 @@ export class SessionPanelManager implements vscode.WebviewPanelSerializer, vscod
         return panel;
     }
 
+    openInPlaceOrBeside(chat: ChatIdentity): Promise<vscode.WebviewPanel> {
+        return this.open(chat, { column: this.has(chat.id) ? undefined : vscode.ViewColumn.Beside });
+    }
+
     /** WebviewPanelSerializer: restore panels after a window reload. */
     async deserializeWebviewPanel(panel: vscode.WebviewPanel, rawState: unknown): Promise<void> {
         const state = parsePanelState(rawState);

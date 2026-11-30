@@ -28,6 +28,7 @@ import {
     DiagnosticSeverityName,
     formatSelectionActionPrompt,
     problemsInSpan,
+    SELECTION_ACTION_IDS,
     SELECTION_ACTIONS,
     SelectionActionId,
 } from "./selectionActions";
@@ -63,26 +64,65 @@ export function registerCommands(context: vscode.ExtensionContext, s: Services):
         );
     };
 
+    const registerSession = (
+        id: string,
+        title: string,
+        run: (ref: ChatRef) => Promise<unknown>,
+        options: Partial<PickSessionOptions> = {}
+    ): void => {
+        register(id, async (arg) => {
+            let ref = chatFromArg(s, arg);
+            if (!ref) {
+                if (!(await ensureBackend(s))) {
+                    return;
+                }
+                const picked = await pickSession(s, {
+                    title,
+                    preferLastActive: true,
+                    preferUri: vscode.window.activeTextEditor?.document.uri,
+                    ...options,
+                });
+                if (picked === "new") {
+                    await newSession(s);
+                    return;
+                }
+                ref = picked;
+            }
+            if (ref) {
+                await run(ref);
+            }
+        });
+    };
+
     register("codeagents.newSession", (arg) => newSession(s, arg));
-    register("codeagents.openSession", (arg) => openSession(s, arg, vscode.ViewColumn.Active));
-    register("codeagents.openSessionToSide", (arg) => openSession(s, arg, vscode.ViewColumn.Beside));
-    register("codeagents.openSessionInNewWindow", (arg) => openSessionInNewWindow(s, arg));
-    register("codeagents.renameSession", (arg) => renameSession(s, arg));
-    register("codeagents.deleteSession", (arg) => deleteSession(s, arg));
-    register("codeagents.cancelRun", (arg) => cancelRun(s, arg));
+    for (const [id, column] of [
+        ["codeagents.openSession", vscode.ViewColumn.Active],
+        ["codeagents.openSessionToSide", vscode.ViewColumn.Beside],
+    ] as const) {
+        registerSession(
+            id,
+            "Open CodeAgents session",
+            (ref) => s.panels.open(ref.chat, { column, moveIfOpen: column === vscode.ViewColumn.Beside }),
+            { allowNew: true, preferLastActive: false }
+        );
+    }
+    registerSession("codeagents.openSessionInNewWindow", "Open session in a new window",
+        (ref) => openSessionInNewWindow(s, ref));
+    registerSession("codeagents.renameSession", "Rename session", (ref) => renameSession(s, ref));
+    registerSession("codeagents.deleteSession", "Delete session", (ref) => deleteSession(s, ref));
+    registerSession("codeagents.cancelRun", "Stop the run of which session?", (ref) => cancelRun(s, ref),
+        { filter: (chat) => chat.status === "running" || chat.status === "awaiting_approval" });
     register("codeagents.refresh", () => refresh(s));
     register("codeagents.sendSelection", () => shareSelection(s, "send"));
     register("codeagents.insertSelection", () => shareSelection(s, "insert"));
-    register(SELECTION_ACTIONS.explain.command, (...args) => selectionAction(s, "explain", args));
-    register(SELECTION_ACTIONS.fix.command, (...args) => selectionAction(s, "fix", args));
-    register(SELECTION_ACTIONS.tests.command, (...args) => selectionAction(s, "tests", args));
+    for (const id of SELECTION_ACTION_IDS) {
+        register(SELECTION_ACTIONS[id].command, (...args) => selectionAction(s, id, args));
+    }
     register("codeagents.toggleCompletions", () => toggleCompletions());
     register("codeagents.askAboutFile", (arg) => askAboutFile(s, arg));
     register("codeagents.forwardMessage", (arg) => forwardMessage(s, arg));
     register("codeagents.startBackend", async () => {
-        if (await s.backend.start()) {
-            await s.model.refreshAll();
-        }
+        await startBackend(s);
     });
     register("codeagents.stopBackend", () => s.backend.stop());
     register("codeagents.configureBackend", () => s.backend.configure());
@@ -112,6 +152,14 @@ function reportError(s: Services, err: unknown): void {
     void vscode.window.showErrorMessage(`CodeAgents: ${msg}`);
 }
 
+async function startBackend(s: Services): Promise<boolean> {
+    if (!(await s.backend.start())) {
+        return false;
+    }
+    await s.model.refreshAll();
+    return true;
+}
+
 async function ensureBackend(s: Services): Promise<boolean> {
     if (s.monitor.up || (await s.monitor.check())) {
         if (!s.model.loaded) {
@@ -125,10 +173,7 @@ async function ensureBackend(s: Services): Promise<boolean> {
         "Configure Backend…"
     );
     if (pick === "Start Backend") {
-        if (await s.backend.start()) {
-            await s.model.refreshAll();
-            return true;
-        }
+        return startBackend(s);
     } else if (pick === "Configure Backend…") {
         await s.backend.configure();
     }
@@ -173,17 +218,18 @@ async function pickSession(s: Services, opts: PickSessionOptions): Promise<ChatR
         await s.model.refreshAll();
     }
     const preferGroup = opts.preferUri ? s.model.groupForUri(opts.preferUri) : undefined;
-    const refs = s.model
-        .allChats()
-        .filter((r) => r.chat.id !== opts.excludeChatId && (!opts.filter || opts.filter(r.chat)));
-    const rank = (r: ChatRef): number =>
-        r.chat.id === preferChatId ? 0 : preferGroup && r.group === preferGroup ? 1 : 2;
-    const ordered = refs
-        .map((r, i) => ({ r, i }))
-        .sort((a, b) => rank(a.r) - rank(b.r) || a.i - b.i)
-        .map((x) => x.r);
+    const last: ChatRef[] = [];
+    const project: ChatRef[] = [];
+    const other: ChatRef[] = [];
+    for (const ref of s.model.allChats()) {
+        if (ref.chat.id === opts.excludeChatId || (opts.filter && !opts.filter(ref.chat))) {
+            continue;
+        }
+        const bucket = ref.chat.id === preferChatId ? last : ref.group === preferGroup ? project : other;
+        bucket.push(ref);
+    }
     const multi = s.model.projectGroups.length > 1;
-    const items: SessionItem[] = ordered.map((ref) => {
+    const items: SessionItem[] = last.concat(project, other).map((ref) => {
         const p = statusPresentation(ref.chat);
         const when = formatRelativeTime(ref.chat.updated_at);
         const detailParts = [multi ? groupLabel(ref.group) : "", p.label, when].filter(Boolean);
@@ -280,39 +326,35 @@ async function pickMode(title: string): Promise<ChatMode | undefined> {
  * Send a user message to a session (starts a run). Handles 409 busy by
  * offering to put the text into the session's composer instead.
  */
-async function deliver(s: Services, ref: ChatRef, text: string, opts: { focus: boolean }): Promise<boolean> {
-    const openPanel = (): Promise<vscode.WebviewPanel> =>
-        s.panels.open(ref.chat, {
-            column: s.panels.has(ref.chat.id) ? undefined : vscode.ViewColumn.Beside,
-        });
+async function deliver(s: Services, ref: ChatRef, text: string, focus: boolean): Promise<void> {
+    const open = () => s.panels.openInPlaceOrBeside(ref.chat);
     try {
         await s.client.sendMessage(ref.chat.id, { text });
     } catch (err) {
-        if (err instanceof ApiError && err.isBusy) {
-            const pick = await vscode.window.showWarningMessage(
-                `«${ref.chat.title}» is busy with another run. Put the text into its composer instead?`,
-                "Add to Composer",
-                "Open Session"
-            );
-            if (pick === "Add to Composer") {
-                await openPanel();
-                s.panels.insertText(ref.chat.id, text);
-            } else if (pick === "Open Session") {
-                await openPanel();
-            }
-            return false;
+        if (!(err instanceof ApiError && err.isBusy)) {
+            throw err;
         }
-        throw err;
+        const pick = await vscode.window.showWarningMessage(
+            `«${ref.chat.title}» is busy with another run. Put the text into its composer instead?`,
+            "Add to Composer",
+            "Open Session"
+        );
+        if (pick === "Add to Composer" || pick === "Open Session") {
+            await open();
+            if (pick === "Add to Composer") {
+                s.panels.insertText(ref.chat.id, text);
+            }
+        }
+        return;
     }
     s.model.setStatus(ref.chat.id, "running");
-    if (opts.focus) {
-        await openPanel();
+    if (focus) {
+        await open();
     } else {
         void vscode.window
             .showInformationMessage(`CodeAgents: message sent to «${ref.chat.title}».`, "Open Session")
-            .then((pick) => (pick ? openPanel() : undefined));
+            .then((pick) => (pick ? open() : undefined));
     }
-    return true;
 }
 
 /** Project-relative path of a document, or its URI when it is not a file. */
@@ -320,19 +362,13 @@ function documentLabel(doc: vscode.TextDocument, root: string | undefined): stri
     return doc.uri.scheme === "file" ? displayPath(doc.uri.fsPath, root) : doc.uri.toString(true);
 }
 
-function selectionText(
-    doc: vscode.TextDocument,
-    sel: vscode.Range,
-    root: string | undefined,
-    note?: string
-): string {
-    return formatSelectionMessage({
+function selectedCode(doc: vscode.TextDocument, range: vscode.Range, root: string | undefined) {
+    return {
         displayPath: documentLabel(doc, root),
-        ...selectionLineRange(sel.start, sel.end),
+        ...selectionLineRange(range.start, range.end),
         languageId: doc.languageId,
-        code: doc.getText(sel),
-        ...(note !== undefined ? { note } : {}),
-    });
+        code: doc.getText(range),
+    };
 }
 
 const SEVERITY_NAMES: Record<vscode.DiagnosticSeverity, DiagnosticSeverityName> = {
@@ -408,50 +444,7 @@ export async function newSession(s: Services, arg?: unknown): Promise<ChatSummar
     return chat;
 }
 
-async function resolveChat(s: Services, arg: unknown, title: string, filter?: (c: ChatSummary) => boolean): Promise<ChatRef | undefined> {
-    const fromArg = chatFromArg(s, arg);
-    if (fromArg) {
-        return fromArg;
-    }
-    if (!(await ensureBackend(s))) {
-        return undefined;
-    }
-    const picked = await pickSession(s, {
-        title,
-        preferLastActive: true,
-        ...(vscode.window.activeTextEditor ? { preferUri: vscode.window.activeTextEditor.document.uri } : {}),
-        ...(filter ? { filter } : {}),
-    });
-    return picked === "new" ? undefined : picked;
-}
-
-async function openSession(s: Services, arg: unknown, column: vscode.ViewColumn): Promise<void> {
-    let ref = chatFromArg(s, arg);
-    if (!ref) {
-        if (!(await ensureBackend(s))) {
-            return;
-        }
-        const picked = await pickSession(s, {
-            title: "Open CodeAgents session",
-            allowNew: true,
-            ...(vscode.window.activeTextEditor ? { preferUri: vscode.window.activeTextEditor.document.uri } : {}),
-        });
-        if (picked === "new") {
-            await newSession(s);
-            return;
-        }
-        ref = picked;
-    }
-    if (ref) {
-        await s.panels.open(ref.chat, { column, moveIfOpen: column === vscode.ViewColumn.Beside });
-    }
-}
-
-async function openSessionInNewWindow(s: Services, arg: unknown): Promise<void> {
-    const ref = await resolveChat(s, arg, "Open session in a new window");
-    if (!ref) {
-        return;
-    }
+async function openSessionInNewWindow(s: Services, ref: ChatRef): Promise<void> {
     const panel = await s.panels.open(ref.chat, { column: vscode.ViewColumn.Active });
     panel.reveal(undefined, false);
     try {
@@ -463,11 +456,7 @@ async function openSessionInNewWindow(s: Services, arg: unknown): Promise<void> 
     }
 }
 
-async function renameSession(s: Services, arg: unknown): Promise<void> {
-    const ref = await resolveChat(s, arg, "Rename session");
-    if (!ref) {
-        return;
-    }
+async function renameSession(s: Services, ref: ChatRef): Promise<void> {
     const title = await vscode.window.showInputBox({
         title: "Rename session",
         value: ref.chat.title,
@@ -480,11 +469,7 @@ async function renameSession(s: Services, arg: unknown): Promise<void> {
     s.model.setTitle(ref.chat.id, title.trim());
 }
 
-async function deleteSession(s: Services, arg: unknown): Promise<void> {
-    const ref = await resolveChat(s, arg, "Delete session");
-    if (!ref) {
-        return;
-    }
+async function deleteSession(s: Services, ref: ChatRef): Promise<void> {
     const running = ref.chat.status === "running" || ref.chat.status === "awaiting_approval";
     const choice = await vscode.window.showWarningMessage(
         `Delete session «${ref.chat.title}»?`,
@@ -512,16 +497,7 @@ async function deleteSession(s: Services, arg: unknown): Promise<void> {
     s.model.scheduleProjectRefresh(ref.group.project.id);
 }
 
-async function cancelRun(s: Services, arg: unknown): Promise<void> {
-    const ref = await resolveChat(
-        s,
-        arg,
-        "Stop the run of which session?",
-        (c) => c.status === "running" || c.status === "awaiting_approval"
-    );
-    if (!ref) {
-        return;
-    }
+async function cancelRun(s: Services, ref: ChatRef): Promise<void> {
     const cancelled = await s.client.cancelRun(ref.chat.id);
     vscode.window.setStatusBarMessage(
         cancelled ? `CodeAgents: stopping «${ref.chat.title}»` : `CodeAgents: «${ref.chat.title}» had no active run`,
@@ -564,13 +540,11 @@ async function shareSelection(s: Services, action: "send" | "insert"): Promise<v
         if (note === undefined) {
             return;
         }
-        await deliver(s, ref, selectionText(doc, selection, ref.group.project.root, note), { focus: true });
+        await deliver(s, ref, formatSelectionMessage({ ...selectedCode(doc, selection, ref.group.project.root), note }), true);
         return;
     }
-    const text = selectionText(doc, selection, ref.group.project.root);
-    await s.panels.open(ref.chat, {
-        column: s.panels.has(ref.chat.id) ? undefined : vscode.ViewColumn.Beside,
-    });
+    const text = formatSelectionMessage(selectedCode(doc, selection, ref.group.project.root));
+    await s.panels.openInPlaceOrBeside(ref.chat);
     s.panels.insertText(ref.chat.id, text + "\n\n");
 }
 
@@ -611,14 +585,11 @@ async function selectionAction(s: Services, id: SelectionActionId, args: unknown
             : undefined;
     const text = formatSelectionActionPrompt({
         action: id,
-        displayPath: documentLabel(doc, ref.group.project.root),
-        ...selectionLineRange(range.start, range.end),
-        languageId: doc.languageId,
-        code: doc.getText(range),
+        ...selectedCode(doc, range, ref.group.project.root),
         ...(diagnostics ? { diagnostics } : {}),
         unsaved: doc.isDirty && doc.uri.scheme === "file",
     });
-    await deliver(s, ref, text, { focus: true });
+    await deliver(s, ref, text, true);
 }
 
 async function askAboutFile(s: Services, arg: unknown): Promise<void> {
@@ -647,25 +618,20 @@ async function askAboutFile(s: Services, arg: unknown): Promise<void> {
     if (!question?.trim()) {
         return;
     }
-    await deliver(s, ref, formatFileQuestion(where, question), { focus: true });
+    await deliver(s, ref, formatFileQuestion(where, question), true);
 }
 
 async function forwardMessage(s: Services, arg: unknown): Promise<void> {
     if (!(await ensureBackend(s))) {
         return;
     }
-    let target = chatFromArg(s, arg);
-    if (!target) {
-        const picked = await pickSession(s, {
-            title: "Send a message to which session?",
-            preferLastActive: true,
-        });
-        target = picked === "new" ? undefined : picked;
-    }
-    if (!target) {
+    const to = chatFromArg(s, arg) ?? await pickSession(s, {
+        title: "Send a message to which session?",
+        preferLastActive: true,
+    });
+    if (!to || to === "new") {
         return;
     }
-    const to = target;
     const clip = (await vscode.env.clipboard.readText()).trim();
     type What = vscode.QuickPickItem & { id: "type" | "forward" | "clipboard" };
     const choices: What[] = [
@@ -719,7 +685,7 @@ async function forwardMessage(s: Services, arg: unknown): Promise<void> {
     if (!text?.trim()) {
         return;
     }
-    await deliver(s, to, text, { focus: false });
+    await deliver(s, to, text, false);
 }
 
 async function showStatusMenu(s: Services): Promise<void> {

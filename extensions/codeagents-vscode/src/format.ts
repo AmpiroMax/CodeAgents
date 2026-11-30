@@ -99,8 +99,8 @@ export function sortChats<T extends Pick<ChatSummary, "updated_at">>(chats: read
         return Number.isFinite(t) ? t : -Infinity;
     };
     return chats
-        .map((c, i) => ({ c, i, k: key(c) }))
-        .sort((a, b) => (b.k === a.k ? a.i - b.i : b.k - a.k))
+        .map((c) => ({ c, k: key(c) }))
+        .sort((a, b) => b.k - a.k)
         .map((x) => x.c);
 }
 
@@ -157,6 +157,17 @@ export function fenceLanguage(languageId: string | undefined): string {
     return FENCE_LANG_ALIASES[languageId] ?? languageId;
 }
 
+export function fencedCode(code: string, languageId?: string): string {
+    const trimmed = code.replace(/\s+$/, "");
+    const fence = fenceFor(trimmed);
+    return `${fence}${fenceLanguage(languageId)}\n${trimmed}\n${fence}`;
+}
+
+function appendNote(text: string, note?: string): string {
+    const trimmed = note?.trim();
+    return trimmed ? `${text}\n\n${trimmed}` : text;
+}
+
 export function lineRange(startLine: number, endLine: number): string {
     return startLine === endLine ? `${startLine}` : `${startLine}-${endLine}`;
 }
@@ -193,15 +204,8 @@ export function formatSelectionMessage(opts: {
     code: string;
     note?: string;
 }): string {
-    const code = opts.code.replace(/\s+$/, "");
-    const fence = fenceFor(code);
     const header = `From ${opts.displayPath}:${lineRange(opts.startLine, opts.endLine)}:`;
-    let text = `${header}\n${fence}${fenceLanguage(opts.languageId)}\n${code}\n${fence}`;
-    const note = opts.note?.trim();
-    if (note) {
-        text += `\n\n${note}`;
-    }
-    return text;
+    return appendNote(`${header}\n${fencedCode(opts.code, opts.languageId)}`, opts.note);
 }
 
 /** Message for "Ask About This File". */
@@ -216,12 +220,8 @@ export function formatForwardedMessage(opts: {
     text: string;
     note?: string;
 }): string {
-    let text = `[Forwarded by the user from session «${opts.fromTitle}» (${opts.fromChatId})]\n\n${opts.text.trim()}`;
-    const note = opts.note?.trim();
-    if (note) {
-        text += `\n\n${note}`;
-    }
-    return text;
+    const text = `[Forwarded by the user from session «${opts.fromTitle}» (${opts.fromChatId})]\n\n${opts.text.trim()}`;
+    return appendNote(text, opts.note);
 }
 
 /** Text of the last assistant message that has any text content. */
