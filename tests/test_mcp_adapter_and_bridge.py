@@ -314,6 +314,32 @@ command = "definitely-not-an-mcp-server-binary"
     assert time.monotonic() - started < 1.0
 
 
+def _get_tool_inventory(agent, path="/tools"):
+    """Fetch the real tools endpoint over a private, one-request test server."""
+    import http.client
+    from threading import Thread
+    from codeagents.observability.request_log import ServiceRequestLogger
+    from codeagents.surfaces.http.server import AgentRequestHandler, ReusableThreadingHTTPServer
+
+    class Handler(AgentRequestHandler):
+        pass
+
+    Handler.agent = agent
+    Handler.request_logger = ServiceRequestLogger(agent.workspace.root / "test-requests.jsonl")
+    with ReusableThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        worker = Thread(target=server.handle_request)
+        worker.start()
+        conn = http.client.HTTPConnection(*server.server_address, timeout=3)
+        try:
+            conn.request("GET", path)
+            response = conn.getresponse()
+            assert response.status == 200
+            return json.loads(response.read())
+        finally:
+            conn.close()
+            worker.join(3)
+
+
 def test_cold_boot_inventory_and_first_turns_do_not_wait_for_discovery(
     tmp_path, mcp_host, monkeypatch
 ):
@@ -324,7 +350,6 @@ def test_cold_boot_inventory_and_first_turns_do_not_wait_for_discovery(
     from codeagents.core.orchestrator import AgentCore
     from codeagents.core.schemas import Chat
     from codeagents.surfaces.http.runs import AgentPool
-    from codeagents.surfaces.http.server import AgentRequestHandler
 
     cfg = _demo_config(tmp_path)
     specs = load_mcp_specs(cfg)
@@ -347,14 +372,9 @@ def test_cold_boot_inventory_and_first_turns_do_not_wait_for_discovery(
             other = chats.get(tmp_path, "asking")
             ask = pool.submit(other._agent_tools_as_specs, mode="ask")
             assert started.wait(2)
-            payloads = []
-            request = SimpleNamespace(
-                agent=agent, path="/tools", _send_json=payloads.append,
-                _log_request=lambda *args: None, _req_started=0,
-            )
-            pool.submit(AgentRequestHandler._get_tools, request).result(timeout=2)
-            assert payloads[0]["modes"]["ask"]
-            assert all(t["kind"] != "mcp" for t in payloads[0]["tools"])
+            payload = pool.submit(_get_tool_inventory, agent).result(timeout=2)
+            assert payload["modes"]["ask"]
+            assert all(t["kind"] != "mcp" for t in payload["tools"])
             for mode in ("quick", "maintain"):
                 chat_agent = pool.submit(chats.get, tmp_path, mode).result(timeout=2)
                 monkeypatch.setattr(chat_agent.router, "_installed_names", lambda *_: None)
@@ -380,7 +400,6 @@ def test_refresh_replaces_shared_catalog_and_retries_failure(tmp_path, mcp_host,
     from types import SimpleNamespace
 
     from codeagents.core.orchestrator import AgentCore
-    from codeagents.surfaces.http.server import AgentRequestHandler
 
     specs = load_mcp_specs(_demo_config(tmp_path, modes='["ask"]'))
     monkeypatch.setattr(mcp_bridge, "load_mcp_specs", lambda _: specs)
@@ -396,21 +415,15 @@ def test_refresh_replaces_shared_catalog_and_retries_failure(tmp_path, mcp_host,
     first = AgentCore.from_workspace(tmp_path)
     second = AgentCore.from_workspace(tmp_path)
     assert first.tools.get("mcp__demo__old").kind == "mcp"
-    payloads = []
-    request = SimpleNamespace(
-        agent=second, path="/tools?refresh=1", _send_json=payloads.append,
-        _log_request=lambda *args: None, _req_started=0,
-    )
-    AgentRequestHandler._get_tools(request)
+    _get_tool_inventory(second, "/tools?refresh=1")
     # A transient failure retains the last usable schemas during cooldown.
     assert any(s.name == "mcp__demo__old" for s in first._agent_tools_as_specs(mode="ask"))
-    AgentRequestHandler._get_tools(request)
-    request.path = "/tools"
-    AgentRequestHandler._get_tools(request)
-    assert payloads[-2] == payloads[-1]
-    assert {t["name"] for t in payloads[-1]["tools"] if t["kind"] == "mcp"} == {"mcp__demo__new"}
-    assert any(t["kind"] == "mcp" for t in payloads[-1]["modes"]["ask"])
-    assert any(t["kind"] == "mcp" for t in payloads[-1]["modes"]["agent"])
+    refreshed = _get_tool_inventory(second, "/tools?refresh=1")
+    current = _get_tool_inventory(second)
+    assert refreshed == current
+    assert {t["name"] for t in current["tools"] if t["kind"] == "mcp"} == {"mcp__demo__new"}
+    for mode in ("ask", "agent"):
+        assert any(t["kind"] == "mcp" for t in current["modes"][mode])
     assert any(s.name == "mcp__demo__new" for s in first._agent_tools_as_specs(mode="ask"))
     assert mcp_bridge.mcp_tool_origin("mcp__demo__old") is None
     with pytest.raises(ValueError, match="Unknown tool"):

@@ -599,7 +599,7 @@ class RunManager:
             for target in (state.preparing, state.active):
                 if target is not None:
                     target.reasoning_updates[key] = effort if effort is not None else default
-            self._publish_chat_updated(chat)
+            self.publish_chat_updated(chat)
 
     def update_activation_capture(self, chat_id: str, **changes: Any) -> Chat:
         if not self.chat_store.exists(chat_id):
@@ -621,7 +621,7 @@ class RunManager:
                 state.preparing.activation_capture = preference
             if state.active is not None:
                 state.active.activation_capture = preference
-            self._publish_chat_updated(chat)
+            self.publish_chat_updated(chat)
         return chat
 
     def start_run(
@@ -785,7 +785,7 @@ class RunManager:
             run.activation_capture = message.activation_capture or ActivationCapture.from_meta(chat.meta)
             state.preparing = None
             self._record_start_locked(state, run, start_row)
-            self._publish_chat_updated(chat)
+            self.publish_chat_updated(chat)
 
             thread = threading.Thread(
                 target=self._run_thread,
@@ -896,7 +896,7 @@ class RunManager:
                 )
             except Exception:
                 pass  # the chat has the fix; the attachment copy is a cache
-        self._publish_chat_updated(chat)
+        self.publish_chat_updated(chat)
         return edited["message"]
 
     def publish_inbox(self, *, chat_id: str, from_chat_id: str, preview: str) -> None:
@@ -1133,23 +1133,7 @@ class RunManager:
             return Chat(id=chat.id, messages=messages, meta=meta, functions=chat.functions)
 
         chat = self.chat_store.mutate(chat_id, _apply)
-        run = _Run(
-            run_id=submission.run_id,
-            chat_id=chat_id,
-            project_id=resolved["project_id"],
-            workspace=resolved["workspace"],
-            task=resolved["task"],
-            mode=resolved["mode"],
-            permissions=LivePermissions(resolved["permission_level"]),
-            output_start=resolved["output_start"],
-            model=resolved["model"],
-            user_text=resolved["user_text"],
-            base_len=resolved["base_len"],
-            interrupted_run=resolved.get("interrupted_run"),
-            inbox=resolved["inbox"],
-            attachments=resolved["attachments"],
-        )
-        return chat, run
+        return chat, self._prepared_run(chat_id, submission, resolved)
 
     def _prepare_rerun(
         self,
@@ -1205,7 +1189,11 @@ class RunManager:
 
         chat = self.chat_store.mutate(chat_id, _apply)
         _forget_embeddings(self.chat_store.root / chat_id, message_index + 1)
-        run = _Run(
+        return chat, self._prepared_run(chat_id, submission, resolved)
+
+    @staticmethod
+    def _prepared_run(chat_id: str, submission: _Submission, resolved: dict[str, Any]) -> _Run:
+        return _Run(
             run_id=submission.run_id,
             chat_id=chat_id,
             project_id=resolved["project_id"],
@@ -1217,9 +1205,10 @@ class RunManager:
             model=resolved["model"],
             user_text=resolved["user_text"],
             base_len=resolved["base_len"],
+            interrupted_run=resolved.get("interrupted_run"),
+            inbox=resolved.get("inbox", []),
             attachments=resolved["attachments"],
         )
-        return chat, run
 
     def workspace_for_chat(self, chat_id: str) -> Path:
         """Workspace a run of ``chat_id`` would use (raises ChatNotFoundError)."""
@@ -1408,7 +1397,7 @@ class RunManager:
         with state.cond:
             self._record_end_locked(state, run, status)
             if saved is not None:
-                self._publish_chat_updated(saved)
+                self.publish_chat_updated(saved)
             next_message = self._reserve_next_locked(state)
         self._start_queued(state, run.chat_id, next_message, history_saved=saved is not None)
 
@@ -1559,7 +1548,7 @@ class RunManager:
             }
         )
 
-    def _publish_chat_updated(self, chat: Chat) -> None:
+    def publish_chat_updated(self, chat: Chat) -> None:
         meta = chat.meta or {}
         self.bus.publish(
             {

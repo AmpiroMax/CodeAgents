@@ -78,10 +78,7 @@ def test_ask_remains_outside_schema_discovery(tmp_path, monkeypatch):
 
 
 def test_discovery_sees_mcp_published_during_run(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    from test_mcp_adapter_and_bridge import _demo_config
-    from codeagents.surfaces.http.server import AgentRequestHandler
+    from test_mcp_adapter_and_bridge import _demo_config, _get_tool_inventory
     from codeagents.surfaces.mcp import bridge
 
     host = bridge._MCPHost()
@@ -90,13 +87,8 @@ def test_discovery_sees_mcp_published_during_run(tmp_path, monkeypatch):
 
     def refresh(agent):
         agent.tools.servers = bridge.load_mcp_specs(_demo_config(tmp_path))
-        payloads = []
-        request = SimpleNamespace(
-            agent=agent, path="/tools?refresh=1", _send_json=payloads.append,
-            _log_request=lambda *args: None, _req_started=0,
-        )
-        AgentRequestHandler._get_tools(request)
-        assert name in {s["name"] for s in payloads[0]["modes"]["agent"]}
+        inventory = _get_tool_inventory(agent, "/tools?refresh=1")
+        assert name in {s["name"] for s in inventory["modes"]["agent"]}
 
     try:
         requests, results = scripted(tmp_path, monkeypatch, [

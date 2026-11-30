@@ -54,9 +54,9 @@ from codeagents.core.runtime.activation_capture import ActivationCapture, read_a
 from codeagents.core.runtime.reasoning import CHAT_REASONING_KEY
 from codeagents.surfaces.http.news_routes import NewsRoutesMixin
 from codeagents.surfaces.http.preview import PREVIEW_PREFIX, PreviewApiMixin
+from codeagents.surfaces.http.router import Route as _Route, RouteIndex, dispatch
 from codeagents.surfaces.http.runs import VALID_MODES, AgentPool, RunManager, StaleRunError
 from codeagents.stores.plan import (
-    PlanLimitError,
     PlanNotFoundError,
     PlanStore,
 )
@@ -386,26 +386,58 @@ class AgentRequestHandler(
         return False
 
     def do_GET(self) -> None:
+        self._dispatch_request(self._GET_INDEX)
+
+    def do_POST(self) -> None:
+        self._dispatch_request(self._POST_INDEX)
+
+    def do_PATCH(self) -> None:
+        self._dispatch_request(self._PATCH_INDEX)
+
+    def do_DELETE(self) -> None:
+        self._dispatch_request(self._DELETE_INDEX)
+
+    def _dispatch_request(self, routes: RouteIndex) -> None:
         if self._reject_untrusted_request():
             return
-        started = time.perf_counter()
-        self._req_started = started
-        if self._serve_gui_static(started):
+        method = self.command
+        self._req_started = time.perf_counter()
+        if method == "GET" and self._serve_gui_static(self._req_started):
             return
-        from codeagents.surfaces.http.router import dispatch
-
         self._payload = {}
         try:
-            if dispatch(self, self._GET_ROUTES, "GET", self.path):
+            if method in ("POST", "PATCH"):
+                self._payload = self._read_json()
+            if dispatch(self, routes.candidates(self.path), method, self.path):
                 return
-        except (ChatNotFoundError, ProjectNotFoundError) as exc:
+            self._respond_error(HTTPStatus.NOT_FOUND, "not_found")
+        except ProjectNotFoundError as exc:
             self._respond_error(HTTPStatus.NOT_FOUND, str(exc))
-            return
+        except FileNotFoundError as exc:
+            if method == "PATCH":
+                self._respond(
+                    {"error": str(exc) or "chat_not_found"},
+                    HTTPStatus.NOT_FOUND,
+                    error=str(exc),
+                )
+            elif method in ("GET", "POST") and isinstance(exc, ChatNotFoundError):
+                self._respond_error(HTTPStatus.NOT_FOUND, str(exc))
+            else:
+                raise
+        except ChatBusyError:
+            if method != "POST":
+                raise
+            self._respond_error(HTTPStatus.CONFLICT, "busy")
+        except RuntimeModelBusy as exc:
+            if method != "POST":
+                raise
+            self._respond_coded(HTTPStatus.CONFLICT, "model_busy", str(exc))
+        except RuntimeErrorWithHint as exc:
+            if method != "POST":
+                raise
+            self._respond_error(HTTPStatus.BAD_GATEWAY, str(exc))
         except ValueError as exc:
             self._respond_error(HTTPStatus.BAD_REQUEST, str(exc))
-            return
-        self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
-        self._log_request("GET", {}, 404, started, error="not_found")
 
     # ── GET route handlers ─────────────────────────────────────────────
     # The route table at the bottom of this class maps each path to one
@@ -417,14 +449,12 @@ class AgentRequestHandler(
     def _get_health(self) -> None:
         from codeagents import __version__ as _v
 
-        self._send_json({"ok": True, "version": _v})
-        self._log_request("GET", {}, 200, self._req_started)
+        self._respond({"ok": True, "version": _v})
 
     def _get_version(self) -> None:
         from codeagents import __version__ as _v
 
-        self._send_json({"version": _v})
-        self._log_request("GET", {}, 200, self._req_started)
+        self._respond({"version": _v})
 
     def _get_models(self) -> None:
         from codeagents.core.runtime.providers import build_provider
@@ -437,7 +467,7 @@ class AgentRequestHandler(
             p.id: set(build_provider(p).list_models())
             for p in config.providers.values() if p.kind == "llama_activations"
         }
-        self._send_json(
+        self._respond(
             {
                 "models": [
                     {
@@ -456,7 +486,6 @@ class AgentRequestHandler(
                 ]
             }
         )
-        self._log_request("GET", {}, 200, self._req_started)
 
     def _get_providers(self) -> None:
         # Inference Gateway: configured providers (never their keys).
@@ -471,8 +500,7 @@ class AgentRequestHandler(
         active = self.model_service.llama_server.active_models()
         for provider in providers:
             provider["active_model"] = active.get((provider["id"], provider["base_url"]))
-        self._send_json({"providers": providers})
-        self._log_request("GET", {}, 200, self._req_started)
+        self._respond({"providers": providers})
 
     def _get_tools(self) -> None:
         # Returns BOTH:
@@ -530,8 +558,7 @@ class AgentRequestHandler(
                     }
                 )
             payload["modes"][mode_name] = tools_payload
-        self._send_json(payload)
-        self._log_request("GET", {}, 200, self._req_started)
+        self._respond(payload)
 
     def _get_modes(self) -> None:
         # Static descriptors: tool whitelists, allowed permissions and UI
@@ -539,8 +566,7 @@ class AgentRequestHandler(
         # ``MODES`` / ``MODE_COLORS`` constants.
         from codeagents.core.modes import list_modes
 
-        self._send_json({"modes": list_modes()})
-        self._log_request("GET", {}, 200, self._req_started)
+        self._respond({"modes": list_modes()})
 
     def _get_inference_models(self) -> None:
         registry_models = [
@@ -580,22 +606,18 @@ class AgentRequestHandler(
                     })
         except Exception:
             pass
-        self._send_json({"models": registry_models + ollama_models})
-        self._log_request("GET", {}, 200, self._req_started)
+        self._respond({"models": registry_models + ollama_models})
 
     def _get_inference_logs(self) -> None:
-        self._send_json({"logs": InferenceLogger().tail()})
-        self._log_request("GET", {}, 200, self._req_started)
+        self._respond({"logs": InferenceLogger().tail()})
 
     def _get_service_logs(self) -> None:
-        self._send_json({"logs": self.request_logger.tail()})
-        self._log_request("GET", {}, 200, self._req_started)
+        self._respond({"logs": self.request_logger.tail()})
 
     def _get_metrics_resources(self) -> None:
-        self._send_json(
+        self._respond(
             collect_resource_snapshot(workspace_root=self.agent.workspace.root)
         )
-        self._log_request("GET", {}, 200, self._req_started)
 
     def _get_metrics_history(self) -> None:
         from codeagents.observability.metrics_sampler import get_global_sampler
@@ -603,8 +625,7 @@ class AgentRequestHandler(
         sampler = get_global_sampler(
             jsonl_path=self.agent.workspace.root / ".codeagents" / "metrics.jsonl"
         )
-        self._send_json({"samples": sampler.history()})
-        self._log_request("GET", {}, 200, self._req_started)
+        self._respond({"samples": sampler.history()})
 
     def _get_metrics_stream(self) -> None:
         self._stream_metrics_ndjson(self._req_started)
@@ -628,7 +649,7 @@ class AgentRequestHandler(
                 cal = self.agent.token_budget.calibration(model)
             except Exception:
                 cal = {}
-        self._send_json(
+        self._respond(
             {
                 "model": model,
                 "last_prompt_tokens": last,
@@ -638,15 +659,13 @@ class AgentRequestHandler(
                 "calibration": cal,
             }
         )
-        self._log_request("GET", {}, 200, self._req_started)
 
     def _get_research(self) -> None:
         # ``GET /research/<chat_id>`` -> list of reports.
         # ``GET /research/<chat_id>/<rid>`` -> a specific report + markdown.
         tail = self.path.removeprefix("/research/").strip("/").split("/")
         if not (1 <= len(tail) <= 2 and tail[0]):
-            self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
-            self._log_request("GET", {}, 404, self._req_started, error="not_found")
+            self._respond_error(HTTPStatus.NOT_FOUND, "not_found")
             return
         chat_id = validate_chat_id(tail[0])
         from codeagents.stores.chat import default_chats_dir
@@ -655,8 +674,7 @@ class AgentRequestHandler(
         rstore = ResearchStore(default_chats_dir())
         if len(tail) == 1:
             items = [r.to_dict() for r in rstore.list(chat_id)]
-            self._send_json({"chat_id": chat_id, "reports": items})
-            self._log_request("GET", {}, 200, self._req_started)
+            self._respond({"chat_id": chat_id, "reports": items})
             return
         report_id = tail[1]
         try:
@@ -665,8 +683,7 @@ class AgentRequestHandler(
             self.send_error(HTTPStatus.NOT_FOUND, "report not found")
             return
         markdown = rstore.read_markdown(chat_id, report_id)
-        self._send_json({"report": rep.to_dict(), "markdown": markdown})
-        self._log_request("GET", {}, 200, self._req_started)
+        self._respond({"report": rep.to_dict(), "markdown": markdown})
 
     def _get_chats_list(self) -> None:
         # ``?project_id=<id>`` filters to one project, ``?project_id=none``
@@ -687,8 +704,7 @@ class AgentRequestHandler(
 
     def _get_chat_one(self, chat_id: str) -> None:
         chat = self.chat_store.load(chat_id)
-        self._send_json({"chat": chat.model_dump(mode="json", exclude_none=True)})
-        self._log_request("GET", {}, 200, self._req_started)
+        self._respond({"chat": chat.model_dump(mode="json", exclude_none=True)})
 
     # ── Sessions API v2: projects, runs, status stream ─────────────────
 
@@ -887,9 +903,6 @@ class AgentRequestHandler(
         except StaleRunError:
             self._respond_error(HTTPStatus.CONFLICT, "stale_run")
             return
-        except ChatBusyError:
-            self._respond_error(HTTPStatus.CONFLICT, "busy")
-            return
         self._respond(started, status=HTTPStatus.ACCEPTED)
 
     # ── audio: attachments, transcription, capabilities ───────────────
@@ -1084,10 +1097,7 @@ class AgentRequestHandler(
         self._respond(body)
 
     def _respond_coded(self, status: HTTPStatus, error: str, message: str) -> None:
-        self._send_json({"error": error, "message": message}, status=status)
-        self._log_request(
-            self.command, getattr(self, "_payload", {}), int(status), self._req_started, error=error
-        )
+        self._respond({"error": error, "message": message}, status, error=error)
 
     def _post_chat_cancel(self, chat_id: str) -> None:
         validate_chat_id(chat_id)
@@ -1097,49 +1107,46 @@ class AgentRequestHandler(
         self._respond({"cancelled": self._runs().cancel(chat_id, run_id)})
 
     def _publish_chat_updated(self, chat: Chat) -> None:
-        meta = chat.meta or {}
-        self._runs().bus.publish(
-            {
-                "type": "chat_updated",
-                "chat_id": chat.id,
-                "project_id": meta.get("project_id") or None,
-                "title": meta.get("title") or "",
-            }
-        )
+        self._runs().publish_chat_updated(chat)
 
     # ── response helpers ───────────────────────────────────────────────
 
-    def _respond(self, body: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
+    def _respond(
+        self,
+        body: dict[str, Any],
+        status: HTTPStatus = HTTPStatus.OK,
+        *,
+        error: str | None = None,
+    ) -> None:
         self._send_json(body, status=status)
         self._log_request(
-            self.command, getattr(self, "_payload", {}), int(status), self._req_started
+            self.command, getattr(self, "_payload", {}), int(status), self._req_started, error=error
         )
 
     def _respond_error(self, status: HTTPStatus, error: str) -> None:
-        self._send_json({"error": error}, status=status)
-        self._log_request(
-            self.command,
-            getattr(self, "_payload", {}),
-            int(status),
-            self._req_started,
-            error=error,
-        )
+        self._respond({"error": error}, status, error=error)
 
-    def _begin_ndjson(self) -> None:
-        """Start a long-lived NDJSON response delimited by connection close."""
+    def _begin_ndjson(self, *, no_store: bool = True, close: bool = True) -> None:
         self.protocol_version = "HTTP/1.1"
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "application/x-ndjson")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Connection", "close")
+        if no_store:
+            self.send_header("Cache-Control", "no-store")
+        if close:
+            self.send_header("Connection", "close")
         self.end_headers()
-        self.close_connection = True
+        if close:
+            self.close_connection = True
+
+    def _write_ndjson_row(self, row: dict[str, Any]) -> None:
+        line = json.dumps(row, ensure_ascii=False) + "\n"
+        self.wfile.write(line.encode("utf-8"))
+        self.wfile.flush()
 
     def _write_ndjson(self, row: dict[str, Any]) -> bool:
         try:
-            self.wfile.write((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8"))
-            self.wfile.flush()
+            self._write_ndjson_row(row)
             return True
         except OSError:  # BrokenPipe / ConnectionReset: the client left
             return False
@@ -1171,8 +1178,7 @@ class AgentRequestHandler(
             plans = [p for p in plans if p.status == status_filter]
         if chat_filter:
             plans = [p for p in plans if p.chat_id == chat_filter]
-        self._send_json({"plans": [p.to_dict() for p in plans]})
-        self._log_request("GET", {}, 200, self._req_started)
+        self._respond({"plans": [p.to_dict() for p in plans]})
 
     def _get_plan_one(self) -> None:
         tail = self.path.removeprefix("/plans/").strip("/")
@@ -1190,489 +1196,380 @@ class AgentRequestHandler(
             try:
                 plan = self.plan_store.load(plan_id)
             except PlanNotFoundError:
-                self._send_json({"error": "plan_not_found"}, status=HTTPStatus.NOT_FOUND)
-                self._log_request(
-                    "GET", {}, 404, self._req_started, error="plan_not_found"
-                )
+                self._respond_error(HTTPStatus.NOT_FOUND, "plan_not_found")
                 return
-            self._send_json({"id": plan.id, "markdown": plan.to_markdown()})
-            self._log_request("GET", {}, 200, self._req_started)
+            self._respond({"id": plan.id, "markdown": plan.to_markdown()})
             return
         try:
             plan = self.plan_store.load(tail)
         except PlanNotFoundError:
-            self._send_json({"error": "plan_not_found"}, status=HTTPStatus.NOT_FOUND)
-            self._log_request(
-                "GET", {}, 404, self._req_started, error="plan_not_found"
+            self._respond_error(HTTPStatus.NOT_FOUND, "plan_not_found")
+            return
+        self._respond({"plan": plan.to_dict()})
+
+    def _post_provider_test(self) -> None:
+        from codeagents.core.runtime.providers import probe_provider
+
+        provider_id = self.path[len("/providers/"):-len("/test")].strip("/")
+        try:
+            result = probe_provider(load_app_config(), provider_id)
+        except KeyError:
+            self._respond_error(HTTPStatus.NOT_FOUND, "unknown_provider")
+            return
+        self._respond(result)
+
+    def _post_research_cancel(self) -> None:
+        # Phase 2.B.4: POST /research/<chat>/<rid>/cancel.
+        trimmed = self.path[len("/research/"):-len("/cancel")].strip("/").split("/")
+        if len(trimmed) == 2 and all(trimmed):
+            chat_id, report_id = trimmed
+            validate_chat_id(chat_id)
+            from codeagents.stores.chat import default_chats_dir
+            from codeagents.stores.research import ResearchStore
+
+            rstore = ResearchStore(default_chats_dir())
+            try:
+                rep = rstore.set_status(chat_id, report_id, "cancelled")
+            except FileNotFoundError:
+                self.send_error(HTTPStatus.NOT_FOUND, "report not found")
+                return
+            self._respond({"report": rep.to_dict()})
+            return
+        self._respond_error(HTTPStatus.NOT_FOUND, "not_found")
+
+    def _post_plan_reject(self) -> None:
+        plan_id = self.path[len("/plans/"):-len("/reject")].strip("/")
+        if not plan_id:
+            raise ValueError("Missing plan id in path")
+        try:
+            plan = self.plan_store.reject(plan_id)
+        except PlanNotFoundError:
+            self._respond_error(HTTPStatus.NOT_FOUND, "plan_not_found")
+            return
+        self._respond({"plan": plan.to_dict()})
+
+    def _post_chat_title(self) -> None:
+        payload = self._payload
+        chat_id = self.path[len("/chats/"):-len("/title")].strip("/")
+        if not chat_id:
+            raise ValueError("Missing chat id in path")
+        prompt = _require_str(payload, "prompt")
+        model_name = payload.get("model")
+        # A voice message is titled by what was said, not "Voice message".
+        chat = self.chat_store.load(chat_id)
+        prompt = _title_source(chat) or prompt
+        last_run = chat.meta.get("last_run")
+        if isinstance(last_run, dict) and last_run.get("status") in {"cancelled", "error"}:
+            # Naming an interrupted chat must not start another inference request.
+            title = _normalize_title(prompt[:500]) or "New chat"
+        else:
+            title = self._generate_chat_title(
+                prompt,
+                model_name if isinstance(model_name, str) else None,
+            )
+        patched = self.chat_store.update_meta(chat_id, title=title)
+        self._publish_chat_updated(patched)
+        self._respond({
+            "title": title,
+            "chat": patched.model_dump(mode="json", exclude_none=True),
+        })
+
+    def _post_chat(self) -> None:
+        payload = self._payload
+        chat = Chat.model_validate(payload["chat"]) if "chat" in payload else None
+        prompt = _require_str(payload, "prompt") if chat is None else ""
+        task = str(payload.get("task", "general"))
+        workspace = payload.get("workspace")
+        agent = self.agent
+        if workspace:
+            agent = make_chat_agent(Path(str(workspace)), self.model_service)
+        if chat is not None:
+            with self._runs().lock_chat_run(chat.id):
+                answer = agent.complete_chat(chat, task=task)
+                chat.meta.pop(IN_FLIGHT_RUN_KEY, None)
+                self.chat_store.save_assistant_reply(chat, answer)
+            self._respond({"answer": answer, "chat_id": chat.id})
+            return
+        answer = agent.chat(prompt, task=task)
+        self._respond({"answer": answer})
+
+    def _post_chats(self) -> None:
+        payload = self._payload
+        title = str(payload.get("title", "New chat"))
+        meta = payload.get("meta", {})
+        if not isinstance(meta, dict):
+            raise ValueError("meta must be an object")
+        chat = self.chat_store.create(title=title, meta=meta)
+        self._publish_chat_updated(chat)
+        self._respond({"chat": chat.model_dump(mode="json", exclude_none=True)})
+
+    def _post_chats_save(self) -> None:
+        payload = self._payload
+        chat = Chat.model_validate(payload["chat"])
+        with self._runs().lock_chat_run(chat.id):
+            chat.meta.pop(IN_FLIGHT_RUN_KEY, None)
+            self.chat_store.save(chat)
+        self._respond({"chat": chat.model_dump(mode="json", exclude_none=True)})
+
+    def _post_inference_chat(self) -> None:
+        request = InferenceRequest.model_validate(self._payload)
+        response = self.model_service.infer(request)
+        self._respond(response.model_dump(mode="json", exclude_none=True))
+
+    def _post_inference_batch(self) -> None:
+        request = BatchInferenceRequest.model_validate(self._payload)
+        response = self.model_service.batch(request)
+        self._respond(response.model_dump(mode="json", exclude_none=True))
+
+    def _post_inference_stop(self) -> None:
+        key = _require_str(self._payload, "model")
+        self._respond(self.model_service.stop(key))
+
+    def _post_inference_start(self) -> None:
+        key = _require_str(self._payload, "model")
+        try:
+            result = self.model_service.start(key)
+        except ModelPortConflict as exc:
+            self._respond_error(HTTPStatus.CONFLICT, str(exc))
+            return
+        self._respond(result)
+
+    def _post_inference_download(self) -> None:
+        key = _require_str(self._payload, "model")
+        # Weights always land in the default weights dir: a caller-chosen
+        # output_dir turned this endpoint into "write any URL to any path".
+        self._respond(self.model_service.download(key))
+
+    def _post_inference_register(self) -> None:
+        payload = self._payload
+        model = RegisteredModel.from_raw(_require_str(payload, "key"), payload)
+        registered = self.model_service.register_model(model)
+        self._respond(registered.__dict__)
+
+    def _post_chat_stream(self) -> None:
+        payload = self._payload
+        if "chat" not in payload:
+            raise ValueError("Missing 'chat' field")
+        chat = Chat.model_validate(payload["chat"])
+        if "mode" in payload:
+            chat = chat.model_copy(
+                update={"meta": {**chat.meta, "mode": normalize_mode(payload["mode"])}}
+            )
+        task = payload.get("task", "general")
+        # Workspace precedence: explicit request → the chat's own
+        # workspace → the folder the server was started with (the one
+        # pinned in the app via `serve --workspace`).
+        workspace = (
+            payload.get("workspace")
+            or (chat.meta or {}).get("workspace")
+            or str(self.agent.workspace.root)
+        )
+        # A chat runs at most one turn at a time, whichever API
+        # started it.
+        if chat.id and self._runs().is_active(chat.id):
+            self._respond_error(HTTPStatus.CONFLICT, "busy")
+            return
+        with self._runs().lock_chat_run(chat.id):
+            agent = self._runs().agent_pool.get(Path(str(workspace)), chat.id)
+            self._stream_ndjson(agent, chat, str(task))
+        self._log_request("POST", payload, 200, self._req_started)
+
+    def _post_chat_upload(self) -> None:
+        payload = self._payload
+        raw_b64 = _take_base64(payload)
+        filename = _require_str(payload, "filename")
+        if not isinstance(raw_b64, str):
+            raise ValueError("content_base64 must be a string")
+        sub = str(payload.get("subdir", "uploads"))
+        chat_id = payload.get("chat_id")
+        if chat_id is not None and not isinstance(chat_id, str):
+            raise ValueError("chat_id must be a string")
+        # With a chat id the file lands where that chat's runs work
+        # (its project's root), not in the server's pinned workspace.
+        ws = (
+            self._runs().workspace_for_chat(chat_id)
+            if chat_id
+            else self.agent.workspace.root
+        )
+        out = save_chat_base64_upload(
+            ws,
+            filename=filename,
+            content_base64=raw_b64,
+            subdir=sub,
+        )
+        self._respond(out)
+
+    def _post_chat_confirm(self) -> None:
+        payload = self._payload
+        from codeagents.core.routing import decision_status, submit_confirmation
+
+        decision_id = _require_str(payload, "decision_id")
+        approved = payload.get("approved") is True
+        remember = bool(payload.get("remember", False))
+        pattern = payload.get("remember_pattern")
+        delivered = submit_confirmation(
+            decision_id,
+            approved,
+            remember=remember,
+            remember_pattern=pattern if isinstance(pattern, str) else None,
+        )
+        status = "answered" if delivered else decision_status(decision_id)
+        if status in ("cancelled", "expired"):
+            # The run stopped (or gave up waiting) while the prompt
+            # showed: the answer can no longer take effect.
+            message = (
+                "The run was stopped before this approval was answered."
+                if status == "cancelled"
+                else "This approval expired and was rejected."
+            )
+            self._respond(
+                {"error": "decision_closed", "status": status, "message": message},
+                HTTPStatus.GONE,
+                error=f"decision_{status}",
             )
             return
-        self._send_json({"plan": plan.to_dict()})
-        self._log_request("GET", {}, 200, self._req_started)
-
-    # ── POST/PATCH/DELETE ──────────────────────────────────────────────
-    # New endpoints go into the ``_POST_ROUTES`` / ``_PATCH_ROUTES`` /
-    # ``_DELETE_ROUTES`` tables at the bottom of this module (handlers read
-    # the parsed body from ``self._payload``). The older endpoints below
-    # still use an inline ``if/elif`` chain; moving them over is a
-    # follow-up once their bodies are extracted into helper methods.
-
-    def do_POST(self) -> None:
-        if self._reject_untrusted_request():
+        if status is None:
+            self._respond_coded(
+                HTTPStatus.NOT_FOUND,
+                "decision_not_found",
+                "No such approval prompt (or the server restarted).",
+            )
             return
-        from codeagents.surfaces.http.router import dispatch
+        # Delivered, or already answered (e.g. from another window).
+        self._respond({"delivered": delivered})
 
-        started = time.perf_counter()
-        self._req_started = started
-        payload: dict[str, Any] = {}
-        self._payload = payload
+    def _post_tool(self) -> None:
+        payload = self._payload
+        name = _require_str(payload, "name")
+        arguments = payload.get("arguments", {})
+        if not isinstance(arguments, dict):
+            raise ValueError("arguments must be an object")
+        if "mode" in payload:
+            from codeagents.core.modes import allowed_permissions_for
+
+            mode = normalize_mode(payload["mode"])
+            allowed = allowed_permissions_for(mode)
+            remote = self.agent.tools.remote_tools(
+                mode=mode, permissions=allowed, name=name,
+            ) if name.startswith("mcp__") else {}
+            specs = self.agent._agent_tools_as_specs(
+                mode=mode, allowed_permissions=allowed, mcp_snapshot=remote,
+            )
+            if not any(spec.name == name for spec in specs):
+                self._respond_error(HTTPStatus.FORBIDDEN, f"{name} is unavailable in {mode}")
+                return
+        result = self.agent.call_tool(name, arguments)
+        self._respond(
+            {
+                "tool": result.tool_name,
+                "confirmation_required": result.confirmation_required,
+                "result": result.result,
+            }
+        )
+
+    def _post_index_refresh(self) -> None:
+        worker = getattr(type(self), "index_worker", None)
+        if worker is None:
+            self._respond({"refreshed": False, "reason": "no_worker"})
+            return
+        worker.request_refresh()
+        self._respond({"refreshed": True, "status": worker.status()})
+
+    def _post_index(self) -> None:
+        payload = self._payload
+        path = Path(str(payload.get("path", self.agent.workspace.root)))
+        embeddings = bool(payload.get("embeddings", False))
+        config = load_app_config()
+        embedding_error = None
         try:
-            payload = self._read_json()
-            self._payload = payload
-            if dispatch(self, self._POST_ROUTES, "POST", self.path):
-                return
-            if self.path == "/chat":
-                if "chat" in payload:
-                    chat = Chat.model_validate(payload["chat"])
-                    task = payload.get("task", "general")
-                    workspace = payload.get("workspace")
-                    agent = self.agent
-                    if workspace:
-                        agent = make_chat_agent(Path(str(workspace)), self.model_service)
-                    with self._runs().lock_chat_run(chat.id):
-                        answer = agent.complete_chat(chat, task=str(task))
-                        chat.meta.pop(IN_FLIGHT_RUN_KEY, None)
-                        self.chat_store.save_assistant_reply(chat, answer)
-                    self._send_json({"answer": answer, "chat_id": chat.id})
-                    self._log_request("POST", payload, 200, started)
-                    return
-                prompt = _require_str(payload, "prompt")
-                task = payload.get("task", "general")
-                workspace = payload.get("workspace")
-                agent = self.agent
-                if workspace:
-                    agent = make_chat_agent(Path(str(workspace)), self.model_service)
-                answer = agent.chat(prompt, task=str(task))
-                self._send_json({"answer": answer})
-                self._log_request("POST", payload, 200, started)
-                return
-            if self.path.startswith("/providers/") and self.path.endswith("/test"):
-                from codeagents.core.runtime.providers import probe_provider
-
-                provider_id = self.path[len("/providers/"):-len("/test")].strip("/")
-                try:
-                    result = probe_provider(load_app_config(), provider_id)
-                except KeyError:
-                    self._send_json({"error": "unknown_provider"}, status=HTTPStatus.NOT_FOUND)
-                    self._log_request("POST", payload, 404, started, error="unknown_provider")
-                    return
-                self._send_json(result)
-                self._log_request("POST", payload, 200, started)
-                return
-            if self.path == "/chats":
-                title = str(payload.get("title", "New chat"))
-                meta = payload.get("meta", {})
-                if not isinstance(meta, dict):
-                    raise ValueError("meta must be an object")
-                chat = self.chat_store.create(title=title, meta=meta)
-                self._publish_chat_updated(chat)
-                self._send_json({"chat": chat.model_dump(mode="json", exclude_none=True)})
-                self._log_request("POST", payload, 200, started)
-                return
-            if self.path.startswith("/research/") and self.path.endswith("/cancel"):
-                # Phase 2.B.4: POST /research/<chat>/<rid>/cancel.
-                trimmed = self.path[len("/research/"):-len("/cancel")].strip("/").split("/")
-                if len(trimmed) == 2 and all(trimmed):
-                    chat_id, report_id = trimmed
-                    validate_chat_id(chat_id)
-                    from codeagents.stores.chat import default_chats_dir
-                    from codeagents.stores.research import ResearchStore
-
-                    rstore = ResearchStore(default_chats_dir())
-                    try:
-                        rep = rstore.set_status(chat_id, report_id, "cancelled")
-                    except FileNotFoundError:
-                        self.send_error(HTTPStatus.NOT_FOUND, "report not found")
-                        return
-                    self._send_json({"report": rep.to_dict()})
-                    self._log_request("POST", payload, 200, started)
-                    return
-            if self.path.startswith("/plans/") and self.path.endswith("/reject"):
-                plan_id = self.path[len("/plans/"):-len("/reject")].strip("/")
-                if not plan_id:
-                    raise ValueError("Missing plan id in path")
-                try:
-                    plan = self.plan_store.reject(plan_id)
-                except PlanNotFoundError:
-                    self._send_json({"error": "plan_not_found"}, status=HTTPStatus.NOT_FOUND)
-                    self._log_request("POST", payload, 404, started, error="plan_not_found")
-                    return
-                self._send_json({"plan": plan.to_dict()})
-                self._log_request("POST", payload, 200, started)
-                return
-            if self.path == "/chats/save":
-                chat = Chat.model_validate(payload["chat"])
-                with self._runs().lock_chat_run(chat.id):
-                    chat.meta.pop(IN_FLIGHT_RUN_KEY, None)
-                    self.chat_store.save(chat)
-                self._send_json({"chat": chat.model_dump(mode="json", exclude_none=True)})
-                self._log_request("POST", payload, 200, started)
-                return
-            if self.path.startswith("/chats/") and self.path.endswith("/title"):
-                chat_id = self.path[len("/chats/"):-len("/title")].strip("/")
-                if not chat_id:
-                    raise ValueError("Missing chat id in path")
-                prompt = _require_str(payload, "prompt")
-                model_name = payload.get("model")
-                # A voice message is titled by what was said, not "Voice message".
-                chat = self.chat_store.load(chat_id)
-                prompt = _title_source(chat) or prompt
-                last_run = chat.meta.get("last_run")
-                if isinstance(last_run, dict) and last_run.get("status") in {"cancelled", "error"}:
-                    # Naming an interrupted chat must not start another inference request.
-                    title = _normalize_title(prompt[:500]) or "New chat"
-                else:
-                    title = self._generate_chat_title(
-                        prompt,
-                        model_name if isinstance(model_name, str) else None,
-                    )
-                patched = self.chat_store.update_meta(chat_id, title=title)
-                self._publish_chat_updated(patched)
-                self._send_json({
-                    "title": title,
-                    "chat": patched.model_dump(mode="json", exclude_none=True),
-                })
-                self._log_request("POST", payload, 200, started)
-                return
-            if self.path == "/inference/chat":
-                request = InferenceRequest.model_validate(payload)
-                response = self.model_service.infer(request)
-                self._send_json(response.model_dump(mode="json", exclude_none=True))
-                self._log_request("POST", payload, 200, started)
-                return
-            if self.path == "/inference/batch":
-                request = BatchInferenceRequest.model_validate(payload)
-                response = self.model_service.batch(request)
-                self._send_json(response.model_dump(mode="json", exclude_none=True))
-                self._log_request("POST", payload, 200, started)
-                return
-            if self.path == "/inference/stop":
-                key = _require_str(payload, "model")
-                self._respond(self.model_service.stop(key))
-                return
-            if self.path == "/inference/start":
-                key = _require_str(payload, "model")
-                try:
-                    result = self.model_service.start(key)
-                except ModelPortConflict as exc:
-                    self._respond_error(HTTPStatus.CONFLICT, str(exc))
-                    return
-                self._send_json(result)
-                self._log_request("POST", payload, 200, started)
-                return
-            if self.path == "/inference/download":
-                key = _require_str(payload, "model")
-                # Weights always land in the default weights dir: a caller-chosen
-                # output_dir turned this endpoint into "write any URL to any path".
-                self._send_json(self.model_service.download(key))
-                self._log_request("POST", payload, 200, started)
-                return
-            if self.path == "/inference/register":
-                model = RegisteredModel.from_raw(_require_str(payload, "key"), payload)
-                registered = self.model_service.register_model(model)
-                self._send_json(registered.__dict__)
-                self._log_request("POST", payload, 200, started)
-                return
-            if self.path == "/chat/stream":
-                if "chat" not in payload:
-                    raise ValueError("Missing 'chat' field")
-                chat = Chat.model_validate(payload["chat"])
-                if "mode" in payload:
-                    chat = chat.model_copy(
-                        update={"meta": {**chat.meta, "mode": normalize_mode(payload["mode"])}}
-                    )
-                task = payload.get("task", "general")
-                # Workspace precedence: explicit request → the chat's own
-                # workspace → the folder the server was started with (the one
-                # pinned in the app via `serve --workspace`).
-                workspace = (
-                    payload.get("workspace")
-                    or (chat.meta or {}).get("workspace")
-                    or str(self.agent.workspace.root)
-                )
-                # A chat runs at most one turn at a time, whichever API
-                # started it.
-                if chat.id and self._runs().is_active(chat.id):
-                    self._respond_error(HTTPStatus.CONFLICT, "busy")
-                    return
-                with self._runs().lock_chat_run(chat.id):
-                    agent = self._runs().agent_pool.get(Path(str(workspace)), chat.id)
-                    self._stream_ndjson(agent, chat, str(task))
-                self._log_request("POST", payload, 200, started)
-                return
-            if self.path == "/chat/upload":
-                raw_b64 = _take_base64(payload)
-                filename = _require_str(payload, "filename")
-                if not isinstance(raw_b64, str):
-                    raise ValueError("content_base64 must be a string")
-                sub = str(payload.get("subdir", "uploads"))
-                chat_id = payload.get("chat_id")
-                if chat_id is not None and not isinstance(chat_id, str):
-                    raise ValueError("chat_id must be a string")
-                # With a chat id the file lands where that chat's runs work
-                # (its project's root), not in the server's pinned workspace.
-                ws = (
-                    self._runs().workspace_for_chat(chat_id)
-                    if chat_id
-                    else self.agent.workspace.root
-                )
-                out = save_chat_base64_upload(
-                    ws,
-                    filename=filename,
-                    content_base64=raw_b64,
-                    subdir=sub,
-                )
-                self._send_json(out)
-                self._log_request("POST", payload, 200, started)
-                return
-            if self.path == "/chat/confirm":
-                from codeagents.core.routing import decision_status, submit_confirmation
-
-                decision_id = _require_str(payload, "decision_id")
-                approved = payload.get("approved") is True
-                remember = bool(payload.get("remember", False))
-                pattern = payload.get("remember_pattern")
-                delivered = submit_confirmation(
-                    decision_id,
-                    approved,
-                    remember=remember,
-                    remember_pattern=pattern if isinstance(pattern, str) else None,
-                )
-                status = "answered" if delivered else decision_status(decision_id)
-                if status in ("cancelled", "expired"):
-                    # The run stopped (or gave up waiting) while the prompt
-                    # showed: the answer can no longer take effect.
-                    message = (
-                        "The run was stopped before this approval was answered."
-                        if status == "cancelled"
-                        else "This approval expired and was rejected."
-                    )
-                    self._send_json(
-                        {"error": "decision_closed", "status": status, "message": message},
-                        status=HTTPStatus.GONE,
-                    )
-                    self._log_request("POST", payload, 410, started, error=f"decision_{status}")
-                    return
-                if status is None:
-                    self._send_json(
-                        {
-                            "error": "decision_not_found",
-                            "message": "No such approval prompt (or the server restarted).",
-                        },
-                        status=HTTPStatus.NOT_FOUND,
-                    )
-                    self._log_request("POST", payload, 404, started, error="decision_not_found")
-                    return
-                # Delivered, or already answered (e.g. from another window).
-                self._send_json({"delivered": delivered})
-                self._log_request("POST", payload, 200, started)
-                return
-            if self.path == "/tool":
-                name = _require_str(payload, "name")
-                arguments = payload.get("arguments", {})
-                if not isinstance(arguments, dict):
-                    raise ValueError("arguments must be an object")
-                if "mode" in payload:
-                    from codeagents.core.modes import allowed_permissions_for
-
-                    mode = normalize_mode(payload["mode"])
-                    allowed = allowed_permissions_for(mode)
-                    remote = self.agent.tools.remote_tools(
-                        mode=mode, permissions=allowed, name=name,
-                    ) if name.startswith("mcp__") else {}
-                    specs = self.agent._agent_tools_as_specs(
-                        mode=mode, allowed_permissions=allowed, mcp_snapshot=remote,
-                    )
-                    if not any(spec.name == name for spec in specs):
-                        self._respond_error(HTTPStatus.FORBIDDEN, f"{name} is unavailable in {mode}")
-                        return
-                result = self.agent.call_tool(name, arguments)
-                self._send_json(
-                    {
-                        "tool": result.tool_name,
-                        "confirmation_required": result.confirmation_required,
-                        "result": result.result,
-                    }
-                )
-                self._log_request("POST", payload, 200, started)
-                return
-            if self.path == "/index/refresh":
-                worker = getattr(type(self), "index_worker", None)
-                if worker is None:
-                    self._send_json({"refreshed": False, "reason": "no_worker"})
-                    self._log_request("POST", payload, 200, started)
-                    return
-                worker.request_refresh()
-                self._send_json({"refreshed": True, "status": worker.status()})
-                self._log_request("POST", payload, 200, started)
-                return
-            if self.path == "/index":
-                path = Path(str(payload.get("path", self.agent.workspace.root)))
-                embeddings = bool(payload.get("embeddings", False))
-                config = load_app_config()
-                embedding_error = None
-                try:
-                    index = build_index(
-                        path,
-                        embeddings=embeddings,
-                        embedding_client=self.agent.runtime if embeddings else None,
-                        embedding_model=config.runtime.embedding_model if embeddings else None,
-                    )
-                except RuntimeErrorWithHint as exc:
-                    if not embeddings:
-                        raise
-                    embedding_error = str(exc)
-                    index = build_index(path)
-                response = json.loads(index.to_json())
-                response["summary"] = index_summary(Path(index.root))
-                if embedding_error:
-                    response["embedding_error"] = embedding_error
-                self._send_json(response)
-                self._log_request("POST", payload, 200, started)
-                return
-            if self.path == "/search":
-                query = _require_str(payload, "query")
-                workspace = Path(str(payload.get("workspace", self.agent.workspace.root)))
-                semantic = bool(payload.get("semantic", False))
-                limit = int(payload.get("limit", 10))
-                config = load_app_config()
-                semantic_error = None
-                try:
-                    results = search_index(
-                        workspace,
-                        query,
-                        semantic=semantic,
-                        embedding_client=self.agent.runtime if semantic else None,
-                        embedding_model=config.runtime.embedding_model if semantic else None,
-                        limit=limit,
-                    )
-                except RuntimeErrorWithHint as exc:
-                    if not semantic:
-                        raise
-                    semantic_error = str(exc)
-                    results = search_index(workspace, query, semantic=False, limit=limit)
-                response = {"results": [result.__dict__ for result in results]}
-                if semantic_error:
-                    response["semantic_error"] = semantic_error
-                self._send_json(response)
-                self._log_request("POST", payload, 200, started)
-                return
-            self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
-            self._log_request("POST", payload, 404, started, error="not_found")
-        except (ChatNotFoundError, ProjectNotFoundError) as exc:
-            self._respond_error(HTTPStatus.NOT_FOUND, str(exc))
-        except ChatBusyError:
-            self._respond_error(HTTPStatus.CONFLICT, "busy")
-        except RuntimeModelBusy as exc:
-            self._respond_coded(HTTPStatus.CONFLICT, "model_busy", str(exc))
+            index = build_index(
+                path,
+                embeddings=embeddings,
+                embedding_client=self.agent.runtime if embeddings else None,
+                embedding_model=config.runtime.embedding_model if embeddings else None,
+            )
         except RuntimeErrorWithHint as exc:
-            self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_GATEWAY)
-            self._log_request("POST", payload, 502, started, error=str(exc))
-        except (ValueError, json.JSONDecodeError) as exc:
-            self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            self._log_request("POST", payload, 400, started, error=str(exc))
+            if not embeddings:
+                raise
+            embedding_error = str(exc)
+            index = build_index(path)
+        response = json.loads(index.to_json())
+        response["summary"] = index_summary(Path(index.root))
+        if embedding_error:
+            response["embedding_error"] = embedding_error
+        self._respond(response)
 
-    def do_PATCH(self) -> None:
-        if self._reject_untrusted_request():
-            return
-        from codeagents.surfaces.http.router import dispatch
-
-        started = time.perf_counter()
-        self._req_started = started
-        payload: dict[str, Any] = {}
-        self._payload = payload
+    def _post_search(self) -> None:
+        payload = self._payload
+        query = _require_str(payload, "query")
+        workspace = Path(str(payload.get("workspace", self.agent.workspace.root)))
+        semantic = bool(payload.get("semantic", False))
+        limit = int(payload.get("limit", 10))
+        config = load_app_config()
+        semantic_error = None
         try:
-            payload = self._read_json()
-            self._payload = payload
-            if dispatch(self, self._PATCH_ROUTES, "PATCH", self.path):
-                return
-            if self.path.startswith("/chats/"):
-                chat_id = self.path.removeprefix("/chats/").strip("/")
-                if not chat_id:
-                    raise ValueError("Missing chat id in path")
-                title = payload.get("title")
-                meta = payload.get("meta")
-                if title is not None and not isinstance(title, str):
-                    raise ValueError("title must be a string")
-                if meta is not None and not isinstance(meta, dict):
-                    raise ValueError("meta must be an object")
-                chat = self.chat_store.update_meta(
-                    chat_id,
-                    title=title if isinstance(title, str) else None,
-                    meta=meta if isinstance(meta, dict) else None,
-                )
-                self._publish_chat_updated(chat)
-                self._send_json({"chat": chat.model_dump(mode="json", exclude_none=True)})
-                self._log_request("PATCH", payload, 200, started)
-                return
-            self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
-            self._log_request("PATCH", payload, 404, started, error="not_found")
-        except ProjectNotFoundError as exc:
-            self._respond_error(HTTPStatus.NOT_FOUND, str(exc))
-        except FileNotFoundError as exc:
-            self._send_json({"error": str(exc) or "chat_not_found"}, status=HTTPStatus.NOT_FOUND)
-            self._log_request("PATCH", payload, 404, started, error=str(exc))
-        except (ValueError, json.JSONDecodeError) as exc:
-            self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            self._log_request("PATCH", payload, 400, started, error=str(exc))
+            results = search_index(
+                workspace,
+                query,
+                semantic=semantic,
+                embedding_client=self.agent.runtime if semantic else None,
+                embedding_model=config.runtime.embedding_model if semantic else None,
+                limit=limit,
+            )
+        except RuntimeErrorWithHint as exc:
+            if not semantic:
+                raise
+            semantic_error = str(exc)
+            results = search_index(workspace, query, semantic=False, limit=limit)
+        response = {"results": [result.__dict__ for result in results]}
+        if semantic_error:
+            response["semantic_error"] = semantic_error
+        self._respond(response)
 
-    def do_DELETE(self) -> None:
-        if self._reject_untrusted_request():
+    def _patch_chats_legacy(self) -> None:
+        payload = self._payload
+        chat_id = self.path.removeprefix("/chats/").strip("/")
+        if not chat_id:
+            raise ValueError("Missing chat id in path")
+        title = payload.get("title")
+        meta = payload.get("meta")
+        if title is not None and not isinstance(title, str):
+            raise ValueError("title must be a string")
+        if meta is not None and not isinstance(meta, dict):
+            raise ValueError("meta must be an object")
+        chat = self.chat_store.update_meta(
+            chat_id,
+            title=title if isinstance(title, str) else None,
+            meta=meta if isinstance(meta, dict) else None,
+        )
+        self._publish_chat_updated(chat)
+        self._respond({"chat": chat.model_dump(mode="json", exclude_none=True)})
+
+    def _delete_plans_legacy(self) -> None:
+        plan_id = self.path.removeprefix("/plans/").strip("/")
+        if not plan_id:
+            raise ValueError("Missing plan id in path")
+        removed = self.plan_store.delete(plan_id)
+        if not removed:
+            self._respond_error(HTTPStatus.NOT_FOUND, "plan_not_found")
             return
-        from codeagents.surfaces.http.router import dispatch
+        self._respond({"deleted": plan_id})
 
-        started = time.perf_counter()
-        self._req_started = started
-        self._payload = {}
-        try:
-            if dispatch(self, self._DELETE_ROUTES, "DELETE", self.path):
-                return
-            if self.path.startswith("/plans/"):
-                plan_id = self.path.removeprefix("/plans/").strip("/")
-                if not plan_id:
-                    raise ValueError("Missing plan id in path")
-                removed = self.plan_store.delete(plan_id)
-                if not removed:
-                    self._send_json({"error": "plan_not_found"}, status=HTTPStatus.NOT_FOUND)
-                    self._log_request("DELETE", {}, 404, started, error="plan_not_found")
-                    return
-                self._send_json({"deleted": plan_id})
-                self._log_request("DELETE", {}, 200, started)
-                return
-            if self.path.startswith("/chats/"):
-                chat_id = self.path.removeprefix("/chats/").strip("/")
-                if not chat_id:
-                    raise ValueError("Missing chat id in path")
-                # Stop a run first; its final flush skips deleted chats.
-                self._runs().cancel(validate_chat_id(chat_id), discard_queue=True)
-                kill_chat_processes(chat_id)
-                workspaces = self._chat_workspaces(chat_id)  # needs the chat's meta
-                removed = self.chat_store.delete(chat_id)
-                if not removed:
-                    self._send_json({"error": "chat_not_found"}, status=HTTPStatus.NOT_FOUND)
-                    self._log_request("DELETE", {}, 404, started, error="chat_not_found")
-                    return
-                for root in workspaces:
-                    delete_spill_dir(root, chat_id)
-                self._send_json({"deleted": chat_id})
-                self._log_request("DELETE", {}, 200, started)
-                return
-            self._send_json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
-            self._log_request("DELETE", {}, 404, started, error="not_found")
-        except ProjectNotFoundError as exc:
-            self._respond_error(HTTPStatus.NOT_FOUND, str(exc))
-        except ValueError as exc:
-            self._send_json({"error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
-            self._log_request("DELETE", {}, 400, started, error=str(exc))
+    def _delete_chats_legacy(self) -> None:
+        chat_id = self.path.removeprefix("/chats/").strip("/")
+        if not chat_id:
+            raise ValueError("Missing chat id in path")
+        # Stop a run first; its final flush skips deleted chats.
+        self._runs().cancel(validate_chat_id(chat_id), discard_queue=True)
+        kill_chat_processes(chat_id)
+        workspaces = self._chat_workspaces(chat_id)  # needs the chat's meta
+        removed = self.chat_store.delete(chat_id)
+        if not removed:
+            self._respond_error(HTTPStatus.NOT_FOUND, "chat_not_found")
+            return
+        for root in workspaces:
+            delete_spill_dir(root, chat_id)
+        self._respond({"deleted": chat_id})
 
     def _generate_chat_title(self, prompt: str, model_name: str | None = None) -> str:
         """Ask the chat's active model for a short 3-5 word title.
@@ -1742,11 +1639,7 @@ class AgentRequestHandler(
         return value
 
     def _stream_ndjson(self, agent: AgentCore, chat: Chat, task: str) -> None:
-        self.protocol_version = "HTTP/1.1"
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "application/x-ndjson")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
+        self._begin_ndjson(no_store=False, close=False)
         # Persist the chat incrementally during long agent turns so users
         # don't lose work if the client disconnects, the daemon crashes, or
         # the agent times out: after every "boundary" event (tool_result,
@@ -1782,10 +1675,8 @@ class AgentRequestHandler(
             for event in stream:
                 row = stream_event_to_json(event)
                 append_compact(log, row)
-                line = json.dumps(row, ensure_ascii=False) + "\n"
                 try:
-                    self.wfile.write(line.encode("utf-8"))
-                    self.wfile.flush()
+                    self._write_ndjson_row(row)
                 except (BrokenPipeError, ConnectionResetError):
                     # Client went away — persist what we have. (Clients that
                     # need turns to outlive the connection use the v2
@@ -1799,13 +1690,9 @@ class AgentRequestHandler(
                     _try_persist()
                     last_flush = now
         except Exception as exc:
-            err = json.dumps(
-                stream_event_to_json(StreamErrorEvent(message=str(exc))),
-                ensure_ascii=False,
-            ) + "\n"
+            row = stream_event_to_json(StreamErrorEvent(message=str(exc)))
             try:
-                self.wfile.write(err.encode("utf-8"))
-                self.wfile.flush()
+                self._write_ndjson_row(row)
             except Exception:
                 pass
         finally:
@@ -1831,18 +1718,11 @@ class AgentRequestHandler(
             jsonl_path=self.agent.workspace.root / ".codeagents" / "metrics.jsonl"
         )
         stop = threading.Event()
-        self.protocol_version = "HTTP/1.1"
-        self.send_response(HTTPStatus.OK)
-        self.send_header("Content-Type", "application/x-ndjson")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
+        self._begin_ndjson(close=False)
         try:
             for snap in stream_snapshots(sampler, stop=stop):
-                line = json.dumps(snap, ensure_ascii=False) + "\n"
                 try:
-                    self.wfile.write(line.encode("utf-8"))
-                    self.wfile.flush()
+                    self._write_ndjson_row(snap)
                 except (BrokenPipeError, ConnectionResetError):
                     break
         finally:
@@ -1888,10 +1768,6 @@ class AgentRequestHandler(
 # Single source of truth for "where does <METHOD> <path> dispatch?". The
 # router walks each list in order; the first matching route wins, and
 # ``{param}`` segments are passed to the handler as keyword arguments.
-# POST, PATCH and DELETE fall back to the inline if/elif chains in their
-# ``do_*`` methods for the older endpoints.
-
-from codeagents.surfaces.http.router import Route as _Route  # noqa: E402
 
 AgentRequestHandler._GET_ROUTES = (  # type: ignore[attr-defined]
     _Route("GET", "_get_projects", path="/projects"),
@@ -1953,10 +1829,13 @@ AgentRequestHandler._PATCH_ROUTES = (  # type: ignore[attr-defined]
     _Route("PATCH", "_patch_chat_reasoning", pattern="/chats/{chat_id}/reasoning"),
     _Route("PATCH", "_patch_chat_activation_capture", pattern="/chats/{chat_id}/activation-capture"),
     _Route("PATCH", "_patch_chat_message", pattern="/chats/{chat_id}/messages/{index}"),
+    _Route("PATCH", "_patch_chats_legacy", prefix="/chats/"),
 )
 
 AgentRequestHandler._DELETE_ROUTES = (  # type: ignore[attr-defined]
     _Route("DELETE", "_delete_project", pattern="/projects/{project_id}"),
+    _Route("DELETE", "_delete_plans_legacy", prefix="/plans/"),
+    _Route("DELETE", "_delete_chats_legacy", prefix="/chats/"),
 )
 
 # News feed («Лента»); handlers live in .news_routes.
@@ -1998,6 +1877,35 @@ AgentRequestHandler._PATCH_ROUTES += (  # type: ignore[attr-defined]
 AgentRequestHandler._DELETE_ROUTES += (  # type: ignore[attr-defined]
     _Route("DELETE", "_delete_job", pattern="/jobs/{name}"),
 )
+
+# Legacy endpoints match the raw target, including its query string.
+AgentRequestHandler._POST_ROUTES += (  # type: ignore[attr-defined]
+    _Route("POST", "_post_chat", path="/chat", allow_query=False),
+    _Route("POST", "_post_chats", path="/chats", allow_query=False),
+    _Route("POST", "_post_chats_save", path="/chats/save", allow_query=False),
+    _Route("POST", "_post_inference_chat", path="/inference/chat", allow_query=False),
+    _Route("POST", "_post_inference_batch", path="/inference/batch", allow_query=False),
+    _Route("POST", "_post_inference_stop", path="/inference/stop", allow_query=False),
+    _Route("POST", "_post_inference_start", path="/inference/start", allow_query=False),
+    _Route("POST", "_post_inference_download", path="/inference/download", allow_query=False),
+    _Route("POST", "_post_inference_register", path="/inference/register", allow_query=False),
+    _Route("POST", "_post_chat_stream", path="/chat/stream", allow_query=False),
+    _Route("POST", "_post_chat_upload", path="/chat/upload", allow_query=False),
+    _Route("POST", "_post_chat_confirm", path="/chat/confirm", allow_query=False),
+    _Route("POST", "_post_tool", path="/tool", allow_query=False),
+    _Route("POST", "_post_index_refresh", path="/index/refresh", allow_query=False),
+    _Route("POST", "_post_index", path="/index", allow_query=False),
+    _Route("POST", "_post_search", path="/search", allow_query=False),
+    _Route("POST", "_post_provider_test", prefix="/providers/", suffix="/test"),
+    _Route("POST", "_post_research_cancel", prefix="/research/", suffix="/cancel"),
+    _Route("POST", "_post_plan_reject", prefix="/plans/", suffix="/reject"),
+    _Route("POST", "_post_chat_title", prefix="/chats/", suffix="/title"),
+)
+
+AgentRequestHandler._GET_INDEX = RouteIndex(AgentRequestHandler._GET_ROUTES)  # type: ignore[attr-defined]
+AgentRequestHandler._POST_INDEX = RouteIndex(AgentRequestHandler._POST_ROUTES)  # type: ignore[attr-defined]
+AgentRequestHandler._PATCH_INDEX = RouteIndex(AgentRequestHandler._PATCH_ROUTES)  # type: ignore[attr-defined]
+AgentRequestHandler._DELETE_INDEX = RouteIndex(AgentRequestHandler._DELETE_ROUTES)  # type: ignore[attr-defined]
 
 
 class ReusableThreadingHTTPServer(ThreadingHTTPServer):
