@@ -380,6 +380,9 @@ def test_optional_vector_failure_keeps_scan_and_previous_model(tmp_path, monkeyp
     assert warnings == ["model offline"]
     with sqlite3.connect(indexer.db_path) as conn:
         assert conn.execute("select model, count(*) from embeddings group by model").fetchall() == [("old", 1)]
+        if workspace_index._maybe_load_vec(conn):
+            assert dict(conn.execute("select key, value from index_meta"))["vec_model"] == "old"
+            assert list(conn.execute("select chunk_id from vec_chunks")) == list(conn.execute("select chunk_id from embeddings"))
     assert indexer.search("symbol_39")[0].name == "symbol_39"
 
 
