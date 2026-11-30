@@ -500,6 +500,8 @@ def test_redaction_shortens_audio_and_images() -> None:
     assert out["messages"][0]["content"][0]["input_audio"]["data"] == "<5000 chars base64>"
     assert out["messages"][1]["images"] == ["<5000 chars base64>"]
     assert payload["messages"][0]["content"][0]["input_audio"]["data"] == "A" * 5000  # untouched
+    malformed = {"messages": [{"content": [{"type": "input_audio", "input_audio": "sensitive"}]}]}
+    assert "sensitive" not in str(redact_audio_payload(malformed))
     assert redact_audio_payload({"model": "m"}) == {"model": "m"}
 
 

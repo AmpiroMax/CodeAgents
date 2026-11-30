@@ -666,30 +666,21 @@ def materialize_audio(
     Returns the input list unchanged when it holds no references.
     """
     report = AudioReport()
-    if not has_audio_refs(messages):
-        return messages, report
-    decided: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    out = messages
     for mi in range(len(messages) - 1, -1, -1):
-        content = messages[mi].get("content")
+        message = messages[mi]
+        content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, list):
             continue
-        for pi in range(len(content) - 1, -1, -1):
-            if is_audio_ref(content[pi]):
-                decided[(mi, pi)] = _materialize_one(
-                    content[pi][AUDIO_REF_KEY], caps, report, max_replay_s
-                )
-    out: list[dict[str, Any]] = []
-    for mi, message in enumerate(messages):
-        content = message.get("content")
-        if not isinstance(content, list) or not any(
-            (mi, pi) in decided for pi in range(len(content))
-        ):
-            out.append(message)
-            continue
-        parts: list[Any] = []
-        for pi, part in enumerate(content):
-            parts.extend(decided.get((mi, pi), [part]))
-        out.append({**message, "content": _collapse_text(parts)})
+        replacements = {
+            pi: _materialize_one(content[pi][AUDIO_REF_KEY], caps, report, max_replay_s)
+            for pi in reversed(range(len(content))) if is_audio_ref(content[pi])
+        }
+        if replacements:
+            if out is messages:
+                out = messages.copy()
+            parts = [item for pi, part in enumerate(content) for item in replacements.get(pi, (part,))]
+            out[mi] = {**message, "content": _collapse_text(parts)}
     return out, report
 
 
@@ -784,25 +775,19 @@ def redact_audio_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return {**payload, "messages": out} if changed else payload
 
 
-def _has_audio_data(part: Any) -> bool:
-    return (
-        isinstance(part, dict)
-        and part.get("type") == "input_audio"
-        and isinstance((part.get("input_audio") or {}).get("data"), str)
-    )
-
-
 def _redact_part(part: Any) -> Any:
-    if _has_audio_data(part):
-        data = part["input_audio"]["data"]
-        return {**part, "input_audio": {**part["input_audio"], "data": f"<{len(data)} chars base64>"}}
     if isinstance(part, dict):
+        if part.get("type") == "input_audio":
+            audio = part.get("input_audio")
+            if isinstance(audio, dict) and isinstance(data := audio.get("data"), str):
+                return {**part, "input_audio": {**audio, "data": f"<{len(data)} chars base64>"}}
+            if audio and not isinstance(audio, dict):
+                return {**part, "input_audio": "<invalid audio payload>"}
         if part.get("type") == "image_url":
             ref = part.get("image_url")
             url = ref.get("url") if isinstance(ref, dict) else ref
-            if isinstance(url, str) and url.startswith("data:image/") and "," in url:
-                header, data = url.split(",", 1)
-                redacted = f"{header},<{len(data)} chars base64>"
+            if isinstance(url, str) and url.startswith("data:image/") and (comma := url.find(",")) >= 0:
+                redacted = f"{url[:comma]},<{len(url) - comma - 1} chars base64>"
                 return {**part, "image_url": {**ref, "url": redacted} if isinstance(ref, dict) else redacted}
         if part.get("type") == "image":
             source = part.get("source")
