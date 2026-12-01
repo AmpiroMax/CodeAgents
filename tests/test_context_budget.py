@@ -189,7 +189,7 @@ def test_repo_config_sends_the_window_it_budgets() -> None:
             assert profile.context_tokens == context_window_for(profile.name), profile.key
         elif provider.quirks.get("server") == "llama.cpp":
             assert RoutedRuntime(cfg).context_window_hint(profile) == profile.context_tokens, profile.key
-    assert cfg.models["general"].context_tokens == 65536  # gemma4:31b, long reads
+    assert cfg.models["general"].context_tokens == 32768  # Inkling 2 Mini
     assert cfg.models["code"].context_tokens == 32768
     assert cfg.models["reasoning"].context_tokens == 32768  # gpt-oss was 16k
 

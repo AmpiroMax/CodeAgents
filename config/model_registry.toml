@@ -1,20 +1,10 @@
-[models.gemma4_general]
-display_name = "Gemma 4"
+[models.inkling_general]
+display_name = "Inkling 2 Mini"
 backend = "ollama"
-runtime_model = "gemma4:31b"
+runtime_model = "inkling-2-mini:26b-a5b-nvfp4"
 profile = "general"
 weights_path = ""
-source = "ollama:gemma4:31b"
-notes = "General knowledge, Russian, world questions and fact checking."
-
-# This installation retains the gpt-oss runner manifest even without the public tag.
-[models.gpt_oss_llamacpp]
-display_name = "gpt-oss 20B (llama.cpp)"
-backend = "llama_cpp"
-runtime_model = "gpt-oss-20b-llamacpp"
-profile = "gpt_oss_llamacpp"
-source = "ollama:llamacpp:9ba9cc2b4e02463b933096090530aef679d534dd91ecc9afadfb2dbfdc59f3c5"
-notes = "Reuses the installed MXFP4 text layer from the gpt-oss:20b runner manifest."
+source = "ollama:inkling-2-mini:26b-a5b-nvfp4"
 
 [models.qwen38_code]
 display_name = "Qwen 3.8"
@@ -24,33 +14,6 @@ profile = "code"
 weights_path = ""
 source = "ollama:qwen3.8:27b-mlx"
 notes = "Coding agent, reasoning and vision — Qwen 3.8 27B (MLX)."
-
-[models.qwen36_code]
-display_name = "Qwen 3.6 Coding"
-backend = "ollama"
-runtime_model = "qwen3.6:27b-coding-nvfp4"
-profile = "code_prev"
-weights_path = ""
-source = "ollama:qwen3.6:27b-coding-nvfp4"
-notes = "Previous coding model; fallback for `code` until qwen3.8 passes the nightly suite."
-
-[models.qwen35_fast]
-display_name = "Qwen 3.5 2B"
-backend = "ollama"
-runtime_model = "qwen3.5:2b-q4_K_M"
-profile = "fast"
-weights_path = ""
-source = "ollama:qwen3.5:2b-q4_K_M"
-notes = "Small talk, chat titles and the auto-router's classifier (thinking off)."
-
-[models.qwen25_coder_fim]
-display_name = "Qwen 2.5 Coder 1.5B base"
-backend = "ollama"
-runtime_model = "qwen2.5-coder:1.5b-base"
-profile = "fim"
-weights_path = ""
-source = "ollama:qwen2.5-coder:1.5b-base"
-notes = "Fill-in-the-middle autocomplete."
 
 [models.qwen3_embedding]
 display_name = "Qwen3 Embedding 0.6B"

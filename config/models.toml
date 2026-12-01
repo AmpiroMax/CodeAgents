@@ -38,21 +38,6 @@ auth_scheme = "none"
 server = "llama.cpp"
 # Its GGUF template renders historical reasoning inside the original think block.
 preserve_reasoning_models = ["bonsai25_mtp"]
-chat_templates = { gemma4_llamacpp = "gemma4.jinja", gpt_oss_llamacpp = "gpt-oss.jinja" }
-# The installed Gemma GGUF marks its string delimiter as a control token.
-# Keep it in the decoder output so llama.cpp can parse tool arguments.
-special_token_output = ["gemma4_llamacpp"]
-
-# Explicit GGUF profiling profiles. Resolve an installed Ollama tag or a
-# local GGUF path. Discovery reads the manifest without loading weights.
-[providers.gguf_profile]
-kind = "llama_activations"
-auth_scheme = "none"
-[providers.gguf_profile.quirks]
-device = "auto" # Use GPU offload when supported. Set "cpu" to force CPU.
-[providers.gguf_profile.quirks.models]
-"qwen3.6-35b-a3b-gguf-profile" = "ollama:rafw007/Qwen3.6-35B-A3B-mlx-claude-coder-abliterated:latest"
-"sage-a1.5-35b-gguf-profile" = "ollama:maternion/sage-a1.5:35b"
 
 # "Авто" in the model picker (task "auto"): mode + attachments + keywords pick
 # a profile below; the classifier only breaks ties the rules can't.
@@ -65,58 +50,18 @@ classifier_timeout = 2.5
 # plan_model = "general"
 
 [models.general]
-name = "gemma4:31b"
+name = "inkling-2-mini:26b-a5b-nvfp4"
 role = "general"
 caps = ["vision"]
-temperature = 0.4
-notes = "General knowledge, Russian, world questions and fact checking."
-
-[models.qwen35b_profile]
-name = "qwen3.6-35b-a3b-gguf-profile"
-provider = "gguf_profile"
-role = "profiling"
-temperature = 0.0
-
-[models.sage35b_profile]
-name = "sage-a1.5-35b-gguf-profile"
-provider = "gguf_profile"
-role = "profiling"
-temperature = 0.0
-
-[models.gemma4_llamacpp]
-name = "registry.ollama.ai/library/gemma4:31b"
-provider = "llamacpp"
-role = "general"
-context_tokens = 4096
-reasoning_values = [false, true]
-reasoning_effort = "on"
-notes = "Gemma 4 31B IT, Q4_K_M. Text and tools through local llama.cpp."
-
-[models.gpt_oss_llamacpp]
-name = "gpt-oss-20b-llamacpp"
-provider = "llamacpp"
-role = "coding"
-context_tokens = 4096
 reasoning_effort = "low"
-reasoning_values = ["low", "medium", "high"]
-notes = "gpt-oss-20b, MXFP4. Local llama.cpp with the Harmony tool template."
 
 [models.code]
 name = "qwen3.8:27b-mlx"
 role = "coding"
 caps = ["vision"]
 temperature = 0.6
-# Qwen3.8 thinks very long by default (~67k tokens per task at xhigh).
 reasoning_effort = "low"
-fallback = ["code_prev"]
-notes = "Primary coding agent — Qwen 3.8 27B (MLX), low reasoning."
-
-# Keep until the nightly suite confirms qwen3.8 (then `ollama rm` it).
-[models.code_prev]
-name = "qwen3.6:27b-coding-nvfp4"
-role = "coding"
-temperature = 0.6
-notes = "Previous coding model — fallback for `code`."
+fallback = ["general"]
 
 [models.reasoning]
 name = "qwen3.8:27b-mlx"
@@ -124,8 +69,7 @@ role = "reasoning"
 caps = ["vision"]
 temperature = 0.6
 reasoning_effort = "high"
-fallback = ["code_prev"]
-notes = "Hard questions: Qwen 3.8 with high reasoning effort."
+fallback = ["general"]
 
 [models.vision]
 name = "qwen3.8:27b-mlx"
@@ -134,32 +78,19 @@ caps = ["vision"]
 temperature = 0.6
 reasoning_effort = "low"
 fallback = ["general"]
-notes = "Screenshots, mockups, charts (Qwen 3.8 sees images; so does Gemma 4)."
 
 [models.fast]
-name = "qwen3.5:2b-q4_K_M"
+name = "inkling-2-mini:26b-a5b-nvfp4"
 role = "fast"
-temperature = 0.7
 reasoning_effort = "low"
-fallback = ["general"]
-notes = "Small talk and quick answers; also the auto-router's classifier."
 
 [models.titles]
-name = "qwen3.5:2b-q4_K_M"
+name = "inkling-2-mini:26b-a5b-nvfp4"
 role = "titles"
-temperature = 0.7
-reasoning_effort = "none"
-fallback = ["general"]
-notes = "Chat titles."
-
-[models.fim]
-name = "qwen2.5-coder:1.5b-base"
-role = "fim"
-temperature = 0.2
-notes = "Fill-in-the-middle autocomplete (base model: no chat template)."
+reasoning_effort = "minimal"
 
 [models.maintenance]
-name = "qwen3.5:9b-q4_K_M"
+name = "inkling-2-mini:26b-a5b-nvfp4"
 role = "coding"
 reasoning_effort = "low"
 fallback = ["code"]

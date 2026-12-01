@@ -156,19 +156,17 @@ def test_shipped_lineup() -> None:
     cfg = load_app_config(PROJECT_ROOT / "config" / "models.toml")
     assert cfg.models["code"].name == "qwen3.8:27b-mlx"
     assert cfg.models["code"].reasoning_effort in {"low", "medium"}
-    assert "qwen3.6:27b-coding-nvfp4" in {
-        cfg.models[k].name if k in cfg.models else k for k in cfg.models["code"].fallback
-    }
-    assert cfg.models["general"].name == "gemma4:31b"
+    inkling = "inkling-2-mini:26b-a5b-nvfp4"
+    assert ModelRouter(cfg).for_task(None).name == inkling
+    assert cfg.models["code"].fallback == ("general",)
     assert cfg.models["reasoning"].name == "qwen3.8:27b-mlx"
     assert cfg.models["reasoning"].reasoning_effort in {"high", "xhigh"}
-    assert cfg.models["fast"].name == cfg.models["titles"].name == "qwen3.5:2b-q4_K_M"
+    assert all(cfg.models[k].name == inkling for k in ("general", "fast", "titles", "maintenance"))
     assert cfg.models["fast"].reasoning_effort == "low"
-    assert cfg.models["fim"].name == "qwen2.5-coder:1.5b-base"
     assert cfg.models["vision"].name == "qwen3.8:27b-mlx"
     assert cfg.runtime.embedding_model == "qwen3-embedding:0.6b"
     assert not any(p.name == "gpt-oss:20b" for p in cfg.models.values())
-    # Every shipped profile has a params file with Qwen's sampling.
+    # Each shipped profile has model-specific generation parameters.
     from codeagents.core.budget.params import params_path
 
     for profile in cfg.models.values():
@@ -480,12 +478,10 @@ def test_shipped_lineup_think_levels_and_windows_on_native_ollama(
     assert cfg.runtime.kind == "ollama"
     # One window per model, from registry/model_params (no context_tokens).
     windows = {key: cfg.models[key].context_tokens for key in cfg.models}
-    assert windows["general"] == 65536
-    for key in ("code", "code_prev", "reasoning", "vision", "fast", "titles"):
+    for key in ("general", "code", "maintenance", "reasoning", "vision", "fast", "titles"):
         assert windows[key] == 32768, key
-    assert windows["fim"] == 8192
 
-    levels = {"qwen3.8:27b-mlx": ("low", "medium", "xhigh"), "qwen3.5:2b-q4_K_M": (False, True)}
+    levels = {"qwen3.8:27b-mlx": ("low", "medium", "xhigh"), "inkling-2-mini:26b-a5b-nvfp4": ("minimal", "low", "medium", "high", "xhigh")}
     monkeypatch.setattr(
         OllamaNativeProvider, "_ollama_reasoning_options", lambda self, root, name: ReasoningOptions(levels.get(name, ()))
     )
@@ -506,7 +502,7 @@ def test_shipped_lineup_think_levels_and_windows_on_native_ollama(
         assert sent[-1]["options"]["num_ctx"] == windows[key]
     # Qwen3.8 has low/medium/xhigh: "high" is sent as "xhigh".
     assert think == {
-        "code": "low", "reasoning": "xhigh", "vision": "low", "fast": True, "titles": False,
+        "code": "low", "reasoning": "xhigh", "vision": "low", "fast": "low", "titles": "minimal",
     }
 
 
